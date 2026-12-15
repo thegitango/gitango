@@ -1,0 +1,369 @@
+/**
+ * @module acme.client
+ *
+ * An ACME client (RFC 8555) that gets a certificate by proving control of
+ * each name over HTTP: the server asks for a file at
+ * `http://<name>/.well-known/acme-challenge/<token>`, and the caller puts
+ * it there through `answer`.
+ *
+ * ```zuri
+ * import acme
+ *
+ * var client = acme.AcmeClient(acme.LETS_ENCRYPT, acme.new_key(), nil)
+ * var issued = client.certificate(['example.com', 'www.example.com'], {
+ *   email: 'admin@example.com',
+ *   answer: @(token, content) => file('/srv/challenges/${token}', 'w').write(content),
+ *   forget: @(token) => file('/srv/challenges/${token}').delete(),
+ * })
+ *
+ * echo issued.certificate
+ * ```
+ */
+
+import http
+import json
+import os
+
+import .jws
+import .certificates { new_key, signing_request }
+
+/** Let's Encrypt's directory. */
+var LETS_ENCRYPT = 'https://acme-v02.api.letsencrypt.org/directory'
+
+/**
+ * Let's Encrypt's staging directory, for trying things out. Its
+ * certificates are not trusted by browsers, and its limits are far higher.
+ */
+var LETS_ENCRYPT_STAGING = 'https://acme-staging-v02.api.letsencrypt.org/directory'
+
+var _BAD_NONCE = 'urn:ietf:params:acme:error:badNonce'
+
+/**
+ * Raised when the ACME server refuses a request, or an order does not come
+ * to a certificate.
+ */
+class AcmeError < Error {
+
+  /**
+   * The ACME problem type, such as
+   * `urn:ietf:params:acme:error:unauthorized`, when the server gave one.
+   */
+  var problem = nil
+
+  /** The HTTP status of the response, when there was one. */
+  var status = nil
+
+  /**
+   * @param string message
+   * @param ?string problem
+   * @param ?number status
+   */
+  @new(message, problem, status) {
+    parent(message)
+    self.type = 'AcmeError'
+    self.problem = problem
+    self.status = status
+  }
+}
+
+/**
+ * Talks to one ACME server as one account.
+ */
+class AcmeClient {
+
+  /** The address of the server's directory. */
+  var directory_url = ''
+
+  /** The account's key: `private_pem` and `public_pem`. */
+  var account = nil
+
+  /** Seconds to wait between looks at an authorization or an order. */
+  var wait = 2
+
+  /** How many looks to take before giving up on one. */
+  var attempts = 30
+
+  var _http = nil
+  var _jwk = nil
+  var _directory = nil
+  var _nonce = nil
+  var _kid = nil
+
+  /**
+   * @param string directory_url: such as `LETS_ENCRYPT`
+   * @param dict account: the account key, `private_pem` and `public_pem`,
+   *    as `new_key()` makes. The server knows the account by this key, so
+   *    keep it and use it again.
+   * @param ?dict options: `http`, anything with an `HttpClient`'s
+   *    `request()`; `wait` and `attempts`
+   */
+  @new(directory_url: string, account: dict, options: ?dict) {
+    options = options or {}
+
+    self.directory_url = directory_url
+    self.account = account
+    self._http = options.get('http', nil) or http.client(nil, nil)
+    self._jwk = jws.public_jwk(account.public_pem)
+
+    if options.contains('wait') {
+      self.wait = options.wait
+    }
+
+    if options.contains('attempts') {
+      self.attempts = options.attempts
+    }
+  }
+
+  /**
+   * The content the server expects at the address for `token`.
+   *
+   * @param string token
+   * @returns string
+   */
+  key_authorization(token: string) {
+    return '${token}.${jws.thumbprint(self._jwk)}'
+  }
+
+  /**
+   * Gets a certificate for `names`, with a new key. The account is
+   * registered first, or found again when it already exists, agreeing to
+   * the server's terms of service.
+   *
+   * @param list names: DNS names, the first of which is also the
+   *    certificate's common name
+   * @param dict options: `answer`, called with each challenge's token and
+   *    the content to serve for it; `forget`, called with each token once
+   *    the order is over, whether or not it succeeded; and `email`, for
+   *    the account's contact address
+   * @returns dict: `certificate`, the chain as PEM, and `key`, PEM
+   * @throws AcmeError when the server refuses, or a name cannot be proved
+   */
+  certificate(names: list, options: dict) {
+    var answered = []
+    var issued = nil
+
+    catch {
+      issued = self._order(names, options, answered)
+    } as error
+
+    var forget = options.get('forget', nil)
+
+    if forget != nil {
+      for token in answered {
+        forget(token)
+      }
+    }
+
+    if error {
+      raise error
+    }
+
+    return issued
+  }
+
+  _order(names, options, answered) {
+    self._register(options.get('email', nil))
+
+    var placed = self._post(self._endpoint('newOrder'), {
+      identifiers: names.map(@(name) => { type: 'dns', value: name }),
+    }, nil)
+    var order_url = placed.headers.get('location')
+    var order = _json(placed)
+    var answer = options.answer
+
+    for url in order.authorizations {
+      var authorization = _json(self._post(url, nil, nil))
+
+      if authorization.status == 'valid' {
+        continue
+      }
+
+      var offered = authorization.challenges.filter(
+        @(challenge) => challenge.type == 'http-01',
+      )
+
+      if offered.is_empty() {
+        raise AcmeError(
+          'the server offers no HTTP challenge for ${authorization.identifier.value}',
+          nil,
+          nil,
+        )
+      }
+
+      var challenge = offered[0]
+
+      answer(challenge.token, self.key_authorization(challenge.token))
+      answered.append(challenge.token)
+      self._post(challenge.url, {}, nil)
+      self._until(url, 'the proof of ${authorization.identifier.value}')
+    }
+
+    var key = new_key()
+
+    self._post(order.finalize, {
+      csr: jws.b64url(signing_request(names, key)),
+    }, nil)
+
+    var done = self._until(order_url, 'the order')
+    var chain = self
+        ._post(done.certificate, nil, 'application/pem-certificate-chain')
+        .as_text()
+
+    return { certificate: chain, key: key.private_pem }
+  }
+
+  # Registers the account, or finds it again by its key, and keeps the
+  # address the server knows it by.
+  _register(email) {
+    if self._kid != nil {
+      return
+    }
+
+    var payload = { termsOfServiceAgreed: true }
+
+    if email != nil and !email.is_empty() {
+      payload.set('contact', ['mailto:${email}'])
+    }
+
+    self._kid = self
+        ._post(self._endpoint('newAccount'), payload, nil)
+        .headers
+        .get('location')
+  }
+
+  # Looks at an authorization or order until it is valid, and raises when
+  # it is invalid or the looks run out.
+  _until(url, what) {
+    iter var i = 0; i < self.attempts; i++ {
+      var found = _json(self._post(url, nil, nil))
+
+      if found.status == 'valid' {
+        return found
+      }
+
+      if found.status == 'invalid' {
+        raise AcmeError('${what} failed: ${_reason(found)}', nil, nil)
+      }
+
+      os.sleep(self.wait)
+    }
+
+    raise AcmeError(
+      '${what} was still not done after ${self.attempts} looks',
+      nil,
+      nil,
+    )
+  }
+
+  # A signed POST, or a POST-as-GET when `payload` is nil. A nonce the
+  # server has stopped accepting is replaced once with the fresh one it
+  # sends back.
+  _post(url, payload, accept) {
+    iter var tries = 0; tries < 2; tries++ {
+      var protected = { nonce: self._nonce or self._fresh_nonce(), url }
+
+      if self._kid != nil {
+        protected.set('kid', self._kid)
+      } else {
+        protected.set('jwk', self._jwk)
+      }
+
+      self._nonce = nil
+
+      var headers = { 'Content-Type': 'application/jose+json' }
+
+      if accept != nil {
+        headers.set('Accept', accept)
+      }
+
+      var response = self._http.request('POST', url, {
+        headers,
+        body: json.encode(
+          jws.sign(self.account.private_pem, protected, payload),
+        ),
+      })
+
+      self._nonce = response.headers.get('replay-nonce')
+
+      if response.status < 300 {
+        return response
+      }
+
+      var problem = _problem(response)
+
+      if problem.get('type', nil) == _BAD_NONCE and tries == 0 {
+        continue
+      }
+
+      raise AcmeError(
+        problem.get('detail', nil) or 'the server answered ${response.status}',
+        problem.get('type', nil),
+        response.status,
+      )
+    }
+  }
+
+  _fresh_nonce() {
+    var response = self._http.request('HEAD', self._endpoint('newNonce'), {})
+    var nonce = response.headers.get('replay-nonce')
+
+    if nonce == nil {
+      raise AcmeError('the server gave no nonce', nil, response.status)
+    }
+
+    return nonce
+  }
+
+  _endpoint(name) {
+    if self._directory == nil {
+      var response = self._http.request('GET', self.directory_url, {})
+
+      if response.status >= 300 {
+        raise AcmeError(
+          'the directory at ${self.directory_url} answered ${response.status}',
+          nil,
+          response.status,
+        )
+      }
+
+      self._directory = _json(response)
+    }
+
+    return self._directory[name]
+  }
+}
+
+def _json(response) {
+  return json.decode(response.as_text(), false)
+}
+
+def _problem(response) {
+  catch {
+    var found = _json(response)
+
+    if is_dict(found) {
+      return found
+    }
+  }
+
+  return {}
+}
+
+# Why an authorization or order failed, from the error on its challenge
+# or on itself.
+def _reason(found) {
+  for challenge in found.get('challenges', nil) or [] {
+    var problem = challenge.get('error', nil)
+
+    if problem != nil {
+      return problem.get('detail', nil) or
+          problem.get('type', 'no reason given')
+    }
+  }
+
+  var problem = found.get('error', nil)
+
+  return problem == nil
+      ? 'no reason given'
+      : (problem.get('detail', nil) or problem.get('type', 'no reason given'))
+}

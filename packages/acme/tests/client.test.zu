@@ -1,0 +1,435 @@
+# The ACME client, against a fake ACME server that checks every request the
+# way a real one does: the signature, the nonce, the address, and the key
+# authorization served for each challenge.
+
+import test { * }
+import base64
+import crypto
+import json
+
+import ..app { AcmeClient, AcmeError, new_key, validity, self_signed }
+import ..app.der
+import ..app.jws
+
+var DIRECTORY = 'https://acme.test/directory'
+
+def unb64url(text) {
+  var s = text.replace('-', '+', false).replace('_', '/', false)
+
+  while s.length() % 4 != 0 {
+    s += '='
+  }
+
+  return base64.decode(s)
+}
+
+class FakeHeaders {
+  var values = nil
+
+  @new(values) {
+    self.values = {}
+
+    for name, value in values {
+      self.values.set(name.lower(), value)
+    }
+  }
+
+  get(name) {
+    return self.values.get(name.lower(), nil)
+  }
+}
+
+class FakeResponse {
+  var status = 200
+  var headers = nil
+  var body = ''
+
+  @new(status, headers, body) {
+    self.status = status
+    self.headers = FakeHeaders(headers)
+    self.body = body
+  }
+
+  as_text() {
+    return self.body
+  }
+}
+
+class FakeAcme {
+  var base = 'https://acme.test'
+  var nonces = []
+  var accounts = {}
+  var orders = {}
+  var authorizations = {}
+  var challenges = {}
+  var count = 0
+  var log = []
+  var contacts = []
+
+  # What the site serves for a token, as the server would fetch it.
+  var served = nil
+
+  # Refuse the first nonce, as a server does once it has forgotten one.
+  var stale_nonce = false
+
+  # Start every authorization valid, as for names proved recently.
+  var proved = false
+
+  # Refuse every order with this problem type.
+  var refuse = nil
+
+  request(method, url, options) {
+    self.log.append('${method} ${url}')
+
+    if method == 'GET' and url == DIRECTORY {
+      return self._json(200, {
+        newNonce: '${self.base}/nonce',
+        newAccount: '${self.base}/account',
+        newOrder: '${self.base}/order',
+      }, nil)
+    }
+
+    if method == 'HEAD' and url == '${self.base}/nonce' {
+      return FakeResponse(200, { 'Replay-Nonce': self._nonce() }, '')
+    }
+
+    if method != 'POST' {
+      return self._problem(405, 'malformed', 'unexpected ${method}')
+    }
+
+    var body = json.decode(options.body, false)
+    var protected = json.decode(unb64url(body.protected).to_string(), false)
+
+    if protected.url != url {
+      return self._problem(
+        400,
+        'unauthorized',
+        'the signed url is not this one',
+      )
+    }
+
+    if !self.nonces.contains(protected.nonce) or self.stale_nonce {
+      self.stale_nonce = false
+      return self._problem(400, 'badNonce', 'stale nonce')
+    }
+
+    self.nonces = self.nonces.filter(@(n) => n != protected.nonce)
+
+    var jwk = protected.get('jwk', nil) or
+        self.accounts.get(protected.get('kid', ''), nil)
+
+    if jwk == nil or !self._verify(jwk, body) {
+      return self._problem(403, 'unauthorized', 'bad signature')
+    }
+
+    var payload = body.payload == ''
+        ? nil
+        : json.decode(unb64url(body.payload).to_string(), false)
+
+    return self._route(url, payload, jwk, protected, options.headers)
+  }
+
+  _route(url, payload, jwk, protected, headers) {
+    if url == '${self.base}/account' {
+      expect(payload.termsOfServiceAgreed).to_be_true()
+
+      var kid = '${self.base}/account/${self.accounts.length() + 1}'
+
+      self.accounts.set(kid, jwk)
+      self.contacts.append(payload.get('contact', nil))
+
+      return self._json(201, { status: 'valid' }, kid)
+    }
+
+    expect(protected.contains('jwk')).to_be_false()
+
+    if url == '${self.base}/order' {
+      if self.refuse != nil {
+        return self._problem(400, self.refuse, 'that name is not allowed')
+      }
+
+      var id = self._id()
+      var links = []
+
+      for identifier in payload.identifiers {
+        var authz = '${self.base}/authz/${self._id()}'
+        var token = 'token-${self._id()}'
+        var challenge = '${self.base}/challenge/${token}'
+
+        self.authorizations.set(authz, {
+          status: self.proved ? 'valid' : 'pending',
+          identifier,
+          challenges: [
+            {
+              type: 'dns-01',
+              url: '${challenge}-dns',
+              token,
+              status: 'pending',
+            },
+            { type: 'http-01', url: challenge, token, status: 'pending' },
+          ],
+        })
+        self.challenges.set(challenge, { authz, account: jwk })
+        links.append(authz)
+      }
+
+      self.orders.set('${self.base}/orders/${id}', {
+        status: 'pending',
+        names: payload.identifiers.map(@(i) => i.value),
+        authorizations: links,
+        finalize: '${self.base}/finalize/${id}',
+      })
+
+      return self._json(
+        201,
+        self.orders['${self.base}/orders/${id}'],
+        '${self.base}/orders/${id}',
+      )
+    }
+
+    if self.authorizations.contains(url) {
+      return self._json(200, self.authorizations[url], nil)
+    }
+
+    if self.challenges.contains(url) {
+      var found = self.challenges[url]
+      var authz = self.authorizations[found.authz]
+      var challenge = authz.challenges[1]
+      var expected = '${challenge.token}.${jws.thumbprint(found.account)}'
+
+      if self.served(challenge.token) == expected {
+        authz.set('status', 'valid')
+        challenge.set('status', 'valid')
+      } else {
+        authz.set('status', 'invalid')
+        challenge.set('status', 'invalid')
+        challenge.set('error', {
+          type: 'urn:ietf:params:acme:error:unauthorized',
+          detail: 'The key authorization file from the server did not match',
+        })
+      }
+
+      return self._json(200, challenge, nil)
+    }
+
+    for order_url, order in self.orders {
+      if url == order.finalize {
+        var names = self._requested_names(unb64url(payload.csr))
+
+        expect(names).to_equal(order.names)
+
+        for authz in order.authorizations {
+          expect(self.authorizations[authz].status).to_be('valid')
+        }
+
+        order.set('status', 'valid')
+        order.set('certificate', '${order_url}/certificate')
+        order.set('chain', self_signed(names, nil).certificate)
+
+        return self._json(200, order, nil)
+      }
+
+      if url == order_url {
+        return self._json(200, order, nil)
+      }
+
+      if url == '${order_url}/certificate' {
+        expect(headers.get('Accept', nil))
+            .to_be('application/pem-certificate-chain')
+
+        return FakeResponse(200, { 'Replay-Nonce': self._nonce() }, order.chain)
+      }
+    }
+
+    return self._problem(404, 'malformed', 'no such resource')
+  }
+
+  # The names in a signing request, after checking its signature.
+  _requested_names(csr) {
+    var top = der.parse(csr).children()
+    var info = top[0].children()
+    var public_pem = crypto.jwk.to_pem(
+      self._jwk_bytes(
+        jws.public_jwk(
+          '-----BEGIN PUBLIC KEY-----\n${base64.encode(info[2].encoded)}\n-----END PUBLIC KEY-----\n',
+        ),
+      ),
+    )
+
+    expect(
+      crypto.ecdsa.verify(
+        public_pem,
+        top[0].encoded,
+        top[2].content[1, top[2].content.length()],
+      ),
+    )
+        .to_be_true()
+
+    var extension = info[3]
+        .children()[0]
+        .children()[1]
+        .children()[0]
+        .children()[0]
+    var names = der.parse(extension.children()[1].content).children()
+
+    return names.map(@(name) => name.text())
+  }
+
+  _verify(jwk, body) {
+    var raw = unb64url(body.signature)
+    var signature = der.sequence([
+      der.integer(raw[0, 32]),
+      der.integer(raw[32, 64]),
+    ])
+
+    return crypto.ecdsa.verify(
+      crypto.jwk.to_pem(self._jwk_bytes(jwk)),
+      '${body.protected}.${body.payload}'.to_bytes(),
+      signature,
+    )
+  }
+
+  _jwk_bytes(jwk) {
+    return { kty: 'EC', crv: 'P-256', x: unb64url(jwk.x), y: unb64url(jwk.y) }
+  }
+
+  _nonce() {
+    var nonce = 'nonce-${self._id()}'
+
+    self.nonces.append(nonce)
+
+    return nonce
+  }
+
+  _id() {
+    self.count += 1
+    return self.count
+  }
+
+  _json(status, value, location) {
+    var headers = {
+      'Replay-Nonce': self._nonce(),
+      'Content-Type': 'application/json',
+    }
+
+    if location != nil {
+      headers.set('Location', location)
+    }
+
+    return FakeResponse(status, headers, json.encode(value))
+  }
+
+  _problem(status, kind, detail) {
+    return FakeResponse(status, {
+      'Replay-Nonce': self._nonce(),
+      'Content-Type': 'application/problem+json',
+    }, json.encode({ type: 'urn:ietf:params:acme:error:${kind}', detail }))
+  }
+}
+
+describe('getting a certificate over ACME', @{
+  var server = nil
+  var files = nil
+  var client = nil
+
+  before_each(@{
+    server = FakeAcme()
+    files = {}
+    server.served = @(token) => files.get(token, nil)
+    client = AcmeClient(DIRECTORY, new_key(), { http: server, wait: 0 })
+  })
+
+  def options() {
+    return {
+      email: 'admin@example.test',
+      answer: @(token, content) => files.set(token, content),
+      forget: @(token) => files.remove(token),
+    }
+  }
+
+  it(
+    'proves each name over HTTP and comes back with the chain and a new key',
+    @{
+      var issued = client.certificate([
+        'example.test',
+        'www.example.test',
+      ], options())
+
+      expect(validity(issued.certificate).not_after).to_be_greater_than(time())
+      expect(issued.key).to_contain('BEGIN PRIVATE KEY')
+      expect(server.contacts)
+          .to_equal([
+            ['mailto:admin@example.test'],
+          ])
+      expect(files).to_equal({})
+    },
+  )
+
+  it('registers the account once for every order it places', @{
+    client.certificate(['example.test'], options())
+    client.certificate(['example.test'], options())
+
+    expect(server.log.filter(@(line) => line.ends_with('/account')).length())
+        .to_be(1)
+  })
+
+  it('leaves the contact out when there is no email', @{
+    var bare = options()
+
+    bare.remove('email')
+    client.certificate(['example.test'], bare)
+
+    expect(server.contacts).to_equal([nil])
+  })
+
+  it('tries again with a fresh nonce when the server turns one down', @{
+    server.stale_nonce = true
+
+    expect(client.certificate(['example.test'], options()).certificate)
+        .to_contain('BEGIN CERTIFICATE')
+  })
+
+  it('skips the names the account has already proved', @{
+    var asked = []
+    var given = options()
+
+    server.proved = true
+    given.set('answer', @(token, content) => asked.append(token))
+    client.certificate(['example.test'], given)
+
+    expect(asked).to_equal([])
+  })
+
+  it('says why a name could not be proved, and forgets every token', @{
+    var given = options()
+
+    given.set('answer', @(token, content) => files.set(token, 'wrong'))
+
+    catch {
+      client.certificate(['example.test', 'www.example.test'], given)
+      fail('expected the order to fail')
+    } as error {
+      expect(error).to_be_instance_of(AcmeError)
+      expect(
+        error.message,
+      ).to_contain('The key authorization file from the server did not match')
+    }
+
+    expect(files).to_equal({})
+  })
+
+  it('raises the server\'s problem when it refuses an order', @{
+    server.refuse = 'rejectedIdentifier'
+
+    catch {
+      client.certificate(['example.test'], options())
+      fail('expected the order to be refused')
+    } as error {
+      expect(error).to_be_instance_of(AcmeError)
+      expect(error.problem)
+          .to_be('urn:ietf:params:acme:error:rejectedIdentifier')
+      expect(error.status).to_be(400)
+      expect(error.message).to_be('that name is not allowed')
+    }
+  })
+})
