@@ -41,7 +41,12 @@ var _GRACE = 30
 # How long to wait for a database server that isn't up yet, in seconds.
 var _DATABASE_PATIENCE = 60
 
-# How often to look for isolates that have failed, in seconds.
+# How long to wait at the ports before looking at anything else, in
+# milliseconds.
+var _WAIT = 100
+
+# How often to look for isolates that have failed and for a renewed
+# certificate, in seconds.
 var _CHECK_EVERY = 1
 
 # The shortest time between two replacements in one group, in seconds, so
@@ -97,6 +102,17 @@ class Server {
   var _listener
   var _stopping = false
 
+  # The port that only sends people on to https, when there is one.
+  var _plain_listener
+
+  # The certificate in use, and what its files looked like when they were
+  # last read.
+  var _identity
+  var _stamp
+
+  # Tells every page isolate about a new one.
+  var _renewals
+
   # When the last extra transfer isolate was added, until it's ready.
   var _added_at = 0
 
@@ -111,6 +127,7 @@ class Server {
       halt: isolate.channel(),
       ready: isolate.channel(),
     }
+    self._renewals = isolate.broadcast()
   }
 
   /**
@@ -152,21 +169,30 @@ class Server {
     self._stopping = true
   }
 
-  # The port is taken first, so that a second Gitango on the same one
+  # The ports are taken first, so that a second Gitango on the same ones
   # stops right away and says why.
   _listen() {
-    var address = '${self._config.get("web.host")}:${self._config.get("web.port")}'
+    self._listener = self._take_port('web.port')
 
-    self._listener = net.TcpStream()
+    if self._config.get('web.redirect_port') != nil {
+      self._plain_listener = self._take_port('web.redirect_port')
+    }
+  }
+
+  _take_port(setting: string) {
+    var address = '${self._config.get("web.host")}:${self._config.get(setting)}'
+    var listener = net.TcpStream()
 
     catch {
-      self._listener.bind(address)
+      listener.bind(address)
     } as problem {
       raise ConfigError(
         "can't listen on ${address}: ${problem.message}",
-        'web.port',
+        setting,
       )
     }
+
+    return listener
   }
 
   _plan(web: bool, jobs: bool) {
@@ -188,7 +214,15 @@ class Server {
 
       self._groups.append(
         _Group('page', pages, @(index) {
-          return isolate.spawn(edge.run, wiring, config, bundle, routes)
+          return isolate.spawn(
+            edge.run,
+            wiring,
+            config,
+            bundle,
+            routes,
+            self._identity,
+            self._renewals.subscribe(),
+          )
         }),
       )
 
@@ -217,7 +251,8 @@ class Server {
     isolate.configure(threads)
 
     if web {
-      certificate.check(config)
+      self._stamp = certificate.stamp_of(config)
+      self._identity = certificate.check(config)
     }
   }
 
@@ -283,20 +318,22 @@ class Server {
       )
     }
 
-    var acceptor = self._listener == nil ? nil : net.Acceptor(self._listener)
+    var doors = []
+    var poller = net.Poller()
     var check_at = 0
 
+    for listener in [self._listener, self._plain_listener] {
+      if listener != nil {
+        poller.add(listener, doors.length(), net.READABLE)
+        doors.append(net.Acceptor(listener))
+      }
+    }
+
     while !self._stopping {
-      if acceptor == nil {
+      if doors.is_empty() {
         os.sleep(0.1)
       } else {
-        # Comes back empty handed every so often, which is when a signal
-        # gets noticed.
-        var client = acceptor.next()
-
-        if client != nil {
-          self._wiring.connections.send(client)
-        }
+        self._let_in(doors, poller)
       }
 
       if self._transfers != nil and self._wiring.transfers.length() > 0 {
@@ -306,8 +343,54 @@ class Server {
       if time() >= check_at {
         check_at = time() + _CHECK_EVERY
         self._replace_failed()
+        self._renew_certificate()
       }
     }
+  }
+
+  # Takes whoever is waiting at either port. Comes back empty handed
+  # every so often, which is when a signal gets noticed.
+  _let_in(doors, poller) {
+    var found = false
+
+    for position, door in doors {
+      var client = door.take()
+
+      if client != nil {
+        found = true
+        self._wiring.connections.send(
+          position == 0 ? client : { plain: client },
+        )
+      }
+    }
+
+    if !found {
+      poller.wait(_WAIT)
+    }
+  }
+
+  # A certificate lasts a few weeks or months, and whatever renews it
+  # only replaces the files. New connections get the new one as soon as
+  # it has proven to work. Until then the old one stays.
+  _renew_certificate() {
+    var stamp = self._listener == nil ? nil : certificate.stamp_of(self._config)
+
+    if stamp == self._stamp {
+      return
+    }
+
+    self._stamp = stamp
+
+    catch {
+      self._identity = certificate.check(self._config)
+    } as problem {
+      self._log.warn('still using the old certificate: ${problem.message}')
+
+      return
+    }
+
+    self._renewals.send(self._identity)
+    self._log.info('using the new certificate from now on')
   }
 
   # One at a time, since the one that was just added may be all it takes.
@@ -352,9 +435,11 @@ class Server {
   _wind_down() {
     var tasks = []
 
-    if self._listener != nil {
+    for listener in [self._listener, self._plain_listener] {
       catch {
-        self._listener.close()
+        if listener != nil {
+          listener.close()
+        }
       }
     }
 

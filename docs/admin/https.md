@@ -1,15 +1,16 @@
-# HTTPS and proxies
+# HTTPS
 
 People will type passwords into Gitango, so use HTTPS for anything other
-than trying it out on your own machine. There are two ways to do it.
+than trying it out on your own machine. Gitango does this itself. It doesn't
+need another web server in front of it.
 
-Whichever you choose, set `url` to the address people use. Links in pages
-and mail are built from it, and with `https://` at the front Gitango also
-tells browsers never to use plain HTTP again.
+Set `url` to the address people use, with `https://` at the front. Links in
+pages and mail are built from it, and browsers are told never to use plain
+HTTP for it again.
 
-## Gitango does it
+## Your own certificate
 
-Give it a certificate and its key, both as PEM files:
+Give Gitango the certificate and its key, both as PEM files:
 
 ```toml
 url = "https://git.example.com"
@@ -17,66 +18,65 @@ url = "https://git.example.com"
 [web]
 host = "0.0.0.0"
 port = 443
+redirect_port = 80
 tls_cert = "/etc/gitango/cert.pem"
 tls_key = "/etc/gitango/key.pem"
 ```
 
 If your certificate came with intermediate ones, put them in the same file,
-below your own. Gitango tries the certificate out before it starts, so a
-key that doesn't match is reported right away instead of by the first
-visitor.
+below your own. Gitango tries the certificate out before it starts, so a key
+that doesn't match is reported right away instead of by the first visitor.
+
+When you renew it, replace the two files and you're done. Gitango notices
+within a second or two and uses the new one for everybody who connects from
+then on. If the new one doesn't work, it keeps the old one and says why in
+the log. `gitango admin health` shows how long the certificate is good for.
+
+## People who type http://
+
+With `redirect_port` set, Gitango also listens there and sends people to the
+same page over HTTPS. Anything that sends data is turned away instead. A
+script or a Git remote that still uses `http://` has been sending passwords
+in the open, and it's better to find out.
+
+## Ports 80 and 443
 
 Linux only lets privileged programs listen on ports below 1024. Give Gitango
-that one permission instead of running it as root, or pick a higher port.
+that one permission instead of running it as root, or pick higher ports.
 
-Browsers and Git then use HTTP/2 when they can. After you renew the
-certificate, restart Gitango.
+Only one program can listen on a port. If this machine already serves another
+site on 443, you can
 
-## A proxy does it
+* give Gitango an IP address of its own and set `web.host` to it, or
+* use another port, so the address becomes something like
+  `https://git.example.com:8443`.
 
-If you already run nginx or something like it, let it handle HTTPS and pass
-everything on. This is a working nginx setup:
+If neither works for you, the program that has port 443 will have to pass
+requests for Gitango's name on to it. The next section has what it needs.
 
-```nginx
-server {
-  listen 443 ssl;
-  http2 on;
-  server_name git.example.com;
+## Behind a load balancer
 
-  ssl_certificate     /etc/nginx/cert.pem;
-  ssl_certificate_key /etc/nginx/key.pem;
+A load balancer that only passes connections along needs nothing special.
+Leave HTTPS to Gitango.
 
-  client_max_body_size 0;
+If it handles HTTPS itself and talks to Gitango over plain HTTP, leave the
+certificate out of Gitango's settings, and check that it
 
-  location / {
-    proxy_pass http://127.0.0.1:3000;
-    proxy_http_version 1.1;
-    proxy_set_header Host $host;
-    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-    proxy_request_buffering off;
-    proxy_buffering off;
-    proxy_read_timeout 1h;
-  }
-}
-```
+* uses HTTP/1.1 towards Gitango, which only speaks HTTP/2 over HTTPS
+* passes the `Host` header on unchanged
+* adds the visitor's address to `X-Forwarded-For`
+* has no limit on the size of a request, or people can't push large
+  repositories
+* passes data along as it arrives, and gives a transfer an hour before it
+  gives up
 
-The lines about size and buffering matter. Without them nginx turns down any
-push over 1 MB, and stores the larger ones on its own disk before Gitango
-sees a byte.
-
-Between the proxy and Gitango, use HTTP/1.1 as above. Gitango only speaks
-HTTP/2 over HTTPS.
-
-### Tell Gitango about the proxy
+Then tell Gitango which addresses it connects from:
 
 ```toml
 [web]
-trusted_proxies = ["127.0.0.1"]
+trusted_proxies = ["10.0.0.0/8"]
 ```
 
-Behind a proxy, every visitor seems to come from the proxy itself. With this
-setting Gitango believes the `X-Forwarded-For` header, but only when it comes
-from one of the addresses you list. Ranges such as `10.0.0.0/8` work too.
-
-List only your own proxies. Anybody whose address is on the list can pretend
-to be somebody else.
+Otherwise every visitor seems to come from the load balancer. Gitango only
+believes `X-Forwarded-For` when it comes from an address on this list, so
+keep it to your own machines. Anybody on it can pretend to be somebody else.

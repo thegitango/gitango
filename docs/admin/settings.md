@@ -44,9 +44,10 @@ If a name is misspelled, Gitango says so and doesn't start.
 | `web.workers` | Half your processor cores, between 2 and 8 | How many copies of the website share the work. |
 | `web.transfers` | `24` | How many large uploads and downloads run at once. As many again can wait in line. |
 | `web.max_form_size` | `10485760` | The largest form or API request, in bytes. Pushes and file uploads aren't affected. |
-| `web.tls_cert` | Not set | A certificate in PEM format, to serve [HTTPS](https.md) without a proxy. |
+| `web.tls_cert` | Not set | A certificate in PEM format, to serve [HTTPS](https.md). |
 | `web.tls_key` | Not set | The key that belongs to it. |
-| `web.trusted_proxies` | None | The addresses of [proxies](https.md#a-proxy-does-it) in front of Gitango. |
+| `web.redirect_port` | Not set | A port that sends people from `http://` to `https://`, usually 80. |
+| `web.trusted_proxies` | None | The addresses of [load balancers](https.md#behind-a-load-balancer) in front of Gitango, one by one or as ranges. |
 
 ## Database
 

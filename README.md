@@ -12,6 +12,7 @@ You need [Zuri](https://github.com/zuri-lang/zuri) 0.1 and Git 2.40 or
 newer.
 
 ```sh
+zuri restore
 zuri run . serve
 ```
 
@@ -26,7 +27,7 @@ edited templates and styles without a restart.
 * [Installing and running](docs/admin/running.md)
 * [Every setting](docs/admin/settings.md)
 * [Choosing a database](docs/admin/databases.md)
-* [HTTPS and proxies](docs/admin/https.md)
+* [HTTPS](docs/admin/https.md)
 * [Health and logs](docs/admin/health.md)
 
 ## Working on it
@@ -52,6 +53,7 @@ it for you.
 | `app` | The program |
 | `templates`, `assets` | Pages, styles and scripts |
 | `migrations` | Changes to the database, in order |
+| `packages` | Libraries that could stand on their own |
 | `tests` | One file for each part |
 | `docs` | Guides for the people who run it |
 

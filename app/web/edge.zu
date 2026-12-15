@@ -11,10 +11,10 @@ import http.loop { ConnectionLoop }
 import http.response { HttpResponse }
 import http.router { Router }
 import http.server { HttpServer }
-import http.stream { Connection }
+import http.stream { Connection, accept_pending }
 import zuri
 
-import ..errors { Busy }
+import ..errors { Busy, Forbidden }
 import .farewell { Farewell }
 import .movable { MovableSession }
 import .site
@@ -118,7 +118,26 @@ class EdgeServer < HttpServer {
   # HTTP/1.1
   # ----------------------------------------------------------------
 
+  # Once an answer ends a connection early, what the client is still
+  # sending has to go somewhere.
+  _see_off(request) {
+    var reader = request.body_reader
+
+    if reader != nil and reader.mode != 'empty' {
+      request.context['driver'] = Farewell(request)
+    }
+  }
+
+  # Whether somebody came in through the port that only leads to https.
+  _is_misplaced(connection) {
+    return self.is_secure() and !connection.secure
+  }
+
   body_arrived(connection, request) {
+    if self._is_misplaced(connection) {
+      return true
+    }
+
     if self.is_transfer(request.method, request.path) {
       request.context['transfer'] = true
 
@@ -129,6 +148,10 @@ class EdgeServer < HttpServer {
   }
 
   answer(connection, request, served) {
+    if self._is_misplaced(connection) {
+      return self._send_to_https(connection, request)
+    }
+
     if !request.context.get('transfer', false) {
       return parent.answer(connection, request, served)
     }
@@ -141,7 +164,7 @@ class EdgeServer < HttpServer {
         server_name: self.server_name,
         keep_alive: false,
       })
-      request.context['driver'] = Farewell(request)
+      self._see_off(request)
 
       return false
     }
@@ -170,6 +193,39 @@ class EdgeServer < HttpServer {
     return false
   }
 
+  # Looking at a page over http leads to the same page over https. Anything
+  # that sends something is turned away, so that whoever set it up notices
+  # it has been sending passwords in the open.
+  _send_to_https(connection, request) {
+    var site = self._site
+    var response = HttpResponse()
+
+    if ['GET', 'HEAD'].contains(request.method) {
+      var rest = request.target.starts_with('/') ? request.target : '/'
+
+      site.answer(request, response, @() {
+        response.redirect(site.config.url(rest), 301)
+      })
+      site.note(request, response)
+    } else {
+      site.refuse(
+        request,
+        response,
+        Forbidden('Use ${site.config.url()} for this. Plain http is not safe.'),
+      )
+    }
+
+    # Browsers ignore this one unless it came over https.
+    response.headers.remove('Strict-Transport-Security')
+    h1.write_response(connection, request, response, {
+      server_name: self.server_name,
+      keep_alive: false,
+    })
+    self._see_off(request)
+
+    return false
+  }
+
   # Zuri answers a body it won't take with a bare line of text. People
   # get the same page here as for anything else that goes wrong.
   _prepare_body(connection, request, response) {
@@ -178,7 +234,7 @@ class EdgeServer < HttpServer {
     }
 
     self._site.refuse_body(request, response)
-    request.context['driver'] = Farewell(request)
+    self._see_off(request)
 
     return false
   }
@@ -222,12 +278,19 @@ class EdgeServer < HttpServer {
   # ----------------------------------------------------------------
 
   /**
-   * Takes a new socket, or a connection a transfer isolate has finished
-   * with.
+   * Takes a new socket, one from the port that leads to https, or a
+   * connection a transfer isolate has finished with.
    */
   begin_connection(client) {
     if !is_dict(client) {
       return parent.begin_connection(client)
+    }
+
+    if client.contains('plain') {
+      return accept_pending(client.plain, {
+        read_timeout: self.read_timeout,
+        write_timeout: self.write_timeout,
+      })
     }
 
     var connection = Connection(client.socket, client.peer, nil)
@@ -279,8 +342,10 @@ class EdgeServer < HttpServer {
  * @param dict bundle: what `assets.build()` returned
  * @param dict routes: `pages` and `transfers`, the functions that
  *    register each kind
+ * @param ?dict identity: the `cert` and `key` to serve https with
+ * @param Channel renewals: where a newer `identity` comes in
  */
-def run(wiring: dict, config, bundle: dict, routes: dict) {
+def run(wiring: dict, config, bundle: dict, routes: dict, identity, renewals) {
   var here = site.open(config, bundle, 'web')
   var router = Router()
 
@@ -294,10 +359,9 @@ def run(wiring: dict, config, bundle: dict, routes: dict) {
     wiring.transfers,
     config.get('web.transfers'),
   )
-  var cert = config.get('web.tls_cert')
 
-  if cert != nil {
-    server.load_certs(cert, config.get('web.tls_key'), nil)
+  if identity != nil {
+    server.use_tls(identity.cert, identity.key)
   }
 
   site.prepare(server, here, routes.pages)
@@ -322,6 +386,12 @@ def run(wiring: dict, config, bundle: dict, routes: dict) {
     }
 
     if client != nil {
+      var newer = renewals.try_recv()
+
+      if newer != nil {
+        server.use_tls(newer.cert, newer.key)
+      }
+
       loop.take(client)
     }
 
