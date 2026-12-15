@@ -6,6 +6,7 @@
  * something goes wrong, its error page.
  */
 
+import http
 import http.errors {
   ConnectionError,
   ProtocolError,
@@ -16,16 +17,28 @@ import http.util
 import wire
 
 import ..db
-import ..errors { Busy, GitangoError, NotFound, TooLarge }
+import ..domain.audit
+import ..errors {
+  Busy,
+  Forbidden,
+  GitangoError,
+  NotFound,
+  SignInNeeded,
+  TooLarge,
+}
 import ..logs
 import ..networks { Networks }
 import ..paths
+import ..secrets
 import ..version { VERSION }
+import ..words
 import .assets
 import .client
 import .icons
+import .pictures
+import .sessions
 import .transfer { Transfer }
-import .visit { Visit }
+import .visit { Elsewhere, MISSING, Visit }
 
 # What a page may load and where it may send things. Styles may be set on
 # an element, for widths and label colors, but never in a style sheet
@@ -51,7 +64,10 @@ var _HTTPS_MEMORY = 31536000
 var _BUSY_FOR = 30
 
 # Addresses asked for so often that they'd drown out the rest of the log.
-var _QUIET = ['/assets/', '/healthz', '/readyz', '/favicon.ico']
+var _QUIET = ['/assets/', '/avatars/', '/healthz', '/readyz', '/favicon.ico']
+
+# Addresses that end in something secret, which the log has to do without.
+var _SECRET = ['/confirm-email/', '/reset-password/']
 
 # What an error page says above its message.
 var _TITLES = {
@@ -60,7 +76,7 @@ var _TITLES = {
   403: "You can't do that here",
   404: 'Nothing here',
   405: "That isn't how this page works",
-  409: 'Something changed in the meantime',
+  409: "That doesn't work right now",
   413: 'That was too big',
   422: 'Something needs fixing',
   429: 'Slow down a little',
@@ -88,8 +104,19 @@ class Site {
    */
   var log
 
+  /**
+   * What's being answered right now. An isolate answers one request at a
+   * time.
+   * @type ?HttpRequest
+   */
+  var request
+
   var _bundle
+  var _connection
+  var _guard
   var _proxies
+  var _remember
+  var _sessions
   var _templates
 
   @new(config, bundle: dict, label: string) {
@@ -98,6 +125,30 @@ class Site {
     self.log = logs.named(label)
     self._bundle = bundle
     self._proxies = Networks(config.get('web.trusted_proxies'))
+    self._sessions = sessions.Sessions(self)
+    self._remember = sessions.remember(
+      self._sessions,
+      config,
+      secrets.open(config),
+    )
+    self._guard = http.csrf({
+      tokens: true,
+      origins: [config.url()],
+
+      # `page()` is what asks for the check. Everything else only gets the
+      # tokens for the forms around an error.
+      exempt: @(request) => !request.context.get('is_page', false),
+      on_reject: @(request, response, reason) {
+        self.log.warn('refused a form: ${reason}', {
+          id: request.context['id'],
+        })
+
+        raise Forbidden(
+          'This form has been open for too long, or it came from another site. ' +
+              'Go back, load the page again and send it once more.',
+        )
+      },
+    })
     self._templates = wire({
       root: paths.templates(),
       auto_reload: config.get('dev'),
@@ -111,6 +162,43 @@ class Site {
     self._templates.register_global('icon', @(name, size) {
       return wire.safe(icons.draw(name, size))
     })
+    self._templates.register_global('picture', @(account, side) {
+      return wire.safe(pictures.draw(account, side))
+    })
+    self._templates.register_global('csrf', @() {
+      return self.request.csrf_token()
+    })
+    self._templates.register_global('counted', words.counted)
+    self._templates.register_global('sentence', audit.sentence)
+    self._templates.register_filter('ago', @(moment) {
+      return _time(moment, words.ago(moment))
+    })
+    self._templates.register_filter('day', @(moment) {
+      return _time(moment, words.day(moment))
+    })
+  }
+
+  /**
+   * The database connection for this request, which is taken when it's
+   * first needed and given back once the request has been answered. The
+   * page and the session share it, as one waiting for the other's lock
+   * would wait for good.
+   *
+   * @returns Connection
+   */
+  connection() {
+    if self._connection == nil {
+      self._connection = self.pool.acquire()
+    }
+
+    return self._connection
+  }
+
+  _release() {
+    if self._connection != nil {
+      self.pool.release(self._connection)
+      self._connection = nil
+    }
   }
 
   /**
@@ -139,16 +227,17 @@ class Site {
   }
 
   /**
-   * Turns a function that takes a `Visit` into a route handler, with a
-   * database connection for as long as it runs.
+   * Turns a function that takes a `Visit` into a route handler. A form has
+   * to come from a page of ours.
    *
    * @param function(1) action
    * @returns function(2)
    */
   page(action) {
     return @(request, response) {
-      self.pool.with_connection(@(conn) {
-        action(Visit(self, request, response, conn))
+      request.context['is_page'] = true
+      self._guard(request, response, @() {
+        action(Visit(self, request, response, self.connection()))
       })
     }
   }
@@ -191,9 +280,28 @@ class Site {
 
     request.context['id'] = id
     request.context['started'] = time()
+    self.request = request
+    self._sessions.forget()
 
     catch {
-      action()
+      self._remember(request, response, @() {
+        self._fill(request, response, action)
+      })
+    } as problem
+
+    # Saving the session is the last thing to happen, and the database may
+    # have gone away by then.
+    if problem != nil {
+      self._explain(request, response, problem)
+    }
+
+    self._release()
+    self._dress(response, id)
+  }
+
+  _fill(request, response, action) {
+    catch {
+      self._guard(request, response, action)
 
       if response.status == 405 {
         raise _wrong_method(response)
@@ -203,8 +311,6 @@ class Site {
     if problem != nil {
       self._explain(request, response, problem)
     }
-
-    self._dress(response, id)
   }
 
   # Headers that every answer has.
@@ -240,7 +346,15 @@ class Site {
    */
   note(request, response, remark: ?string) {
     var took = ((time() - request.context['started']) * 1000).round()
-    var line = '${request.method} ${request.path} ${response.status} ${took}ms'
+    var path = request.path
+
+    for start in _SECRET {
+      if path.starts_with(start) {
+        path = '${start}...'
+      }
+    }
+
+    var line = '${request.method} ${path} ${response.status} ${took}ms'
     var details = { id: request.context['id'], ip: self.address_of(request) }
 
     if remark != nil {
@@ -261,6 +375,10 @@ class Site {
   # Turns an error into something the person, or their program, can read.
   _explain(request, response, problem) {
     var known = _known(problem)
+
+    if self._send_on(request, response, known) {
+      return
+    }
 
     if known == nil {
       self.log.error(
@@ -306,20 +424,53 @@ class Site {
     }
 
     catch {
-      response.html(
-        self.render('pages/error.html', {
-          status: known.status,
-          title: _TITLES.get(known.status, 'Something went wrong'),
-          message: known.message,
-          id: known.status == 500 ? request.context['id'] : nil,
-          theme: client.theme_of(request),
-        }),
-        known.status,
-      )
+      var shown = known.status == 500
+          ? {
+              theme: client.theme_of(request),
+              path: request.path,
+              account: nil,
+              viewer: nil,
+              rail: nil,
+            }
+          : Visit(self, request, response, self.connection()).surroundings()
+
+      shown.extend({
+        status: known.status,
+        title: _TITLES.get(known.status, 'Something went wrong'),
+        message: known.message,
+        id: known.status == 500 ? request.context['id'] : nil,
+      })
+      response.html(self.render('pages/error.html', shown), known.status)
     } as unexpected {
       self.log.error('the error page failed: ${unexpected.message}')
       response.text(known.message + '\n', known.status)
     }
+  }
+
+  # Errors that are really a way to another page.
+  _send_on(request, response, problem) {
+    if instance_of(problem, Elsewhere) {
+      response.redirect(problem.path, 303)
+
+      return true
+    }
+
+    if !instance_of(problem, SignInNeeded) or
+        client.wants_json(request) or
+        !client.wants_page(request) {
+      return false
+    }
+
+    # Nothing a form sent survives the detour, so it starts over at the
+    # front page.
+    var query = request.query_string
+    var back = request.is_safe()
+        ? request.path + (query.is_empty() ? '' : '?${query}')
+        : '/'
+
+    response.redirect('/sign-in?next=${client.encoded(back)}', 303)
+
+    return true
   }
 
   /**
@@ -328,6 +479,14 @@ class Site {
   close() {
     self.pool.close()
   }
+}
+
+# A moment in the words given, with the exact time for whoever wants it.
+def _time(moment, text) {
+  return wire.safe(
+    '<time datetime="${words.timestamp(moment)}" ' +
+        'title="${words.moment(moment)} UTC">${text}</time>',
+  )
 }
 
 def _wrong_method(response) {
@@ -413,10 +572,7 @@ def prepare(server, site, routes) {
   })
 
   server.not_found(@(request, response) {
-    raise NotFound(
-      "There's no page at this address. It may have moved, or " +
-          'the link could have a typo in it.',
-    )
+    raise NotFound(MISSING)
   })
 
   server.too_large(@(request, response) {

@@ -1,0 +1,379 @@
+import http
+import imagine
+import test { * }
+
+import ..app.db
+import ..app.domain.access_tokens
+import ..app.domain.accounts
+import ..app.domain.emails
+import ..app.domain.follows
+import ..app.domain.people
+import ..app.domain.ssh_keys
+import ._support.browser { Browser }
+import ._support.databases { TestDatabase, label, servers }
+import ._support.gitango { Gitango }
+import ._support.people { PASSWORD, make, stranger, with_mail }
+
+var SSH_KEY = 'ssh-ed25519 ' +
+    'AAAAC3NzaC1lZDI1NTE5AAAAIG4rT3vTt99Ox5kndS4HmgTrKBT8SKzhK4rhGkEVGlCI'
+
+for each in servers() {
+  var server = each
+
+  describe('The pages somebody has of their own, on ${label(server)}', @{
+
+    var database = nil
+    var gitango = nil
+    var conn = nil
+    var context = nil
+    var ada = nil
+    var browser = nil
+
+    before_all(@{
+      database = TestDatabase(server)
+      gitango = Gitango(database.settings())
+      conn = db.open(database.config())
+    })
+
+    after_all(@{
+      if conn != nil {
+        conn.close()
+      }
+
+      if gitango != nil {
+        gitango.stop()
+      }
+
+      database.remove()
+    })
+
+    before_each(@{
+      for table in [
+        'sessions',
+        'rate_limits',
+        'held_names',
+        'audit_log',
+        'jobs',
+        'accounts',
+      ] {
+        conn.delete(table)
+      }
+
+      context = stranger(conn, with_mail(database))
+      ada = make(context, 'ada')
+      browser = Browser(gitango.url)
+      browser.open('/sign-in')
+      browser.send('/sign-in', { login: 'ada', password: PASSWORD })
+    })
+
+    after_each(@{
+      browser.close()
+    })
+
+    it('shows every page to its owner and none to a stranger', @{
+      var visitor = Browser(gitango.url)
+
+      for path in [
+        '/settings/profile',
+        '/settings/account',
+        '/settings/emails',
+        '/settings/security',
+        '/settings/security/two-factor',
+        '/settings/sessions',
+        '/settings/keys',
+        '/settings/keys/ssh/new',
+        '/settings/keys/gpg/new',
+        '/settings/tokens',
+        '/settings/tokens/new',
+        '/settings/log',
+        '/people',
+      ] {
+        expect(browser.open(path)).to_be(200)
+        expect(browser.path).to_be(path)
+        expect(browser.read('h1')).not.to_be_nil()
+        visitor.open(path)
+        expect(visitor.path).to_start_with('/sign-in')
+      }
+
+      browser.open('/settings')
+      expect(browser.path).to_be('/settings/profile')
+      visitor.close()
+    })
+
+    it('saves a profile and shows it safely', @{
+      browser.open('/settings/profile')
+
+      var status = browser.send('/settings/profile', {
+        display_name: 'Ada O.',
+        bio: '<script>alert(1)</script>',
+        website: 'javascript:alert(1)',
+      })
+
+      expect(status).to_be(422)
+      expect(
+        browser.document
+            .query_selector('input[name="display_name"]')
+            .get_attribute('value'),
+      )
+          .to_be('Ada O.')
+      browser.send('/settings/profile', { website: 'ada.example/about' })
+      expect(browser.text()).to_contain('Your profile is saved.')
+
+      browser.open('/ada')
+      expect(browser.read('h1')).to_contain('Ada O.')
+      expect(browser.text()).to_contain('<script>alert(1)</script>')
+      expect(browser.answer.as_text().contains('<script>alert')).to_be_false()
+
+      var link = browser.document
+          .query_selector_all('a')
+          .find(@(each) => each.text_content().trim() == 'ada.example/about')
+
+      expect(link.get_attribute('href')).to_be('https://ada.example/about')
+      expect(link.get_attribute('rel')).to_contain('nofollow')
+    })
+
+    it('takes a picture, shows it, and lets go of it', @{
+      browser.open('/settings/profile')
+      expect(
+        browser.send_file(
+          '/settings/profile/picture',
+          'avatar',
+          'me.png',
+          'not a picture'.to_bytes(),
+        ),
+      )
+          .to_be(422)
+      browser.send_file(
+        '/settings/profile/picture',
+        'avatar',
+        'me.png',
+        imagine.create(300, 200, '#336699').to_png(),
+      )
+      expect(browser.text()).to_contain('Your new picture is in place.')
+
+      var picture = browser.document
+          .query_selector('img.avatar')
+          .get_attribute('src')
+      var sent = http.get(gitango.url + picture)
+
+      expect(sent.status).to_be(200)
+      expect(sent.headers.get('content-type', '')).to_be('image/webp')
+      expect(sent.headers.get('cache-control', '')).to_contain('immutable')
+      browser.send('/settings/profile/picture/remove')
+      expect(browser.document.query_selector('img.avatar')).to_be_nil()
+      expect(http.get('${gitango.url}/avatars/..%2f..%2fsecret').status)
+          .to_be(404)
+    })
+
+    it('adds an address, makes it the main one and removes the old one', @{
+      browser.open('/settings/emails')
+      browser.send('/settings/emails', { email: 'ada@work.example' })
+      expect(browser.text()).to_contain('ada@work.example is added.')
+
+      var both = emails.of(context, ada)
+      var old = both[0]
+      var new = both[1]
+
+      browser.send('/settings/emails/${new.id}/main')
+      expect(browser.text())
+          .to_contain('ada@work.example is your main address now.')
+      browser.send('/settings/emails/${old.id}/remove')
+      expect(browser.text()).to_contain('ada@example.com is removed.')
+      expect(emails.of(context, ada).length()).to_be(1)
+    })
+
+    it('cannot touch what belongs to somebody else', @{
+      var brook = make(context, 'brook')
+      var theirs = emails.primary(context, brook)
+      var key = ssh_keys.add(context, brook, {
+        title: 'Desk',
+        content: SSH_KEY,
+        purpose: 'access',
+      })
+      var token = access_tokens.make(context, brook, {
+        name: 'Theirs',
+        scopes: ['account:read'],
+        days: 7,
+      }).record
+
+      browser.open('/settings/emails')
+
+      for path in [
+        '/settings/emails/${theirs.id}/main',
+        '/settings/emails/${theirs.id}/remove',
+        '/settings/emails/${theirs.id}/send',
+        '/settings/keys/ssh/${key.id}/remove',
+        '/settings/tokens/${token.id}/remove',
+      ] {
+        expect([path, browser.try_to(path)]).to_equal([path, 404])
+      }
+
+      expect(ssh_keys.of(context, brook).length()).to_be(1)
+      expect(access_tokens.of(context, brook).length()).to_be(1)
+    })
+
+    it('adds and removes SSH keys, and gives them out as text', @{
+      browser.open('/settings/keys/ssh/new')
+      expect(browser.send('/settings/keys/ssh/new', { content: 'nonsense' }))
+          .to_be(422)
+      browser.send('/settings/keys/ssh/new', {
+        title: 'Desk',
+        content: '${SSH_KEY} ada@desk',
+      })
+      expect(browser.text()).to_contain('The SSH key Desk is added.')
+      expect(http.get('${gitango.url}/ada.keys').as_text())
+          .to_start_with(SSH_KEY)
+
+      var key = ssh_keys.of(context, ada)[0]
+
+      browser.send('/settings/keys/ssh/${key.id}/remove')
+      expect(http.get('${gitango.url}/ada.keys').as_text()).to_be('')
+    })
+
+    it('shows a new token once', @{
+      browser.open('/settings/tokens/new')
+      expect(browser.send('/settings/tokens/new', { name: 'Backup' }))
+          .to_be(422)
+      browser.send('/settings/tokens/new', {
+        name: 'Backup',
+        scopes: ['account:read'],
+        days: '7',
+      })
+
+      var token = browser.document
+          .get_element_by_id('token')
+          .get_attribute('value')
+
+      expect(access_tokens.find(context, token).account.id).to_be(ada.id)
+      expect(browser.answer.headers.get('cache-control', '')).to_be('no-store')
+      browser.open('/settings/tokens')
+      expect(browser.text()).to_contain('Backup')
+      expect(browser.answer.as_text().contains(token)).to_be_false()
+
+      var id = access_tokens.of(context, ada)[0].id
+
+      browser.send('/settings/tokens/${id}/remove')
+      expect(access_tokens.find(context, token)).to_be_nil()
+    })
+
+    it('changes the password and signs the other devices out', @{
+      var elsewhere = Browser(gitango.url)
+
+      elsewhere.open('/sign-in')
+      elsewhere.send('/sign-in', { login: 'ada', password: PASSWORD })
+      browser.open('/settings/security')
+      expect(
+        browser.send('/settings/security/password', {
+          password: 'not this one',
+          new_password: 'another walk in the rain',
+        }),
+      )
+          .to_be(422)
+      browser.send('/settings/security/password', {
+        password: PASSWORD,
+        new_password: 'another walk in the rain',
+      })
+      expect(browser.text()).to_contain('Your password is changed')
+      elsewhere.open('/settings/profile')
+      expect(elsewhere.path).to_start_with('/sign-in')
+      elsewhere.close()
+    })
+
+    it('signs out one other device, then the rest', @{
+      var others = []
+
+      for _ in 0..3 {
+        var other = Browser(gitango.url)
+
+        other.open('/sign-in')
+        other.send('/sign-in', { login: 'ada', password: PASSWORD })
+        others.append(other)
+      }
+
+      browser.open('/settings/sessions')
+
+      var forms = browser.document
+          .query_selector_all('form')
+          .map(@(form) => form.get_attribute('action'))
+          .filter(@(action) => action.ends_with('/end'))
+
+      expect(forms.length()).to_be(3)
+      browser.send(forms[0])
+      expect(browser.text()).to_contain('That device is signed out.')
+      browser.send('/settings/sessions/others')
+      expect(browser.text()).to_contain('Signed out of 2 other devices.')
+
+      for other in others {
+        other.open('/settings/profile')
+        expect(other.path).to_start_with('/sign-in')
+        other.close()
+      }
+
+      expect(browser.open('/settings/profile')).to_be(200)
+      expect(browser.path).to_be('/settings/profile')
+    })
+
+    it('follows somebody and stops', @{
+      make(context, 'brook')
+      browser.open('/brook')
+      browser.send('/brook/follow')
+      expect(browser.path).to_be('/brook')
+      browser.open('/brook/followers')
+      expect(browser.text()).to_contain('ada')
+      browser.open('/brook')
+      browser.send('/brook/unfollow')
+      expect(follows.counts(context, accounts.by_name(context, 'brook')))
+          .to_equal({ followers: 0, following: 0 })
+    })
+
+    it('keeps the old name leading to the new one', @{
+      browser.open('/settings/account')
+      expect(browser.send('/settings/account/name', { name: 'settings' }))
+          .to_be(422)
+      browser.send('/settings/account/name', { name: 'ada-o' })
+      expect(browser.text()).to_contain('You are now ada-o.')
+      browser.open('/ada/followers')
+      expect(browser.path).to_be('/ada-o/followers')
+      browser.open('/ADA-O')
+      expect(browser.path).to_be('/ada-o')
+    })
+
+    it('shows an address on a profile only when its owner says so', @{
+      var visitor = Browser(gitango.url)
+
+      visitor.open('/ada')
+      expect(visitor.text().contains('ada@example.com')).to_be_false()
+      browser.open('/settings/emails')
+      browser.send('/settings/emails/shown', {
+        shown: emails.primary(context, ada).id,
+      })
+      visitor.open('/ada')
+      expect(visitor.text()).to_contain('ada@example.com')
+      visitor.close()
+    })
+
+    it('lists people without giving away who hides what', @{
+      var brook = make(context, 'brook')
+
+      make(context, 'casey')
+      people.suspend(context, brook)
+      browser.open('/people')
+      expect(browser.text()).to_contain('casey')
+      expect(browser.text().contains('brook')).to_be_false()
+      browser.open('/people?q=casey%40example')
+      expect(browser.text()).to_contain('Nobody by that name')
+      expect(browser.open('/brook')).to_be(404)
+    })
+
+    it('deletes an account once its name is typed', @{
+      make(context, 'brook')
+      people.set_admin(context, accounts.by_name(context, 'brook'), true)
+      browser.open('/settings/account')
+      expect(browser.send('/settings/account/delete', { confirm: 'no' }))
+          .to_be(422)
+      browser.send('/settings/account/delete', { confirm: 'ada' })
+      expect(browser.path).to_be('/sign-in')
+      expect(browser.open('/ada')).to_be(404)
+    })
+  })
+}

@@ -4,7 +4,69 @@
  * What a page's handler is given.
  */
 
+import hash
+
+import ..db
+import ..domain.accounts
+import ..domain.context { Context }
+import ..domain.emails
+import ..domain.settings
+import ..errors { GitangoError, NotFound, SignInNeeded }
+import ..words { read_number }
 import .client
+import .rail
+
+# How long after showing who they are somebody may change what keeps their
+# account safe, in milliseconds. A form gets a little longer, so that one
+# filled in slowly isn't lost.
+var _FRESH_FOR = 2 * 3600000
+var _FRESH_FOR_FORMS = _FRESH_FOR + 900000
+
+/**
+ * What to say when there's nothing at an address.
+ *
+ * @type string
+ */
+var MISSING = "There's no page at this address. It may have moved, or " +
+    'the link could have a typo in it.'
+
+/**
+ * Raised to send the browser to another page in place of this one.
+ */
+class Elsewhere < GitangoError {
+
+  /**
+   * An address on this site.
+   * @type string
+   */
+  var path
+
+  @new(path: string) {
+    parent('Carry on at ${path}')
+    self.status = 303
+    self.code = 'elsewhere'
+    self.path = path
+  }
+}
+
+/**
+ * The part of an address after the host if it leads to a page here, and
+ * the front page if it leads anywhere else.
+ *
+ * @param ?string path
+ * @returns string
+ */
+def safe_path(path: ?string) {
+  # Browsers read `//host` and `/\host` as another site.
+  if path == nil or
+      !path.match('/^\\/([^\\/\\\\]|$)/') or
+      path.match('/[\\x00-\\x20\\x7f\\\\]/') or
+      path.length() > 2000 {
+    return '/'
+  }
+
+  return path
+}
 
 /**
  * One request for a page, and everything needed to answer it.
@@ -32,11 +94,176 @@ class Visit {
    */
   var db
 
+  /**
+   * Who is signed in, or `nil`.
+   * @type ?Account
+   */
+  var account
+
+  /**
+   * The same, unless they still have to confirm their address. Until then
+   * they see what a stranger sees.
+   * @type ?Account
+   */
+  var viewer
+
+  # The status `show()` answers with, once something went wrong.
+  var _status = 200
+
   @new(site, request, response, db) {
     self.site = site
     self.request = request
     self.response = response
     self.db = db
+    self._recognize()
+  }
+
+  _recognize() {
+    # Reading the session of somebody without one would say so in the
+    # answer's headers, which keeps caches from sharing it.
+    if self.request.header('cookie', nil) == nil {
+      return
+    }
+
+    var session = self.session()
+    var id = session.get('account', nil)
+
+    if id == nil {
+      return
+    }
+
+    var account = accounts.find(self._plain_context(), id)
+
+    if account == nil or account.is_suspended() {
+      session.destroy()
+
+      return
+    }
+
+    self.account = account
+    self.viewer = account
+
+    if session.get('held', false) {
+      if self._is_held(account) {
+        self.viewer = nil
+      } else {
+        session.remove('held')
+      }
+    }
+  }
+
+  _is_held(account) {
+    var context = self._plain_context()
+
+    return settings.must_confirm(context) and
+        !emails.primary(context, account).is_confirmed()
+  }
+
+  _plain_context() {
+    return Context(
+      self.db,
+      self.site.config,
+      nil,
+      self.site.address_of(self.request),
+    )
+  }
+
+  /**
+   * Who is doing this, for the functions in `app.domain`.
+   *
+   * @returns Context
+   */
+  context() {
+    return self._plain_context().acting(self.account)
+  }
+
+  /**
+   * @returns Session
+   */
+  session() {
+    return self.request.session()
+  }
+
+  /**
+   * Signs somebody in on this device.
+   *
+   * @param Account account
+   * @param string how: for the log, such as `a password`
+   */
+  sign_in(account, how: string) {
+    import ..domain.audit
+
+    var session = self.session()
+
+    # A number planted in this browser beforehand would otherwise be the
+    # one that ends up signed in.
+    session.clear()
+    session.regenerate()
+    session.set('account', account.id)
+    session.set('fresh_at', db.now_ms())
+    self.account = account
+    self.viewer = account
+
+    if self._is_held(account) {
+      session.set('held', true)
+      self.viewer = nil
+    }
+
+    audit.record(self.context(), 'session.start', account, { how })
+  }
+
+  /**
+   * The person signed in, for a page that needs one.
+   *
+   * @returns Account
+   * @throws SignInNeeded
+   * @throws Elsewhere when they have to confirm their address first
+   */
+  person() {
+    if self.account == nil {
+      raise SignInNeeded()
+    }
+
+    if self.viewer == nil {
+      raise Elsewhere('/confirm-email')
+    }
+
+    return self.viewer
+  }
+
+  /**
+   * The same for something that keeps the account safe. Somebody who
+   * signed in a while ago has to show once more that it's still them.
+   *
+   * @param string back: the page to return to after that
+   * @returns Account
+   */
+  careful_person(back: string) {
+    var person = self.person()
+    var since = db.now_ms() - self.session().get('fresh_at', 0)
+    var limit = self.request.is_safe() ? _FRESH_FOR : _FRESH_FOR_FORMS
+
+    if since > limit {
+      raise Elsewhere('/confirm?next=${client.encoded(back)}')
+    }
+
+    return person
+  }
+
+  /**
+   * The admin signed in, for a page that only they may know about. For
+   * anybody else there's nothing at this address.
+   *
+   * @param string back: the page to return to when they have to show once
+   *    more who they are
+   * @returns Account
+   */
+  admin(back: string) {
+    if !self.person().is_admin {
+      raise NotFound(MISSING)
+    }
+
+    return self.careful_person(back)
   }
 
   /**
@@ -50,23 +277,185 @@ class Visit {
   }
 
   /**
+   * The number in the address, such as `:id`, or `0` when it isn't one.
+   *
+   * @param string name
+   * @returns number
+   */
+  id(name: string) {
+    return read_number(self.param(name), 0)
+  }
+
+  /**
+   * The page of a list somebody is on, from 1.
+   *
+   * @returns number
+   */
+  page() {
+    return read_number(self.request.query_param('page', nil), 1).max(1)
+  }
+
+  /**
+   * Something after the `?` in the address.
+   *
+   * @param string name
+   * @returns string: empty when it isn't there
+   */
+  query(name: string) {
+    var value = self.request.query_param(name, nil)
+
+    return value == nil ? '' : value
+  }
+
+  /**
+   * What was typed into a form.
+   *
+   * @returns dict: text by field
+   */
+  form() {
+    return self.request.form()
+  }
+
+  /**
+   * Everything a form sent under one name, such as the boxes that were
+   * ticked.
+   *
+   * @param string name
+   * @returns list
+   */
+  ticked(name: string) {
+    return self.request.form_all().get(name, [])
+  }
+
+  /**
+   * A file that came with a form.
+   *
+   * @param string name
+   * @returns ?UploadedFile: `nil` when nothing was chosen
+   */
+  upload(name: string) {
+    var sent = self.request.files().get(name, [])
+
+    return sent.is_empty() or sent[0].size() == 0 ? nil : sent[0]
+  }
+
+  /**
+   * Which row of the `sessions` table this device has.
+   *
+   * @returns string
+   */
+  session_key() {
+    return hash.sha256(self.session().id())
+  }
+
+  /**
+   * Keeps an answer with something secret in it out of every cache, and
+   * its address out of the requests that follow.
+   */
+  keep_secret() {
+    self.response.headers.set('Referrer-Policy', 'no-referrer')
+    self.response.headers.set('Cache-Control', 'no-store')
+  }
+
+  /**
+   * Where to go once this is done, as the address or the form says.
+   *
+   * @returns string: an address on this site
+   */
+  next() {
+    var given = self.request.is_safe()
+        ? self.query('next')
+        : self.form().get('next', nil)
+
+    return safe_path(given)
+  }
+
+  /**
    * Answers with a page.
    *
    * @param string path: the template, inside `templates/pages`
-   * @param ?dict values
+   * @param ?dict values: for the template. `at` says where the page
+   *    belongs, as `app.web.rail` reads it, and `under` names the page
+   *    itself when it sits below that one.
    * @param ?number status
    */
   show(path: string, values: ?dict, status: ?number) {
-    var shown = { theme: client.theme_of(self.request) }
+    var given = values == nil ? {} : values
+    var shown = self.surroundings(given.get('at', nil))
 
-    if values != nil {
-      shown.extend(values)
+    if given.contains('under') and shown.rail != nil {
+      shown.rail.trail.append({ title: given.under, url: self.request.path })
     }
+
+    shown.extend(given)
 
     self.response.html(
       self.site.render('pages/${path}', shown),
-      status == nil ? 200 : status,
+      status == nil ? self._status : status,
     )
+  }
+
+  /**
+   * What every page's template is given.
+   *
+   * @param ?string at: where the page belongs
+   * @returns dict
+   */
+  surroundings(at: ?string) {
+    var session = self.account == nil and
+            self.request.header('cookie', nil) == nil
+        ? nil
+        : self.session()
+
+    return {
+      theme: client.theme_of(self.request),
+      account: self.account,
+      viewer: self.viewer,
+      rail: rail.links_for(self.viewer, at),
+      path: self.request.path,
+      done: session == nil ? nil : session.take_flash('done'),
+      wrong: {},
+    }
+  }
+
+  /**
+   * Does what a form asks for. When something about it is wrong, `again`
+   * shows the form once more with the reasons.
+   *
+   * @param function(0) action
+   * @param function(1) again: given the messages by field, where `form` is
+   *    about all of it
+   */
+  attempt(action, again) {
+    catch {
+      action()
+    } as problem
+
+    if problem == nil {
+      return
+    }
+
+    if !instance_of(problem, GitangoError) or
+        ![403, 409, 422, 429].contains(problem.status) {
+      raise problem
+    }
+
+    var wrong = {}
+
+    if hasprop(problem, 'errors') {
+      for error in problem.errors {
+        wrong[error.field == nil ? 'form' : error.field] = error.message
+      }
+    } else {
+      wrong['form'] = problem.message
+    }
+
+    if hasprop(problem, 'retry_after') {
+      self.response.headers.set('Retry-After', problem.retry_after)
+    }
+
+    self._status = problem.status
+    again(wrong)
   }
 
   /**
@@ -83,8 +472,13 @@ class Visit {
    * Sends the browser somewhere else after a form.
    *
    * @param string path: an address on this site
+   * @param ?string done: what to say there about what just happened
    */
-  go(path: string) {
+  go(path: string, done: ?string) {
+    if done != nil {
+      self.session().flash('done', done)
+    }
+
     self.response.redirect(path, 303)
   }
 }

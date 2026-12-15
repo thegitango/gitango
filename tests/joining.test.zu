@@ -1,0 +1,445 @@
+import http
+import json
+import os
+import test { * }
+
+import ..app.config
+import ..app.db
+import ..app.domain.people
+import ..app.domain.sessions
+import ..app.domain.settings
+import ..app.domain.sign_in
+import ..app.domain.totp
+import ..app.domain.two_factor
+import ._support.authenticator { Authenticator }
+import ._support.browser { Browser }
+import ._support.databases { TestDatabase, label, servers }
+import ._support.gitango { Gitango }
+import ._support.people {
+  PASSWORD,
+  letters,
+  make,
+  stranger,
+  token_in,
+  with_mail,
+}
+
+for each in servers() {
+  var server = each
+
+  describe('Joining and signing in on the website, on ${label(server)}', @{
+
+    var database = nil
+    var gitango = nil
+    var conn = nil
+    var context = nil
+    var browser = nil
+
+    before_all(@{
+      database = TestDatabase(server)
+      gitango = Gitango(database.settings({ 'mail.url': 'smtp://127.0.0.1:1' }))
+      conn = db.open(database.config())
+    })
+
+    after_all(@{
+      if conn != nil {
+        conn.close()
+      }
+
+      if gitango != nil {
+        gitango.stop()
+      }
+
+      database.remove()
+    })
+
+    before_each(@{
+      for table in [
+        'sessions',
+        'mails',
+        'settings',
+        'rate_limits',
+        'mail_links',
+        'held_names',
+        'audit_log',
+        'accounts',
+      ] {
+        conn.delete(table)
+      }
+
+      context = stranger(conn, with_mail(database))
+      browser = Browser(gitango.url)
+    })
+
+    after_each(@{
+      browser.close()
+    })
+
+    # Signs somebody in through the form.
+    var enter = @(who, name) {
+      who.open('/sign-in')
+
+      return who.send('/sign-in', { login: name, password: PASSWORD })
+    }
+
+    var join = @(who, name) {
+      who.open('/sign-up')
+
+      return who.send('/sign-up', {
+        name,
+        email: '${name}@example.com',
+        password: PASSWORD,
+      })
+    }
+
+    it('leads the first visitor to an account that runs the place', @{
+      expect(browser.open('/')).to_be(200)
+      expect(browser.path).to_be('/sign-up')
+      expect(join(browser, 'ada')).to_be(200)
+      expect(browser.path).to_be('/')
+      expect(browser.text()).to_contain('Welcome, ada')
+      expect(browser.open('/admin')).to_be(200)
+    })
+
+    it('makes everybody after that an ordinary account', @{
+      make(context, 'ada')
+      settings.change(context, { 'signup.confirm': false })
+      join(browser, 'brook')
+      expect(browser.path).to_be('/')
+      expect(browser.open('/admin')).to_be(404)
+    })
+
+    it('says what is wrong with a new account and keeps what was typed', @{
+      make(context, 'ada')
+      browser.open('/sign-up')
+
+      var status = browser.send('/sign-up', {
+        name: 'Ada',
+        email: 'nowhere',
+        password: 'short',
+      })
+
+      expect(status).to_be(422)
+      expect(browser.text()).to_contain('Ada is taken')
+      expect(browser.text()).to_contain("doesn't look like an email address")
+
+      var typed = @(name) {
+        return browser.document
+            .query_selector('input[name="${name}"]')
+            .get_attribute('value')
+      }
+
+      expect(typed('email')).to_be('nowhere')
+      expect(typed('password')).to_be_nil()
+    })
+
+    it('refuses a form that did not come from our own page', @{
+      make(context, 'ada')
+      browser.open('/sign-in')
+
+      var status = browser.send('/sign-in', {
+        login: 'ada',
+        password: PASSWORD,
+        _csrf: 'made up',
+      })
+
+      expect(status).to_be(403)
+      expect(browser.text()).to_contain('load the page again')
+      expect(browser.open('/settings/profile')).to_be(200)
+      expect(browser.path).to_start_with('/sign-in')
+    })
+
+    it('signs in by name or by address, and says no without saying why', @{
+      make(context, 'ada')
+
+      for login in ['ada', 'ADA', 'ada@example.com'] {
+        var visitor = Browser(gitango.url)
+
+        enter(visitor, login)
+        expect(visitor.path).to_be('/')
+        visitor.close()
+      }
+
+      browser.open('/sign-in')
+
+      var replies = []
+
+      for login in ['ada', 'nobody'] {
+        expect(browser.send('/sign-in', { login, password: 'not this one' }))
+            .to_be(422)
+        replies.append(browser.read('.flash'))
+      }
+
+      expect(replies[0]).to_be(replies[1])
+    })
+
+    it('gives a browser a new session when it signs in', @{
+      make(context, 'ada')
+      browser.open('/sign-in')
+
+      var before = browser.session()
+
+      enter(browser, 'ada')
+      expect(browser.session()).not.to_be(before)
+    })
+
+    it('goes back to the page somebody wanted, and never to another site', @{
+      make(context, 'ada')
+      browser.open('/settings/emails?from=mail')
+      expect(browser.path)
+          .to_be('/sign-in?next=%2Fsettings%2Femails%3Ffrom%3Dmail')
+      browser.send('/sign-in', { login: 'ada', password: PASSWORD })
+      expect(browser.path).to_be('/settings/emails?from=mail')
+
+      for next in [
+        'https://evil.example/',
+        '//evil.example/',
+        '/\\evil.example/',
+        'javascript:alert(1)',
+        '/%0d%0aSet-Cookie:a=b'.replace('%0d%0a', '\r\n'),
+      ] {
+        var visitor = Browser(gitango.url)
+
+        visitor.open('/sign-in')
+        visitor.send('/sign-in', { login: 'ada', password: PASSWORD, next })
+        expect(visitor.path).to_be('/')
+        visitor.close()
+      }
+    })
+
+    it('signs out for good', @{
+      var ada = make(context, 'ada')
+
+      enter(browser, 'ada')
+
+      var cookie = 'gitango=${browser.session()}'
+      var ask = @{
+        return http.HttpClient(gitango.url)
+            .get('/settings/profile', {
+              headers: { accept: 'text/html', cookie },
+              follow_redirects: false,
+            })
+            .status
+      }
+
+      expect(ask()).to_be(200)
+      browser.send('/sign-out')
+      expect(browser.path).to_be('/sign-in')
+      expect(ask()).to_be(303)
+      expect(conn.count('sessions', { account_id: ada.id })).to_be(0)
+    })
+
+    it('asks for a code after the password', @{
+      var ada = make(context, 'ada')
+      var secret = totp.new_secret()
+      var now = totp.step_at(time())
+      var codes = two_factor.turn_on(
+        context,
+        ada,
+        secret,
+        totp.code_at(secret, now - 1),
+      )
+
+      browser.open('/sign-in?next=/settings/log')
+      browser.send('/sign-in', { login: 'ada', password: PASSWORD })
+      expect(browser.path).to_be('/sign-in/two-factor')
+
+      # Knowing the password alone opens nothing.
+      browser.open('/settings/profile')
+      expect(browser.path).to_start_with('/sign-in')
+
+      browser.open('/sign-in/two-factor')
+      expect(browser.send('/sign-in/two-factor', { code: '000000' })).to_be(422)
+      expect(browser.send('/sign-in/two-factor', { code: codes[0] })).to_be(200)
+      expect(browser.path).to_be('/settings/log')
+
+      # A recovery code works once.
+      var again = Browser(gitango.url)
+
+      enter(again, 'ada')
+      expect(again.send('/sign-in/two-factor', { code: codes[0] })).to_be(422)
+      expect(again.send('/sign-in/two-factor', { code: codes[1] })).to_be(200)
+      again.close()
+    })
+
+    it('starts over when the code page is opened out of turn', @{
+      make(context, 'ada')
+      browser.open('/sign-in/two-factor')
+      expect(browser.path).to_be('/sign-in')
+    })
+
+    it('adds a passkey and signs in with it', @{
+      make(context, 'ada')
+      enter(browser, 'ada')
+      browser.open('/settings/security')
+
+      var device = Authenticator()
+
+      device.origin = gitango.url
+
+      var asked = browser.ask('/settings/security/passkeys/ask', {})
+
+      expect(asked.status).to_be(200)
+
+      var added = browser.ask('/settings/security/passkeys', {
+        name: 'Laptop',
+        passkey: device.create(asked.said.challenge),
+      })
+
+      expect(added)
+          .to_equal({
+            status: 200,
+            said: { go: '/settings/security' },
+          })
+      browser.open('/settings/security')
+      expect(browser.text()).to_contain('The passkey Laptop is ready to use.')
+
+      var visitor = Browser(gitango.url)
+
+      visitor.open('/sign-in')
+
+      var options = visitor.ask('/sign-in/passkey/ask', { purpose: 'sign-in' })
+
+      # It says nothing about who has one.
+      expect(options.said.allowCredentials).to_equal([])
+
+      var signed = {
+        passkey: device.sign(options.said.challenge),
+        next: '/settings/log',
+      }
+
+      expect(visitor.ask('/sign-in/passkey', signed))
+          .to_equal({
+            status: 200,
+            said: { go: '/settings/log' },
+          })
+      visitor.open('/settings/log')
+      expect(visitor.text()).to_contain('Signed in with a passkey')
+
+      # The same answer doesn't work a second time.
+      var thief = Browser(gitango.url)
+
+      thief.open('/sign-in')
+      expect(thief.ask('/sign-in/passkey', signed).status).to_be(422)
+      thief.ask('/sign-in/passkey/ask', { purpose: 'sign-in' })
+      expect(thief.ask('/sign-in/passkey', signed).status).to_be(422)
+      thief.close()
+      visitor.close()
+    })
+
+    it('keeps somebody waiting until they have confirmed their address', @{
+      make(context, 'ada')
+      settings.change(context, { 'signup.confirm': true })
+      join(browser, 'brook')
+      expect(browser.path).to_be('/confirm-email')
+
+      for path in ['/', '/settings/profile', '/people', '/admin'] {
+        browser.open(path)
+        expect(browser.path).to_be('/confirm-email')
+      }
+
+      # A typo in the address can be put right here.
+      browser.send('/confirm-email/change', { email: 'brook@work.example' })
+      expect(browser.text()).to_contain('We sent the link to the new address.')
+
+      var letter = letters(conn, 'confirm')[-1]
+
+      expect(letter.recipient).to_be('brook@work.example')
+
+      var link = '/confirm-email/${token_in(letter)}'
+
+      browser.open(link)
+      expect(browser.answer.headers.get('referrer-policy', ''))
+          .to_be('no-referrer')
+      browser.send(link)
+      expect(browser.path).to_be('/')
+      expect(browser.text()).to_contain('brook@work.example is confirmed.')
+      expect(browser.open('/settings/profile')).to_be(200)
+      expect(browser.open(link)).to_be(404)
+    })
+
+    it('helps somebody who forgot their password', @{
+      make(context, 'ada')
+
+      var elsewhere = Browser(gitango.url)
+
+      enter(elsewhere, 'ada')
+      browser.open('/forgot-password')
+      browser.send('/forgot-password', { login: 'nobody' })
+
+      var said = browser.text()
+
+      browser.open('/forgot-password')
+      browser.send('/forgot-password', { login: 'ada' })
+      expect(browser.text()).to_be(said.replace('nobody', 'ada'))
+
+      var give_up_at = time() + 10
+
+      while letters(conn, 'reset').is_empty() and time() < give_up_at {
+        os.sleep(0.05)
+      }
+
+      var link = '/reset-password/${token_in(letters(conn, "reset")[0])}'
+
+      browser.open(link)
+      expect(browser.send(link, { password: 'short' })).to_be(422)
+      browser.send(link, { password: 'another walk in the rain' })
+      expect(browser.path).to_be('/sign-in')
+      expect(browser.text()).to_contain('Your new password is saved.')
+      browser.send('/sign-in', {
+        login: 'ada',
+        password: 'another walk in the rain',
+      })
+      expect(browser.path).to_be('/')
+      expect(browser.open(link)).to_be(404)
+
+      # Whoever was signed in before isn't any more.
+      elsewhere.open('/settings/profile')
+      expect(elsewhere.path).to_start_with('/sign-in')
+      elsewhere.close()
+      expect(gitango.log().contains(link)).to_be_false()
+      expect(gitango.log()).to_contain('/reset-password/...')
+    })
+
+    it('says who can join when not everybody can', @{
+      make(context, 'ada')
+      settings.change(context, { 'signup.mode': 'invite' })
+      browser.open('/sign-up')
+      expect(browser.text()).to_contain('You need an invitation to join.')
+      browser.open('/sign-in')
+      expect(browser.text().contains('Create an account')).to_be_false()
+    })
+
+    it('asks once more who somebody is after a while', @{
+      var ada = make(context, 'ada')
+
+      enter(browser, 'ada')
+
+      var row = conn.find_one('sessions', { account_id: ada.id })
+      var payload = json.decode(row.payload)
+
+      payload.data['fresh_at'] = db.now_ms() - 3 * 3600000
+      conn.update('sessions', { payload: json.encode(payload) }, { id: row.id })
+
+      expect(browser.open('/settings/profile')).to_be(200)
+      expect(browser.path).to_be('/settings/profile')
+      browser.open('/settings/security')
+      expect(browser.path).to_be('/confirm?next=%2Fsettings%2Fsecurity')
+      expect(browser.send('/confirm', { password: 'not this one' })).to_be(422)
+      browser.send('/confirm', { password: PASSWORD })
+      expect(browser.path).to_be('/settings/security')
+    })
+
+    it('lets nobody in who was suspended, not even with a session', @{
+      make(context, 'ada')
+
+      var brook = make(context, 'brook')
+
+      enter(browser, 'brook')
+      people.suspend(context, brook)
+      browser.open('/settings/profile')
+      expect(browser.path).to_start_with('/sign-in')
+      expect(enter(browser, 'brook')).to_be(403)
+    })
+  })
+}
