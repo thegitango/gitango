@@ -1,0 +1,481 @@
+import http
+import json
+import os
+import test { * }
+
+import ..app.db
+import ..app.domain.access_tokens
+import ..app.domain.audit
+import ..app.domain.repositories
+import ._support.api { check_answer }
+import ._support.databases { TestDatabase, label, servers }
+import ._support.gitango { Gitango }
+import ._support.people { make, visitor, with_mail }
+
+var KEY = 'ssh-ed25519 ' +
+    'AAAAC3NzaC1lZDI1NTE5AAAAIG4rT3vTt99Ox5kndS4HmgTrKBT8SKzhK4rhGkEVGlCI'
+
+for each in servers() {
+  var server = each
+
+  describe('The repository API on ${label(server)}', @{
+
+    var database = nil
+    var gitango = nil
+    var conn = nil
+    var context = nil
+    var ada = nil
+    var brook = nil
+    var client = nil
+    var tokens = {}
+
+    # Sends a request as a user, or as a visitor if `who` is nil, and checks
+    # the response against the description.
+    var ask = @(who, method, path, body) {
+      var sent = {
+        headers: who == nil ? {} : { authorization: 'Bearer ${tokens[who]}' },
+      }
+
+      if body != nil {
+        sent['json'] = body
+      }
+
+      var answer = client.request(method, '/api/v1${path}', sent)
+
+      check_answer(method, path, answer)
+
+      return answer
+    }
+
+    var names = @(answer) {
+      return json
+          .decode(answer.as_text())
+          .map(@(repository) => repository.full_name)
+          .sort()
+    }
+
+    var token_for = @(account, scopes, only) {
+      return access_tokens.make(context.acting(account), account, {
+        name: 'Test',
+        scopes,
+        days: 7,
+        repositories: only,
+      }).token
+    }
+
+    # Waits until the background job has copied the files.
+    var wait_for = @(who, path) {
+      for _ in 0..400 {
+        var found = ask(who, 'GET', '/repos/${path}').as_dict()
+
+        if found.state != 'preparing' {
+          return found
+        }
+
+        os.sleep(0.05)
+      }
+
+      raise Error('${path} is not ready')
+    }
+
+    before_all(@{
+      database = TestDatabase(server)
+      gitango = Gitango(
+        database.settings({
+          'mail.url': 'smtp://127.0.0.1:1',
+          'api.limit': '0',
+          'api.anonymous_limit': '0',
+        }),
+      )
+      conn = db.open(database.config())
+      client = http.HttpClient(gitango.url)
+    })
+
+    after_all(@{
+      if client != nil {
+        client.close()
+      }
+
+      if conn != nil {
+        conn.close()
+      }
+
+      if gitango != nil {
+        gitango.stop()
+      }
+
+      database.remove()
+    })
+
+    before_each(@{
+      for table in [
+        'sessions',
+        'rate_limits',
+        'mails',
+        'held_names',
+        'audit_log',
+        'jobs',
+        'accounts',
+      ] {
+        conn.delete(table)
+      }
+
+      context = visitor(conn, with_mail(database))
+      ada = make(context, 'ada')
+      brook = make(context, 'brook')
+      tokens = {
+        ada: token_for(ada, ['repo:admin']),
+        brook: token_for(brook, ['repo:admin']),
+      }
+    })
+
+    it('creates, shows and lists repositories', @{
+      var made = ask('ada', 'POST', '/user/repos', {
+        name: 'engine',
+        description: 'Analytical engine',
+        homepage: 'https://example.com',
+        visibility: 'public',
+        auto_init: true,
+        gitignore_template: 'zuri',
+        license_template: 'mit',
+        is_template: true,
+      })
+
+      expect(made.status).to_be(201)
+
+      var engine = made.as_dict()
+
+      expect(engine.full_name).to_be('ada/engine')
+      expect(engine.description).to_be('Analytical engine')
+      expect(engine.homepage).to_be('https://example.com')
+      expect(engine['private']).to_be_false()
+      expect(engine.is_template).to_be_true()
+      expect(engine.default_branch).to_be('main')
+      expect(engine.size).to_be_greater_than(0)
+      expect(engine.pushed_at).not.to_be_nil()
+      expect(engine.permissions.admin).to_be_true()
+      expect(engine.clone_url).to_be('${gitango.url}/ada/engine.git')
+      expect(engine.ssh_url).to_be_nil()
+
+      var secret = ask(
+        'ada',
+        'POST',
+        '/user/repos',
+        { name: 'secret' },
+      ).as_dict()
+
+      expect(secret.visibility).to_be('private')
+      expect(secret['private']).to_be_true()
+      expect(secret.pushed_at).to_be_nil()
+
+      expect(ask(nil, 'GET', '/repos/ada/engine').as_dict().permissions)
+          .to_equal({
+            pull: true,
+            triage: false,
+            push: false,
+            maintain: false,
+            admin: false,
+          })
+      expect(ask(nil, 'GET', '/repositories/${engine.id}').status).to_be(200)
+
+      for who in [nil, 'brook'] {
+        expect(ask(who, 'GET', '/repos/ada/secret').status).to_be(404)
+        expect(ask(who, 'GET', '/repositories/${secret.id}').status).to_be(404)
+        expect(names(ask(who, 'GET', '/users/ada/repos')))
+            .to_equal(['ada/engine'])
+        expect(names(ask(who, 'GET', '/repositories'))).to_equal(['ada/engine'])
+      }
+
+      expect(names(ask('ada', 'GET', '/user/repos')))
+          .to_equal(['ada/engine', 'ada/secret'])
+      expect(names(ask('brook', 'GET', '/user/repos'))).to_equal([])
+      expect(names(ask('ada', 'GET', '/user/repos?visibility=private')))
+          .to_equal(['ada/secret'])
+      expect(names(ask('ada', 'GET', '/user/repos?q=analytical')))
+          .to_equal(['ada/engine'])
+
+      var sorted = ask('ada', 'GET', '/user/repos?sort=full_name&per_page=1')
+
+      expect(names(sorted)).to_equal(['ada/engine'])
+      expect(sorted.headers.get('link', '')).to_contain('sort=full_name')
+      expect(ask('ada', 'GET', '/user/repos?sort=size').status).to_be(422)
+    })
+
+    it('explains invalid fields with the names in the request', @{
+      for example in [
+        [{}, 'name'],
+        [
+          { name: 'a/b' },
+          'name',
+        ],
+        [
+          { name: 'engine', visibility: 'hidden' },
+          'visibility',
+        ],
+        [
+          { name: 'engine', homepage: 'nowhere' },
+          'homepage',
+        ],
+        [
+          { name: 'engine', license_template: 'mine' },
+          'license_template',
+        ],
+        [
+          { name: 'engine', gitignore_template: 'x' },
+          'gitignore_template',
+        ],
+        [
+          { name: 'engine', private: 'yes' },
+          'private',
+        ],
+      ] {
+        var answer = ask('ada', 'POST', '/user/repos', example[0])
+
+        expect(answer.status).to_be(422)
+        expect(answer.as_dict().errors.map(@(error) => error.field))
+            .to_equal([example[1]])
+      }
+
+      expect(names(ask('ada', 'GET', '/user/repos'))).to_equal([])
+    })
+
+    it('updates a repository completely or not at all', @{
+      ask('ada', 'POST', '/user/repos', { name: 'engine' })
+      ask('ada', 'POST', '/user/repos', { name: 'taken' })
+
+      var changed = ask('ada', 'PATCH', '/repos/ada/engine', {
+        name: 'machine',
+        description: 'Notes',
+        private: false,
+        archived: true,
+      })
+          .as_dict()
+
+      expect(changed.full_name).to_be('ada/machine')
+      expect(changed.visibility).to_be('public')
+      expect(changed.archived).to_be_true()
+      expect(ask('ada', 'GET', '/repos/ada/engine').as_dict().name)
+          .to_be('machine')
+
+      # An archived repository has to be unarchived first, also in the same
+      # request.
+      expect(
+        ask(
+          'ada',
+          'PATCH',
+          '/repos/ada/machine',
+          { description: 'New' },
+        ).status,
+      )
+          .to_be(409)
+      expect(
+        ask(
+          'ada',
+          'PATCH',
+          '/repos/ada/machine',
+          { archived: false, description: nil },
+        ).as_dict().description,
+      )
+          .to_be_nil()
+
+      for wrong in [
+        { visibility: 'internal', name: 'taken' },
+        { visibility: 'internal', homepage: 'nowhere' },
+        { visibility: 'internal', default_branch: 'missing' },
+      ] {
+        expect(ask('ada', 'PATCH', '/repos/ada/machine', wrong).status)
+            .to_be(422)
+        expect(ask('ada', 'GET', '/repos/ada/machine').as_dict().visibility)
+            .to_be('public')
+      }
+    })
+
+    it('needs the right access level and token permission', @{
+      ask('ada', 'POST', '/user/repos', { name: 'engine' })
+      expect(
+        ask('brook', 'PATCH', '/repos/ada/engine', { description: 'x' }).status,
+      ).to_be(404)
+      expect(
+        ask(
+          'ada',
+          'PUT',
+          '/repos/ada/engine/collaborators/brook',
+          { permission: 'push' },
+        ).status,
+      )
+          .to_be(204)
+
+      var refused = ask('brook', 'PATCH', '/repos/ada/engine', {
+        description: 'x',
+      })
+
+      expect(refused.status).to_be(403)
+      expect(refused.as_dict().message).to_contain('maintain')
+      expect(ask('brook', 'DELETE', '/repos/ada/engine').status).to_be(403)
+      expect(
+        ask('brook', 'GET', '/repos/ada/engine').as_dict().permissions.push,
+      ).to_be_true()
+
+      tokens['ada'] = token_for(ada, ['repo:write'])
+      expect(ask('ada', 'DELETE', '/repos/ada/engine').status).to_be(403)
+      tokens['ada'] = token_for(ada, ['account:read'])
+      expect(ask('ada', 'GET', '/repos/ada/engine').status).to_be(404)
+      expect(ask('ada', 'GET', '/user/repos').status).to_be(403)
+
+      var engine = repositories.named(context.acting(ada), 'ada', 'engine')
+
+      tokens['ada'] = token_for(ada, ['repo:admin'])
+      ask('ada', 'POST', '/user/repos', { name: 'other' })
+      tokens['ada'] = token_for(ada, ['repo:admin'], [engine])
+      expect(names(ask('ada', 'GET', '/user/repos'))).to_equal(['ada/engine'])
+      expect(ask('ada', 'GET', '/repos/ada/other').status).to_be(404)
+      expect(ask('ada', 'POST', '/user/repos', { name: 'third' }).status)
+          .to_be(403)
+    })
+
+    it('deletes a repository', @{
+      ask('ada', 'POST', '/user/repos', { name: 'engine' })
+      expect(ask('ada', 'DELETE', '/repos/ada/engine').status).to_be(204)
+      expect(ask('ada', 'GET', '/repos/ada/engine').status).to_be(404)
+
+      var entry = audit.about(context, ada, 1).records[0]
+
+      expect(audit.sentence(entry))
+          .to_be('Repository ada/engine deleted using the token Test')
+    })
+
+    it('forks repositories and creates them from templates', @{
+      ask('ada', 'POST', '/user/repos', {
+        name: 'engine',
+        visibility: 'internal',
+        auto_init: true,
+        is_template: true,
+      })
+
+      var forked = ask('brook', 'POST', '/repos/ada/engine/forks', {
+        name: 'mine',
+      })
+
+      expect(forked.status).to_be(202)
+      expect(forked.as_dict()['parent'].full_name).to_be('ada/engine')
+
+      var ready = wait_for('brook', 'brook/mine')
+
+      expect(ready.state).to_be('ready')
+      expect(ready.fork).to_be_true()
+      expect(ready.visibility).to_be('internal')
+      expect(names(ask('ada', 'GET', '/repos/ada/engine/forks')))
+          .to_equal(['brook/mine'])
+      expect(ask('ada', 'GET', '/repos/ada/engine').as_dict().forks_count)
+          .to_be(1)
+      expect(ask('brook', 'POST', '/repos/ada/engine/forks', {}).status)
+          .to_be(409)
+
+      var copied = ask('brook', 'POST', '/repos/ada/engine/generate', {
+        name: 'copy',
+        private: false,
+      })
+
+      expect(copied.status).to_be(201)
+      expect(copied.as_dict().visibility).to_be('public')
+      expect(wait_for('brook', 'brook/copy').fork).to_be_false()
+
+      # The original of a fork is only shown to people who can see it.
+      repositories.set_visibility(
+        context.acting(ada),
+        repositories.named(context.acting(ada), 'ada', 'engine'),
+        'private',
+      )
+      expect(ask('brook', 'GET', '/repos/brook/mine').as_dict()['parent'])
+          .to_be_nil()
+    })
+
+    it('manages collaborators', @{
+      var here = '/repos/ada/engine/collaborators'
+
+      ask('ada', 'POST', '/user/repos', { name: 'engine' })
+      expect(ask('ada', 'GET', '${here}/brook').status).to_be(404)
+      expect(ask('ada', 'GET', '${here}/ada').status).to_be(204)
+      expect(ask('ada', 'PUT', '${here}/brook', {}).status).to_be(204)
+      expect(ask('ada', 'GET', '${here}/brook').status).to_be(204)
+
+      var list = json.decode(ask('ada', 'GET', here).as_text())
+
+      expect(list.map(@(person) => [person.login, person.role_name]))
+          .to_equal([
+            ['brook', 'write'],
+          ])
+      expect(list[0].permissions.maintain).to_be_false()
+
+      ask('ada', 'PUT', '${here}/brook', { permission: 'triage' })
+
+      var level = ask('ada', 'GET', '${here}/brook/permission').as_dict()
+
+      expect(level.permission).to_be('read')
+      expect(level.role_name).to_be('triage')
+      expect(ask('ada', 'GET', '${here}/ada/permission').as_dict().permission)
+          .to_be('admin')
+
+      # Only people with write access see who else has access.
+      expect(ask('brook', 'GET', here).status).to_be(403)
+
+      var wrong = ask('ada', 'PUT', '${here}/brook', { permission: 'owner' })
+
+      expect(wrong.status).to_be(422)
+      expect(wrong.as_dict().errors[0].field).to_be('permission')
+      expect(names(ask('brook', 'GET', '/user/repos?affiliation=collaborator')))
+          .to_equal(['ada/engine'])
+      expect(names(ask('brook', 'GET', '/user/repos?affiliation=owner')))
+          .to_equal([])
+      expect(ask('brook', 'GET', '/user/repos?affiliation=x').status).to_be(422)
+
+      # Users can remove themselves.
+      expect(ask('brook', 'DELETE', '${here}/brook').status).to_be(204)
+      expect(ask('brook', 'GET', '/repos/ada/engine').status).to_be(404)
+      expect(ask('ada', 'GET', '${here}/brook/permission').as_dict().permission)
+          .to_be('none')
+    })
+
+    it('manages deploy keys', @{
+      var here = '/repos/ada/engine/keys'
+
+      ask('ada', 'POST', '/user/repos', { name: 'engine' })
+
+      var key = ask('ada', 'POST', here, { key: KEY, title: 'Web' }).as_dict()
+
+      expect(key.read_only).to_be_true()
+      expect(ask('ada', 'GET', '${here}/${key.id}').as_dict()).to_equal(key)
+      expect(json.decode(ask('ada', 'GET', here).as_text())).to_equal([key])
+      expect(ask('ada', 'POST', here, { key: KEY }).as_dict().errors[0].field)
+          .to_be('key')
+      expect(ask('ada', 'DELETE', '${here}/${key.id}').status).to_be(204)
+      expect(ask('ada', 'GET', '${here}/${key.id}').status).to_be(404)
+      expect(
+        ask(
+          'ada',
+          'POST',
+          here,
+          { key: KEY, read_only: false },
+        ).as_dict().read_only,
+      )
+          .to_be_false()
+    })
+
+    it('lists .gitignore templates and licenses', @{
+      expect(json.decode(ask(nil, 'GET', '/gitignore/templates').as_text()))
+          .to_contain('Zuri')
+      expect(ask(nil, 'GET', '/gitignore/templates/zuri').as_dict().name)
+          .to_be('Zuri')
+      expect(ask(nil, 'GET', '/gitignore/templates/nope').status).to_be(404)
+      expect(
+        json
+            .decode(ask(nil, 'GET', '/licenses').as_text())
+            .map(@(license) => license.key),
+      )
+          .to_contain('mit')
+      expect(ask(nil, 'GET', '/licenses/mit').as_dict().body)
+          .to_contain('Permission is hereby granted')
+      expect(ask(nil, 'GET', '/licenses/nope').status).to_be(404)
+    })
+  })
+}

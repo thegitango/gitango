@@ -1,0 +1,633 @@
+/**
+ * @module app.api.repositories
+ *
+ * Endpoints for repositories, and for the people and keys with access to
+ * them.
+ */
+
+import ..db
+import ..domain.access
+import ..domain.collaborators
+import ..domain.deploy_keys
+import ..domain.repositories
+import ..domain.starters
+import ..errors { Invalid, NotFound }
+import .endpoint { Endpoint }
+import .people { person_in }
+import .shapes
+
+# GitHub's names for access levels. Both names work in requests.
+var _PERMISSIONS = { pull: 'read', push: 'write' }
+
+# The sort orders by their names in the API.
+var _SORTS = { updated: 'updated', created: 'created', full_name: 'name' }
+
+var _AFFILIATIONS = ['owner', 'collaborator']
+
+# Returns the repository in the path. Old names work too.
+def _repository_in(call) {
+  return repositories.named(
+    call.context(),
+    call.param('owner'),
+    call.param('repo'),
+  )
+}
+
+# The records for `shapes.REPOSITORY`.
+def _described(call, found) {
+  var context = call.context()
+  var levels = access.levels_of(context, found)
+  var forks = repositories.fork_counts(context, found)
+
+  return found.map(@(repository, i) {
+    return { repository, level: levels[i], forks: forks[i] }
+  })
+}
+
+# Responds with a single repository and, if it's a fork, the original.
+def _give(call, repository) {
+  var context = call.context()
+  var shown = _described(call, [repository])[0]
+  var origin = repository.origin_id == nil
+      ? nil
+      : repositories.by_id(context, repository.origin_id)
+
+  shown['origin'] = origin != nil and access.can(context, origin, 'read')
+      ? _described(call, [origin])[0]
+      : nil
+
+  call.give(shown)
+}
+
+# Responds with a page of repositories. `given` has the options for
+# `repositories.listed()`.
+def _give_list(call, given) {
+  var visibility = call.query('visibility')
+  var sort = call.query('sort')
+  var options = {
+    words: call.query('q'),
+    page: call.page(),
+    size: call.page_size(),
+  }
+
+  if !visibility.is_empty() and visibility != 'all' {
+    _check_visibility(visibility)
+    options['visibility'] = visibility
+  }
+
+  if !sort.is_empty() {
+    options['order'] = _SORTS.get(sort, nil)
+
+    if options.order == nil {
+      raise Invalid('sort must be ${_either(_SORTS.keys())}.', 'sort')
+    }
+  }
+
+  options.extend(given)
+
+  var list = repositories.listed(call.context(), options)
+
+  list['records'] = _described(call, list.records)
+  call.give_page(list)
+}
+
+# Such as `a, b or c`.
+def _either(names) {
+  return '${", ".join(names[0, -1])} or ${names.last()}'
+}
+
+def _check_visibility(value) {
+  if !repositories.VISIBILITIES.contains(value) {
+    raise Invalid(
+      'visibility must be ${_either(repositories.VISIBILITIES.keys())}.',
+      'visibility',
+    )
+  }
+}
+
+# The visibility in a request: `visibility`, or `private` as in older versions
+# of the GitHub API.
+def _visibility_in(given) {
+  var visibility = given.get('visibility', nil)
+
+  if visibility != nil {
+    _check_visibility(visibility)
+
+    return visibility
+  }
+
+  var is_private = given.get('private', nil)
+
+  return is_private == nil ? nil : is_private ? 'private' : 'public'
+}
+
+def _mine(call) {
+  var wanted = call
+      .query('affiliation')
+      .split(',')
+      .map(@(name) => name.trim())
+      .filter(@(name) => !name.is_empty())
+
+  for name in wanted {
+    if !_AFFILIATIONS.contains(name) {
+      raise Invalid(
+        'affiliation must be ${_either(_AFFILIATIONS)}.',
+        'affiliation',
+      )
+    }
+  }
+
+  wanted = wanted.unique()
+
+  _give_list(
+    call,
+    wanted.length() != 1
+        ? { is_mine: true }
+        : wanted[0] == 'owner'
+        ? { owner: call.account }
+        : { is_shared: true },
+  )
+}
+
+def _create(call) {
+  var given = call.given.clone()
+
+  given['visibility'] = _visibility_in(call.given)
+  _give(call, repositories.create(call.context(), given))
+}
+
+# All changes are made together or not at all.
+def _edit(call) {
+  var context = call.context()
+  var given = call.given
+  var id = _repository_in(call).id
+  var visibility = _visibility_in(given)
+  var is_archived = given.get('is_archived', nil)
+
+  db.write(context.db, @(conn) {
+    var repository = repositories.by_id(context, id)
+
+    # Nothing else can change while a repository is archived.
+    if is_archived == false {
+      repositories.set_archived(context, repository, false)
+    }
+
+    if given.get('name', nil) != nil {
+      repositories.rename(context, repository, given.name)
+    }
+
+    if visibility != nil {
+      repositories.set_visibility(context, repository, visibility)
+    }
+
+    var details = {}
+
+    for name in ['description', 'website', 'default_branch', 'is_template'] {
+      if given.contains(name) and
+          (given[name] != nil or ['description', 'website'].contains(name)) {
+        details[name] = given[name]
+      }
+    }
+
+    if !details.is_empty() {
+      repositories.edit(context, repository, details)
+    }
+
+    if is_archived {
+      repositories.set_archived(context, repository, true)
+    }
+  })
+
+  _give(call, repositories.by_id(context, id))
+}
+
+def _level_in(given) {
+  var name = given.get('level', nil)
+
+  if name == nil {
+    return 'write'
+  }
+
+  name = _PERMISSIONS.get(name, name)
+
+  if !access.LEVELS.contains(name) {
+    raise Invalid('permission must be ${_either(access.LEVELS)}.', 'level')
+  }
+
+  return name
+}
+
+# The level of another user, which only people with write access can see.
+def _level_of(call, repository, account) {
+  access.check(call.context(), repository, 'write')
+
+  return access.level_of(call.context().acting(account), repository)
+}
+
+var _TEXT = { type: 'string', about: 'Description' }
+var _PRIVATE = {
+  type: 'boolean',
+  about: 'Set to true for private, or false for public. Ignored if visibility is set.',
+}
+var _VISIBILITY = {
+  type: 'string',
+  about: 'private, internal or public. Defaults to private.',
+}
+var _FILTERS = {
+  q: 'Search by name or description',
+  visibility: 'private, internal or public',
+  sort: 'updated, created or full_name. Defaults to updated.',
+}
+var _MY_FILTERS = _FILTERS.clone()
+
+_MY_FILTERS.extend({
+  affiliation: 'owner, collaborator, or both separated by a comma. Defaults to both.',
+})
+
+/**
+ * @type list
+ */
+var ENDPOINTS = [
+  Endpoint('GET', '/user/repos', {
+    about: 'List your repositories and the ones you were added to',
+    scope: 'repo:read',
+    query: _MY_FILTERS,
+    gives: shapes.REPOSITORY,
+    is_list: true,
+    is_paged: true,
+    run: _mine,
+  }),
+
+  Endpoint('POST', '/user/repos', {
+    about: 'Create a repository',
+    scope: 'repo:write',
+    takes: {
+      name: { type: 'string', about: 'Name', needed: true },
+      description: _TEXT,
+      homepage: { type: 'string', about: 'Website URL', known_as: 'website' },
+      visibility: _VISIBILITY,
+      private: _PRIVATE,
+      is_template: {
+        type: 'boolean',
+        about: 'Whether others can create repositories from it',
+      },
+      auto_init: {
+        type: 'boolean',
+        about: 'Set to true to add a README',
+        known_as: 'readme',
+      },
+      gitignore_template: {
+        type: 'string',
+        about: 'Name of a .gitignore template, such as Zuri',
+        known_as: 'ignore',
+      },
+      license_template: {
+        type: 'string',
+        about: 'SPDX identifier of a license, such as MIT',
+        known_as: 'license',
+      },
+    },
+    gives: shapes.FULL_REPOSITORY,
+    status: 201,
+    run: _create,
+  }),
+
+  Endpoint('GET', '/users/:name/repos', {
+    about: 'List the repositories of a user',
+    is_open: true,
+    query: _FILTERS,
+    gives: shapes.REPOSITORY,
+    is_list: true,
+    is_paged: true,
+    run: @(call) => _give_list(call, { owner: person_in(call) }),
+  }),
+
+  Endpoint('GET', '/repositories', {
+    about: 'List all repositories you can access',
+    is_open: true,
+    query: _FILTERS,
+    gives: shapes.REPOSITORY,
+    is_list: true,
+    is_paged: true,
+    run: @(call) => _give_list(call, {}),
+  }),
+
+  Endpoint('GET', '/repositories/:id', {
+    about: 'Get a repository by ID',
+    is_open: true,
+    gives: shapes.FULL_REPOSITORY,
+    run: @(call) {
+      var repository = repositories.by_id(call.context(), call.id('id'))
+
+      if repository == nil or !access.can(call.context(), repository, 'read') {
+        raise NotFound('Repository not found.')
+      }
+
+      _give(call, repository)
+    },
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo', {
+    about: 'Get a repository',
+    is_open: true,
+    gives: shapes.FULL_REPOSITORY,
+    run: @(call) => _give(call, _repository_in(call)),
+  }),
+
+  Endpoint('PATCH', '/repos/:owner/:repo', {
+    about: 'Update a repository',
+    scope: 'repo:admin',
+    takes: {
+      name: {
+        type: 'string',
+        about: 'New name. Links to the old one redirect.',
+      },
+      description: _TEXT,
+      homepage: { type: 'string', about: 'Website URL', known_as: 'website' },
+      visibility: { type: 'string', about: 'private, internal or public' },
+      private: _PRIVATE,
+      default_branch: { type: 'string', about: 'Default branch' },
+      is_template: {
+        type: 'boolean',
+        about: 'Whether others can create repositories from it',
+      },
+      archived: {
+        type: 'boolean',
+        about: 'Set to true to make the repository read only',
+        known_as: 'is_archived',
+      },
+    },
+    gives: shapes.FULL_REPOSITORY,
+    run: _edit,
+  }),
+
+  Endpoint('DELETE', '/repos/:owner/:repo', {
+    about: 'Delete a repository. You can restore it in your settings for 30 days.',
+    scope: 'repo:admin',
+    status: 204,
+    run: @(call) {
+      repositories.delete(call.context(), _repository_in(call))
+      call.give_nothing()
+    },
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/forks', {
+    about: 'List the forks of a repository',
+    is_open: true,
+    query: _FILTERS,
+    gives: shapes.REPOSITORY,
+    is_list: true,
+    is_paged: true,
+    run: @(call) => _give_list(call, { origin: _repository_in(call) }),
+  }),
+
+  Endpoint('POST', '/repos/:owner/:repo/forks', {
+    about: 'Fork a repository. The files are copied in the background.',
+    scope: 'repo:write',
+    takes: {
+      name: { type: 'string', about: 'Name. Defaults to the same name.' },
+      default_branch_only: {
+        type: 'boolean',
+        about: 'Set to true to copy only the default branch',
+        known_as: 'only_default',
+      },
+    },
+    gives: shapes.FULL_REPOSITORY,
+    status: 202,
+    run: @(call) {
+      _give(
+        call,
+        repositories.fork(call.context(), _repository_in(call), call.given),
+      )
+    },
+  }),
+
+  Endpoint('POST', '/repos/:owner/:repo/generate', {
+    about: 'Create a repository from a template. The files are copied in the background.',
+    scope: 'repo:write',
+    takes: {
+      name: { type: 'string', about: 'Name', needed: true },
+      description: _TEXT,
+      visibility: _VISIBILITY,
+      private: _PRIVATE,
+      include_all_branches: {
+        type: 'boolean',
+        about: 'Set to true to copy all branches, not just the default one',
+        known_as: 'all_branches',
+      },
+    },
+    gives: shapes.FULL_REPOSITORY,
+    status: 201,
+    run: @(call) {
+      var given = call.given.clone()
+
+      given['visibility'] = _visibility_in(call.given)
+      _give(
+        call,
+        repositories.generate(call.context(), _repository_in(call), given),
+      )
+    },
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/collaborators', {
+    about: 'List the people who were added to a repository',
+    scope: 'repo:read',
+    gives: shapes.COLLABORATOR,
+    is_list: true,
+    is_paged: true,
+    run: @(call) {
+      var context = call.context()
+      var repository = _repository_in(call)
+
+      access.check(context, repository, 'write')
+      call.give_page(
+        collaborators.of(context, repository, call.page(), call.page_size()),
+      )
+    },
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/collaborators/:name', {
+    about: 'Check if a user owns a repository or was added to it',
+    scope: 'repo:read',
+    status: 204,
+    run: @(call) {
+      var repository = _repository_in(call)
+      var account = person_in(call)
+
+      access.check(call.context(), repository, 'write')
+
+      if account.id != repository.owner_id {
+        collaborators.find(call.context(), repository, account)
+      }
+
+      call.give_nothing()
+    },
+  }),
+
+  Endpoint('PUT', '/repos/:owner/:repo/collaborators/:name', {
+    about: 'Add a user to a repository or change their access level',
+    scope: 'repo:admin',
+    takes: {
+      permission: {
+        type: 'string',
+        about: 'read, triage, write, maintain or admin. Defaults to write.',
+        known_as: 'level',
+      },
+    },
+    status: 204,
+    run: @(call) {
+      collaborators.add(
+        call.context(),
+        _repository_in(call),
+        person_in(call).name,
+        _level_in(call.given),
+      )
+      call.give_nothing()
+    },
+  }),
+
+  Endpoint('DELETE', '/repos/:owner/:repo/collaborators/:name', {
+    about: 'Remove a user from a repository',
+    scope: 'repo:admin',
+    status: 204,
+    run: @(call) {
+      collaborators.remove(
+        call.context(),
+        _repository_in(call),
+        person_in(call),
+      )
+      call.give_nothing()
+    },
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/collaborators/:name/permission', {
+    about: 'Get the access level of a user',
+    scope: 'repo:read',
+    gives: shapes.PERMISSION,
+    run: @(call) {
+      var repository = _repository_in(call)
+      var account = person_in(call)
+
+      call.give({ account, level: _level_of(call, repository, account) })
+    },
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/keys', {
+    about: 'List the deploy keys of a repository',
+    scope: 'repo:admin',
+    gives: shapes.DEPLOY_KEY,
+    is_list: true,
+    run: @(call) {
+      var repository = _repository_in(call)
+
+      call.give(
+        deploy_keys.of(call.context(), repository).map(@(key) {
+          return { key, repository }
+        }),
+      )
+    },
+  }),
+
+  Endpoint('POST', '/repos/:owner/:repo/keys', {
+    about: 'Add a deploy key',
+    scope: 'repo:admin',
+    takes: {
+      key: {
+        type: 'string',
+        about: 'Public key',
+        needed: true,
+        known_as: 'content',
+      },
+      title: {
+        type: 'string',
+        about: 'Title. Defaults to the comment in the key.',
+      },
+      read_only: {
+        type: 'boolean',
+        about: 'Set to false to allow pushes. Defaults to true.',
+      },
+    },
+    gives: shapes.DEPLOY_KEY,
+    status: 201,
+    run: @(call) {
+      var repository = _repository_in(call)
+      var given = call.given.clone()
+
+      given['can_write'] = given.get('read_only', true) == false
+      call.give({
+        key: deploy_keys.add(call.context(), repository, given),
+        repository,
+      })
+    },
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/keys/:id', {
+    about: 'Get a deploy key',
+    scope: 'repo:admin',
+    gives: shapes.DEPLOY_KEY,
+    run: @(call) {
+      var repository = _repository_in(call)
+
+      call.give({
+        key: deploy_keys.find(call.context(), repository, call.id('id')),
+        repository,
+      })
+    },
+  }),
+
+  Endpoint('DELETE', '/repos/:owner/:repo/keys/:id', {
+    about: 'Delete a deploy key',
+    scope: 'repo:admin',
+    status: 204,
+    run: @(call) {
+      deploy_keys.remove(call.context(), _repository_in(call), call.id('id'))
+      call.give_nothing()
+    },
+  }),
+
+  Endpoint('GET', '/gitignore/templates', {
+    about: 'List the names of the .gitignore templates',
+    is_open: true,
+    gives: shapes.NAME,
+    is_list: true,
+    run: @(call) => call.give(starters.ignores()),
+  }),
+
+  Endpoint('GET', '/gitignore/templates/:name', {
+    about: 'Get a .gitignore template',
+    is_open: true,
+    gives: shapes.IGNORE_FILE,
+    run: @(call) {
+      var found = starters.ignore(call.param('name'))
+
+      if found == nil {
+        raise NotFound('Template not found.')
+      }
+
+      call.give(found)
+    },
+  }),
+
+  Endpoint('GET', '/licenses', {
+    about: 'List the licenses for new repositories',
+    is_open: true,
+    gives: shapes.LICENSE,
+    is_list: true,
+    run: @(call) => call.give(starters.LICENSES.keys()),
+  }),
+
+  Endpoint('GET', '/licenses/:name', {
+    about: 'Get the text of a license',
+    is_open: true,
+    gives: shapes.FULL_LICENSE,
+    run: @(call) {
+      var found = starters.license(call.param('name'))
+
+      if found == nil {
+        raise NotFound('License not found.')
+      }
+
+      call.give(found)
+    },
+  }),
+]
