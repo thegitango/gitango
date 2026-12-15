@@ -30,6 +30,8 @@ Gitango. Set their API URL to `https://git.example.com/api/v3`.
 
 ## Endpoints
 
+### Account and users
+
 | Endpoint | Description |
 | --- | --- |
 | `GET /user` | Get your profile |
@@ -42,6 +44,13 @@ Gitango. Set their API URL to `https://git.example.com/api/v3`.
 | `GET /users` | List users |
 | `GET /users/:name` | Get a user |
 | `GET /users/:name/keys` | List a user's public SSH keys |
+
+Use `POST` and `DELETE` to add and remove email addresses and keys.
+
+### Repositories
+
+| Endpoint | Description |
+| --- | --- |
 | `GET /user/repos` | List your repositories and the ones you were added to |
 | `POST /user/repos` | Create a repository |
 | `GET /repositories` | List all repositories you can access |
@@ -51,17 +60,88 @@ Gitango. Set their API URL to `https://git.example.com/api/v3`.
 | `DELETE /repos/:owner/:repo` | Delete a repository |
 | `GET /repos/:owner/:repo/forks` | List forks |
 | `POST /repos/:owner/:repo/forks` | Fork a repository |
+| `POST /repos/:owner/:repo/merge-upstream` | Update a branch of a fork with the new commits of the original |
 | `POST /repos/:owner/:repo/generate` | Create a repository from a template |
 | `GET /repos/:owner/:repo/collaborators` | List the people with access |
 | `PUT /repos/:owner/:repo/collaborators/:name` | Give a user access |
+| `DELETE /repos/:owner/:repo/collaborators/:name` | Remove a user |
 | `GET /repos/:owner/:repo/collaborators/:name/permission` | Get the access level of a user |
 | `GET /repos/:owner/:repo/keys` | List deploy keys |
+
+### Files
+
+The endpoints below start with `/repos/:owner/:repo`. To read another branch, tag
+or commit than the default branch, add `?ref=`.
+
+| Endpoint | Description |
+| --- | --- |
+| `GET /contents/:path` | Get a file, or list the files in a folder |
+| `PUT /contents/:path` | Create, change or rename a file |
+| `DELETE /contents/:path` | Delete a file |
+| `GET /raw/:path` | Download a file |
+| `GET /readme` | Get the README |
+| `GET /license` | Get the license |
+| `GET /languages` | Get the languages and their size in bytes |
+| `GET /zipball/:ref`, `GET /tarball/:ref` | Download all files |
+| `GET /git/trees/:sha` | List a folder by its hash. Add `?recursive=1` to include the folders in it. |
+| `GET /git/blobs/:sha` | Get a file by its hash |
+
+### Commits
+
+| Endpoint | Description |
+| --- | --- |
+| `GET /commits` | List commits. Filter them with `sha`, `path`, `author`, `since` and `until`. |
+| `GET /commits/:ref` | Get a commit and its changes |
+| `GET /commits/:ref/refs` | List the branches and tags that contain a commit |
+| `GET /commits/:ref/comments` | List the comments on a commit |
+| `POST /commits/:ref/comments` | Comment on a commit or on a line of it |
+| `GET /comments/:id` | Get a comment |
+| `PATCH /comments/:id`, `DELETE /comments/:id` | Edit or delete a comment |
+| `GET /compare/:base...:head` | Compare two branches, tags or commits |
+
+`GET /commits/:ref` and `GET /compare` can also return text. Send
+`application/vnd.github.diff` or `application/vnd.github.patch` in the `Accept`
+header.
+
+### Branches and tags
+
+| Endpoint | Description |
+| --- | --- |
+| `GET /branches` | List branches |
+| `GET /branches/:branch` | Get a branch |
+| `POST /branches/:branch/rename` | Rename a branch |
+| `GET /tags` | List tags |
+| `GET /git/ref/:ref` | Get a branch or tag by its full name, such as `heads/main` |
+| `GET /git/matching-refs/:ref` | List the branches or tags that start with a name |
+| `POST /git/refs` | Create a branch or tag |
+| `PATCH /git/refs/:ref` | Point a branch or tag to another commit |
+| `DELETE /git/refs/:ref` | Delete a branch or tag |
+
+### Releases
+
+| Endpoint | Description |
+| --- | --- |
+| `GET /releases` | List releases |
+| `POST /releases` | Create a release |
+| `GET /releases/:id` | Get a release |
+| `GET /releases/latest` | Get the latest release |
+| `GET /releases/tags/:tag` | Get the release of a tag |
+| `PATCH /releases/:id`, `DELETE /releases/:id` | Change or delete a release |
+| `POST /releases/generate-notes` | Generate release notes |
+| `GET /releases/:id/assets` | List the files of a release |
+| `POST /releases/:id/assets?name=` | Upload a file |
+| `GET /releases/assets/:id/download` | Download a file |
+| `PATCH /releases/assets/:id`, `DELETE /releases/assets/:id` | Rename or delete a file |
+
+### Server
+
+| Endpoint | Description |
+| --- | --- |
 | `GET /gitignore/templates`, `GET /licenses` | List `.gitignore` templates and licenses |
 | `GET /rate_limit` | Get your rate limit |
 | `GET /meta` | Get the server name, version and SSH fingerprints |
 
-You can also use `POST` and `DELETE` to add and remove email addresses, keys and
-deploy keys, and `DELETE` to remove a user from a repository.
+## Examples
 
 ### Create a repository
 
@@ -78,14 +158,38 @@ New repositories are private unless you send `visibility` or `"private": false`.
 Gitango copies the files in the background. Until that's done, the `state` of the
 new repository is `preparing`. Request it again until `state` is `ready`.
 
+### Change a file
+
+Send the content in Base64. To change a file that exists, also send its current
+`sha`, which `GET /contents` returns. If someone else has changed the file since
+then, the API returns status 409.
+
+```sh
+curl https://git.example.com/api/v1/repos/ada/engine/contents/VERSION \
+  --request PUT \
+  --header "Authorization: Bearer gtp_..." \
+  --data '{ "message": "Set the version", "content": "MS4xLjAK", "branch": "main" }'
+```
+
+### Upload a file to a release
+
+Send the file as the request body:
+
+```sh
+curl "https://git.example.com/api/v1/repos/ada/engine/releases/12/assets?name=engine-linux.tar.gz" \
+  --header "Authorization: Bearer gtp_..." \
+  --header "Content-Type: application/gzip" \
+  --data-binary @engine-linux.tar.gz
+```
+
 ## Permissions
 
 | Permission | Access |
 | --- | --- |
 | `account:read` | Read your profile, email addresses and keys |
 | `account:write` | Read and update your profile, email addresses and keys |
-| `repo:read` | Clone your private repositories and internal ones |
-| `repo:write` | Clone and push to repositories, and create new ones |
+| `repo:read` | View and clone your private repositories and internal ones |
+| `repo:write` | Push to repositories, change files, branches and releases, and create new repositories |
 | `repo:admin` | Full access, including settings, collaborators, deploy keys and deletion |
 
 A token never has more access than you do. All tokens can read public

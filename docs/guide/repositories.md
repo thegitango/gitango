@@ -47,6 +47,26 @@ Open the repository and select **Fork**. You can have one fork of each
 repository. A fork starts with the same visibility as the original and can't be
 more visible than it.
 
+### Update a fork
+
+The main page of a fork shows how many commits the branch is ahead of and behind
+the original. To add the new commits of the original, select **Sync fork >
+Update branch**. If your branch has commits of its own, this creates a merge
+commit.
+
+If both changed the same lines, the branch can't be updated automatically. Merge
+it on the command line:
+
+```sh
+git remote add upstream ssh://git@git.example.com:2222/ada/engine.git
+git fetch upstream
+git merge upstream/main
+git push
+```
+
+**Discard commits** removes the commits that only your branch has, so that it
+matches the original again.
+
 ## Templates
 
 A template lets you start new repositories with the same files. Turn on
@@ -76,8 +96,9 @@ push to the old address, Git shows the command to update your remote.
 ## Default branch
 
 The default branch is the one people see first and get when they clone. It's
-`main`, or the first branch that you push if your project uses another name. You can choose a different one in **Settings >
-General**. The default branch can't be deleted.
+`main`, or the first branch that you push if your project uses another name. You
+can choose a different one in **Settings > General**. The default branch can't
+be deleted.
 
 ## Archive a repository
 

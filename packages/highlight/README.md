@@ -77,4 +77,6 @@ large files small:
 
 The grammars are in `app/grammars.zu`. They're plain data and only use patterns
 that work in both PCRE and JavaScript, so a page can highlight code while
-someone types. `rules_of(name)` returns a grammar ready to send to the browser.
+someone types. `rules_of(name)` returns a grammar ready to send to the browser,
+and `data()` returns all of them, with the grammar for each language name, file
+name and extension.
