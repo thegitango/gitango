@@ -102,11 +102,20 @@ Both processes need access to the same data folder and database.
 
 ## Reduce memory usage
 
-Set this environment variable before you start Gitango:
+These environment variables change how much memory Gitango uses. Set them before
+you start it.
 
-```sh
-export ZURI_GC_NURSERY_MB=4
-```
+| Settings | Idle | Uploads and page views |
+| --- | --- | --- |
+| Default | 360 MB | up to 650 MB |
+| `ZURI_GC_NURSERY_MB=4` | 370 MB | up to 550 MB |
+| `ZURI_GC_NURSERY_MB=4` and `ZURI_JIT=0` | 230 MB | up to 270 MB |
 
-In our tests with a 3 GB upload, this reduced memory usage from 450 MB to
-400 MB with no change in speed.
+We measured this on a machine with 10 CPU cores.
+
+`ZURI_GC_NURSERY_MB=4` doesn't affect speed. `ZURI_JIT=0` turns off the JIT
+compiler, and each page then takes about twice as much CPU time. Only use it on
+small servers with few users.
+
+You can also lower `web.workers`. Each web worker uses about 20 MB when idle,
+and more under load.
