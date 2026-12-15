@@ -1,0 +1,95 @@
+# Repositories
+
+## Create a repository
+
+1. Select **New > Repository**.
+2. Enter a name and choose who can see it.
+3. Optionally, add a README, a `.gitignore` file and a license.
+4. Select **Create repository**.
+
+To push an existing project, leave the files out. The page of an empty
+repository shows the commands to run. See [Clone and push](git.md).
+
+## Visibility
+
+| Visibility | Who can view and clone it |
+| --- | --- |
+| Private | Only people you give access |
+| Internal | Everyone with an account on your server |
+| Public | Anyone who can reach your server, also without an account |
+
+You can change this in **Settings > General** under **Danger zone**.
+
+## Access levels
+
+Go to **Settings > Access** to give people access. You can add them by username
+or email address. They get an email with a link to the repository.
+
+| Level | Allows |
+| --- | --- |
+| Read | View and clone the repository, and comment |
+| Triage | Manage issues and pull requests |
+| Write | Push to the repository and merge pull requests |
+| Maintain | Change the description, website and other general settings |
+| Admin | Everything, including access, deploy keys, renaming and deletion |
+
+Each level includes the ones above it. The owner always has admin access.
+
+To leave a repository that was shared with you, go to **Settings >
+Repositories** in your account.
+
+## Forks
+
+A fork is your own copy of a repository. Use one to propose changes to a
+repository that you can't push to.
+
+Open the repository and select **Fork**. You can have one fork of each
+repository. A fork starts with the same visibility as the original and can't be
+more visible than it.
+
+## Templates
+
+A template lets you start new repositories with the same files. Turn on
+**Template repository** in **Settings > General**, and others can select **Use
+this template** on its main page. The new repository doesn't include the
+history.
+
+## Deploy keys
+
+A deploy key gives a server or build tool access to one repository, without a
+user account.
+
+1. Create an SSH key on the server.
+2. In the repository, go to **Settings > Deploy keys** and select **New deploy
+   key**.
+3. Paste the public key. Select **Allow write access** if the server needs to
+   push.
+
+A deploy key only works for one repository. Create a separate key for each one.
+
+## Rename a repository
+
+Change the name in **Settings > General**. Links and Git addresses with the old
+name redirect to the new one until another repository uses that name. When you
+push to the old address, Git shows the command to update your remote.
+
+## Default branch
+
+The default branch is the one people see first and get when they clone. It's
+`main`, or the first branch that you push if your project uses another name. You can choose a different one in **Settings >
+General**. The default branch can't be deleted.
+
+## Archive a repository
+
+Archive a repository that you no longer work on. It becomes read only for
+everyone, and people can still view, clone and fork it. You can unarchive it at
+any time.
+
+## Delete and restore a repository
+
+Select **Delete** in **Settings > General** to delete a repository. Everyone
+loses access to it immediately.
+
+You can restore it within 30 days in the **Repositories** section of your
+account settings. After that, it's permanently deleted. To free up the storage
+sooner, select **Delete permanently** there.

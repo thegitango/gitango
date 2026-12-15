@@ -2,8 +2,8 @@
 
 Self hosted Git repositories, code review and CI.
 
-Gitango is in development. User accounts, administration and the account API
-are ready. Repositories are next, so you can't push code to it yet.
+Gitango is in development. You can host repositories, push and clone over HTTPS
+and SSH, and manage access. Browsing code, issues and pull requests are next.
 
 ## Getting started
 
@@ -31,11 +31,15 @@ For administrators:
 * [Git over SSH](docs/admin/ssh.md)
 * [Email](docs/admin/mail.md)
 * [Managing users](docs/admin/users.md)
+* [Managing repositories](docs/admin/repositories.md)
 * [Monitoring](docs/admin/health.md)
 
 For users:
 
 * [Your account](docs/guide/account.md)
+* [Repositories](docs/guide/repositories.md)
+* [Clone and push](docs/guide/git.md)
+* [Large files](docs/guide/large-files.md)
 * [Access tokens and the API](docs/guide/api.md)
 
 ## Development
