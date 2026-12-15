@@ -50,6 +50,9 @@ ok       git: 2.54.0
 Repositories, uploaded files and, with SQLite, the database. Run Gitango as
 a user of its own that can write here, and don't let other users read it.
 
+The `assets` folder in it only holds the website's styles and scripts. Gitango
+makes it again when it starts, so there's no need to back it up.
+
 To make a backup, stop Gitango and copy the folder. If your database is on
 a server, back that up at the same moment.
 
