@@ -1,0 +1,651 @@
+/**
+ * @module app.domain.edits
+ *
+ * Commits that are created on the website or through the API, and changes to
+ * branches and tags.
+ */
+
+import os
+
+import ..db
+import ..errors { Conflict, Invalid, NotFound }
+import ..git.refs
+import ..git.store
+import ..git.trees
+import ..git.writer
+import ..secrets
+import .access
+import .checks { Checks }
+import .emails
+import .pushes
+import .signatures
+
+# How many files a single commit can change.
+var _MOST = 1000
+
+# How often a commit is tried again if someone else pushes at the same moment.
+var _TRIES = 3
+
+var _BRANCH = 'refs/heads/'
+var _TAG = 'refs/tags/'
+
+/**
+ * Checks that the current user can change the files of a repository.
+ *
+ * @param Context context
+ * @param Repository repository
+ */
+def check(context, repository) {
+  access.check(context, repository, 'write')
+
+  if repository.is_archived() {
+    raise Conflict('This repository is archived and read only.')
+  }
+
+  if repository.state != 'ready' {
+    raise Conflict('This repository is still being created. Try again soon.')
+  }
+}
+
+/**
+ * Validates the path of a file.
+ *
+ * @param string path
+ * @returns ?string: the problem, or `nil` if it's valid
+ */
+def problem_with(path: string) {
+  if path.is_empty() {
+    return 'Enter a file name.'
+  }
+
+  if path.length() > 1000 {
+    return 'This path is too long.'
+  }
+
+  if path.match('/[\\x00-\\x1f\\x7f\\\\]/') {
+    return "File names can't contain backslashes or line breaks."
+  }
+
+  for part in path.split('/') {
+    if part.is_empty() or part == '.' or part == '..' {
+      return "This path isn't valid."
+    }
+
+    if part.length() > 250 {
+      return 'This file name is too long.'
+    }
+
+    # Git refuses these, including the forms that Windows and macOS treat as
+    # the same name.
+    if part
+        .replace(
+          '/[\\x{200b}-\\x{200f}\\x{202a}-\\x{202e}\\x{2060}-\\x{206f}\\x{feff}]/u',
+          '',
+        )
+        .match('/^(?:\\.git|git~[0-9]+)[ .]*(?::.*)?$/i') {
+      return "Files can't be in a folder named .git."
+    }
+  }
+
+  return nil
+}
+
+# Finds what's at a path now, and checks that a new file can be there.
+def _existing(folder, commit, path) {
+  if commit == nil {
+    return nil
+  }
+
+  var parts = path.split('/')
+
+  for count in 1..(parts.length()) {
+    var above = '/'.join(parts.take(count))
+    var entry = trees.find(folder, commit, above)
+
+    if entry == nil {
+      return nil
+    }
+
+    if !entry.is_folder() {
+      raise Invalid(
+        '${above} is a file, so it can\'t contain other files.',
+        'path',
+      )
+    }
+  }
+
+  return trees.find(folder, commit, path)
+}
+
+def _changed(path) {
+  return Conflict(
+    '${path} was changed while you were editing it. Open it again to see the latest version.',
+  )
+}
+
+# Stores the content of a file in Git LFS if `.gitattributes` says so, and
+# returns what Git stores in its place.
+def _content_of(context, repository, change, uses_lfs) {
+  import convert
+  import hash
+  import .lfs
+
+  var size = change.contains('file')
+      ? os.stat(change.file).size
+      : change.content.length()
+
+  if !uses_lfs {
+    return nil
+  }
+
+  var path = change.get('file', nil)
+
+  if path == nil {
+    path = context.config.path('tmp', 'lfs-${secrets.token()}')
+
+    var copy = file(path, 'wb')
+
+    copy.write(change.content)
+    copy.close()
+  }
+
+  var digest = hash.sha256(file(path, 'rb').read())
+
+  lfs.add(context, repository, digest, size, path)
+
+  return '${lfs.POINTER}\noid sha256:${digest}\nsize ${size}\n'.to_bytes()
+}
+
+# The paths of files that `.gitattributes` stores in Git LFS.
+def _in_lfs(folder, commit, paths) {
+  import ..git
+
+  if commit == nil or paths.is_empty() {
+    return []
+  }
+
+  var parts = git
+      .run(
+        ['check-attr', '--source=${commit}', '-z', '--stdin', 'filter'],
+        { folder, input: '\x00'.join(paths) + '\x00' },
+      )
+      .output
+      .to_string()
+      .split('\x00')
+  var found = []
+
+  iter var i = 0; i + 2 < parts.length(); i += 3 {
+    if parts[i + 2] == 'lfs' {
+      found.append(parts[i])
+    }
+  }
+
+  return found
+}
+
+# Turns the changes into entries for the index.
+def _entries_for(context, repository, builder, folder, commit, changes) {
+  var found = []
+  var in_lfs = _in_lfs(
+    folder,
+    commit,
+    changes
+        .filter(@(change) => !change.get('is_deleted', false))
+        .map(@(change) => change.path),
+  )
+
+  for change in changes {
+    var path = change.path
+    var problem = problem_with(path)
+
+    if problem != nil {
+      raise Invalid(problem, 'path')
+    }
+
+    var from = change.get('from', nil)
+    var was = change.get('was', nil)
+    var old = _existing(folder, commit, from == nil ? path : from)
+
+    if change.get('is_deleted', false) {
+      if old == nil {
+        raise NotFound("${path} doesn't exist anymore.")
+      }
+
+      if was != nil and was != old.id {
+        raise _changed(path)
+      }
+
+      if old.is_folder() {
+        for entry in trees.files(folder, '${commit}:${path}') {
+          found.append({ path: '${path}/${entry.path}' })
+        }
+      } else {
+        found.append({ path })
+      }
+
+      continue
+    }
+
+    if from != nil and old == nil {
+      raise _changed(from)
+    }
+
+    if was != nil and !was.is_empty() and (old == nil or old.id != was) {
+      raise _changed(from == nil ? path : from)
+    }
+
+    var moves = from != nil and from != path
+    var there = moves ? _existing(folder, commit, path) : old
+
+    if there != nil and there.is_folder() {
+      raise Invalid('There is already a folder named ${path}.', 'path')
+    }
+
+    if there != nil and (moves or was == '') {
+      raise Invalid('There is already a file named ${path}.', 'path')
+    }
+
+    var pointer = _content_of(
+      context,
+      repository,
+      change,
+      in_lfs.contains(path),
+    )
+    var id = pointer != nil
+        ? builder.add(pointer)
+        : change.contains('file')
+        ? builder.add_file(change.file)
+        : builder.add(change.content)
+
+    if moves {
+      found.append({ path: from })
+    }
+
+    found.append({
+      path,
+      id,
+      mode: old == nil or old.kind != 'file' ? writer.FILE : old.mode,
+    })
+  }
+
+  return found
+}
+
+# A message for changes without one.
+def _message_for(changes) {
+  if changes.length() > 1 {
+    return changes.every(@(change) => change.get('is_deleted', false))
+        ? 'Delete ${changes.length()} files'
+        : 'Add files'
+  }
+
+  var change = changes[0]
+  var name = change.path.split('/').last()
+
+  if change.get('is_deleted', false) {
+    return 'Delete ${name}'
+  }
+
+  if change.get('from', nil) != nil and change.from != change.path {
+    return 'Rename ${change.from.split("/").last()} to ${name}'
+  }
+
+  return change.get('was', nil) == '' ? 'Create ${name}' : 'Update ${name}'
+}
+
+/**
+ * Creates a commit.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param dict given: `branch`, the branch to change, `new_branch`, to create a
+ *    branch from it and change that one, `message` and `description`, and
+ *    `changes`, a list with `path` and the new `content`, as bytes, or `file`,
+ *    the path of an uploaded file. With `from`, the file had that path before,
+ *    and with `is_deleted`, a file or folder is deleted. `was` is the hash of
+ *    the file the user has seen, or empty if it must not exist yet.
+ * @returns dict: `commit`, the hash, and `branch`
+ * @throws Invalid
+ * @throws Conflict if someone else changed the same file
+ */
+def commit(context, repository, given: dict) {
+  check(context, repository)
+
+  var checks = Checks(given)
+  var summary = checks.line('message', 'The commit message', 250)
+  var description = checks.text('description', 'The description', 65000)
+  var new_branch = checks.line('new_branch', 'The branch name', 244)
+
+  if new_branch != nil and !refs.is_valid(new_branch) {
+    checks.add('new_branch', "This branch name isn't valid.")
+  }
+
+  checks.done()
+
+  if given.changes.is_empty() {
+    raise Invalid('There are no changes to commit.')
+  }
+
+  if given.changes.length() > _MOST {
+    raise Invalid('A commit can change up to ${_MOST} files.')
+  }
+
+  var message = summary == nil ? _message_for(given.changes) : summary
+
+  if description != nil {
+    message += '\n\n' + description.replace('\r\n', '\n')
+  }
+
+  for attempt in 1..(_TRIES + 1) {
+    var made = _try(context, repository, given, new_branch, message)
+
+    if made != nil {
+      return made
+    }
+  }
+
+  raise Conflict('Someone else is changing this branch. Try again in a moment.')
+}
+
+def _try(context, repository, given, new_branch, message) {
+  var folder = store.path_of(context.config, repository.id)
+  var head = refs.branch(folder, given.branch)
+
+  if head == nil and !repository.is_empty() {
+    raise NotFound("The branch ${given.branch} doesn't exist.")
+  }
+
+  var branch = new_branch == nil ? given.branch : new_branch
+
+  if new_branch != nil {
+    if refs.branch(folder, new_branch) != nil {
+      raise Invalid(
+        'There is already a branch named ${new_branch}.',
+        'new_branch',
+      )
+    }
+
+    var other = refs.conflict_with(folder, 'branch', new_branch)
+
+    if other != nil {
+      raise Invalid(_conflict('branch', new_branch, other), 'new_branch')
+    }
+  }
+
+  var parent_id = head == nil ? nil : head.commit
+  var builder = writer.CommitBuilder(
+    folder,
+    context.config.path('tmp', 'commit-${secrets.token()}'),
+  )
+  var made = nil
+
+  catch {
+    var tree = builder.write_tree(
+      parent_id,
+      _entries_for(
+        context,
+        repository,
+        builder,
+        folder,
+        parent_id,
+        given.changes,
+      ),
+    )
+
+    if parent_id != nil and tree == trees.id_of(folder, parent_id) {
+      raise Invalid('There are no changes to commit.')
+    }
+
+    var id = builder.commit({
+      tree,
+      parents: parent_id == nil ? [] : [parent_id],
+      author: {
+        name: context.actor.title(),
+        email: emails.for_commits(context, context.actor),
+      },
+      committer: signatures.committer(context.config),
+      at: db.now_ms(),
+      message,
+    }, signatures.signer(context.config))
+
+    if pushes.apply(context, repository, [
+      {
+        ref: _BRANCH + branch,
+        before: new_branch == nil and parent_id != nil
+            ? parent_id
+            : store.NOTHING,
+        after: id,
+      },
+    ], builder) {
+      made = { commit: id, branch }
+    }
+  } as problem
+
+  builder.discard()
+
+  if problem != nil {
+    raise problem
+  }
+
+  return made
+}
+
+# Changes branches or tags without new commits.
+def _move(context, repository, changes) {
+  if !pushes.apply(context, repository, changes) {
+    raise Conflict(
+      'This was changed by someone else at the same time. Refresh the page and try again.',
+    )
+  }
+}
+
+def _named(context, repository, text) {
+  var found = refs.find(store.path_of(context.config, repository.id), text)
+
+  if found == nil {
+    raise Invalid("${text} doesn't exist.", 'from')
+  }
+
+  return found
+}
+
+def _branch_named(context, repository, name) {
+  var found = refs.branch(store.path_of(context.config, repository.id), name)
+
+  if found == nil {
+    raise NotFound("The branch ${name} doesn't exist.")
+  }
+
+  return found
+}
+
+# Git stores the parts of a name as folders, so `fix` and `fix/login` can't both
+# exist.
+def _conflict(kind, name, other) {
+  return "${name} can't be used because there is a ${kind} named ${other}."
+}
+
+# Reads the name of a new branch or tag from a form.
+def _new_name(context, repository, given, kind, except) {
+  var folder = store.path_of(context.config, repository.id)
+  var checks = Checks(given)
+  var name = checks.line(
+    'name',
+    'The ${kind} name',
+    244,
+    'Enter a ${kind} name.',
+  )
+
+  if name != nil {
+    name = name.replace('/\\s+/', '-')
+
+    if !refs.is_valid(name) {
+      checks.add('name', "This ${kind} name isn't valid.")
+    } else if refs.exists(folder, (kind == 'tag' ? _TAG : _BRANCH) + name) {
+      checks.add('name', 'There is already a ${kind} named ${name}.')
+    } else {
+      var other = refs.conflict_with(folder, kind, name, except)
+
+      if other != nil {
+        checks.add('name', _conflict(kind, name, other))
+      }
+    }
+  }
+
+  checks.done()
+
+  return name
+}
+
+/**
+ * Creates a branch.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param dict given: `name`, and `from`, the branch, tag or commit to start
+ *    from. The default branch if it's missing.
+ * @returns string: the name
+ * @throws Invalid
+ */
+def create_branch(context, repository, given: dict) {
+  check(context, repository)
+
+  var name = _new_name(context, repository, given, 'branch', nil)
+  var from = given.get('from', nil)
+  var start = _named(
+    context,
+    repository,
+    from == nil or from.is_empty() ? repository.default_branch : from,
+  )
+
+  _move(context, repository, [
+    { ref: _BRANCH + name, before: store.NOTHING, after: start.commit },
+  ])
+
+  return name
+}
+
+/**
+ * Renames a branch. Renaming the default branch requires admin access.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string old
+ * @param dict given: the new `name`
+ * @returns string: the name
+ */
+def rename_branch(context, repository, old: string, given: dict) {
+  check(context, repository)
+
+  var is_default = old == repository.default_branch
+
+  if is_default {
+    access.check(context, repository, 'admin')
+  }
+
+  var branch = _branch_named(context, repository, old)
+
+  if given.get('name', '').trim() == old {
+    return old
+  }
+
+  var name = _new_name(context, repository, given, 'branch', old)
+
+  # HEAD has to point to the new name before the old one is deleted.
+  if is_default {
+    store.set_head(context.config, repository.id, name)
+    db.change(context.db, repository, { default_branch: name })
+  }
+
+  catch {
+    _move(context, repository, [
+      { ref: _BRANCH + old, before: branch.commit, after: store.NOTHING },
+      { ref: _BRANCH + name, before: store.NOTHING, after: branch.commit },
+    ])
+  } as problem {
+    if is_default {
+      store.set_head(context.config, repository.id, old)
+      db.change(context.db, repository, { default_branch: old })
+    }
+
+    raise problem
+  }
+
+  return name
+}
+
+/**
+ * Deletes a branch.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string name
+ * @returns string: the hash of its latest commit
+ */
+def delete_branch(context, repository, name: string) {
+  check(context, repository)
+
+  var branch = _branch_named(context, repository, name)
+
+  _move(context, repository, [
+    { ref: _BRANCH + name, before: branch.commit, after: store.NOTHING },
+  ])
+
+  return branch.commit
+}
+
+/**
+ * Creates a tag.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param dict given: `name`, and `from`, as in `create_branch()`
+ * @returns string: the name
+ */
+def create_tag(context, repository, given: dict) {
+  check(context, repository)
+
+  var name = _new_name(context, repository, given, 'tag', nil)
+  var from = given.get('from', nil)
+  var start = _named(
+    context,
+    repository,
+    from == nil or from.is_empty() ? repository.default_branch : from,
+  )
+
+  _move(context, repository, [
+    { ref: _TAG + name, before: store.NOTHING, after: start.commit },
+  ])
+
+  return name
+}
+
+/**
+ * Deletes a tag.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string name
+ */
+def delete_tag(context, repository, name: string) {
+  check(context, repository)
+
+  if context.db.count('releases', {
+        repository_id: repository.id,
+        tag: name,
+        is_draft: false,
+      }) >
+      0 {
+    raise Conflict('This tag belongs to a release. Delete the release first.')
+  }
+
+  var id = refs.id_of(store.path_of(context.config, repository.id), _TAG + name)
+
+  if id == nil {
+    raise NotFound("The tag ${name} doesn't exist.")
+  }
+
+  _move(context, repository, [
+    { ref: _TAG + name, before: id, after: store.NOTHING },
+  ])
+}

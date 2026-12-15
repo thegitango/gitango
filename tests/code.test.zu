@@ -1,0 +1,703 @@
+import os
+import ssh.keys
+import test { * }
+
+import ..app.domain.access
+import ..app.domain.code
+import ..app.domain.collaborators
+import ..app.domain.commit_comments
+import ..app.domain.edits
+import ..app.domain.languages
+import ..app.domain.licenses
+import ..app.domain.pushes { Rejected }
+import ..app.domain.releases
+import ..app.domain.repositories
+import ..app.domain.signatures
+import ..app.domain.ssh_keys
+import ..app.errors { Conflict, Forbidden, Invalid, NotFound }
+import ..app.git.commits
+import ..app.git.refs
+import ..app.git.store
+import ..app.git.trees
+import ..app.storage
+import ._support.databases { TestDatabase, label, servers }
+import ._support.git { Client }
+import ._support.people { make, problems_of, visitor, with_mail }
+import ._support.work { finish_jobs }
+
+describe('File names', @{
+  it('can be anything that Git accepts', @{
+    for path in [
+      'README.md',
+      'src/größe/a b.txt',
+      '.gitignore',
+      'a/.github/x',
+      '...',
+    ] {
+      expect(edits.problem_with(path)).to_be_nil()
+    }
+  })
+
+  it("can't leave the repository or change its settings", @{
+    for path in [
+      '',
+      '/a',
+      'a//b',
+      '../a',
+      'a/../b',
+      'a/./b',
+      '.git/config',
+      'a/.GIT/config',
+      'a/.git./config',
+      'GIT~1/config',
+      '.g\u200bit/config',
+      'a\\b',
+      'a\nb',
+      'a' * 251,
+    ] {
+      expect([path, is_string(edits.problem_with(path))]).to_be([path, true])
+    }
+  })
+})
+
+describe('Licenses', @{
+  it('are recognized by their text', @{
+    import ..app.domain.starters
+
+    for id in starters.LICENSES.keys() {
+      var text = starters.files({
+        name: 'engine',
+        holder: 'Ada',
+        license: id,
+      }).LICENSE
+
+      expect(licenses.identify(text)).to_be(id)
+    }
+
+    expect(licenses.identify('SPDX-License-Identifier: 0BSD\n')).to_be('0BSD')
+    expect(licenses.identify('Ask me first.')).to_be(licenses.OTHER)
+    expect(licenses.title_of('MIT')).to_contain('MIT')
+    expect(licenses.title_of(nil)).to_be_nil()
+  })
+})
+
+for each in servers() {
+  var server = each
+
+  describe('Code on ${label(server)}', @{
+
+    var database = nil
+    var conn = nil
+    var settings = nil
+    var ada = nil
+    var ben = nil
+    var as_ada = nil
+    var as_ben = nil
+    var as_visitor = nil
+    var repository = nil
+    var folder = nil
+
+    before_all(@{
+      database = TestDatabase(server)
+      conn = database.open()
+      settings = with_mail(database, { url: 'https://git.example.com' })
+    })
+
+    after_all(@{
+      if conn != nil {
+        conn.close()
+      }
+
+      database.remove()
+    })
+
+    before_each(@{
+      for table in ['mails', 'jobs', 'rate_limits', 'audit_log', 'accounts'] {
+        conn.delete(table)
+      }
+
+      as_visitor = visitor(conn, settings)
+      ada = make(as_visitor, 'ada')
+      ben = make(as_visitor, 'ben')
+      as_ada = as_visitor.acting(ada)
+      as_ben = as_visitor.acting(ben)
+      repository = repositories.create(as_ada, {
+        name: 'engine',
+        visibility: 'public',
+        readme: true,
+        license: 'MIT',
+      })
+      folder = store.path_of(settings, repository.id)
+    })
+
+    def refreshed() {
+      return repositories.by_id(as_ada, repository.id)
+    }
+
+    # Commits a single file to the default branch.
+    def save(path, content, more) {
+      var given = {
+        branch: 'main',
+        changes: [
+          { path, content: content.to_bytes() },
+        ],
+      }
+
+      if more != nil {
+        given.extend(more)
+      }
+
+      return edits.commit(as_ada, repository, given)
+    }
+
+    def content_of(ref, path) {
+      var entry = trees.find(folder, refs.find(folder, ref).commit, path)
+
+      return entry == nil ? nil : trees.content(folder, entry.id).to_string()
+    }
+
+    describe('commits from the website', @{
+      it('add, change, move and delete files', @{
+        var made = save('src/main.zu', "echo 'one'\n", {
+          message: 'Add the program',
+          description: 'It only prints.\r\nFor now.',
+        })
+        var commit = commits.one(folder, made.commit)
+
+        expect(commit.subject).to_be('Add the program')
+        expect(commit.body).to_be('It only prints.\nFor now.')
+        expect(commit.author.name).to_be('ada')
+        expect(commit.author.email)
+            .to_be('${ada.id}+ada@users.noreply.git.example.com')
+        expect(content_of('main', 'src/main.zu')).to_be("echo 'one'\n")
+
+        var was = trees.find(folder, made.commit, 'src/main.zu').id
+
+        edits.commit(as_ada, repository, {
+          branch: 'main',
+          changes: [
+            {
+              path: 'app/main.zu',
+              from: 'src/main.zu',
+              content: "echo 'two'\n".to_bytes(),
+              was,
+            },
+          ],
+        })
+        expect(content_of('main', 'src/main.zu')).to_be_nil()
+        expect(content_of('main', 'app/main.zu')).to_be("echo 'two'\n")
+        expect(commits.one(folder, refs.branch(folder, 'main').commit).subject)
+            .to_be('Rename main.zu to main.zu')
+
+        edits.commit(as_ada, repository, {
+          branch: 'main',
+          changes: [
+            { path: 'app', is_deleted: true },
+          ],
+        })
+        expect(trees.paths(folder, refs.branch(folder, 'main').commit))
+            .to_be(['LICENSE', 'README.md'])
+      })
+
+      it('are signed by the server', @{
+        var made = save('a.txt', 'a\n', {})
+        var described = code.described(as_visitor, [
+          commits.one(folder, made.commit),
+        ])[0]
+
+        expect(described.author.id).to_be(ada.id)
+        expect(described.verification.is_verified).to_be(true)
+        expect(described.verification.code).to_be('web')
+
+        # `git` itself agrees.
+        var client = Client()
+        var key = signatures.public_key(settings).key
+
+        client.save('signers', '* ${key}\n')
+
+        var said = client.git([
+          '-C',
+          folder,
+          '-c',
+          'gpg.ssh.allowedSignersFile=' +
+              os.join_paths(client.folder, 'signers'),
+          'verify-commit',
+          made.commit,
+        ])
+
+        client.remove()
+        expect(said.said).to_contain('Good "git" signature')
+      })
+
+      it('can go to a new branch', @{
+        var made = save('a.txt', 'a\n', { new_branch: 'fix/a' })
+
+        expect(made.branch).to_be('fix/a')
+        expect(content_of('fix/a', 'a.txt')).to_be('a\n')
+        expect(content_of('main', 'a.txt')).to_be_nil()
+        expect(
+          problems_of(@() => save('b.txt', 'b\n', { new_branch: 'fix/a' })),
+        ).to_have_key('new_branch')
+        expect(problems_of(@() => save('b.txt', 'b\n', { new_branch: 'fix' })))
+            .to_be({
+              new_branch: "fix can't be used because there is a branch named fix/a.",
+            })
+        expect(problems_of(@() => save('b.txt', 'b\n', { new_branch: '-x' })))
+            .to_have_key('new_branch')
+      })
+
+      it("don't overwrite the changes of other people", @{
+        var made = save('a.txt', 'one\n', {})
+        var was = trees.find(folder, made.commit, 'a.txt').id
+
+        save('a.txt', 'two\n', {})
+        expect(@{
+          edits.commit(as_ada, repository, {
+            branch: 'main',
+            changes: [
+              { path: 'a.txt', content: 'three\n'.to_bytes(), was },
+            ],
+          })
+        }).to_raise_instance_of(Conflict)
+        expect(
+          problems_of(@{
+            edits.commit(as_ada, repository, {
+              branch: 'main',
+              changes: [
+                { path: 'a.txt', content: 'new\n'.to_bytes(), was: '' },
+              ],
+            })
+          }),
+        ).to_be({ path: 'There is already a file named a.txt.' })
+        expect(content_of('main', 'a.txt')).to_be('two\n')
+      })
+
+      it('are rejected if nothing changes or a path is wrong', @{
+        save('a.txt', 'a\n', {})
+
+        for given in [
+          ['a.txt', 'a\n', 'There are no changes'],
+          ['a.txt/b', 'b\n', 'is a file'],
+          ['.git/config', 'x', '.git'],
+        ] {
+          var one = given
+
+          expect(@() => save(one[0], one[1], {})).to_raise(Invalid)
+        }
+
+        save('b/c.txt', 'c\n', {})
+        expect(@() => save('b', 'x', {})).to_raise_instance_of(Invalid)
+      })
+
+      it('need write access', @{
+        expect(@{
+          edits.commit(as_ben, repository, {
+            branch: 'main',
+            changes: [
+              { path: 'a.txt', content: bytes(0) },
+            ],
+          })
+        }).to_raise_instance_of(Forbidden)
+      })
+
+      it('create the default branch of an empty repository', @{
+        var empty = repositories.create(as_ada, { name: 'empty' })
+        var made = edits.commit(as_ada, empty, {
+          branch: 'main',
+          changes: [
+            { path: 'README.md', content: '# Empty\n'.to_bytes() },
+          ],
+        })
+
+        expect(made.branch).to_be('main')
+        expect(repositories.by_id(as_ada, empty.id).is_empty()).to_be(false)
+      })
+
+      it('store large files in Git LFS if the repository uses it', @{
+        save(
+          '.gitattributes',
+          '*.bin filter=lfs diff=lfs merge=lfs -text\n',
+          {},
+        )
+        save('data.bin', 'x' * 5000, {})
+
+        var entry = trees.find(
+          folder,
+          refs.branch(folder, 'main').commit,
+          'data.bin',
+        )
+        var pointer = code.pointer_in(trees.content(folder, entry.id))
+
+        expect(pointer.size).to_be(5000)
+
+        import ..app.domain.lfs
+
+        expect(lfs.find(as_ada, repository, pointer.oid)).not.to_be_nil()
+      })
+    })
+
+    describe('branches and tags', @{
+      it('can be created, renamed and deleted', @{
+        expect(edits.create_branch(as_ada, repository, { name: 'fix login' }))
+            .to_be('fix-login')
+        expect(
+          edits.rename_branch(as_ada, repository, 'fix-login', {
+            name: 'fix-login/one',
+          }),
+        )
+            .to_be('fix-login/one')
+        expect(refs.names(folder, 'branch').sort())
+            .to_be(['fix-login/one', 'main'])
+
+        var commit = edits.delete_branch(as_ada, repository, 'fix-login/one')
+
+        expect(commit).to_be(refs.branch(folder, 'main').commit)
+        expect(refs.names(folder, 'branch')).to_be(['main'])
+        edits.create_tag(as_ada, repository, { name: 'v1.0', from: 'main' })
+        expect(refs.names(folder, 'tag')).to_be(['v1.0'])
+        edits.delete_tag(as_ada, repository, 'v1.0')
+        expect(refs.names(folder, 'tag')).to_be([])
+      })
+
+      it('are checked', @{
+        edits.create_branch(as_ada, repository, { name: 'fix' })
+
+        for name in ['', 'main', '-x', 'a..b', 'fix/login'] {
+          var wanted = name
+
+          expect(
+            problems_of(
+              @() => edits.create_branch(as_ada, repository, { name: wanted }),
+            ),
+          )
+              .to_have_key('name')
+        }
+
+        expect(@{
+          edits.create_branch(as_ada, repository, { name: 'b', from: 'none' })
+        }).to_raise_instance_of(Invalid)
+        expect(@() => edits.delete_branch(as_ada, repository, 'none'))
+            .to_raise_instance_of(NotFound)
+      })
+
+      it('keep the default branch', @{
+        expect(@() => edits.delete_branch(as_ada, repository, 'main'))
+            .to_raise_instance_of(Rejected)
+        edits.rename_branch(as_ada, repository, 'main', { name: 'trunk' })
+        expect(refreshed().default_branch).to_be('trunk')
+        expect(refs.names(folder, 'branch')).to_be(['trunk'])
+      })
+
+      it('only change the default branch for administrators', @{
+        collaborators.add(as_ada, repository, 'ben', 'write')
+        expect(@{
+          edits.rename_branch(as_ben, repository, 'main', { name: 'trunk' })
+        }).to_raise_instance_of(Forbidden)
+      })
+    })
+
+    it('measures languages and finds the license after a push', @{
+      save('src/main.zu', 'echo 1\n' * 30, {})
+      save('web/app.js', 'let a = 1;\n' * 10, {})
+      save('node_modules/x/index.js', 'let b = 2;\n' * 1000, {})
+      save('notes.md', 'text\n' * 1000, {})
+      finish_jobs(conn, settings)
+
+      var found = languages.of(as_visitor, refreshed())
+
+      expect(found.map(@(language) => language.name))
+          .to_be(['Zuri', 'JavaScript'])
+      expect(found[0].percent + found[1].percent).to_be(100)
+      expect(refreshed().language).to_be('Zuri')
+      expect(refreshed().license).to_be('MIT')
+    })
+
+    it('counts what .gitattributes says', @{
+      save(
+        '.gitattributes',
+        'gen/* linguist-generated\n*.inc linguist-language=PHP\n*.md linguist-detectable\n',
+        {},
+      )
+      save('gen/a.js', 'let a;\n', {})
+      save('a.inc', '<?php echo 1;\n', {})
+      finish_jobs(conn, settings)
+
+      expect(
+        languages
+            .of(as_visitor, refreshed())
+            .map(@(language) => language.name)
+            .sort(),
+      )
+          .to_be(['Markdown', 'PHP'])
+    })
+
+    describe('signatures', @{
+
+      var client = nil
+
+      before_each(@{
+        client = Client()
+        client.must(['clone', '--quiet', folder, 'work'])
+      })
+
+      after_each(@{
+        client.remove()
+      })
+
+      # Pushes a commit that's signed with an SSH key.
+      def signed() {
+        var public = client.use_key()
+
+        client.save('key.pub', public + '\n')
+        client.must([
+          '-c',
+          'gpg.format=ssh',
+          '-c',
+          'user.signingkey=' + os.join_paths(client.folder, 'key.pub'),
+          'commit',
+          '--quiet',
+          '--allow-empty',
+          '-S',
+          '-m',
+          'signed',
+        ], 'work')
+        client.must(['push', '--quiet', 'origin', 'main'], 'work')
+
+        return public
+      }
+
+      def verification() {
+        return code.described(as_visitor, [
+          commits.one(folder, refs.branch(folder, 'main').commit),
+        ])[0].verification
+      }
+
+      it('with the SSH key of the committer are verified', @{
+        var public = signed()
+
+        expect(verification().is_verified).to_be(false)
+        expect(verification().code).to_be('unknown_key')
+        ssh_keys.add(as_ada, ada, {
+          title: 'Laptop',
+          content: public,
+          purpose: 'signing',
+        })
+        expect(verification().is_verified).to_be(true)
+        expect(verification().signer.id).to_be(ada.id)
+      })
+
+      it('of someone else are not', @{
+        var public = signed()
+
+        ssh_keys.add(as_ben, ben, {
+          title: 'Laptop',
+          content: public,
+          purpose: 'signing',
+        })
+        expect(verification().is_verified).to_be(false)
+      })
+    })
+
+    describe('comments on commits', @{
+      it('can be added, edited and deleted', @{
+        var commit = refs.branch(folder, 'main').commit
+        var one = commit_comments.add(as_ben, repository, commit, {
+          body: 'Nice.',
+        })
+        var two = commit_comments.add(as_ada, repository, commit, {
+          body: 'Why?',
+          path: 'README.md',
+          side: 'new',
+          line: 1,
+        })
+
+        expect(
+          commit_comments
+              .of(as_visitor, repository, commit)
+              .map(
+                @(comment) => [
+                  comment.body,
+                  comment.account.name,
+                  comment.line,
+                ],
+              ),
+        )
+            .to_be([
+              ['Nice.', 'ben', nil],
+              ['Why?', 'ada', 1],
+            ])
+        expect(commit_comments.counts(as_visitor, repository, [commit]))
+            .to_have_key(commit)
+        commit_comments.edit(as_ben, repository, one.id, { body: 'Very nice.' })
+        expect(commit_comments.find(as_ben, repository, one.id).body)
+            .to_be('Very nice.')
+        expect(@{
+          commit_comments.edit(as_ben, repository, two.id, { body: 'x' })
+        }).to_raise_instance_of(Forbidden)
+        expect(@() => commit_comments.delete(as_ben, repository, two.id))
+            .to_raise_instance_of(Forbidden)
+
+        # Maintainers can delete every comment.
+        commit_comments.delete(as_ada, repository, one.id)
+        expect(commit_comments.of(as_visitor, repository, commit))
+            .to_have_length(1)
+      })
+
+      it('need text and an existing commit', @{
+        var commit = refs.branch(folder, 'main').commit
+
+        expect(
+          problems_of(
+            @() => commit_comments.add(as_ada, repository, commit, {
+              body: ' ',
+            }),
+          ),
+        )
+            .to_be({ body: 'Enter a comment.' })
+        expect(@{
+          commit_comments.add(as_ada, repository, '0' * 40, { body: 'x' })
+        }).to_raise_instance_of(NotFound)
+      })
+    })
+
+    describe('releases', @{
+      it('create their tag when they are published', @{
+        var draft = releases.create(as_ada, repository, {
+          tag: 'v1.0',
+          title: 'First',
+          notes: 'Hello',
+          is_draft: true,
+          is_latest: true,
+        })
+
+        expect(refs.tag(folder, 'v1.0')).to_be_nil()
+        expect(releases.listed(as_visitor, repository, 1).total).to_be(0)
+        expect(releases.listed(as_ada, repository, 1).total).to_be(1)
+        expect(releases.latest(as_ada, repository)).to_be_nil()
+        releases.edit(as_ada, repository, draft, { is_draft: false })
+        expect(refs.tag(folder, 'v1.0').commit)
+            .to_be(refs.branch(folder, 'main').commit)
+        expect(releases.latest(as_visitor, repository).tag).to_be('v1.0')
+        expect(releases.tagged(as_visitor, repository, 'v1.0').title)
+            .to_be('First')
+        expect(releases.tags_of(as_visitor, repository)).to_be(['v1.0'])
+        expect(@() => edits.delete_tag(as_ada, repository, 'v1.0'))
+            .to_raise_instance_of(Conflict)
+      })
+
+      it('have a single latest one', @{
+        for tag in ['v1.0', 'v1.1'] {
+          releases.create(as_ada, repository, { tag, is_latest: true })
+        }
+
+        releases.create(as_ada, repository, {
+          tag: 'v2.0-rc.1',
+          is_prerelease: true,
+          is_latest: true,
+        })
+        expect(releases.latest(as_visitor, repository).tag).to_be('v1.1')
+        expect(
+          conn.count('releases', {
+            repository_id: repository.id,
+            is_latest: true,
+          }),
+        )
+            .to_be(1)
+      })
+
+      it('are checked', @{
+        releases.create(as_ada, repository, { tag: 'v1.0' })
+
+        for given in [
+          [
+            { tag: '' },
+            'tag',
+          ],
+          [
+            { tag: 'a..b' },
+            'tag',
+          ],
+          [
+            { tag: 'v1.0' },
+            'tag',
+          ],
+          [
+            { tag: 'v1.0/x' },
+            'tag',
+          ],
+          [
+            { tag: 'v2.0', target: 'none' },
+            'target',
+          ],
+        ] {
+          var one = given
+
+          expect(
+            problems_of(@() => releases.create(as_ada, repository, one[0])),
+          ).to_have_key(one[1])
+        }
+
+        expect(@() => releases.create(as_ben, repository, { tag: 'v3' }))
+            .to_raise_instance_of(Forbidden)
+      })
+
+      it('have files that are deleted with them', @{
+        var release = releases.create(as_ada, repository, { tag: 'v1.0' })
+        var files = storage.open(settings)
+        var add = @(name) {
+          var path = files.scratch_path()
+          var target = file(path, 'wb')
+
+          target.write('content')
+          target.close()
+
+          return releases.add_file(as_ada, repository, release, {
+            name,
+            type: 'text/plain',
+            path,
+            size: 7,
+            sha256: 'ab' * 32,
+          })
+        }
+        var one = add('app.tar.gz')
+
+        add('notes.txt')
+        expect(problems_of(@() => add('app.tar.gz'))).to_have_key('file')
+        expect(releases.file_of(as_visitor, release, 'app.tar.gz').size)
+            .to_be(7)
+        releases.count_download(as_visitor, one)
+        expect(releases.file_of(as_visitor, release, 'app.tar.gz').downloads)
+            .to_be(1)
+        expect(file(files.path_of(one.storage_key)).exists()).to_be(true)
+        releases.remove_file(as_ada, repository, release, one.id)
+        finish_jobs(conn, settings)
+        expect(@() => files.path_of(one.storage_key))
+            .to_raise_instance_of(NotFound)
+
+        var two = releases.file_of(as_visitor, release, 'notes.txt')
+
+        releases.delete(
+          as_ada,
+          repository,
+          releases.find(as_ada, repository, release.id),
+        )
+        finish_jobs(conn, settings)
+        expect(@() => files.path_of(two.storage_key))
+            .to_raise_instance_of(NotFound)
+        expect(refs.tag(folder, 'v1.0')).not.to_be_nil()
+      })
+
+      it('can have notes from the commits since the last one', @{
+        releases.create(as_ada, repository, { tag: 'v1.0' })
+        save('a.txt', 'a\n', { message: 'Add *a*' })
+
+        var notes = releases.notes_for(as_ada, repository, { tag: 'v1.1' })
+
+        expect(notes).to_contain("## What's changed")
+        expect(notes).to_contain('Add \\*a\\*')
+        expect(notes).not.to_contain('Initial commit')
+        expect(notes).to_contain('/compare/v1.0...v1.1')
+      })
+    })
+  })
+}

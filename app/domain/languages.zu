@@ -1,0 +1,268 @@
+/**
+ * @module app.domain.languages
+ *
+ * The languages of a repository and its license. Both are determined after
+ * each push to the default branch.
+ */
+
+import sql.model { Definition, Model }
+
+import ..db
+import ..git
+import ..git.refs
+import ..git.store
+import ..git.trees
+import .licenses
+
+/**
+ * A language in a repository.
+ */
+class RepoLanguage < Model {
+  var id
+  var repository_id
+  var name
+  var size
+
+  static define(model: Definition) {
+    model.table('repo_languages')
+  }
+}
+
+# Repositories with more files are measured by the first ones.
+var _MOST_FILES = 100000
+
+# Larger files are usually data, in bytes.
+var _LARGEST = 1048576
+
+# How much of a file is read to detect its language, in bytes.
+var _START = 8192
+
+# How many files are read in one go.
+var _BATCH = 500
+
+# How many languages are stored.
+var _MOST = 30
+
+# The attributes that change how a file is counted. GitHub and others use the
+# same ones.
+var _ATTRIBUTES = [
+  'linguist-language',
+  'linguist-vendored',
+  'linguist-generated',
+  'linguist-documentation',
+  'linguist-detectable',
+]
+
+/**
+ * The languages of a repository, with the most used one first.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns list: `{ name, color, size, percent }`. `percent` is rounded to one
+ *    decimal.
+ */
+def of(context, repository) {
+  import highlight
+
+  var found = context.db
+      .model(RepoLanguage)
+      .where({ repository_id: repository.id })
+      .order(['size desc', 'name'])
+      .all()
+  var total = 0
+
+  for language in found {
+    total += language.size
+  }
+
+  return found.map(@(language) {
+    var known = highlight.find(language.name)
+
+    return {
+      name: language.name,
+      color: known == nil ? '#8a8a8a' : known.color,
+      size: language.size,
+      percent: (language.size / total * 1000).round() / 10,
+    }
+  })
+}
+
+# Reads the attributes of files. Returns a dictionary for each path that has
+# any.
+def _attributes_of(folder, commit, paths) {
+  var found = {}
+
+  if paths.is_empty() {
+    return found
+  }
+
+  var parts = git
+      .run(
+        ['check-attr', '--source=${commit}', '-z', '--stdin'] + _ATTRIBUTES,
+        { folder, input: '\x00'.join(paths) + '\x00' },
+      )
+      .output
+      .to_string()
+      .split('\x00')
+
+  iter var i = 0; i + 2 < parts.length(); i += 3 {
+    if parts[i + 2] != 'unspecified' {
+      if !found.contains(parts[i]) {
+        found[parts[i]] = {}
+      }
+
+      found[parts[i]][parts[i + 1]] = parts[i + 2]
+    }
+  }
+
+  return found
+}
+
+# Whether an attribute is on, off or not set.
+def _flag(attributes, name) {
+  var value = attributes.get('linguist-${name}', nil)
+
+  return value == nil ? nil : !['unset', 'false'].contains(value)
+}
+
+# Whether a file counts. Only code and markup do, unless the attributes say
+# otherwise.
+def _counts(entry, language, attributes) {
+  import highlight
+
+  if _flag(attributes, 'vendored') or
+      _flag(attributes, 'generated') or
+      _flag(attributes, 'documentation') {
+    return false
+  }
+
+  var chosen = _flag(attributes, 'detectable')
+
+  if chosen != nil {
+    return chosen
+  }
+
+  if !['code', 'markup'].contains(language.type) {
+    return false
+  }
+
+  return !(highlight.is_vendored(entry.path) and
+          _flag(attributes, 'vendored') == nil) and
+      !(highlight.is_generated(entry.path) and
+          _flag(attributes, 'generated') == nil) and
+      !(highlight.is_documentation(entry.path) and
+          _flag(attributes, 'documentation') == nil)
+}
+
+/**
+ * Measures the languages in a commit.
+ *
+ * @param string folder: the repository
+ * @param string commit
+ * @returns dict: the size in bytes by language
+ */
+def measure(folder: string, commit: string) {
+  import highlight
+
+  var files = trees
+      .files(folder, commit)
+      .filter(
+        @(entry) => entry.kind == 'file' and
+            entry.size > 0 and
+            entry.size <= _LARGEST,
+      )
+      .take(_MOST_FILES)
+  var attributes = files.some(@(entry) => entry.name == '.gitattributes')
+      ? _attributes_of(folder, commit, files.map(@(entry) => entry.path))
+      : {}
+  var sizes = {}
+  var unclear = []
+  var add = @(entry, language, given) {
+    if language != nil and _counts(entry, language, given) {
+      sizes[language.name] = sizes.get(language.name, 0) + entry.size
+    }
+  }
+
+  for entry in files {
+    var given = attributes.get(entry.path, {})
+    var chosen = given.get('linguist-language', nil)
+
+    if chosen != nil {
+      add(entry, highlight.find(chosen), given)
+    } else if highlight.needs_text(entry.path) {
+      unclear.append(entry)
+    } else {
+      add(entry, highlight.detect(entry.path), given)
+    }
+  }
+
+  iter var start = 0; start < unclear.length(); start += _BATCH {
+    var group = unclear[start, (start + _BATCH).min(unclear.length())]
+
+    for position, object in git.objects(
+      folder,
+      group.map(@(entry) => entry.id),
+    ) {
+      if object == nil {
+        continue
+      }
+
+      var entry = group[position]
+      var text = object.data[0, _START.min(object.data.length())].to_string()
+
+      add(
+        entry,
+        highlight.detect(entry.path, text),
+        attributes.get(entry.path, {}),
+      )
+    }
+  }
+
+  return sizes
+}
+
+/**
+ * Updates the languages and the license of a repository.
+ *
+ * @param Context context
+ * @param Repository repository
+ */
+def update(context, repository) {
+  var folder = store.path_of(context.config, repository.id)
+  var branch = refs.branch(folder, repository.default_branch)
+  var sizes = {}
+  var license = nil
+
+  if branch != nil {
+    sizes = measure(folder, branch.commit)
+
+    var entry = licenses.file_in(
+      trees.entries(folder, trees.find(folder, branch.commit, '')),
+    )
+
+    if entry != nil {
+      license = licenses.identify(trees.content(folder, entry.id).to_string())
+    }
+  }
+
+  var names = sizes.keys().sort(@(a, b) => sizes[b] - sizes[a]).take(_MOST)
+
+  db.write(context.db, @(conn) {
+    conn.delete('repo_languages', { repository_id: repository.id })
+
+    if !names.is_empty() {
+      conn.insert_many(
+        'repo_languages',
+        names.map(
+          @(name) => { repository_id: repository.id, name, size: sizes[name] },
+        ),
+      )
+    }
+
+    conn.update(
+      'repositories',
+      { license, language: names.is_empty() ? nil : names[0] },
+      { id: repository.id },
+    )
+  })
+}

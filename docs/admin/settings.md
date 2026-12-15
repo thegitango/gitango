@@ -75,6 +75,14 @@ See [Git over SSH](ssh.md).
 | `git.max_push_size` | `2147483648` | Maximum size of a push, in bytes. Set to `0` for no limit. |
 | `lfs.max_file_size` | `5368709120` | Maximum size of a file in Git LFS, in bytes. Set to `0` for no limit. |
 
+## Outgoing connections
+
+Gitango loads some files from other servers, such as images in a README.
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| `outgoing.allowed_networks` | None | Private IP addresses or ranges that Gitango can connect to for these files, for example `10.0.0.0/8`. Other private addresses are blocked. |
+
 ## API
 
 | Setting | Default | Description |

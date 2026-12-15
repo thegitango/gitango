@@ -1,0 +1,722 @@
+/**
+ * @module app.domain.releases
+ *
+ * Releases: tags with notes and files to download.
+ */
+
+import sql { UniqueViolation }
+import sql.model { Definition, Model }
+
+import ..db
+import ..errors { Conflict, Invalid, NotFound }
+import ..git.commits
+import ..git.refs
+import ..git.store
+import ..jobs.queue
+import ..secrets
+import ..storage
+import .access
+import .accounts { Account }
+import .audit
+import .checks { Checks }
+import .edits
+import .pushes
+
+/**
+ * A release.
+ */
+class Release < Model {
+  var id
+  var repository_id
+  var tag
+  var target
+  var title
+  var notes
+  var is_draft = false
+  var is_prerelease = false
+  var is_latest = false
+  var author_id
+  var published_at
+  var created_at
+  var updated_at
+
+  /**
+   * @type ?Account
+   */
+  var author
+
+  /**
+   * The uploaded files, sorted by name.
+   * @type list
+   */
+  var files
+
+  static define(model: Definition) {
+    model.table('releases')
+    model.cast('is_draft', 'bool')
+    model.cast('is_prerelease', 'bool')
+    model.cast('is_latest', 'bool')
+    model.belongs_to('author', Account)
+    model.has_many('files', ReleaseFile)
+  }
+
+  /**
+   * When it was published, or created if it's a draft.
+   *
+   * @returns number
+   */
+  moment() {
+    return self.published_at == nil ? self.created_at : self.published_at
+  }
+}
+
+/**
+ * A file of a release.
+ */
+class ReleaseFile < Model {
+  var id
+  var release_id
+  var name
+  var type
+  var size
+  var sha256
+  var storage_key
+  var downloads = 0
+  var account_id
+  var created_at
+
+  static define(model: Definition) {
+    model.table('release_files')
+  }
+}
+
+/**
+ * How many releases a page shows.
+ *
+ * @type number
+ */
+var PER_PAGE = 10
+
+# How many files a release can have.
+var _MOST_FILES = 500
+
+# The maximum length of the notes.
+var _LONGEST = 125000
+
+# How many commits the generated notes list.
+var _MOST_COMMITS = 250
+
+var _TAG = 'refs/tags/'
+
+# The releases that the current user can see. Drafts are only visible to people
+# who can publish them.
+def _visible(context, repository) {
+  var found = context.db
+      .model(Release)
+      .include('author')
+      .include('files')
+      .where({ repository_id: repository.id })
+
+  return access.can(context, repository, 'write')
+      ? found
+      : found.where({ is_draft: false })
+}
+
+/**
+ * The releases of a repository, with drafts and the newest ones first.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param number page
+ * @returns dict: `records`, `page`, `pages` and `total`
+ */
+def listed(context, repository, page: number) {
+  return _visible(context, repository)
+      .order(['is_draft desc', 'published_at desc', 'id desc'])
+      .page(page, PER_PAGE)
+}
+
+/**
+ * The number of releases.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns number
+ */
+def count(context, repository) {
+  return context.db.count('releases', {
+    repository_id: repository.id,
+    is_draft: false,
+  })
+}
+
+/**
+ * Finds a release by its tag.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string tag
+ * @returns Release
+ * @throws NotFound
+ */
+def tagged(context, repository, tag: string) {
+  return _found(_visible(context, repository).where({ tag }).first())
+}
+
+/**
+ * Finds a release by its id.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param number id
+ * @returns Release
+ * @throws NotFound
+ */
+def find(context, repository, id: number) {
+  return _found(_visible(context, repository).where({ id }).first())
+}
+
+def _found(release) {
+  if release == nil {
+    raise NotFound('Release not found.')
+  }
+
+  return release
+}
+
+/**
+ * The latest release: the one that was chosen, or otherwise the newest one that
+ * isn't a pre-release.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns ?Release
+ */
+def latest(context, repository) {
+  return context.db
+      .model(Release)
+      .include('author')
+      .include('files')
+      .where({
+        repository_id: repository.id,
+        is_draft: false,
+        is_prerelease: false,
+      })
+      .order(['is_latest desc', 'published_at desc', 'id desc'])
+      .first()
+}
+
+/**
+ * The tags that have a published release.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns list
+ */
+def tags_of(context, repository) {
+  return context.db
+      .model(Release)
+      .where({ repository_id: repository.id, is_draft: false })
+      .pluck('tag')
+}
+
+# Reads the fields of the form.
+def _read(context, repository, given) {
+  var checks = Checks(given)
+  var folder = store.path_of(context.config, repository.id)
+  var tag = checks.line(
+    'tag',
+    'The tag',
+    244,
+    'Choose a tag or enter a new one.',
+  )
+  var target = checks.line('target', 'The target', 244)
+  var title = checks.line('title', 'The title', 250)
+  var notes = checks.text('notes', 'The description', _LONGEST)
+
+  if target == nil {
+    target = repository.default_branch
+  }
+
+  if tag != nil {
+    tag = tag.replace('/\\s+/', '-')
+
+    if !refs.is_valid(tag) {
+      checks.add('tag', "This tag name isn't valid.")
+    } else if !refs.exists(folder, _TAG + tag) and
+        refs.find(folder, target) == nil {
+      checks.add('target', "${target} doesn't exist.")
+    }
+
+    var other = refs.conflict_with(folder, 'tag', tag)
+
+    if other != nil {
+      checks.add(
+        'tag',
+        "${tag} can't be used because there is a tag named ${other}.",
+      )
+    }
+  }
+
+  checks.done()
+
+  var is_prerelease = given.get('is_prerelease', false)
+
+  return {
+    tag,
+    target,
+    title: title == nil ? tag : title,
+    notes: notes == nil ? '' : notes,
+    is_prerelease,
+    is_latest: given.get('is_latest', false) and !is_prerelease,
+  }
+}
+
+# Creates the tag of a release if it doesn't exist.
+def _tag(context, repository, release) {
+  var folder = store.path_of(context.config, repository.id)
+
+  if refs.exists(folder, _TAG + release.tag) {
+    return
+  }
+
+  var start = refs.find(folder, release.target)
+
+  if start == nil {
+    raise Invalid("${release.target} doesn't exist.", 'target')
+  }
+
+  if !pushes.apply(context, repository, [
+    { ref: _TAG + release.tag, before: store.NOTHING, after: start.commit },
+  ]) {
+    raise Conflict('This tag was just created by someone else. Try again.')
+  }
+}
+
+# Saves a release, and explains a tag that's already used by another one.
+def _save(context, tag, body) {
+  catch {
+    return db.write(context.db, body)
+  } as problem {
+    if instance_of(problem, UniqueViolation) {
+      raise Invalid('There is already a release for the tag ${tag}.', 'tag')
+    }
+
+    raise problem
+  }
+}
+
+def _record(context, action, repository, release) {
+  audit.record(context, action, repository.owner, {
+    repository: repository.path(),
+    tag: release.tag,
+  })
+}
+
+# Only one release can be the latest.
+def _clear_latest(conn, repository, release) {
+  conn.exec(
+    'update releases set is_latest = ? where repository_id = ? and id <> ?',
+    [false, repository.id, release.id],
+  )
+}
+
+/**
+ * Creates a release. Publishing it creates the tag if it doesn't exist.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param dict given: `tag`, `target`, the branch or commit for a new tag,
+ *    `title`, `notes`, `is_draft`, `is_prerelease` and `is_latest`
+ * @returns Release
+ * @throws Invalid
+ */
+def create(context, repository, given: dict) {
+  edits.check(context, repository)
+
+  if repository.is_empty() {
+    raise Conflict('Push a commit before creating a release.')
+  }
+
+  var values = _read(context, repository, given)
+  var now = db.now_ms()
+  var is_draft = given.get('is_draft', false)
+
+  if context.db.count('releases', {
+        repository_id: repository.id,
+        tag: values.tag,
+      }) >
+      0 {
+    raise Invalid(
+      'There is already a release for the tag ${values.tag}.',
+      'tag',
+    )
+  }
+
+  if !is_draft {
+    _tag(context, repository, values)
+  }
+
+  values.extend({
+    repository_id: repository.id,
+    is_draft,
+    author_id: context.actor == nil ? nil : context.actor.id,
+    published_at: is_draft ? nil : now,
+    created_at: now,
+    updated_at: now,
+  })
+
+  return _save(context, values.tag, @(conn) {
+    var release = conn.model(Release).create(values)
+
+    if release.is_latest {
+      _clear_latest(conn, repository, release)
+    }
+
+    if !is_draft {
+      _record(context, 'release.publish', repository, release)
+    }
+
+    release.author = context.actor
+    release.files = []
+
+    return release
+  })
+}
+
+/**
+ * Changes a release. With `is_draft` set to `false`, a draft is published.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param Release release
+ * @param dict given: as in `create()`. Missing fields stay the same.
+ * @throws Invalid
+ */
+def edit(context, repository, release, given: dict) {
+  edits.check(context, repository)
+
+  var all = {
+    tag: release.tag,
+    target: release.target,
+    title: release.title,
+    notes: release.notes,
+    is_prerelease: release.is_prerelease,
+    is_latest: release.is_latest,
+  }
+
+  all.extend(given)
+
+  var values = _read(context, repository, all)
+  var publishes = release.is_draft and given.get('is_draft', true) == false
+
+  if !release.is_draft and values.tag != release.tag {
+    raise Invalid("The tag of a published release can't be changed.", 'tag')
+  }
+
+  if publishes {
+    _tag(context, repository, values)
+    values['is_draft'] = false
+    values['published_at'] = db.now_ms()
+  }
+
+  values['updated_at'] = db.now_ms()
+
+  _save(context, values.tag, @(conn) {
+    db.change(conn, release, values)
+
+    if release.is_latest {
+      _clear_latest(conn, repository, release)
+    }
+
+    if publishes {
+      _record(context, 'release.publish', repository, release)
+    }
+  })
+}
+
+/**
+ * Deletes a release and its files. The tag stays.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param Release release
+ */
+def delete(context, repository, release) {
+  edits.check(context, repository)
+
+  db.write(context.db, @(conn) {
+    _forget_files(conn, release.files)
+    release.delete(conn)
+
+    if !release.is_draft {
+      _record(context, 'release.delete', repository, release)
+    }
+  })
+}
+
+# Deletes the content of files after the change was saved.
+def _forget_files(conn, files) {
+  if !files.is_empty() {
+    queue.enqueue(conn, 'care.delete_files', {
+      files: files.map(@(each) => each.storage_key),
+    })
+  }
+}
+
+/**
+ * Deletes the files of all releases of a repository. Call this before the
+ * repository is deleted from the database.
+ *
+ * @param Connection conn
+ * @param number repository_id
+ */
+def forget_files_of(conn, repository_id: number) {
+  _forget_files(
+    conn,
+    conn.model(ReleaseFile).where(
+      'release_id in (select id from releases where repository_id = ?)',
+      [repository_id],
+    ).all(),
+  )
+}
+
+/**
+ * Validates the name of a file.
+ *
+ * @param string name
+ * @returns string: the name to use. Spaces become periods, as on GitHub.
+ * @throws Invalid
+ */
+def file_name(name: string) {
+  var kept = name
+      .replace('\\', '/')
+      .split('/')
+      .last()
+      .trim()
+      .replace('/[^\\w.+@=~-]+/u', '.')
+
+  if kept.is_empty() or kept.length() > 200 or kept.match('/^\\.+$/') {
+    raise Invalid("${name} isn't a valid file name.", 'file')
+  }
+
+  return kept
+}
+
+/**
+ * Checks that a file can be added to a release.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param Release release
+ * @param string name
+ * @returns string: the name to use
+ * @throws Invalid
+ */
+def check_file(context, repository, release, name: string) {
+  edits.check(context, repository)
+
+  var wanted = file_name(name)
+
+  if context.db.count('release_files', { release_id: release.id }) >=
+      _MOST_FILES {
+    raise Conflict('A release can have up to ${_MOST_FILES} files.')
+  }
+
+  if context.db.count('release_files', {
+        release_id: release.id,
+        name: wanted,
+      }) >
+      0 {
+    raise Invalid('This release already has a file named ${wanted}.', 'file')
+  }
+
+  return wanted
+}
+
+/**
+ * Adds an uploaded file.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param Release release
+ * @param dict given: `name`, `type`, `path`, the uploaded file, which is moved
+ *    or deleted, and its `size` and `sha256`
+ * @returns ReleaseFile
+ * @throws Invalid
+ */
+def add_file(context, repository, release, given: dict) {
+  var key = 'releases/${release.id}/${secrets.token()}'
+  var files = storage.open(context.config)
+
+  files.adopt(key, given.path)
+
+  catch {
+    var name = check_file(context, repository, release, given.name)
+
+    return db.write(context.db, @(conn) {
+      return conn.model(ReleaseFile).create({
+        release_id: release.id,
+        name,
+        type: given.type,
+        size: given.size,
+        sha256: given.sha256,
+        storage_key: key,
+        downloads: 0,
+        account_id: context.actor == nil ? nil : context.actor.id,
+        created_at: db.now_ms(),
+      })
+    })
+  } as problem {
+    files.delete(key)
+
+    if instance_of(problem, UniqueViolation) {
+      raise Invalid(
+        'This release already has a file named ${given.name}.',
+        'file',
+      )
+    }
+
+    raise problem
+  }
+}
+
+/**
+ * Finds a file of a release.
+ *
+ * @param Context context
+ * @param Release release
+ * @param string name
+ * @returns ReleaseFile
+ * @throws NotFound
+ */
+def file_of(context, release, name: string) {
+  var found = context.db.model(ReleaseFile).find_by({
+    release_id: release.id,
+    name,
+  })
+
+  if found == nil {
+    raise NotFound('File not found.')
+  }
+
+  return found
+}
+
+/**
+ * Deletes a file of a release.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param Release release
+ * @param number id
+ */
+def remove_file(context, repository, release, id: number) {
+  edits.check(context, repository)
+
+  var found = context.db.model(ReleaseFile).find_by({
+    id,
+    release_id: release.id,
+  })
+
+  if found == nil {
+    raise NotFound('File not found.')
+  }
+
+  db.write(context.db, @(conn) {
+    _forget_files(conn, [found])
+    found.delete(conn)
+  })
+}
+
+/**
+ * Counts a download.
+ *
+ * @param Context context
+ * @param ReleaseFile found
+ */
+def count_download(context, found) {
+  context.db.exec(
+    'update release_files set downloads = downloads + 1 where id = ?',
+    [found.id],
+  )
+}
+
+/**
+ * Writes notes from the commits since the previous release.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param dict given: `tag`, `target`, and `since`, the tag to start from. The
+ *    latest release before this one by default.
+ * @returns string: Markdown
+ * @throws Invalid
+ */
+def notes_for(context, repository, given: dict) {
+  edits.check(context, repository)
+
+  var folder = store.path_of(context.config, repository.id)
+  var tag = given.get('tag', '')
+  var target = given.get('target', '')
+  var end = refs.tag(folder, tag)
+
+  if end == nil {
+    end = refs.find(
+      folder,
+      target.is_empty() ? repository.default_branch : target,
+    )
+  }
+
+  if end == nil {
+    raise Invalid("${target} doesn't exist.", 'target')
+  }
+
+  var since = given.get('since', nil)
+
+  if since == nil or since.is_empty() {
+    since = refs.tag_before(folder, end.commit, tag)
+  }
+
+  var start = since == nil ? nil : refs.tag(folder, since)
+  var found = commits.log(
+    folder,
+    [end.commit],
+    {
+      not: start == nil ? [] : [start.commit],
+      first_parent: true,
+      limit: _MOST_COMMITS,
+    },
+  )
+  var address = '${context.config.url()}/${repository.path()}'
+  var lines = ["## What's changed", '']
+
+  for commit in found.commits {
+    lines.append(
+      '* ${_plain(commit.subject)} by ${_plain(commit.author.name)} in [${commit.short()}](${address}/commit/${commit.id})',
+    )
+  }
+
+  if found.commits.is_empty() {
+    lines.append('No changes since ${since}.')
+  }
+
+  if found.has_more {
+    lines.append('* And more')
+  }
+
+  var upto = tag.is_empty() ? end.name : tag
+
+  lines.append('')
+  lines.append(
+    start == nil
+        ? '**All changes**: ${address}/commits/${upto}'
+        : '**All changes**: ${address}/compare/${since}...${upto}',
+  )
+
+  return '\n'.join(lines) + '\n'
+}
+
+# Text in Markdown without formatting.
+def _plain(text) {
+  return text.replace_with('/[\\\\`*_\\[\\]<>@|]/', @(found) => '\\' + found)
+}

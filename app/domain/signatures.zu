@@ -1,0 +1,258 @@
+/**
+ * @module app.domain.signatures
+ *
+ * Signatures of commits: checking the ones of users, and signing the commits
+ * that are created on the website.
+ */
+
+import ssh.keys
+
+import ..git.ssh_signatures
+import ..private_files
+import .emails
+import .gpg_keys
+import .ssh_keys
+
+/**
+ * The result of checking a signature.
+ */
+class Verification {
+
+  /**
+   * Whether the signature proves who created the commit.
+   * @type bool
+   */
+  var is_verified = false
+
+  /**
+   * An explanation to show.
+   * @type string
+   */
+  var reason
+
+  /**
+   * A short name of the reason for the API, such as `unknown_key`, or `valid`.
+   * @type string
+   */
+  var code
+
+  /**
+   * `GPG` or `SSH`.
+   * @type string
+   */
+  var kind
+
+  /**
+   * The key ID of a GPG key, or the fingerprint of an SSH key.
+   * @type ?string
+   */
+  var key
+
+  /**
+   * The owner of the key.
+   * @type ?Account
+   */
+  var signer
+
+  @new(kind: string, key: ?string) {
+    self.kind = kind
+    self.key = key
+  }
+
+  # Sets the result.
+  is(code: string, signer) {
+    self.code = code
+    self.reason = _REASONS[code]
+    self.is_verified = code == 'valid' or code == 'web'
+    self.signer = signer
+
+    return self
+  }
+}
+
+var _REASONS = {
+  valid: 'This commit was signed with a key that belongs to the committer.',
+  web: 'This commit was created on this server and signed with its key.',
+  unknown_email: "The email address of the committer doesn't belong to an account on this server.",
+  unknown_key: "The key of this signature isn't in the account of the committer.",
+  bad: "The signature doesn't match the commit.",
+  expired: 'The key or the signature had already expired.',
+  revoked: 'The key was revoked.',
+  weak: "The signature uses a hash algorithm that isn't secure.",
+  unsupported: "This type of signature isn't supported.",
+}
+
+/**
+ * The name and address of commits that are created on the website.
+ *
+ * @param Config config
+ * @returns dict: `name` and `email`
+ */
+def committer(config) {
+  return { name: config.get('name'), email: 'noreply@${config.host()}' }
+}
+
+def _path(config) {
+  return config.path('ssh', 'commits_ed25519')
+}
+
+# The key for commits that are created on the website. It's created when it's
+# first needed.
+def _key(config) {
+  var path = _path(config)
+
+  if !file(path).exists() {
+    private_files.create(
+      path,
+      keys.generate('ed25519', nil, config.host()).to_openssh(nil),
+    )
+  }
+
+  return keys.load_private(file(path).read(), nil)
+}
+
+/**
+ * The public key for commits that are created on the website.
+ *
+ * @param Config config
+ * @returns dict: `key` and `fingerprint`
+ */
+def public_key(config) {
+  var key = _key(config).public()
+
+  return {
+    key: ' '.join(key.to_openssh().split(' ').take(2)).trim(),
+    fingerprint: key.fingerprint(nil),
+  }
+}
+
+/**
+ * Returns the function that signs a commit, for `CommitBuilder.commit()`.
+ *
+ * @param Config config
+ * @returns function(1)
+ */
+def signer(config) {
+  var key = _key(config)
+
+  return @(content) => ssh_signatures.sign(key, content)
+}
+
+/**
+ * Checks the signatures of commits.
+ *
+ * @param Context context
+ * @param list commits
+ * @returns dict: a `Verification` by the hash of each commit that has a signature
+ */
+def check(context, commits: list) {
+  var signed = commits.filter(@(commit) => commit.signature != nil)
+  var found = {}
+
+  if signed.is_empty() {
+    return found
+  }
+
+  var owners = emails.owners_of(
+    context,
+    signed.map(@(commit) => commit.committer.email),
+  )
+  var here = committer(context.config).email.lower()
+  var rings = {}
+
+  for commit in signed {
+    var address = commit.committer.email.lower()
+    var owner = owners.get(address, nil)
+
+    if owner != nil and !rings.contains(owner.id) {
+      rings[owner.id] = {}
+    }
+
+    var ring = owner == nil ? nil : rings[owner.id]
+
+    found[commit.id] = commit.signature.starts_with('-----BEGIN SSH')
+        ? _check_ssh(context, commit, owner, ring, address == here)
+        : _check_gpg(context, commit, owner, ring)
+  }
+
+  return found
+}
+
+def _check_ssh(context, commit, owner, ring, is_from_here) {
+  var signature = ssh_signatures.read(commit.signature)
+
+  if signature == nil {
+    return Verification('SSH').is('unsupported')
+  }
+
+  var fingerprint = signature.key.fingerprint(nil)
+  var result = Verification('SSH', fingerprint)
+  var is_web = is_from_here and
+      file(_path(context.config)).exists() and
+      public_key(context.config).fingerprint == fingerprint
+
+  if !is_web {
+    if owner == nil {
+      return result.is('unknown_email')
+    }
+
+    if !ring.contains('ssh') {
+      ring['ssh'] = ssh_keys
+          .of(context, owner, 'signing')
+          .map(@(key) => key.fingerprint)
+    }
+
+    if !ring.ssh.contains(fingerprint) {
+      return result.is('unknown_key')
+    }
+  }
+
+  if !ssh_signatures.is_valid(signature, commit.signed) {
+    return result.is('bad')
+  }
+
+  return is_web ? result.is('web') : result.is('valid', owner)
+}
+
+def _check_gpg(context, commit, owner, ring) {
+  import openpgp
+
+  var signature = nil
+
+  catch {
+    signature = openpgp.read_signature(commit.signature)
+  } as _unreadable
+
+  if signature == nil {
+    return Verification('GPG').is('unsupported')
+  }
+
+  var result = Verification(
+    'GPG',
+    signature.key_id == nil ? nil : signature.key_id.upper(),
+  )
+
+  if owner == nil {
+    return result.is('unknown_email')
+  }
+
+  if !ring.contains('gpg') {
+    ring['gpg'] = gpg_keys
+        .of(context, owner)
+        .map(@(key) => openpgp.read_keys(key.content)[0])
+  }
+
+  for key in ring.gpg {
+    var problem = signature.problem_with(key, commit.signed)
+
+    if problem == nil {
+      return result.is('valid', owner)
+    }
+
+    if problem != 'unknown_key' {
+      return result.is(problem)
+    }
+  }
+
+  return result.is('unknown_key')
+}
