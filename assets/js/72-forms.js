@@ -39,6 +39,12 @@
           return row;
         }),
       );
+
+      // The same message as the server uses if the field stays empty.
+      if (input.form?.elements.message) {
+        input.form.elements.message.placeholder =
+          input.files.length === 1 ? `Add ${input.files[0].name}` : 'Add files';
+      }
     };
 
     for (const name of ['dragenter', 'dragover']) {
