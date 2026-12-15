@@ -1,0 +1,316 @@
+/**
+ * @module app.db
+ *
+ * Opening the database, and the few things every query shares.
+ *
+ * Gitango runs on SQLite, PostgreSQL, MySQL and MariaDB. Tables are
+ * described with `Blueprint` in `migrations/` and read through models, so
+ * the same code works on all four. SQL written for one engine belongs in
+ * `app/db/search` and nowhere else, and a test enforces that.
+ */
+
+import os
+import sql
+import sql.migrate { Migrator }
+
+import ..errors { ConfigError }
+import ..paths
+import ..version { OLDEST_DATABASES, at_least }
+
+# What people call each engine.
+var _NAMES = {
+  sqlite: 'SQLite',
+  postgres: 'PostgreSQL',
+  mysql: 'MySQL',
+  mariadb: 'MariaDB',
+}
+
+# How long SQLite waits for another writer before giving up, in
+# milliseconds.
+var _BUSY_TIMEOUT = 15000
+
+# How many times a write is tried when the engine gives it up to let
+# another one through.
+var _WRITE_TRIES = 5
+
+/**
+ * The moment now, in whole milliseconds. Leases and schedules are
+ * compared as plain numbers, which every engine does the same way.
+ *
+ * @returns number
+ */
+def now_ms() {
+  return (time() * 1000).floor()
+}
+
+# What `sql` needs to open the configured database.
+def _target(config) {
+  var url = config.database_url()
+
+  if !url.starts_with('sqlite:') {
+    return url
+  }
+
+  var path = url[7,]
+
+  if path.starts_with('//') {
+    path = path[2,]
+  }
+
+  return {
+    driver: 'sqlite',
+    path,
+    journal_mode: 'wal',
+    synchronous: 'normal',
+    busy_timeout: _BUSY_TIMEOUT,
+  }
+}
+
+/**
+ * A connection of its own, for a command or a job that runs alone. The
+ * caller closes it.
+ *
+ * @param Config config
+ * @returns Connection
+ * @throws ConfigError when it can't be opened, with the reason
+ */
+def open(config) {
+  catch {
+    return sql.open(_target(config))
+  } as problem {
+    if !instance_of(problem, sql.SqlError) {
+      raise problem
+    }
+
+    raise ConfigError(
+      "can't open the database at ${_address(config)}: ${problem.message}",
+      'database.url',
+    )
+  }
+}
+
+# The database's address without the name and password in front of it.
+def _address(config) {
+  var url = config.database_url()
+  var start = url.index_of('://')
+  var rest = start < 0 ? url : url[start + 3,]
+
+  return rest.split('@').last()
+}
+
+/**
+ * Waits for a database server that's still starting, which is common
+ * when both come up together after a reboot. A wrong password or a
+ * missing database isn't worth waiting for, and is left for `open()` to
+ * report.
+ *
+ * @param Config config
+ * @param number seconds: how long to keep trying
+ * @param function(1) on_wait: given the address, once, if there's a wait
+ */
+def wait(config, seconds: number, on_wait) {
+  var give_up_at = time() + seconds
+  var told = false
+
+  while time() < give_up_at {
+    catch {
+      sql.open(_target(config)).close()
+    } as problem
+
+    if problem == nil or
+        !instance_of(problem, sql.ConnectionError) or
+        instance_of(problem, sql.AuthenticationError) or
+        config.database_url().starts_with('sqlite:') {
+      return
+    }
+
+    if !told {
+      on_wait(_address(config))
+      told = true
+    }
+
+    os.sleep(0.5)
+  }
+}
+
+/**
+ * The pool one isolate works from.
+ *
+ * @param Config config
+ * @returns Pool
+ */
+def pool(config) {
+  return sql.pool(_target(config), {
+    max: config.get('database.pool'),
+    validate_on_acquire: !config.database_url().starts_with('sqlite:'),
+  })
+}
+
+/**
+ * Runs `body` in a transaction that's going to write.
+ *
+ * On SQLite it takes the write lock at the start, since a transaction
+ * that reads first and writes later can't wait for its turn. If an
+ * engine gives the transaction up to break a deadlock, it runs again
+ * from the top, so `body` must do nothing outside the database.
+ *
+ * Inside another transaction it becomes a savepoint, and whoever opened
+ * the outer one does the retrying.
+ *
+ * @param Connection db
+ * @param function(1) body: given the same connection
+ * @returns any: what `body` returned
+ */
+def write(db, body) {
+  # The connection goes to `body` rather than the transaction, because
+  # only a connection can start another one inside it.
+  var run = @(tx) {
+    return body(db)
+  }
+
+  if db.in_transaction() {
+    return db.transaction(run)
+  }
+
+  var isolation = db.driver_name() == 'sqlite' ? sql.SERIALIZABLE : nil
+  var tries = 0
+
+  while true {
+    var result = nil
+
+    catch {
+      result = db.transaction(run, isolation)
+    } as problem
+
+    if problem == nil {
+      return result
+    }
+
+    tries++
+
+    if tries >= _WRITE_TRIES or
+        !(instance_of(problem, sql.SerializationError) or
+            instance_of(problem, sql.DeadlockError)) {
+      raise problem
+    }
+
+    os.sleep(rand(5, 25) * tries / 1000)
+  }
+}
+
+/**
+ * Adds a row unless one is already there under the same unique key.
+ *
+ * @param Connection db
+ * @param string table
+ * @param dict values
+ * @returns bool: whether the row was added
+ */
+def add_if_missing(db, table: string, values: dict) {
+  catch {
+    # The savepoint matters on PostgreSQL, where a refused insert
+    # otherwise ends the whole transaction around it.
+    write(db, @(conn) {
+      conn.insert_many(table, [values])
+    })
+  } as problem
+
+  if problem == nil {
+    return true
+  }
+
+  if instance_of(problem, sql.UniqueViolation) {
+    return false
+  }
+
+  raise problem
+}
+
+/**
+ * Changes the row `key` names, or adds it when there isn't one.
+ *
+ * @param Connection db
+ * @param string table
+ * @param dict key: the columns of a unique key
+ * @param dict values: the other columns
+ */
+def put(db, table: string, key: dict, values: dict) {
+  while true {
+    if db.count(table, key) > 0 {
+      db.update(table, values, key)
+
+      return
+    }
+
+    var row = key.clone()
+
+    row.extend(values)
+
+    if add_if_missing(db, table, row) {
+      return
+    }
+  }
+}
+
+/**
+ * The engine and its version, such as `PostgreSQL 17.2`.
+ *
+ * @param Connection db
+ * @returns string
+ * @throws ConfigError when the server is too old for Gitango
+ */
+def version(db) {
+  var driver = db.driver_name()
+  var number = db.server_version().match('/^[0-9.]+/')[0]
+  var oldest = OLDEST_DATABASES.get(driver, nil)
+
+  if oldest != nil and !at_least(number, oldest) {
+    raise ConfigError(
+      '${_NAMES[driver]} ${number} is too old, ${oldest} or newer is needed',
+      'database.url',
+    )
+  }
+
+  return '${_NAMES[driver]} ${number}'
+}
+
+def _migrator(db) {
+  return Migrator(db, { directory: paths.migrations(), table: 'migrations' })
+}
+
+/**
+ * Brings the database up to date. Processes starting together take
+ * turns, so it's safe to call from each of them.
+ *
+ * @param Config config
+ * @returns list: the names of the migrations that ran
+ * @throws ConfigError when the server is too old, before changing
+ *    anything on it
+ */
+def migrate(config) {
+  var db = open(config)
+  var done = nil
+
+  catch {
+    version(db)
+    done = _migrator(db).up()
+  } as problem
+
+  db.close()
+
+  if problem != nil {
+    raise problem
+  }
+
+  return done
+}
+
+/**
+ * Migrations this version has that the database hasn't run.
+ *
+ * @param Connection db
+ * @returns list: their names
+ */
+def pending(db) {
+  return _migrator(db).pending().map(@(migration) => migration.name)
+}
