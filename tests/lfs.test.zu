@@ -1,0 +1,543 @@
+import base64
+import crypto
+import hash
+import http
+import json
+import os
+import test { * }
+
+import ..app.config
+import ..app.db
+import ..app.domain.access_tokens
+import ..app.domain.collaborators
+import ..app.domain.lfs
+import ..app.domain.repositories
+import ..app.domain.ssh_keys
+import ..app.storage
+import ._support.databases { TestDatabase, label, servers }
+import ._support.git { Client }
+import ._support.gitango { Gitango, free_port }
+import ._support.people { make, visitor }
+
+var _TYPE = 'application/vnd.git-lfs+json'
+
+# The file that Git stores in place of a large one.
+def pointer(content) {
+  return '${lfs.POINTER}oid sha256:${hash.sha256(content)}\nsize ${content.length()}\n'
+}
+
+for each in servers() {
+  var server = each
+
+  describe('Git LFS on ${label(server)}', @{
+
+    var database = nil
+    var settings = nil
+    var conn = nil
+    var gitango = nil
+    var ssh_port = nil
+    var http_client = nil
+    var ada = nil
+    var ben = nil
+    var as_ada = nil
+    var as_ben = nil
+    var repository = nil
+    var token = nil
+    var count = 0
+
+    before_all(@{
+      database = TestDatabase(server)
+      ssh_port = free_port()
+      gitango = Gitango(
+        database.settings({
+          'ssh.port': '${ssh_port}',
+          'ssh.workers': '2',
+          'lfs.max_file_size': '3000000',
+        }),
+      )
+
+      var values = database.settings({ url: gitango.url })
+
+      values['ssh.port'] = '${ssh_port}'
+      settings = config.load({ values })
+      conn = db.open(settings)
+      http_client = http.HttpClient(gitango.url)
+
+      var context = visitor(conn, settings)
+
+      ada = make(context, 'ada')
+      ben = make(context, 'ben')
+      as_ada = context.acting(ada)
+      as_ben = context.acting(ben)
+      token = token_for(as_ada, ['repo:write'])
+    })
+
+    after_all(@{
+      if http_client != nil {
+        http_client.close()
+      }
+
+      if conn != nil {
+        conn.close()
+      }
+
+      if gitango != nil {
+        gitango.stop()
+      }
+
+      database.remove()
+    })
+
+    before_each(@{
+      count++
+      repository = repositories.create(as_ada, { name: 'repo${count}' })
+    })
+
+    def token_for(context, scopes) {
+      return access_tokens.make(context, context.actor, {
+        name: 'test',
+        scopes,
+        days: 30,
+      }).token
+    }
+
+    def basic(token) {
+      return {
+        authorization: 'Basic ${base64.encode("x:${token}".to_bytes())}',
+      }
+    }
+
+    # Sends a request to the LFS endpoints of the repository.
+    def ask(method, path, body, headers) {
+      var options = { headers: headers == nil ? basic(token) : headers }
+
+      if body != nil {
+        options['body'] = is_dict(body) ? json.encode(body) : body
+        options.headers['content-type'] = _TYPE
+      }
+
+      var answer = http_client.request(
+        method,
+        '/${repository.path()}.git/info/lfs${path}',
+        options,
+      )
+
+      return {
+        status: answer.status,
+        headers: answer.headers,
+        body: answer.body,
+        data: answer.headers.get('content-type', '').contains('json')
+            ? json.decode(answer.as_text())
+            : nil,
+      }
+    }
+
+    def batch(operation, contents, headers) {
+      return ask('POST', '/objects/batch', {
+        operation,
+        transfers: ['basic'],
+        objects: contents.map(@(content) {
+          return { oid: hash.sha256(content), size: content.length() }
+        }),
+      }, headers)
+    }
+
+    # Follows an address from a batch.
+    def follow(method, action, body) {
+      return http_client.request(
+        method,
+        action.href.replace(gitango.url, '', false),
+        body == nil
+            ? { headers: action.header }
+            : { headers: action.header, body },
+      )
+    }
+
+    # Uploads a file the way a client does.
+    def send(content) {
+      var actions = batch('upload', [content]).data.objects[0].actions
+
+      expect(follow('PUT', actions.upload, content).status).to_be(200)
+      expect(
+        follow(
+          'POST',
+          actions.verify,
+          json.encode({ oid: hash.sha256(content), size: content.length() }),
+        ).status,
+      )
+          .to_be(200)
+    }
+
+    it('uploads and downloads files', @{
+      var content = crypto.random_bytes(50000)
+      var offered = batch('upload', [content])
+
+      expect(offered.status).to_be(200)
+      expect(offered.headers.get('content-type')).to_be(_TYPE)
+      expect(offered.data.transfer).to_be('basic')
+      send(content)
+
+      # There's nothing to do for a file that the server has.
+      expect(batch('upload', [content]).data.objects[0]).not
+          .to_have_key('actions')
+
+      var action = batch('download', [content]).data.objects[0].actions.download
+      var got = follow('GET', action)
+
+      expect(got.status).to_be(200)
+      expect(hash.sha256(got.body)).to_be(hash.sha256(content))
+
+      # Clients continue an interrupted download.
+      action.header['Range'] = 'bytes=40000-'
+      got = follow('GET', action)
+      expect(got.status).to_be(206)
+      expect(got.headers.get('content-range')).to_be('bytes 40000-49999/50000')
+      expect(got.body).to_be(content[40000,])
+    })
+
+    it('rejects content that differs from what was announced', @{
+      var content = crypto.random_bytes(1000)
+      var upload = batch('upload', [content]).data.objects[0].actions.upload
+
+      expect(follow('PUT', upload, crypto.random_bytes(1000)).status).to_be(422)
+      expect(follow('PUT', upload, content[0, 999]).status).to_be(422)
+      expect(follow('PUT', upload, crypto.random_bytes(1001)).status).to_be(422)
+      expect(batch('download', [content]).data.objects[0].error.code).to_be(404)
+      expect(
+        ask(
+          'POST',
+          '/objects/verify',
+          { oid: hash.sha256(content), size: 1000 },
+        ).status,
+      )
+          .to_be(404)
+    })
+
+    it('checks the batch request', @{
+      expect(batch('upload', [bytes(3000001)]).data.objects[0].error.code)
+          .to_be(422)
+      expect(batch('delete', []).status).to_be(422)
+      expect(ask('POST', '/objects/batch', 'x').status).to_be(400)
+      expect(
+        ask('POST', '/objects/batch', {
+          operation: 'upload',
+          objects: [
+            { oid: '../../etc/passwd', size: 1 },
+          ],
+        }).status,
+      ).to_be(422)
+      expect(
+        ask('POST', '/objects/batch', {
+          operation: 'upload',
+          transfers: ['tus'],
+          objects: [],
+        }).status,
+      ).to_be(422)
+      expect(ask('PUT', '/objects/${"a" * 64}/3000001', 'x').status).to_be(413)
+      expect(ask('GET', '/objects/..%2F..%2Fsecret').status).to_be(404)
+    })
+
+    it('checks the access to the repository', @{
+      var content = crypto.random_bytes(1000)
+
+      send(content)
+
+      var nobody = batch('download', [content], {})
+
+      expect(nobody.status).to_be(401)
+      expect(nobody.headers.get('lfs-authenticate')).to_start_with('Basic')
+      expect(nobody.data.message).to_be_string()
+
+      var ben_token = token_for(as_ben, ['repo:write'])
+
+      expect(batch('download', [content], basic(ben_token)).status).to_be(404)
+      expect(
+        batch(
+          'upload',
+          [content],
+          basic(token_for(as_ada, ['repo:read'])),
+        ).status,
+      )
+          .to_be(403)
+      collaborators.add(as_ada, repository, 'ben', 'read')
+      expect(batch('download', [content], basic(ben_token)).status).to_be(200)
+      expect(batch('upload', [content], basic(ben_token)).status).to_be(403)
+      repositories.set_visibility(as_ada, repository, 'public')
+      expect(batch('download', [content], {}).status).to_be(200)
+      expect(batch('upload', [content], {}).status).to_be(401)
+    })
+
+    it('limits a permission to one repository and operation', @{
+      var content = crypto.random_bytes(1000)
+
+      send(content)
+
+      var down = batch('download', [content]).data.objects[0].actions.download
+      var other = repositories.create(as_ada, { name: 'other${count}' })
+
+      expect(
+        http_client.request(
+          'GET',
+          '/${other.path()}.git/info/lfs/objects/${hash.sha256(content)}',
+          { headers: down.header },
+        ).status,
+      )
+          .to_be(404)
+      expect(batch('upload', [content], down.header).status).to_be(404)
+      expect(
+        batch(
+          'download',
+          [content],
+          { authorization: 'GitangoLfs x.y.z' },
+        ).status,
+      )
+          .to_be(401)
+
+      # It ends when the user loses access.
+      collaborators.add(as_ada, repository, 'ben', 'read')
+
+      var mine = batch(
+        'download',
+        [content],
+        basic(token_for(as_ben, ['repo:read'])),
+      ).data.objects[0].actions.download
+
+      expect(follow('GET', mine).status).to_be(200)
+      collaborators.remove(as_ada, repository, ben)
+      expect(follow('GET', mine).status).to_be(404)
+    })
+
+    it("doesn't give access to files of other repositories", @{
+      var content = crypto.random_bytes(1000)
+      var oid = hash.sha256(content)
+
+      send(content)
+
+      var first = repository
+
+      repository = repositories.create(as_ben, { name: 'mine${count}' })
+
+      var headers = basic(token_for(as_ben, ['repo:write']))
+
+      expect(batch('download', [content], headers).data.objects[0].error.code)
+          .to_be(404)
+
+      # The file is stored once, but has to be uploaded to get access.
+      var upload = batch(
+        'upload',
+        [content],
+        headers,
+      ).data.objects[0].actions.upload
+
+      expect(follow('PUT', upload, content).status).to_be(200)
+      expect(conn.count('lfs_objects', { oid })).to_be(1)
+      expect(batch('download', [content], headers).data.objects[0])
+          .to_have_key('actions')
+
+      # It stays until no repository needs it.
+      var files = storage.open(settings)
+      var forget = @(one, context) {
+        repositories.delete(context, one)
+        repositories.purge(context, one.id)
+        conn.update(
+          'lfs_objects',
+          { created_at: db.now_ms() - 2 * 86400000 },
+          { oid },
+        )
+        lfs.sweep(JobStandIn(conn, settings), nil)
+      }
+
+      forget(first, as_ada)
+      expect(files.exists(lfs.key_of(oid))).to_be_true()
+      forget(repository, as_ben)
+      expect(files.exists(lfs.key_of(oid))).to_be_false()
+    })
+
+    it('locks files', @{
+      collaborators.add(as_ada, repository, 'ben', 'write')
+
+      var bens = @() => basic(token_for(as_ben, ['repo:write']))
+      var made = ask('POST', '/locks', { path: 'art/hero.psd' })
+
+      expect(made.status).to_be(201)
+      expect(made.data.lock.path).to_be('art/hero.psd')
+      expect(made.data.lock.owner.name).to_be('ada')
+      expect(made.data.lock.locked_at)
+          .to_match('/^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\dZ$/')
+
+      var again = ask('POST', '/locks', { path: 'art/hero.psd' }, bens())
+
+      expect(again.status).to_be(409)
+      expect(again.data.lock.id).to_be(made.data.lock.id)
+      expect(again.data.message).to_contain('already locked by ada')
+      expect(ask('POST', '/locks', {}).status).to_be(422)
+      expect(ask('POST', '/locks', { path: 'b.psd' }, bens()).status).to_be(201)
+
+      var paths = @(found) => found.map(@(lock) => lock.path)
+
+      expect(paths(ask('GET', '/locks').data.locks))
+          .to_be(['art/hero.psd', 'b.psd'])
+      expect(paths(ask('GET', '/locks?path=b.psd').data.locks)).to_be(['b.psd'])
+
+      var first = ask('GET', '/locks?limit=1').data
+
+      expect(paths(first.locks)).to_be(['art/hero.psd'])
+      expect(
+        paths(
+          ask('GET', '/locks?limit=1&cursor=${first.next_cursor}').data.locks,
+        ),
+      )
+          .to_be(['b.psd'])
+
+      var known = ask('POST', '/locks/verify', {}).data
+
+      expect(paths(known.ours)).to_be(['art/hero.psd'])
+      expect(paths(known.theirs)).to_be(['b.psd'])
+
+      var unlock = '/locks/${made.data.lock.id}/unlock'
+
+      expect(ask('POST', unlock, {}, bens()).status).to_be(403)
+      expect(ask('POST', unlock, { force: true }, bens()).status).to_be(403)
+      expect(
+        ask(
+          'POST',
+          '/locks/${known.theirs[0].id}/unlock',
+          { force: true },
+          basic(token_for(as_ada, ['repo:admin'])),
+        ).status,
+      )
+          .to_be(200)
+      expect(ask('POST', unlock, {}).status).to_be(200)
+      expect(ask('POST', unlock, {}).status).to_be(404)
+      expect(ask('GET', '/locks').data.locks).to_be_empty()
+    })
+
+    it('checks that the content was uploaded before a push', @{
+      var client = Client()
+      var url = gitango.url.replace('://', '://x:${token}@') +
+          '/${repository.path()}.git'
+      var content = crypto.random_bytes(2000)
+
+      client.must(['clone', '--quiet', url, 'work'])
+      client.commit('work', 'model.bin', pointer(content))
+
+      var push = @() => client.git(['push', 'origin', 'main'], 'work')
+      var said = push().said
+
+      expect(said).to_contain("wasn't uploaded to Git LFS")
+      expect(said).to_contain('model.bin')
+      send(content)
+      expect(push().status).to_be(0)
+
+      # The content of a fork or a copy is there too.
+      repositories.set_visibility(as_ada, repository, 'public')
+
+      var fork = repositories.fork(
+        as_ben,
+        repositories.by_id(as_ada, repository.id),
+        {},
+      )
+
+      var give_up_at = time() + 10
+
+      while repositories.by_id(as_ben, fork.id).state != 'ready' and
+          time() < give_up_at {
+        os.sleep(0.05)
+      }
+
+      expect(lfs.find(as_ben, fork, hash.sha256(content))).not.to_be_nil()
+      client.remove()
+    })
+
+    it('gives SSH clients a permission for HTTP', @{
+      var client = Client()
+      var content = crypto.random_bytes(1000)
+
+      ssh_keys.add(as_ada, ada, {
+        title: 'laptop ${count}',
+        content: client.use_key(),
+      })
+
+      var given = json.decode(
+        client.ssh(ssh_port, [
+          'git@localhost',
+          'git-lfs-authenticate',
+          '${repository.path()}.git',
+          'upload',
+        ]).said,
+      )
+
+      expect(given.href)
+          .to_be('${gitango.url}/${repository.path()}.git/info/lfs')
+      expect(batch('upload', [content], given.header).status).to_be(200)
+      expect(
+        client.ssh(ssh_port, [
+          'git@localhost',
+          'git-lfs-authenticate ada/missing upload',
+        ]).said,
+      )
+          .to_contain('Repository not found.')
+      client.remove()
+    })
+
+    it('works with the Git LFS client, if it is installed', @{
+      var client = Client()
+
+      if client.git(['lfs', 'version']).status == 0 {
+        var url = gitango.url.replace('://', '://x:${token}@') +
+            '/${repository.path()}.git'
+        var content = crypto.random_bytes(60000)
+
+        client.must(['lfs', 'install', '--skip-repo'])
+        client.must(['clone', '--quiet', url, 'work'])
+        client.must(['lfs', 'track', '*.bin'], 'work')
+        client.commit('work', 'model.bin', content)
+        client.must(['push', '--quiet', 'origin', 'main'], 'work')
+        client.must(['clone', '--quiet', url, 'copy'])
+        expect(
+          hash.sha256(
+            file(
+              os.join_paths(client.folder, 'copy', 'model.bin'),
+              'rb',
+            ).read(),
+          ),
+        )
+            .to_be(hash.sha256(content))
+        client.must(['lfs', 'lock', 'model.bin'], 'work')
+        expect(client.must(['lfs', 'locks'], 'work')).to_contain('model.bin')
+        client.must(['lfs', 'unlock', 'model.bin'], 'work')
+
+        # Over SSH, with a second file.
+        ssh_keys.add(as_ada, ada, {
+          title: 'laptop ${count}',
+          content: client.use_key(),
+        })
+        client.must([
+          'remote',
+          'set-url',
+          'origin',
+          'ssh://git@localhost:${ssh_port}/${repository.path()}.git',
+        ], 'work')
+        client.commit('work', 'second.bin', crypto.random_bytes(60000))
+        client.must(['push', '--quiet', 'origin', 'main'], 'work')
+        expect(conn.count('lfs_repos', { repository_id: repository.id }))
+            .to_be(2)
+      }
+
+      client.remove()
+    })
+  })
+}
+
+# The part of a job's context that a cleanup needs.
+class JobStandIn {
+  var db
+  var config
+
+  @new(conn, settings) {
+    self.db = conn
+    self.config = settings
+  }
+
+  renew() {}
+}

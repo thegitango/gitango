@@ -1,0 +1,544 @@
+/**
+ * @module app.web.lfs
+ *
+ * Git LFS over HTTP: the batch API, uploads, downloads and file locks.
+ *
+ * https://github.com/git-lfs/git-lfs/tree/main/docs/api
+ */
+
+import hash
+import json
+import jwt
+
+import ..domain.access
+import ..domain.accounts
+import ..domain.lfs
+import ..domain.repositories
+import ..domain.services
+import ..errors {
+  BadRequest,
+  GitangoError,
+  Invalid,
+  NotFound,
+  SignInNeeded,
+  TooLarge,
+}
+import ..storage
+import ..words { read_number, timestamp }
+import .git
+
+var _TYPE = 'application/vnd.git-lfs+json'
+
+# How long the address of an upload or download works, in seconds. Large files
+# can take a while.
+var _VALID_FOR = 14400
+
+# The maximum number of files in one request.
+var _MOST = 1000
+
+# The maximum length of a path, in characters.
+var _LONGEST_PATH = 4096
+
+# How many locks are listed at once.
+var _LOCKS = 100
+
+/**
+ * The Git command that needs the same access as each operation.
+ *
+ * @type dict
+ */
+var OPERATIONS = { download: 'git-upload-pack', upload: 'git-receive-pack' }
+
+/**
+ * @param HttpServer server
+ * @param Site site
+ */
+def register(server, site) {
+  var base = '/:owner/:repo/info/lfs'
+
+  for route in [
+    ['POST', '/objects/batch', batch],
+    ['POST', '/objects/verify', verify],
+    ['GET', '/objects/:oid', download],
+    ['PUT', '/objects/:oid/:size', upload],
+    ['GET', '/locks', list_locks],
+    ['POST', '/locks', add_lock],
+    ['POST', '/locks/verify', verify_locks],
+    ['POST', '/locks/:id/unlock', remove_lock],
+  ] {
+    server.transfer(
+      route[0],
+      base + route[1],
+      site.transfer(_handler(route[2])),
+    )
+  }
+}
+
+# Errors have to be JSON. In a separate function because closures in a loop
+# share the loop variable.
+def _handler(action) {
+  return @(transfer) {
+    catch {
+      action(transfer)
+    } as problem
+
+    if problem == nil {
+      return
+    }
+
+    if !instance_of(problem, GitangoError) {
+      raise problem
+    }
+
+    if instance_of(problem, SignInNeeded) {
+      transfer.response.headers.set('LFS-Authenticate', 'Basic realm="Gitango"')
+    }
+
+    _give(transfer, {
+      message: problem.message,
+      documentation_url: 'https://github.com/git-lfs/git-lfs/tree/main/docs/api',
+    }, problem.status)
+  }
+}
+
+def _give(transfer, data, status) {
+  transfer.response.json(data, status == nil ? 200 : status)
+  transfer.response.headers.set('Content-Type', _TYPE)
+}
+
+# Reads a JSON request. Only file uploads have a large body.
+def _read(transfer) {
+  var text = bytes(0)
+  var limit = transfer.site.config.get('web.max_form_size')
+
+  while true {
+    var piece = transfer.read()
+
+    if piece.is_empty() {
+      break
+    }
+
+    text.extend(piece)
+
+    if text.length() > limit {
+      raise TooLarge(limit)
+    }
+  }
+
+  var sent = nil
+
+  catch {
+    sent = json.decode(text.to_string())
+  } as _unreadable
+
+  if !is_dict(sent) {
+    raise BadRequest('The request body must be a JSON object.')
+  }
+
+  return sent
+}
+
+# Runs `body` with the context and the repository, if the client is allowed to
+# run `operation`.
+def _within(transfer, operation, body) {
+  return transfer.with_context(@(context) {
+    var grant = _grant_of(transfer, context)
+
+    if grant == nil {
+      git.recognize(transfer, context)
+    } else {
+      _accept_grant(context, grant, operation)
+    }
+
+    var repository = git.repository_of(transfer, context)
+
+    if grant != nil and grant.repository != repository.id {
+      raise NotFound('Repository not found.')
+    }
+
+    if context.actor == nil and
+        context.deploy_key == nil and
+        operation == 'upload' and
+        !access.can(context, repository, 'write') {
+      raise git.ask(transfer, 'Sign in with an access token to upload files.')
+    }
+
+    services.check(context, repository, OPERATIONS[operation])
+
+    return body(context, repository)
+  })
+}
+
+def _key(context) {
+  return context.secrets().key_for('lfs')
+}
+
+/**
+ * A short lived permission for the files of one repository. SSH clients get
+ * one, because files are always transferred over HTTP.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string operation: `download` or `upload`
+ * @returns dict: the `header` to send and `expires_in`, in seconds
+ */
+def grant(context, repository, operation: string) {
+  var token = jwt.sign(
+    {
+      repository: repository.id,
+      operation,
+      actor: context.actor == nil ? nil : context.actor.id,
+      deploy_key: context.deploy_key == nil ? nil : context.deploy_key.id,
+    },
+    _key(context),
+    { algorithm: jwt.HS256, expires_in: _VALID_FOR },
+  )
+
+  return {
+    header: { Authorization: 'GitangoLfs ${token}' },
+    expires_in: _VALID_FOR,
+  }
+}
+
+# Reads a permission from `grant()`.
+def _grant_of(transfer, context) {
+  var header = transfer.request.header('authorization', '')
+
+  if !header.starts_with('GitangoLfs ') {
+    return nil
+  }
+
+  catch {
+    return jwt.verify(header[11,], _key(context), {
+      algorithms: [jwt.HS256],
+    })
+  } as _invalid {
+    raise git.ask(transfer, 'This permission has expired. Try again.')
+  }
+}
+
+def _accept_grant(context, grant, operation) {
+  import ..domain.deploy_keys { DeployKey }
+
+  # Someone who can upload files can also download them.
+  if operation == 'upload' and grant.operation != 'upload' {
+    raise NotFound('Repository not found.')
+  }
+
+  if grant.actor != nil {
+    context.actor = accounts.find(context, grant.actor)
+  }
+
+  if grant.deploy_key != nil {
+    context.deploy_key = context.db.model(DeployKey).find_by({
+      id: grant.deploy_key,
+    })
+  }
+}
+
+/**
+ * Tells the client where to upload or download files.
+ *
+ * @param Transfer transfer
+ */
+def batch(transfer) {
+  var sent = _read(transfer)
+  var operation = sent.get('operation', nil)
+  var objects = sent.get('objects', nil)
+  var transfers = sent.get('transfers', nil)
+
+  if !OPERATIONS.contains(operation) {
+    raise Invalid("The operation must be download or upload.")
+  }
+
+  if !is_list(objects) or objects.length() > _MOST {
+    raise Invalid('A request can have up to ${_MOST} objects.')
+  }
+
+  if is_list(transfers) and
+      !transfers.is_empty() and
+      !transfers.contains('basic') {
+    raise Invalid('Only the basic transfer type is supported.')
+  }
+
+  if sent.get('hash_algo', 'sha256') != 'sha256' {
+    raise Invalid('Only SHA-256 is supported.')
+  }
+
+  _give(
+    transfer,
+    _within(transfer, operation, @(context, repository) {
+      var pass = grant(context, repository, operation)
+
+      return {
+        transfer: 'basic',
+        hash_algo: 'sha256',
+        objects: objects.map(@(object) {
+          return _describe(context, repository, operation, object, pass)
+        }),
+      }
+    }),
+  )
+}
+
+# The answer for one file of a batch.
+def _describe(context, repository, operation, object, pass) {
+  if !is_dict(object) or
+      !lfs.is_oid(object.get('oid', nil)) or
+      !is_number(object.get('size', nil)) or
+      object.size < 0 {
+    raise Invalid('Each object needs an oid and a size.')
+  }
+
+  var shown = { oid: object.oid, size: object.size, authenticated: true }
+  var found = lfs.find(context, repository, object.oid)
+  var base = context.config.url('/${repository.path()}.git/info/lfs/objects')
+
+  if operation == 'download' {
+    if found == nil {
+      shown['error'] = { code: 404, message: 'This file was never uploaded.' }
+    } else {
+      shown['actions'] = { download: _link('${base}/${object.oid}', pass) }
+    }
+
+    return shown
+  }
+
+  var limit = context.config.get('lfs.max_file_size')
+
+  if limit > 0 and object.size > limit {
+    shown['error'] = { code: 422, message: TooLarge(limit).message }
+  } else if found == nil {
+    shown['actions'] = {
+      upload: _link('${base}/${object.oid}/${object.size}', pass),
+      verify: _link('${base}/verify', pass),
+    }
+  }
+
+  return shown
+}
+
+def _link(href, pass) {
+  return { href, header: pass.header, expires_in: pass.expires_in }
+}
+
+/**
+ * Receives a file.
+ *
+ * @param Transfer transfer
+ */
+def upload(transfer) {
+  var request = transfer.request
+  var oid = request.param('oid')
+  var size = read_number(request.param('size'), -1)
+  var limit = transfer.site.config.get('lfs.max_file_size')
+
+  if !lfs.is_oid(oid) or size < 0 {
+    raise BadRequest()
+  }
+
+  if limit > 0 and size > limit {
+    raise TooLarge(limit)
+  }
+
+  # Checks the permission before the upload, because that can take a while.
+  _within(transfer, 'upload', @(context, repository) => nil)
+
+  var path = storage.open(transfer.site.config).scratch_path()
+  var sum = hash.Hasher('sha256')
+  var received = transfer.save(path, size, @(piece) {
+    sum.update(piece)
+  })
+
+  if received != size or sum.digest() != oid {
+    file(path).delete()
+
+    raise Invalid("The content doesn't match the oid and the size.")
+  }
+
+  catch {
+    _within(transfer, 'upload', @(context, repository) {
+      lfs.add(context, repository, oid, size, path)
+    })
+  } as problem
+
+  if problem != nil {
+    if file(path).exists() {
+      file(path).delete()
+    }
+
+    raise problem
+  }
+
+  transfer.response.status = 200
+}
+
+/**
+ * Confirms that a file has arrived.
+ *
+ * @param Transfer transfer
+ */
+def verify(transfer) {
+  var sent = _read(transfer)
+  var found = _within(transfer, 'upload', @(context, repository) {
+    return lfs.is_oid(sent.get('oid', nil))
+        ? lfs.find(context, repository, sent.oid)
+        : nil
+  })
+
+  if found == nil or found.size != sent.get('size', nil) {
+    raise NotFound("This file wasn't uploaded.")
+  }
+
+  _give(transfer, {})
+}
+
+/**
+ * Sends a file.
+ *
+ * @param Transfer transfer
+ */
+def download(transfer) {
+  var oid = transfer.request.param('oid')
+  var found = _within(transfer, 'download', @(context, repository) {
+    return lfs.is_oid(oid) ? lfs.find(context, repository, oid) : nil
+  })
+
+  if found == nil {
+    raise NotFound('File not found.')
+  }
+
+  transfer.send_file(
+    storage.open(transfer.site.config).path_of(lfs.key_of(oid)),
+  )
+}
+
+def _lock_shape(lock) {
+  return {
+    id: '${lock.id}',
+    path: lock.path,
+    locked_at: timestamp(lock.created_at),
+    owner: { name: lock.account.name },
+  }
+}
+
+# One page of locks. The cursor is the id of the last lock on the page.
+def _page_of_locks(context, repository, given) {
+  var limit = given.get('limit', _LOCKS).max(1).min(_LOCKS)
+  var found = lfs.locks(context, repository, {
+    path: given.get('path', nil),
+    id: given.get('id', nil),
+    after: given.get('cursor', nil),
+    limit: limit + 1,
+  })
+  var shown = found.take(limit)
+
+  return {
+    locks: shown,
+    next: found.length() > limit ? '${shown.last().id}' : nil,
+  }
+}
+
+/**
+ * Lists the locks.
+ *
+ * @param Transfer transfer
+ */
+def list_locks(transfer) {
+  var request = transfer.request
+  var number = @(name) {
+    var text = request.query_param(name, nil)
+
+    return text == nil or text.is_empty() ? nil : read_number(text, 0)
+  }
+  var path = request.query_param('path', nil)
+  var limit = number('limit')
+  var found = _within(transfer, 'download', @(context, repository) {
+    return _page_of_locks(context, repository, {
+      path: path == '' ? nil : path,
+      id: number('id'),
+      cursor: number('cursor'),
+      limit: limit == nil or limit == 0 ? _LOCKS : limit,
+    })
+  })
+
+  _give(transfer, {
+    locks: found.locks.map(_lock_shape),
+    next_cursor: found.next == nil ? '' : found.next,
+  })
+}
+
+/**
+ * Lists the locks of the user and those of others, which Git LFS does before a
+ * push.
+ *
+ * @param Transfer transfer
+ */
+def verify_locks(transfer) {
+  var sent = _read(transfer)
+  var cursor = sent.get('cursor', nil)
+  var limit = sent.get('limit', nil)
+
+  _give(
+    transfer,
+    _within(transfer, 'upload', @(context, repository) {
+      var found = _page_of_locks(context, repository, {
+        cursor: is_string(cursor) ? read_number(cursor, 0) : nil,
+        limit: is_number(limit) and limit > 0 ? limit : _LOCKS,
+      })
+      var is_mine = @(lock) {
+        return context.actor != nil and lock.account_id == context.actor.id
+      }
+
+      return {
+        ours: found.locks.filter(is_mine).map(_lock_shape),
+        theirs: found.locks.filter(@(lock) => !is_mine(lock)).map(_lock_shape),
+        next_cursor: found.next == nil ? '' : found.next,
+      }
+    }),
+  )
+}
+
+/**
+ * Locks a file.
+ *
+ * @param Transfer transfer
+ */
+def add_lock(transfer) {
+  var sent = _read(transfer)
+  var path = sent.get('path', nil)
+
+  if !is_string(path) or path.is_empty() or path.length() > _LONGEST_PATH {
+    raise Invalid('Enter the path of a file.')
+  }
+
+  var made = _within(transfer, 'upload', @(context, repository) {
+    return lfs.lock(context, repository, path)
+  })
+
+  if !made.is_new {
+    _give(transfer, {
+      lock: _lock_shape(made.lock),
+      message: '${path} is already locked by ${made.lock.account.name}.',
+    }, 409)
+
+    return
+  }
+
+  _give(transfer, { lock: _lock_shape(made.lock) }, 201)
+}
+
+/**
+ * Removes a lock.
+ *
+ * @param Transfer transfer
+ */
+def remove_lock(transfer) {
+  var sent = _read(transfer)
+  var id = read_number(transfer.request.param('id'), 0)
+  var lock = _within(transfer, 'upload', @(context, repository) {
+    return lfs.unlock(context, repository, id, sent.get('force', false) == true)
+  })
+
+  _give(transfer, { lock: _lock_shape(lock) })
+}

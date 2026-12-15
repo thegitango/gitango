@@ -1,0 +1,307 @@
+/**
+ * @module app.web.git
+ *
+ * Git over HTTP.
+ *
+ * A client first asks for the branches and tags, and then sends one or more
+ * requests to fetch or push. Each request runs the Git command for it, and the
+ * data is passed on as it arrives.
+ */
+
+import compress.gzip { GzipDecoder }
+
+import ..domain.access
+import ..domain.access_tokens
+import ..domain.repositories
+import ..domain.services
+import ..errors { BadRequest, Forbidden, NotFound, SignInNeeded }
+import .credentials
+
+# How much output is sent at once, in bytes.
+var _PIECE = 65536
+
+# The most data that a single part of a compressed request can contain, in
+# bytes.
+var _UNPACKED = 67108864
+
+# The services a client can ask for over HTTP.
+var _SERVICES = ['git-upload-pack', 'git-receive-pack']
+
+/**
+ * @param HttpServer server
+ * @param Site site
+ */
+def register(server, site) {
+  server.transfer('GET', '/:owner/:repo/info/refs', site.transfer(advertise))
+  server.transfer(
+    'POST',
+    '/:owner/:repo/git-upload-pack',
+    site.transfer(@(transfer) => _serve(transfer, 'git-upload-pack')),
+  )
+  server.transfer(
+    'POST',
+    '/:owner/:repo/git-receive-pack',
+    site.transfer(@(transfer) => _serve(transfer, 'git-receive-pack')),
+  )
+}
+
+/**
+ * Identifies the user of a request from Git or Git LFS.
+ *
+ * @param Transfer transfer
+ * @param Context context: gets the user and the token
+ * @throws SignInNeeded if the token isn't valid
+ */
+def recognize(transfer, context) {
+  var token = credentials.token_in(transfer.request)
+
+  if token == nil {
+    return
+  }
+
+  var found = access_tokens.find(context, token)
+
+  if found == nil {
+    raise ask(
+      transfer,
+      access_tokens.looks_right(token)
+          ? 'This access token is invalid or has expired.'
+          : "Passwords don't work with Git. Use an access token as the password. " +
+                'Create one at ${context.config.url("/settings/tokens")}',
+    )
+  }
+
+  context.actor = found.account
+  context.token = found.token
+}
+
+/**
+ * Asks the client for a username and a password.
+ *
+ * @param Transfer transfer
+ * @param string message
+ * @returns SignInNeeded: the error to raise
+ */
+def ask(transfer, message: string) {
+  transfer.response.headers.set('WWW-Authenticate', 'Basic realm="Gitango"')
+
+  return SignInNeeded(message)
+}
+
+/**
+ * Finds the repository in the address.
+ *
+ * Without a user, a repository that doesn't exist looks the same as a private
+ * one, and Git asks for a password in both cases.
+ *
+ * @param Transfer transfer
+ * @param Context context
+ * @returns Repository
+ * @throws SignInNeeded
+ * @throws NotFound
+ */
+def repository_of(transfer, context) {
+  var request = transfer.request
+
+  catch {
+    return repositories.named(
+      context,
+      request.param('owner'),
+      request.param('repo'),
+    )
+  } as problem {
+    if instance_of(problem, NotFound) and context.actor == nil {
+      raise ask(transfer, 'Sign in with an access token to continue.')
+    }
+
+    raise problem
+  }
+}
+
+# Checks the request and starts the command. The database connection is
+# returned before any data is transferred.
+def _open(transfer, service, words) {
+  var request = transfer.request
+
+  return transfer.with_context(@(context) {
+    recognize(transfer, context)
+
+    var repository = repository_of(transfer, context)
+
+    if context.actor == nil and
+        !access.can(context, repository, services.SERVICES[service]) {
+      raise ask(transfer, 'Sign in with an access token to push.')
+    }
+
+    services.check(context, repository, service)
+
+    return services.start(context, repository, service, {
+      via: 'http',
+      words: ['--stateless-rpc'] + words,
+      protocol: request.header('git-protocol', nil),
+      address: '${request.param("owner")}/${request.param("repo").replace("/\\.git$/i", "")}',
+    })
+  })
+}
+
+# Sends the output of a command.
+def _answer(transfer, running, type, first) {
+  var headers = transfer.response.headers
+
+  headers.set('Content-Type', type)
+  headers.set('Cache-Control', 'no-cache, no-store')
+
+  transfer.send(@(writer) {
+    catch {
+      writer.write(first)
+
+      while true {
+        var piece = running.process.read_stdout(_PIECE)
+
+        if piece.is_empty() {
+          break
+        }
+
+        writer.write(piece)
+      }
+    } as problem
+
+    # The client has disconnected.
+    if problem != nil {
+      running.stop()
+    }
+
+    running.process.wait()
+    running.report(transfer.site.log)
+
+    if problem != nil {
+      raise problem
+    }
+  })
+}
+
+/**
+ * Lists the branches and tags, and what the server supports.
+ *
+ * @param Transfer transfer
+ */
+def advertise(transfer) {
+  var service = transfer.request.query_param('service', nil)
+
+  if !_SERVICES.contains(service) {
+    raise Forbidden(
+      service == nil
+          ? "This version of Git is too old. Update it and try again."
+          : "The service ${service} isn't supported.",
+    )
+  }
+
+  var running = _open(transfer, service, ['--http-backend-info-refs'])
+
+  running.process.close_stdin()
+
+  var first = running.process.read_stdout(_PIECE)
+
+  if first.is_empty() {
+    raise _failure(running)
+  }
+
+  # Clients that use version 2 of the protocol don't expect this line.
+  if transfer.request.header('git-protocol', '').contains('version=2') and
+      service == 'git-upload-pack' {
+    _answer(transfer, running, 'application/x-${service}-advertisement', first)
+
+    return
+  }
+
+  var line = '# service=${service}\n'
+  var head = '${_hex(line.length() + 4)}${line}0000'.to_bytes()
+
+  head.extend(first)
+  _answer(transfer, running, 'application/x-${service}-advertisement', head)
+}
+
+# The length of a line in the format of the Git protocol.
+def _hex(length) {
+  return length.hex().lpad(4, '0')
+}
+
+def _failure(running) {
+  running.process.wait()
+
+  return Error(
+    'git failed: ${running.process.read_stderr().to_string().trim()}',
+  )
+}
+
+# Passes the request to the command, and its output to the client.
+def _serve(transfer, service) {
+  var request = transfer.request
+
+  if request.header('content-type', '') != 'application/x-${service}-request' {
+    raise BadRequest("This isn't a request from Git.")
+  }
+
+  var running = _open(transfer, service, [])
+
+  catch {
+    _pass_on(transfer, running.process)
+  } as problem
+
+  if problem != nil {
+    running.stop()
+
+    raise problem
+  }
+
+  _answer(
+    transfer,
+    running,
+    'application/x-${service}-result',
+    running.process.read_stdout(_PIECE),
+  )
+}
+
+def _pass_on(transfer, process) {
+  var encoding = transfer.request.header('content-encoding', 'identity').lower()
+  var decoder = ['gzip', 'x-gzip'].contains(encoding)
+      ? GzipDecoder(bytes(0))
+      : nil
+  var is_open = true
+
+  if decoder == nil and encoding != 'identity' {
+    raise BadRequest("The encoding ${encoding} isn't supported.")
+  }
+
+  while true {
+    var piece = transfer.read()
+
+    if piece.is_empty() {
+      break
+    }
+
+    # A client only reads the answer after it has sent everything, so the rest
+    # is read even if Git has already rejected the push.
+    if is_open {
+      var data = piece
+
+      if decoder != nil {
+        catch {
+          data = decoder.feed(piece, _UNPACKED)
+        } as _damaged {
+          raise BadRequest("The compressed request couldn't be read.")
+        }
+      }
+
+      catch {
+        process.write_stdin(data)
+      } as _closed {
+        is_open = false
+      }
+    }
+
+    piece.dispose()
+  }
+
+  process.close_stdin()
+}
