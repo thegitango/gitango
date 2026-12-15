@@ -1,6 +1,5 @@
-// The light, dark and system switch, in somebody's menu and at the foot of
-// pages for strangers. The choice is kept in a cookie so the server draws
-// the next page right.
+// The theme switch in the user menu and the footer. The theme is stored in a
+// cookie, so the server renders the next page with it.
 (() => {
   const root = document.documentElement;
   const choices = [...document.querySelectorAll('[data-theme-switch] input')];

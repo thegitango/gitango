@@ -1,5 +1,5 @@
-// Buttons that copy a field or a list. They stay hidden where the browser
-// doesn't let a page write to the clipboard, which takes HTTPS.
+// Copy buttons. They stay hidden if the clipboard isn't available, which
+// requires HTTPS.
 (() => {
   if (!navigator.clipboard) {
     return;

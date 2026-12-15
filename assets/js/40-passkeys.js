@@ -1,5 +1,5 @@
-// Making a passkey, and signing in with one. Everything about them stays
-// hidden in browsers that can't.
+// Adds passkeys and signs in with them. Everything related to passkeys stays
+// hidden in browsers without support.
 (() => {
   const credentials = window.PublicKeyCredential;
 
@@ -20,7 +20,7 @@
       body: JSON.stringify(body),
     });
 
-    // Somebody who took too long is sent off to show who they are again.
+    // The server redirects if the user has to confirm their identity again.
     if (answer.redirected) {
       location.assign(answer.url);
 
@@ -36,7 +36,7 @@
     return said;
   };
 
-  // Runs something, and says under the button why it didn't work.
+  // Runs an action and shows errors below the button.
   const attempt = async (near, button, action) => {
     const problem = near.querySelector('[data-passkey-problem]');
 
@@ -46,7 +46,7 @@
     try {
       await action();
     } catch (error) {
-      // The browser says this when somebody closes its window.
+      // The user closed the browser's passkey dialog.
       const gaveUp = ['NotAllowedError', 'AbortError'].includes(error.name);
 
       problem.textContent = gaveUp

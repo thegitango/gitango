@@ -1,7 +1,7 @@
 # openpgp
 
-Reads OpenPGP public keys and checks signatures made with them, following
-RFC 9580. It doesn't make keys, sign or decrypt.
+Parses OpenPGP public keys and verifies signatures, following RFC 9580. It
+doesn't create keys, sign or decrypt.
 
 ```zuri
 import openpgp
@@ -13,25 +13,26 @@ echo key.emails()
 
 var signature = openpgp.read_signature(armored_signature)
 
-# `nil` when it's good, or a word such as `bad`, `expired` or `revoked`.
+# `nil` if the signature is valid, or a reason such as `bad` or `expired`.
 echo signature.problem_with(key, document)
 ```
 
-Only what a key vouches for counts. A name or subkey without a proper
-signature from the main key is left out, and so is a signing subkey that
-doesn't vouch for the key in return.
+Only parts of a key with a valid signature are used. User ids and subkeys
+that aren't signed by the primary key are left out, and so are signing
+subkeys that don't sign the primary key.
 
-To find the key for a signature, look for `signature.fingerprint` or, when
-that's `nil`, `signature.key_id` among the main key and its `subkeys`. Both
-are only hints. `problem_with()` is what proves it.
+To find the key for a signature, compare `signature.fingerprint` with the
+fingerprints of your keys and their `subkeys`. If it's `nil`, use
+`signature.key_id`. Both values can be forged, so always call
+`problem_with()`.
 
-## What it knows
+## Supported algorithms
 
-- Keys: Ed25519, RSA from 2048 bits up, and ECDSA on P-256, P-384 and P-521,
-  in versions 4 and 6 of the format
-- Hashes: SHA-256, SHA-384, SHA-512 and SHA-3. A document signed with SHA-1
-  is `weak`.
-- ECDSA only with the hash that goes with its curve, which is what GnuPG
-  picks by itself
+- Keys: Ed25519, RSA with at least 2048 bits, and ECDSA with P-256, P-384 and
+  P-521. Key versions 4 and 6 are supported.
+- Hashes: SHA-256, SHA-384, SHA-512 and SHA-3. Documents signed with SHA-1
+  are reported as `weak`.
+- ECDSA signatures must use the hash that matches the curve, which is the
+  default in GnuPG.
 
-DSA and Ed448 keys are refused with a message that says so.
+DSA and Ed448 keys aren't supported.

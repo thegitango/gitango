@@ -1,41 +1,42 @@
 # webauthn
 
-The server's half of passkeys. It makes the challenges and checks what
-`navigator.credentials` sends back, following WebAuthn level 3.
+The server side of passkeys, following WebAuthn level 3. It creates
+challenges and verifies the credentials from `navigator.credentials`.
 
 ```zuri
 import webauthn
 
-# When somebody adds a passkey.
-var asked = webauthn.challenge()
+# Register a passkey.
+var challenge = webauthn.challenge()
 var expected = {
-  challenge: asked,
+  challenge,
   origins: ['https://example.com'],
   site: 'example.com',
   verify_user: true,
 }
 var passkey = webauthn.register(request.json_body(), expected)
 
-# When they sign in with it. `stored` is the passkey from before.
+# Sign in. `stored` is the saved passkey.
 expected.extend(stored)
 
-var seen = webauthn.authenticate(request.json_body(), expected)
+var result = webauthn.authenticate(request.json_body(), expected)
 ```
 
-In the page, pass `credential.toJSON()` on as it is, and ask for
-`attestation: 'none'` and the kinds of key in `webauthn.ALGORITHMS`.
+In the browser, send `credential.toJSON()` without changes. Use
+`attestation: 'none'` and the algorithms in `webauthn.ALGORITHMS`.
 
-A challenge is good for one answer. Keep it on the server, such as in the
-session, and throw it away as soon as anything comes back. After each sign
-in, save the new `sign_count`.
+Store the challenge on the server, for example in the session. Accept it only
+once, and delete it even if the verification fails. After each sign in, save
+the new `sign_count`.
 
-Anything wrong raises `WebAuthnError`. Its `reason` is one word, such as
-`challenge`, `origin` or `copied`, and its message is meant for a log.
+Invalid responses raise `WebAuthnError`. Its `reason` is a short code, such as
+`challenge`, `origin` or `copied`. Its message is for the log.
 
-## What it leaves out
+## Limitations
 
-- It doesn't check which company made an authenticator, so there's no way to
-  allow only certain models.
-- Keys are Ed25519, P-256 with SHA-256, or RSA of at least 2048 bits with
-  SHA-256. That covers every current phone, computer and security key.
-- Extensions are skipped over.
+- Attestation isn't checked, so you can't restrict which authenticator models
+  are allowed.
+- Supported keys are Ed25519, P-256 with SHA-256, and RSA with SHA-256 and at
+  least 2048 bits. This covers all current phones, computers and security
+  keys.
+- Extensions are ignored.

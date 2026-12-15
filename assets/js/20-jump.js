@@ -1,4 +1,4 @@
-// A slash puts the cursor in the search box, from anywhere but a field.
+// Pressing / moves the focus to the search box, except inside a form field.
 (() => {
   const box = document.querySelector('[data-jump]');
 
