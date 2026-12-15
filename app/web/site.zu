@@ -1,0 +1,441 @@
+/**
+ * @module app.web.site
+ *
+ * What every isolate that answers requests carries with it, and the one
+ * place where a request gets its log line, its security headers and, if
+ * something goes wrong, its error page.
+ */
+
+import http.errors {
+  ConnectionError,
+  ProtocolError,
+  TimeoutError,
+  TooLargeError,
+}
+import http.util
+import wire
+
+import ..db
+import ..errors { GitangoError, NotFound, TooLarge }
+import ..logs
+import ..networks { Networks }
+import ..paths
+import ..version { VERSION }
+import .assets
+import .client
+import .icons
+import .visit { Visit }
+
+# What a page may load and where it may send things. Styles may be set on
+# an element, for widths and label colors, but never in a style sheet
+# written into the page.
+var _CONTENT_POLICY = '; '.join([
+  "default-src 'self'",
+  "img-src 'self' data:",
+  "script-src 'self'",
+  "style-src 'self'",
+  "style-src-attr 'unsafe-inline'",
+  "connect-src 'self'",
+  "frame-ancestors 'none'",
+  "form-action 'self'",
+  "base-uri 'none'",
+  "object-src 'none'",
+])
+
+# How long a browser remembers to use HTTPS, in seconds.
+var _HTTPS_MEMORY = 31536000
+
+# Addresses asked for so often that they'd drown out the rest of the log.
+var _QUIET = ['/assets/', '/healthz', '/readyz', '/favicon.ico']
+
+# What an error page says above its message.
+var _TITLES = {
+  400: "That request didn't make sense",
+  401: 'Sign in first',
+  403: "You can't do that here",
+  404: 'Nothing here',
+  405: "That isn't how this page works",
+  409: 'Something changed in the meantime',
+  413: 'That was too big',
+  422: 'Something needs fixing',
+  429: 'Slow down a little',
+  500: 'Something broke on our side',
+  503: 'A bit busy right now',
+}
+
+/**
+ * One isolate's side of Gitango.
+ */
+class Site {
+
+  /**
+   * @type Config
+   */
+  var config
+
+  /**
+   * @type Pool
+   */
+  var pool
+
+  /**
+   * @type Logger
+   */
+  var log
+
+  var _bundle
+  var _proxies
+  var _templates
+
+  @new(config, bundle: dict, label: string) {
+    self.config = config
+    self.pool = db.pool(config)
+    self.log = logs.named(label)
+    self._bundle = bundle
+    self._proxies = Networks(config.get('web.trusted_proxies'))
+    self._templates = wire({
+      root: paths.templates(),
+      auto_reload: config.get('dev'),
+    })
+
+    self._templates.register_global('site_name', config.get('name'))
+    self._templates.register_global('version', VERSION)
+    self._templates.register_global('asset', @(name) {
+      return self.assets().names[name]
+    })
+    self._templates.register_global('icon', @(name, size) {
+      return wire.safe(icons.draw(name, size))
+    })
+  }
+
+  /**
+   * The styles, scripts and images, built again first if one has changed
+   * while working on Gitango.
+   *
+   * @returns dict
+   */
+  assets() {
+    if self.config.get('dev') {
+      self._bundle = assets.refresh(self._bundle)
+    }
+
+    return self._bundle
+  }
+
+  /**
+   * Fills in a template.
+   *
+   * @param string path: inside `templates`
+   * @param ?dict values
+   * @returns string
+   */
+  render(path: string, values: ?dict) {
+    return self._templates.render(path, values == nil ? {} : values)
+  }
+
+  /**
+   * Turns a function that takes a `Visit` into a route handler, with a
+   * database connection for as long as it runs.
+   *
+   * @param function(1) action
+   * @returns function(2)
+   */
+  page(action) {
+    return @(request, response) {
+      self.pool.with_connection(@(conn) {
+        action(Visit(self, request, response, conn))
+      })
+    }
+  }
+
+  /**
+   * Where a request came from, looking past the proxies an admin has said
+   * can be trusted.
+   *
+   * @param HttpRequest request
+   * @returns ?string
+   */
+  address_of(request) {
+    return client.address_of(request, self._proxies)
+  }
+
+  /**
+   * Runs `action` to fill in a response, and turns anything it raises
+   * into one. `note()` writes the log line once it's been sent.
+   *
+   * @param HttpRequest request
+   * @param HttpResponse response
+   * @param function(0) action
+   */
+  answer(request, response, action) {
+    var id = util.random_token(9)
+
+    request.context['id'] = id
+    request.context['started'] = time()
+
+    catch {
+      action()
+
+      if response.status == 405 {
+        raise _wrong_method(response)
+      }
+    } as problem
+
+    if problem != nil {
+      self._explain(request, response, problem)
+    }
+
+    self._dress(response, id)
+  }
+
+  /**
+   * Answers a request that won't be dealt with any further, and writes
+   * its log line.
+   *
+   * @param HttpRequest request
+   * @param HttpResponse response
+   * @param GitangoError problem: the reason
+   */
+  refuse(request, response, problem) {
+    self.answer(request, response, @() {
+      raise problem
+    })
+    self.note(request, response)
+  }
+
+  /**
+   * Refuses a request because of its body.
+   *
+   * @param HttpRequest request
+   * @param HttpResponse response: its status says what the matter was
+   */
+  refuse_body(request, response) {
+    var problem = GitangoError(
+      'The connection was lost before everything arrived.',
+    )
+
+    problem.status = 400
+    problem.code = 'incomplete'
+
+    if response.status == 413 {
+      problem = TooLarge(self.config.get('web.max_form_size'))
+    } else if response.status == 417 {
+      problem.message = "The server can't do what the Expect header asks."
+      problem.status = 417
+      problem.code = 'expectation_failed'
+    }
+
+    self.refuse(request, response, problem)
+  }
+
+  # Headers that every answer has.
+  _dress(response, id) {
+    var headers = response.headers
+
+    headers.set_default('Server', 'Gitango')
+    headers.set_default('X-Request-Id', id)
+    headers.set_default('X-Content-Type-Options', 'nosniff')
+    headers.set_default('Referrer-Policy', 'strict-origin-when-cross-origin')
+    headers.set_default('Content-Security-Policy', _CONTENT_POLICY)
+    headers.set_default('Cross-Origin-Opener-Policy', 'same-origin')
+    headers.set_default(
+      'Permissions-Policy',
+      'camera=(), microphone=(), geolocation=()',
+    )
+    headers.set_default('Cache-Control', 'private, no-cache')
+
+    if self.config.is_https() {
+      headers.set_default(
+        'Strict-Transport-Security',
+        'max-age=${_HTTPS_MEMORY}',
+      )
+    }
+  }
+
+  /**
+   * Writes the log line for a request.
+   *
+   * @param HttpRequest request
+   * @param HttpResponse response
+   * @param ?string remark: anything out of the ordinary
+   */
+  note(request, response, remark: ?string) {
+    var took = ((time() - request.context['started']) * 1000).round()
+    var line = '${request.method} ${request.path} ${response.status} ${took}ms'
+    var details = { id: request.context['id'], ip: self.address_of(request) }
+
+    if remark != nil {
+      line += ', ${remark}'
+    }
+
+    for prefix in _QUIET {
+      if request.path.starts_with(prefix) {
+        self.log.debug(line, details)
+
+        return
+      }
+    }
+
+    self.log.info(line, details)
+  }
+
+  # Turns an error into something the person, or their program, can read.
+  _explain(request, response, problem) {
+    var known = _known(problem)
+
+    if known == nil {
+      self.log.error(
+        '${request.method} ${request.path} failed: ${problem.message}',
+        { id: request.context['id'], trace: problem.stacktrace },
+      )
+
+      known = GitangoError(
+        "We've made a note of it. Try again, and if it keeps happening, " +
+            'tell whoever runs this server.',
+      )
+    }
+
+    response.body = bytes(0)
+    response.headers.remove('Content-Type')
+    response.headers.remove('Content-Encoding')
+    response.status = known.status
+
+    if hasprop(known, 'retry_after') {
+      response.headers.set('Retry-After', known.retry_after)
+    }
+
+    if client.wants_json(request) {
+      var body = { message: known.message, code: known.code }
+
+      if hasprop(known, 'errors') {
+        body['errors'] = known.errors
+      }
+
+      if known.status == 500 {
+        body['request_id'] = request.context['id']
+      }
+
+      response.json(body, known.status)
+
+      return
+    }
+
+    if !client.wants_page(request) {
+      response.text(known.message + '\n', known.status)
+
+      return
+    }
+
+    catch {
+      response.html(
+        self.render('pages/error.html', {
+          status: known.status,
+          title: _TITLES.get(known.status, 'Something went wrong'),
+          message: known.message,
+          id: known.status == 500 ? request.context['id'] : nil,
+          theme: client.theme_of(request),
+        }),
+        known.status,
+      )
+    } as unexpected {
+      self.log.error('the error page failed: ${unexpected.message}')
+      response.text(known.message + '\n', known.status)
+    }
+  }
+
+  /**
+   * Closes this isolate's database connections.
+   */
+  close() {
+    self.pool.close()
+  }
+}
+
+def _wrong_method(response) {
+  var problem = GitangoError(
+    "This address doesn't accept that kind of request.",
+  )
+
+  problem.status = 405
+  problem.code = 'method_not_allowed'
+
+  return problem
+}
+
+# The Gitango error that says what went wrong, or `nil` for a mistake of
+# our own.
+def _known(problem) {
+  if instance_of(problem, GitangoError) {
+    return problem
+  }
+
+  var known = nil
+
+  if instance_of(problem, TooLargeError) {
+    known = TooLarge()
+  } else if instance_of(problem, ProtocolError) {
+    known = GitangoError("The request was garbled, so we couldn't read it.")
+    known.status = 400
+    known.code = 'bad_request'
+  } else if instance_of(problem, ConnectionError) or
+      instance_of(problem, TimeoutError) {
+    known = GitangoError('The connection was lost before everything arrived.')
+    known.status = 400
+    known.code = 'incomplete'
+  }
+
+  return known
+}
+
+/**
+ * Sets up the isolate it's called in.
+ *
+ * @param Config config
+ * @param dict bundle: what `assets.build()` returned
+ * @param string label: what this isolate's log lines start with
+ * @returns Site
+ */
+def open(config, bundle: dict, label: string) {
+  logs.start(config)
+
+  return Site(config, bundle, label)
+}
+
+/**
+ * Readies a server to answer pages.
+ *
+ * @param HttpServer server
+ * @param Site site
+ * @param function(2) pages: registers the routes, given the server and
+ *    the site
+ */
+def prepare(server, site, pages) {
+  server.max_body_size = site.config.get('web.max_form_size')
+  server.server_name = 'Gitango'
+
+  server.on_error(@(problem, connection) {
+    # People close laptops and scanners knock on every door, so these are
+    # only worth seeing when looking for something.
+    if instance_of(problem, ConnectionError) or
+        instance_of(problem, TimeoutError) or
+        instance_of(problem, ProtocolError) {
+      site.log.debug('a connection failed: ${problem.message}')
+    } else {
+      site.log.error(problem.message, { trace: problem.stacktrace })
+    }
+  })
+
+  server.use(@(request, response, next) {
+    site.answer(request, response, next)
+    site.note(request, response)
+  })
+
+  server.not_found(@(request, response) {
+    raise NotFound(
+      "There's no page at this address. It may have moved, or " +
+          'the link could have a typo in it.',
+    )
+  })
+
+  pages(server, site)
+}

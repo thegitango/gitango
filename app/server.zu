@@ -1,0 +1,418 @@
+/**
+ * @module app.server
+ *
+ * Starts the isolates that make up Gitango, replaces any that fail, and
+ * stops them in the right order.
+ */
+
+import isolate
+import net
+import os
+import zuri
+
+import .db
+import .errors { ConfigError }
+import .health
+import .jobs.worker
+import .logs
+import .web.assets
+import .web.carrier
+import .web.certificate
+import .web.edge
+import .web.routes as default_routes
+
+# How many page isolates there are when nobody has said. It's half the
+# processor cores, within these limits.
+var _FEWEST_PAGES = 2
+var _MOST_PAGES = 8
+
+# How many transfer isolates are there from the start. More are added
+# while transfers are waiting, up to `web.transfers`.
+var _FIRST_TRANSFERS = 2
+
+# How long a new isolate is given to say it's ready before another one
+# is added beside it, in seconds.
+var _START_WITHIN = 2
+
+# How long everything gets to finish what it's doing when Gitango stops,
+# in seconds.
+var _GRACE = 30
+
+# How long to wait for a database server that isn't up yet, in seconds.
+var _DATABASE_PATIENCE = 60
+
+# How often to look for isolates that have failed, in seconds.
+var _CHECK_EVERY = 1
+
+# The shortest time between two replacements in one group, in seconds, so
+# that one that can't start doesn't keep the processor busy failing.
+var _REPLACE_EVERY = 2
+
+# Isolate threads kept free for anything else that needs one.
+var _SPARE_THREADS = 4
+
+# A set of isolates that all do the same thing.
+class _Group {
+  var name
+  var start
+  var tasks = []
+  var limit
+  var replaced_at = 0
+
+  @new(name: string, limit: number, start) {
+    self.name = name
+    self.limit = limit
+    self.start = start
+    self.tasks = []
+  }
+
+  add() {
+    self.tasks.append(self.start(self.tasks.length()))
+  }
+}
+
+/**
+ * Runs Gitango until it's told to stop.
+ *
+ * @param Config config
+ * @param ?dict options: `web` and `jobs`, whether to run each part, both
+ *    `true` by default. `routes`, the `pages` and `transfers` functions
+ *    to use in place of Gitango's own. `on_ready`, called with the
+ *    address and a function that stops everything.
+ */
+def run(config, options: ?dict) {
+  Server(config, options == nil ? {} : options).run()
+}
+
+/**
+ * One running Gitango.
+ */
+class Server {
+  var _config
+  var _options
+  var _log
+  var _wiring
+  var _groups = []
+  var _transfers
+  var _listener
+  var _stopping = false
+
+  # When the last extra transfer isolate was added, until it's ready.
+  var _added_at = 0
+
+  @new(config, options: dict) {
+    self._config = config
+    self._options = options
+    self._groups = []
+    self._log = logs.named('gitango')
+    self._wiring = {
+      connections: isolate.channel(64),
+      transfers: isolate.channel(),
+      halt: isolate.channel(),
+      ready: isolate.channel(),
+    }
+  }
+
+  /**
+   * Starts everything, serves until `stop()` is called or the process is
+   * told to end, and then winds down.
+   */
+  run() {
+    var web = self._options.get('web', true)
+    var jobs = self._options.get('jobs', true)
+
+    prepare(self._config)
+
+    if web {
+      self._listen()
+    }
+
+    self._plan(web, jobs)
+
+    var problem = nil
+
+    catch {
+      self._start()
+      self._serve()
+    } as failure {
+      problem = failure
+    }
+
+    self._wind_down()
+
+    if problem != nil {
+      raise problem
+    }
+  }
+
+  /**
+   * Asks everything to finish up. `run()` returns once it has.
+   */
+  stop() {
+    self._stopping = true
+  }
+
+  # The port is taken first, so that a second Gitango on the same one
+  # stops right away and says why.
+  _listen() {
+    var address = '${self._config.get("web.host")}:${self._config.get("web.port")}'
+
+    self._listener = net.TcpStream()
+
+    catch {
+      self._listener.bind(address)
+    } as problem {
+      raise ConfigError(
+        "can't listen on ${address}: ${problem.message}",
+        'web.port',
+      )
+    }
+  }
+
+  _plan(web: bool, jobs: bool) {
+    var config = self._config
+    var wiring = self._wiring
+    var threads = _SPARE_THREADS
+
+    if web {
+      var routes = self._options.get('routes', {
+        pages: default_routes.pages,
+        transfers: default_routes.transfers,
+      })
+      var bundle = assets.build()
+      var pages = config.get('web.workers')
+
+      if pages == nil {
+        pages = (isolate.cpu_count() // 2).max(_FEWEST_PAGES).min(_MOST_PAGES)
+      }
+
+      self._groups.append(
+        _Group('page', pages, @(index) {
+          return isolate.spawn(edge.run, wiring, config, bundle, routes)
+        }),
+      )
+
+      self._transfers = _Group(
+        'transfer',
+        config.get('web.transfers'),
+        @(index) {
+          return isolate.spawn(carrier.run, wiring, config, bundle, routes)
+        },
+      )
+      self._groups.append(self._transfers)
+    }
+
+    if jobs {
+      self._groups.append(
+        _Group('job', config.get('jobs.workers'), @(index) {
+          return isolate.spawn(worker.run, wiring, config, index)
+        }),
+      )
+    }
+
+    for group in self._groups {
+      threads += group.limit
+    }
+
+    isolate.configure(threads)
+
+    if web {
+      certificate.check(config)
+    }
+  }
+
+  # Starts every group and waits until each isolate says it's ready.
+  _start() {
+    var expected = 0
+
+    for group in self._groups {
+      var count = group == self._transfers
+          ? _FIRST_TRANSFERS.min(group.limit)
+          : group.limit
+
+      iter var i = 0; i < count; i++ {
+        group.add()
+      }
+
+      expected += count
+    }
+
+    var ready = 0
+
+    while ready < expected {
+      if self._wiring.ready.try_recv() != nil {
+        ready++
+        continue
+      }
+
+      for group in self._groups {
+        for task in group.tasks {
+          if task.is_done() {
+            task.try_join()
+
+            raise Error('a ${group.name} isolate stopped while starting')
+          }
+        }
+      }
+
+      os.sleep(0.01)
+    }
+  }
+
+  _serve() {
+    zuri.reflect.gc()
+
+    for signal in ['INT', 'TERM'] {
+      os.on_signal(signal, @() {
+        self.stop()
+
+        return true
+      })
+    }
+
+    var on_ready = self._options.get('on_ready', nil)
+
+    if on_ready != nil {
+      on_ready(
+        self._listener == nil
+            ? nil
+            : self._listener.local_address().to_string(),
+        @() {
+          self.stop()
+        },
+      )
+    }
+
+    var acceptor = self._listener == nil ? nil : net.Acceptor(self._listener)
+    var check_at = 0
+
+    while !self._stopping {
+      if acceptor == nil {
+        os.sleep(0.1)
+      } else {
+        # Comes back empty handed every so often, which is when a signal
+        # gets noticed.
+        var client = acceptor.next()
+
+        if client != nil {
+          self._wiring.connections.send(client)
+        }
+      }
+
+      if self._transfers != nil and self._wiring.transfers.length() > 0 {
+        self._add_transfer()
+      }
+
+      if time() >= check_at {
+        check_at = time() + _CHECK_EVERY
+        self._replace_failed()
+      }
+    }
+  }
+
+  # One at a time, since the one that was just added may be all it takes.
+  _add_transfer() {
+    while self._wiring.ready.try_recv() != nil {
+      self._added_at = 0
+    }
+
+    if self._transfers.tasks.length() < self._transfers.limit and
+        time() - self._added_at > _START_WITHIN {
+      self._added_at = time()
+      self._transfers.add()
+    }
+  }
+
+  # An isolate only ends early because of a mistake in Gitango. The others
+  # carry on, and a new one takes its place.
+  _replace_failed() {
+    for group in self._groups {
+      for position, task in group.tasks {
+        if !task.is_done() or time() - group.replaced_at < _REPLACE_EVERY {
+          continue
+        }
+
+        var reason = 'it returned'
+
+        catch {
+          task.try_join()
+        } as problem {
+          reason = problem.message
+        }
+
+        self._log.error('a ${group.name} isolate failed: ${reason}')
+        group.replaced_at = time()
+        group.tasks[position] = group.start(position)
+      }
+    }
+  }
+
+  # New connections stop first, then everything gets a while to finish
+  # what it's doing. Jobs that don't make it are picked up again later.
+  _wind_down() {
+    var tasks = []
+
+    if self._listener != nil {
+      catch {
+        self._listener.close()
+      }
+    }
+
+    for channel in ['halt', 'connections', 'transfers'] {
+      self._wiring[channel].close()
+    }
+
+    for group in self._groups {
+      tasks.extend(group.tasks)
+    }
+
+    var give_up_at = time() + _GRACE
+
+    while time() < give_up_at and tasks.some(@(task) => !task.is_done()) {
+      os.sleep(0.02)
+    }
+
+    var left = tasks.filter(@(task) => !task.is_done()).length()
+
+    if left > 0 {
+      self._log.warn('stopped with ${left} still busy')
+    }
+  }
+}
+
+/**
+ * Gets everything in place that has to be there before anything starts:
+ * the data folder, a recent enough Git and an up to date database.
+ *
+ * @param Config config
+ */
+def prepare(config) {
+  var log = logs.named('gitango')
+
+  make_folders(config)
+  health.git_version()
+  db.wait(config, _DATABASE_PATIENCE, @(address) {
+    log.warn('waiting for the database at ${address}')
+  })
+
+  for name in db.migrate(config) {
+    log.info('database updated: ${name}')
+  }
+}
+
+/**
+ * Makes the data folder and the folders in it, if they aren't there.
+ *
+ * @param Config config
+ */
+def make_folders(config) {
+  for folder in [
+    config.get('data'),
+    config.path('tmp'),
+    config.path('storage'),
+  ] {
+    if !os.dir_exists(folder) {
+      os.create_dir(folder, 0c750, true)
+    }
+  }
+}

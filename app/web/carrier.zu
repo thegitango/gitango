@@ -1,0 +1,251 @@
+/**
+ * @module app.web.carrier
+ *
+ * The transfer isolates. Each one carries a single upload or download at
+ * a time, with ordinary blocking reads and writes, and then gives the
+ * connection back.
+ */
+
+import http.body
+import http.errors { ConnectionError, TimeoutError }
+import http.h1
+import http.request { HttpRequest }
+import http.response { HttpResponse }
+import http.router { Router }
+import http.server { HttpServer }
+import http.stream { Connection }
+import zuri
+
+import ..errors { NotFound }
+import .farewell { drop_rest }
+import .movable { MovableSession }
+import .site
+import .transfer { Transfer }
+
+# How much of a body is read at a time.
+var _PIECE = 65536
+
+# How long a client may go without sending or taking anything, in
+# milliseconds.
+var _PATIENCE = 60000
+
+/**
+ * One isolate's worth of transfers.
+ */
+class Carrier {
+  var _site
+  var _routes
+  var _router
+  var _pages
+
+  /**
+   * @param Site site
+   * @param dict routes: `pages` and `transfers`
+   */
+  @new(site, routes: dict) {
+    self._site = site
+    self._routes = routes
+    self._router = Router()
+
+    var register = routes.transfers
+
+    register(self._router)
+  }
+
+  /**
+   * Serves what a page isolate sent.
+   *
+   * @param dict parcel
+   * @returns ?dict: the connection to give back, or `nil` when it's over
+   */
+  carry(parcel: dict) {
+    var connection = Connection(parcel.socket, parcel.peer, nil)
+    var back = nil
+
+    connection.unread(parcel.rest)
+
+    catch {
+      connection.set_read_timeout(_PATIENCE)
+      connection.set_write_timeout(_PATIENCE)
+
+      back = parcel.contains('session')
+          ? self._carry_http2(connection, parcel.session)
+          : self._carry_http1(connection, parcel.request)
+    } as problem
+
+    if problem != nil and !_is_ordinary(problem) {
+      self._site.log.error('a transfer connection failed: ${problem.message}', {
+        trace: problem.stacktrace,
+      })
+    }
+
+    if back == nil {
+      catch {
+        connection.close()
+      }
+    }
+
+    return back
+  }
+
+  _carry_http1(connection, head: dict) {
+    var request = HttpRequest(head.method, head.target, head.headers)
+
+    request.version = head.version
+    request.cookies = head.cookies
+    request.authority = head.authority
+    request.secure = connection.secure
+    request.scheme = connection.secure ? 'https' : 'http'
+    request.remote_address = connection.peer_text()
+    request.context['connection'] = connection
+
+    var reader = body.reader_for(connection, request.headers, true, false)
+    var response = HttpResponse()
+    var started = false
+    var reusable = false
+    var whole = false
+
+    self._answer(
+      request,
+      response,
+      @() {
+        if !started {
+          started = true
+
+          if request.expects_continue() and connection.buffered() == 0 {
+            h1.send_continue(connection)
+          }
+        }
+
+        return reader.read(_PIECE)
+      },
+      @() {
+        whole = reader.is_finished()
+        reusable = h1.write_response(connection, request, response, {
+          server_name: 'Gitango',
+          keep_alive: whole ? nil : false,
+        })
+      },
+    )
+
+    if !whole {
+      # A client still waiting to be told to go ahead was never told, so
+      # nothing is on its way that would have to be read.
+      var waiting = request.expects_continue() and !started
+
+      if !waiting {
+        drop_rest(connection, reader)
+      }
+
+      return nil
+    }
+
+    if !reusable or connection.buffered() > 0 {
+      return nil
+    }
+
+    return {
+      socket: connection.transport(),
+      peer: connection.peer_address,
+      rest: bytes(0),
+    }
+  }
+
+  _carry_http2(connection, state: dict) {
+    var session = MovableSession(connection, @(method, path) {
+      return self._router.match(method, path).is_match()
+    }, self._site.refuse_body)
+
+    session.unpack(state)
+
+    var usable = session.serve_transfers(
+      self._page_server(),
+      @(request, response, read, send) {
+        self._answer(request, response, read, send)
+      },
+    )
+
+    return usable ? session.pack() : nil
+  }
+
+  # What answers pages that arrive during a transfer, set up the first
+  # time there's a connection that could ask for one.
+  _page_server() {
+    if self._pages == nil {
+      self._pages = HttpServer(0, '127.0.0.1')
+
+      site.prepare(self._pages, self._site, self._routes.pages)
+    }
+
+    return self._pages
+  }
+
+  _answer(request, response, read, send) {
+    self._site.answer(request, response, @() {
+      var found = self._router.match(request.method, request.path)
+
+      if !found.is_match() {
+        raise NotFound()
+      }
+
+      request.params = found.params
+      found.route.handler(Transfer(self._site, request, response, read))
+    })
+
+    catch {
+      send()
+    } as problem
+
+    self._site.note(request, response, problem == nil ? nil : 'cut short')
+
+    if problem != nil {
+      raise problem
+    }
+  }
+}
+
+# A client that leaves in the middle isn't something to report.
+def _is_ordinary(problem) {
+  return instance_of(problem, ConnectionError) or
+      instance_of(problem, TimeoutError)
+}
+
+/**
+ * What a transfer isolate runs until Gitango stops.
+ *
+ * @param dict wiring: the channels, `connections`, `transfers`, `ready`
+ *    and `halt`
+ * @param Config config
+ * @param dict bundle: what `assets.build()` returned
+ * @param dict routes: `pages` and `transfers`
+ */
+def run(wiring: dict, config, bundle: dict, routes: dict) {
+  var here = site.open(config, bundle, 'transfer')
+  var carrier = Carrier(here, routes)
+
+  zuri.reflect.gc()
+  wiring.ready.send(true)
+
+  while true {
+    var parcel = wiring.transfers.recv()
+
+    if parcel == nil {
+      break
+    }
+
+    var back = carrier.carry(parcel)
+
+    if back != nil {
+      catch {
+        wiring.connections.send(back)
+      } as stopping {
+        # Gitango is shutting down and takes no more connections.
+        catch {
+          back.socket.close()
+        }
+      }
+    }
+  }
+
+  here.close()
+}

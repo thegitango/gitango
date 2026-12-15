@@ -1,0 +1,174 @@
+import json
+import net
+import os
+import test { * }
+
+import ._support.databases { TestDatabase }
+import ._support.gitango { Gitango, certificate }
+import ._support.http2 { Client2 }
+
+# Over the 10 MB a page accepts, and more than any socket holds on to.
+var _SIZE = 30000000
+
+# Sends all of a body before looking at the answer, the way simple
+# clients do, and returns the answer and how long it took.
+def send_then_read(port, method, path) {
+  var socket = net.TcpStream()
+  var started = time()
+
+  socket.connect('127.0.0.1:${port}')
+  socket.set_read_timeout(20000)
+  socket.write(
+    '${method} ${path} HTTP/1.1\r\n' +
+        'Host: localhost\r\nAccept: text/html\r\n' +
+        'Content-Length: ${_SIZE}\r\n\r\n',
+  )
+
+  var piece = bytes(100000)
+  var left = _SIZE
+
+  while left > 0 {
+    socket.write(piece)
+    left -= piece.length()
+  }
+
+  var answer = ''
+
+  while true {
+    var part = socket.read(65536)
+
+    if part == nil or part.length() == 0 {
+      break
+    }
+
+    answer += part.to_string()
+  }
+
+  socket.close()
+
+  return { answer, took: time() - started }
+}
+
+describe('A request that is refused', @{
+
+  var database = nil
+  var gitango = nil
+  var big = nil
+
+  before_all(@{
+    database = TestDatabase()
+    gitango = Gitango(database.settings())
+    big = os.join_paths(database.settings().data, 'big')
+
+    var target = file(big, 'wb')
+
+    target.write(bytes(_SIZE))
+    target.close()
+  })
+
+  after_all(@{
+    if gitango != nil {
+      gitango.stop()
+    }
+
+    if database != nil {
+      database.remove()
+    }
+  })
+
+  it('explains itself to somebody who is still sending', @{
+    var result = send_then_read(gitango.port, 'POST', '/')
+
+    expect(result.answer).to_start_with('HTTP/1.1 413 ')
+    expect(result.answer)
+        .to_contain("That's larger than the 10 MB this server accepts.")
+    expect(result.took < 5).to_be_true()
+  })
+
+  it('does so for a transfer too', @{
+    var result = send_then_read(gitango.port, 'PUT', '/test/refuse')
+
+    expect(result.answer).to_start_with('HTTP/1.1 403 ')
+    expect(result.answer).to_contain('Not this one.')
+    expect(result.took < 5).to_be_true()
+  })
+
+  it('explains itself when nobody said how much was coming', @{
+    var ran = os.exec(
+      "curl -s --max-time 20 -H 'transfer-encoding: chunked' " +
+          "-H 'accept: application/json' --data-binary '@${big}' ${gitango.url}/",
+    )
+
+    expect(json.decode(ran.output).code).to_be('too_large')
+  })
+
+  it('is in the log', @{
+    expect(!!gitango.log().match('/POST \/ 413 .*ip=127.0.0.1/')).to_be_true()
+  })
+
+  it('leaves room for the next one', @{
+    var ran = os.exec('curl -s --max-time 5 ${gitango.url}/healthz')
+
+    expect(ran.output).to_be('ok\n')
+  })
+})
+
+describe('A request that is refused over HTTP/2', @{
+
+  var database = nil
+  var gitango = nil
+
+  before_all(@{
+    database = TestDatabase()
+    gitango = Gitango(database.settings(certificate(database.settings().data)))
+  })
+
+  after_all(@{
+    if gitango != nil {
+      gitango.stop()
+    }
+
+    if database != nil {
+      database.remove()
+    }
+  })
+
+  it('gets the same explanation, and the connection carries on', @{
+    var client = Client2(gitango.port)
+    var sending = client.ask('POST', '/', true)
+
+    catch {
+      iter var i = 0; i < 110; i++ {
+        client.send(sending, bytes(100000))
+      }
+    } as _refused
+
+    var answer = client.answer(sending)
+
+    expect(answer.status).to_be(413)
+    expect(answer.body).to_contain('larger than the 10 MB')
+    expect(client.page('/').status).to_be(200)
+    client.leave()
+  })
+
+  it('gets it in the middle of a transfer as well', @{
+    var client = Client2(gitango.port)
+    var carried = client.ask('PUT', '/test/count', true)
+
+    client.send(carried, bytes(1000))
+    os.sleep(0.3)
+
+    var sending = client.ask('POST', '/', true)
+
+    catch {
+      iter var i = 0; i < 110; i++ {
+        client.send(sending, bytes(100000))
+      }
+    } as _refused
+
+    expect(client.answer(sending).status).to_be(413)
+    client.send(carried, bytes(1000), true)
+    expect(client.answer(carried).body).to_be('{"size":2000}')
+    client.leave()
+  })
+})
