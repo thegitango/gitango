@@ -1,0 +1,398 @@
+/**
+ * @module app.git.trees
+ *
+ * Reads folders and files.
+ */
+
+import ..git
+import .commits
+
+# The commits that are read in one go to find the last change of each entry.
+# Entries that weren't changed in them are looked up one by one.
+var _RECENT = 400
+
+# How many Git commands run at the same time.
+var _AT_ONCE = 8
+
+# The type of an entry by its mode.
+var _KINDS = {
+  '040000': 'folder',
+  '100644': 'file',
+  '100664': 'file',
+  '100755': 'file',
+  '120000': 'link',
+  '160000': 'submodule',
+}
+
+/**
+ * An entry in a folder.
+ */
+class Entry {
+
+  /**
+   * The path from the root of the repository.
+   * @type string
+   */
+  var path
+
+  /**
+   * The last part of the path.
+   * @type string
+   */
+  var name
+
+  /**
+   * `file`, `folder`, `link` or `submodule`.
+   * @type string
+   */
+  var kind
+
+  /**
+   * The mode, such as `100755` for an executable file.
+   * @type string
+   */
+  var mode
+
+  /**
+   * The hash of the content.
+   * @type string
+   */
+  var id
+
+  /**
+   * The size of a file, in bytes.
+   * @type ?number
+   */
+  var size
+
+  /**
+   * The last commit that changed it, if it was looked up.
+   * @type ?Commit
+   */
+  var commit
+
+  @new(path: string, mode: string, id: string, size: ?number) {
+    self.path = path
+    self.name = path.split('/').last()
+    self.kind = _KINDS.get(mode, 'file')
+    self.mode = mode
+    self.id = id
+    self.size = size
+  }
+
+  /**
+   * @returns bool
+   */
+  is_folder() {
+    return self.kind == 'folder'
+  }
+
+  /**
+   * Whether it's an executable file.
+   *
+   * @returns bool
+   */
+  is_executable() {
+    return self.mode == '100755'
+  }
+}
+
+# Reads the output of `ls-tree -z -l`.
+def _entries(output, before) {
+  var found = []
+
+  for line in output.to_string().split('\x00') {
+    var tab = line.index_of('\t')
+
+    if tab < 0 {
+      continue
+    }
+
+    var parts = line[0, tab].match('/^(\\d+) \\w+ ([0-9a-f]+) +(\\d+|-)$/')
+
+    if parts {
+      found.append(
+        Entry(
+          before + line[tab + 1,],
+          parts[1],
+          parts[2],
+          parts[3] == '-' ? nil : parts[3].to_number(),
+        ),
+      )
+    }
+  }
+
+  return found
+}
+
+/**
+ * Finds a file or folder.
+ *
+ * @param string folder: the repository
+ * @param string commit
+ * @param string path: empty for the root folder
+ * @returns ?Entry
+ */
+def find(folder: string, commit: string, path: string) {
+  if path.is_empty() {
+    return Entry('', '040000', '${commit}^{tree}')
+  }
+
+  # Git rejects such paths in a commit too.
+  if path.match('/(?:^|\\/)(?:\\.{0,2}|\\.git)(?:\\/|$)|\\x00/i') {
+    return nil
+  }
+
+  var found = _entries(
+    git
+        .run(
+          [
+            '--literal-pathspecs',
+            'ls-tree',
+            '-z',
+            '-l',
+            '--full-tree',
+            commit,
+            '--',
+            path,
+          ],
+          { folder },
+        )
+        .output,
+    '',
+  )
+
+  return found.is_empty() ? nil : found[0]
+}
+
+/**
+ * The hash of the main folder of a commit.
+ *
+ * @param string folder: the repository
+ * @param string commit
+ * @returns string
+ */
+def id_of(folder: string, commit: string) {
+  return git.text(['rev-parse', '--verify', '${commit}^{tree}'], { folder })
+}
+
+/**
+ * The entries of a folder, with the folders first.
+ *
+ * @param string folder: the repository
+ * @param Entry place: from `find()`
+ * @returns list
+ */
+def entries(folder: string, place) {
+  var before = place.path.is_empty() ? '' : place.path + '/'
+  var found = _entries(
+    git.run(['ls-tree', '-z', '-l', place.id], { folder }).output,
+    before,
+  )
+
+  return found.filter(@(entry) => entry.is_folder()) +
+      found.filter(@(entry) => !entry.is_folder())
+}
+
+/**
+ * All files below a folder.
+ *
+ * @param string folder: the repository
+ * @param string id: a commit or a folder
+ * @returns list: an `Entry` for each, without the folders
+ */
+def files(folder: string, id: string) {
+  return _entries(
+    git
+        .run(['ls-tree', '-r', '-z', '-l', '--full-tree', id], { folder })
+        .output,
+    '',
+  )
+}
+
+/**
+ * The paths of all files.
+ *
+ * @param string folder: the repository
+ * @param string commit
+ * @returns list
+ */
+def paths(folder: string, commit: string) {
+  return git
+      .run(
+        ['ls-tree', '-r', '-z', '--name-only', '--full-tree', commit],
+        { folder },
+      )
+      .output
+      .to_string()
+      .split('\x00')
+      .filter(@(path) => !path.is_empty())
+}
+
+/**
+ * Adds the last commit that changed each entry.
+ *
+ * @param string folder: the repository
+ * @param string commit
+ * @param string path: the folder the entries are in
+ * @param list entries
+ */
+def add_last_commits(
+  folder: string,
+  commit: string,
+  path: string,
+  entries: list,
+) {
+  var before = path.is_empty() ? 0 : path.length() + 1
+  var missing = {}
+  var ids = {}
+
+  for entry in entries {
+    missing[entry.name] = entry
+  }
+
+  var current = nil
+
+  git.each_part(
+    [
+          '--literal-pathspecs',
+          'log',
+          '--format=%x01%H',
+          '--name-only',
+          '--no-renames',
+          '--diff-merges=dense-combined',
+          '--max-count=${_RECENT}',
+          commit,
+          '--',
+        ] +
+        (path.is_empty() ? [] : [path]),
+    { folder },
+    @(text) {
+      for line in text.split('\n') {
+        if line.starts_with('\x01') {
+          current = line[1,]
+          continue
+        }
+
+        if line.is_empty() {
+          continue
+        }
+
+        var name = git.unquoted(line)
+        var end = name.index_of('/', before)
+
+        name = end < 0 ? name[before,] : name[before, end]
+
+        if missing.contains(name) {
+          ids[missing[name].path] = current
+          missing.remove(name)
+        }
+      }
+
+      return !missing.is_empty()
+    },
+  )
+
+  var rest = missing.values()
+
+  for position, said in git.all(
+    rest.map(
+      @(entry) => [
+        '--literal-pathspecs',
+        'log',
+        '--format=%H',
+        '--max-count=1',
+        commit,
+        '--',
+        entry.path,
+      ],
+    ),
+    { folder },
+    _AT_ONCE,
+  ) {
+    var id = said.output.to_string().trim()
+
+    if !id.is_empty() {
+      ids[rest[position].path] = id
+    }
+  }
+
+  var known = {}
+  var wanted = {}
+
+  for path, id in ids {
+    wanted[id] = true
+  }
+
+  for found in commits.read(folder, wanted.keys()) {
+    known[found.id] = found
+  }
+
+  for entry in entries {
+    entry.commit = known.get(ids.get(entry.path, ''), nil)
+  }
+}
+
+/**
+ * The content of a file.
+ *
+ * @param string folder: the repository
+ * @param string id: the hash of the content
+ * @returns bytes
+ */
+def content(folder: string, id: string) {
+  return git.run(['cat-file', 'blob', id], { folder }).output
+}
+
+/**
+ * The addresses of the submodules in `.gitmodules`.
+ *
+ * @param string folder: the repository
+ * @param string commit
+ * @returns dict: by path
+ */
+def submodules(folder: string, commit: string) {
+  var ran = git.run(
+    [
+      'config',
+      '--blob',
+      '${commit}:.gitmodules',
+      '-z',
+      '--get-regexp',
+      '^submodule\\..*\\.(path|url)$',
+    ],
+    {
+      folder,
+      allow: [1, 3, 128],
+    },
+  )
+  var parts = {}
+  var found = {}
+
+  if ran.status != 0 {
+    return found
+  }
+
+  # Each entry is a name, a line break and the value.
+  for entry in ran.output.to_string().split('\x00') {
+    var line = entry.match(
+      '/^(submodule\\.[\\s\\S]*)\\.(path|url)\\n([\\s\\S]*)$/',
+    )
+
+    if line {
+      if !parts.contains(line[1]) {
+        parts[line[1]] = {}
+      }
+
+      parts[line[1]][line[2]] = line[3]
+    }
+  }
+
+  for _, part in parts {
+    if part.contains('path') and part.contains('url') {
+      found[part.path] = part.url
+    }
+  }
+
+  return found
+}

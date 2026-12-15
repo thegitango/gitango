@@ -1,0 +1,276 @@
+/**
+ * @module app.git.writer
+ *
+ * Creates commits without a working copy.
+ *
+ * New objects are kept in a folder of their own until the change has been
+ * checked, like Git does during a push.
+ */
+
+import os
+
+import ..git
+
+/**
+ * The modes of an executable file and a normal file.
+ *
+ * @type string
+ */
+var EXECUTABLE = '100755'
+var FILE = '100644'
+
+var _NOTHING = '0' * 40
+
+/**
+ * New objects for a repository, and an index to create folders with.
+ */
+class CommitBuilder {
+
+  /**
+   * The folder with the new objects.
+   * @type string
+   */
+  var fresh
+
+  /**
+   * The folder with the objects of the repository.
+   * @type string
+   */
+  var known
+
+  var _folder
+  var _place
+
+  /**
+   * @param string folder: the repository
+   * @param string place: a path for temporary files that doesn't exist yet
+   */
+  @new(folder: string, place: string) {
+    self._folder = folder
+    self._place = place
+    self.known = os.join_paths(folder, 'objects')
+    self.fresh = os.join_paths(place, 'objects')
+    os.create_dir(self.fresh, 0c700, true)
+  }
+
+  _env() {
+    return {
+      GIT_OBJECT_DIRECTORY: self.fresh,
+      GIT_ALTERNATE_OBJECT_DIRECTORIES: self.known,
+      GIT_INDEX_FILE: os.join_paths(self._place, 'index'),
+    }
+  }
+
+  _run(words, input) {
+    return git.text(words, { folder: self._folder, env: self._env(), input })
+  }
+
+  /**
+   * Adds the content of a file.
+   *
+   * @param bytes content
+   * @returns string: its hash
+   */
+  add(content: bytes) {
+    return self._run(['hash-object', '-w', '--stdin', '-t', 'blob'], content)
+  }
+
+  /**
+   * Adds the content of a file on disk.
+   *
+   * @param string path
+   * @returns string: its hash
+   */
+  add_file(path: string) {
+    return self._run([
+      'hash-object',
+      '-w',
+      '-t',
+      'blob',
+      '--no-filters',
+      '--',
+      path,
+    ], nil)
+  }
+
+  /**
+   * Creates a tree from another one and a list of changes.
+   *
+   * @param ?string base: a commit or tree, or `nil` to start without files
+   * @param list changes: `{ path, id, mode }` for a new or changed file, and
+   *    `{ path }` for a deleted one
+   * @returns string: the hash of the tree
+   */
+  write_tree(base: ?string, changes: list) {
+    self._run(base == nil ? ['read-tree', '--empty'] : ['read-tree', base], nil)
+    self._run(
+      ['update-index', '-z', '--index-info'],
+      ''.join(
+        changes.map(@(change) {
+          return change.get('id', nil) == nil
+              ? '0 ${_NOTHING}\t${change.path}\x00'
+              : '${change.mode} ${change.id}\t${change.path}\x00'
+        }),
+      ),
+    )
+
+    return self._run(['write-tree'], nil)
+  }
+
+  /**
+   * Creates a commit.
+   *
+   * @param dict details: `tree`, `parents`, `author` and `committer`, each with
+   *    `name` and `email`, `at`, in milliseconds, and `message`
+   * @param ?function(1) sign: receives the content of the commit and returns
+   *    the signature
+   * @returns string: its hash
+   */
+  commit(details: dict, sign) {
+    var seconds = (details.at / 1000).floor()
+    var lines = ['tree ${details.tree}']
+
+    for id in details.parents {
+      lines.append('parent ${id}')
+    }
+
+    lines.append('author ${identity(details.author)} ${seconds} +0000')
+    lines.append('committer ${identity(details.committer)} ${seconds} +0000')
+
+    var head = '\n'.join(lines) + '\n'
+    var body = '\n' + details.message.trim() + '\n'
+    var content = (head + body).to_bytes()
+
+    if sign != nil {
+      content = (head +
+          'gpgsig ' +
+          sign(content).replace('\n', '\n ') +
+          '\n' +
+          body)
+          .to_bytes()
+    }
+
+    return self._run(['hash-object', '-w', '--stdin', '-t', 'commit'], content)
+  }
+
+  /**
+   * Makes the new objects part of the repository.
+   */
+  keep() {
+    for group in os.read_dir(self.fresh) {
+      if !group.match('/^[0-9a-f]{2}$/') {
+        continue
+      }
+
+      var target = os.join_paths(self.known, group)
+
+      if !os.dir_exists(target) {
+        catch {
+          os.create_dir(target, 0c750, true)
+        } as problem
+
+        # Another process may have created it first.
+        if !os.dir_exists(target) {
+          raise problem
+        }
+      }
+
+      for name in os.read_dir(os.join_paths(self.fresh, group)) {
+        if name == '.' or name == '..' {
+          continue
+        }
+
+        os.rename(
+          os.join_paths(self.fresh, group, name),
+          os.join_paths(target, name),
+        )
+      }
+    }
+  }
+
+  /**
+   * Deletes everything that wasn't kept.
+   */
+  discard() {
+    if os.dir_exists(self._place) {
+      os.remove_dir(self._place, true)
+    }
+  }
+}
+
+/**
+ * A name and an address as they're written in a commit.
+ *
+ * @param dict who: `name` and `email`
+ * @returns string
+ */
+def identity(who: dict) {
+  return '${_plain(who.name)} <${_plain(who.email)}>'
+}
+
+# Leaves out the characters that end a name or an address in a commit.
+def _plain(text) {
+  var plain = text.replace('/[<>\\x00-\\x1f\\x7f]/', '').trim()
+
+  return plain.is_empty() ? 'unknown' : plain
+}
+
+/**
+ * Creates, moves or deletes branches and tags, if nothing has changed them in
+ * the meantime. Either all of them are changed or none.
+ *
+ * @param string folder: the repository
+ * @param list refs: `{ ref, before, after }`, such as `refs/heads/main` and two
+ *    hashes. A hash of zeros means that it doesn't exist.
+ * @returns bool: whether they were changed
+ */
+def move(folder: string, refs: list) {
+  var deleted = refs.filter(@(change) => change.after == _NOTHING)
+  var others = refs.filter(@(change) => change.after != _NOTHING)
+
+  # Git can't delete `fix` and create `fix/login` in one step.
+  if !deleted.some(
+    @(old) => others.some(@(new) => _share_a_folder(old.ref, new.ref)),
+  ) {
+    return _update(folder, refs)
+  }
+
+  if !_update(folder, deleted) {
+    return false
+  }
+
+  if _update(folder, others) {
+    return true
+  }
+
+  _update(
+    folder,
+    deleted.map(
+      @(change) => { ref: change.ref, before: _NOTHING, after: change.before },
+    ),
+  )
+
+  return false
+}
+
+def _share_a_folder(one, other) {
+  return one.starts_with(other + '/') or other.starts_with(one + '/')
+}
+
+def _update(folder, refs) {
+  var steps = refs.map(@(change) {
+    return change.after == _NOTHING
+        ? 'delete ${change.ref}\x00${change.before}\x00'
+        : 'update ${change.ref}\x00${change.after}\x00${change.before}\x00'
+  })
+  var ran = git.run(
+    ['update-ref', '-z', '--stdin'],
+    {
+      folder,
+      input: ''.join(steps),
+      allow: [1, 128],
+    },
+  )
+
+  return ran.status == 0
+}

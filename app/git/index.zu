@@ -15,6 +15,9 @@ import ..paths
 # Variables that Git and the hooks need from Gitango's own environment.
 var _KEPT = ['PATH', 'TMPDIR', 'TZ', 'ZURI_ROOT']
 
+# How much output is read at once, in bytes.
+var _PIECE = 65536
+
 # How often `run()` calls `on_wait`, in milliseconds.
 var _WAIT_EVERY = 5000
 
@@ -129,10 +132,64 @@ def run(words: list, options: ?dict) {
     status = process.wait(_WAIT_EVERY)
   }
 
-  var output = process.read_stdout()
+  return _result(
+    words,
+    process,
+    status,
+    process.read_stdout(),
+    given.get('allow', []),
+  )
+}
+
+/**
+ * Runs several Git commands at the same time.
+ *
+ * @param list commands: the arguments of each
+ * @param ?dict options: as in `run()`, for all of them
+ * @param ?number at_once: how many run at the same time. All of them by
+ *    default.
+ * @returns list: the result of each, as in `run()`
+ * @throws GitError
+ */
+def all(commands: list, options: ?dict, at_once: ?number) {
+  var found = []
+  var given = options == nil ? {} : options
+  var size = at_once == nil ? commands.length().max(1) : at_once
+  var start_at = 0
+
+  while start_at < commands.length() {
+    var group = commands[start_at, (start_at + size).min(commands.length())]
+    var running = group.map(
+      @(words) => start(words, {
+        folder: given.get('folder', nil),
+        env: given.get('env', nil),
+      }),
+    )
+
+    for position, process in running {
+      var status = process.wait()
+
+      found.append(
+        _result(
+          group[position],
+          process,
+          status,
+          process.read_stdout(),
+          given.get('allow', []),
+        ),
+      )
+    }
+
+    start_at += size
+  }
+
+  return found
+}
+
+def _result(words, process, status, output, allowed) {
   var complaint = process.read_stderr().to_string().trim()
 
-  if status != 0 and !given.get('allow', []).contains(status) {
+  if status != 0 and !allowed.contains(status) {
     raise GitError(
       'git ${_name_of(words)} failed: ${complaint.is_empty() ? "exit code ${status}" : complaint}',
       status,
@@ -140,6 +197,57 @@ def run(words: list, options: ?dict) {
   }
 
   return { status, output, complaint }
+}
+
+/**
+ * Reads the output of a Git command while it runs.
+ *
+ * @param list words
+ * @param ?dict options: `folder` and `env`, as in `run()`
+ * @param function(1) body: receives each part of the output as text. A part is
+ *    one or more complete lines. If it returns `false`, the command is stopped.
+ * @param ?number separator: the byte that ends a line. A line break by default.
+ * @throws GitError
+ */
+def each_part(words: list, options: ?dict, body, separator: ?number) {
+  var given = options == nil ? {} : options.clone()
+  var end = separator == nil ? 10 : separator
+  var rest = bytes(0)
+
+  given['max_buffer'] = _PIECE * 4
+
+  var process = start(words, given)
+
+  while true {
+    var data = process.read_stdout(_PIECE)
+
+    if data.is_empty() {
+      break
+    }
+
+    rest.extend(data)
+
+    var at = rest.last_index_of(end) + 1
+
+    if at == 0 {
+      continue
+    }
+
+    if body(rest[0, at].to_string()) == false {
+      process.kill()
+      process.wait()
+
+      return
+    }
+
+    rest = rest[at, rest.length()]
+  }
+
+  if !rest.is_empty() {
+    body(rest.to_string())
+  }
+
+  _result(words, process, process.wait(), nil, [])
 }
 
 # The name of the command, without the options before it.
@@ -179,4 +287,100 @@ def lines(words: list, options: ?dict) {
   var said = text(words, options)
 
   return said.is_empty() ? [] : said.split('\n')
+}
+
+/**
+ * Reads objects, such as files and commits.
+ *
+ * @param string folder: the repository
+ * @param list names: hashes, or other names for objects without line breaks
+ * @param ?dict env
+ * @returns list: `{ id, type, data }` for each, or `nil` if it doesn't exist
+ * @throws GitError
+ */
+def objects(folder: string, names: list, env: ?dict) {
+  if names.is_empty() {
+    return []
+  }
+
+  var data = run(
+    ['cat-file', '--batch=%(objectname) %(objecttype) %(objectsize)'],
+    { folder, env, input: ''.join(names.map(@(name) => name + '\n')) },
+  ).output
+  var found = []
+  var at = 0
+
+  while at < data.length() {
+    var end = data.index_of(10, at)
+    var head = data[at, end].to_string().match(
+      '/^([0-9a-f]{40}) (\\w+) (\\d+)$/',
+    )
+
+    at = end + 1
+
+    if !head {
+      found.append(nil)
+      continue
+    }
+
+    var size = head[3].to_number()
+
+    found.append({ id: head[1], type: head[2], data: data[at, at + size] })
+
+    # Every object is followed by a line break.
+    at += size + 1
+  }
+
+  return found
+}
+
+var _UNQUOTED = {
+  a: 7,
+  b: 8,
+  t: 9,
+  n: 10,
+  v: 11,
+  f: 12,
+  r: 13,
+  '"': 34,
+  '\\': 92,
+}
+
+/**
+ * The name of a file as Git prints it. Git puts names with special characters
+ * in quotes and escapes them.
+ *
+ * @param string name
+ * @returns string
+ */
+def unquoted(name: string) {
+  if name.length() < 2 or !name.starts_with('"') or !name.ends_with('"') {
+    return name
+  }
+
+  var found = bytes(0)
+  var data = name[1, name.length() - 1].to_bytes()
+  var at = 0
+
+  while at < data.length() {
+    if data[at] != 92 {
+      found.append(data[at])
+      at++
+      continue
+    }
+
+    var next = data[at + 1]
+
+    if next >= 48 and next <= 55 {
+      found.append(
+        (next - 48) * 64 + (data[at + 2] - 48) * 8 + data[at + 3] - 48,
+      )
+      at += 4
+    } else {
+      found.append(_UNQUOTED[data[at + 1, at + 2].to_string()])
+      at += 2
+    }
+  }
+
+  return found.to_string()
 }
