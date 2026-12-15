@@ -1,13 +1,14 @@
-# Every setting
+# Configuration
 
-A setting can come from four places. The first one that has it wins:
+You can configure Gitango in four ways. If a setting is defined in more than
+one place, Gitango uses the first one in this order:
 
-1. The command line: `gitango serve --set web.port=8080`
-2. The environment: `GITANGO_WEB_PORT=8080`
-3. The settings file
-4. The default
+1. Command line: `gitango serve --set web.port=8080`
+2. Environment variable: `GITANGO_WEB_PORT=8080`
+3. Configuration file
+4. Default value
 
-In the file, the part before the dot is a section:
+In the configuration file, settings are grouped into sections:
 
 ```toml
 name = "Acme Git"
@@ -17,72 +18,72 @@ port = 8080
 trusted_proxies = ["127.0.0.1"]
 ```
 
-Everywhere else, write lists with commas, as in
-`--set web.trusted_proxies=127.0.0.1,10.0.0.0/8`.
+On the command line and in environment variables, separate list values with
+commas: `--set web.trusted_proxies=127.0.0.1,10.0.0.0/8`.
 
-Gitango reads `gitango.toml` from the folder it's started in. To use another
-file, name it with `--config` or `GITANGO_CONFIG`. A relative path in the
-file starts from the folder the file is in.
+Gitango loads `gitango.toml` from the current directory. Use `--config` or
+`GITANGO_CONFIG` to load a different file. Relative paths are resolved from
+the folder that contains the configuration file.
 
-If a name is misspelled, Gitango says so and doesn't start.
+Gitango won't start if the configuration contains an unknown setting.
 
 ## General
 
-| Setting | Default | What it does |
+| Setting | Default | Description |
 | --- | --- | --- |
-| `name` | `Gitango` | What this install is called, at the top of every page. |
-| `url` | `http://localhost` and the port | The address people type to reach it, with nothing after the host. |
-| `data` | `data` | The folder where repositories and files are kept. |
-| `dev` | `false` | Picks up edited templates and styles without a restart. It's for working on Gitango itself and makes pages slower. |
+| `name` | `Gitango` | Name of your server, shown on every page. |
+| `url` | `http://localhost` and the port | Public URL of your server, without a path. |
+| `data` | `data` | Folder for repositories, uploads and the SQLite database. |
+| `dev` | `false` | Reloads templates and styles when they change. Only use this for development. |
 
-## Website
+## Web server
 
-| Setting | Default | What it does |
+| Setting | Default | Description |
 | --- | --- | --- |
-| `web.host` | `127.0.0.1` | The address to listen on. Use `0.0.0.0` to accept connections from other machines. |
-| `web.port` | `3000` | The port to listen on. |
-| `web.workers` | Half your processor cores, between 2 and 8 | How many copies of the website share the work. |
-| `web.transfers` | `24` | How many large uploads and downloads run at once. As many again can wait in line. |
-| `web.max_form_size` | `10485760` | The largest form or API request, in bytes. Pushes and file uploads aren't affected. |
-| `web.auto_certificate` | `false` | Gets a certificate for [HTTPS](https.md) from Let's Encrypt and keeps it renewed. |
-| `web.acme_email` | Not set | Where Let's Encrypt can write to you. |
-| `web.acme_server` | `https://acme-v02.api.letsencrypt.org/directory` | Where certificates come from, if it isn't Let's Encrypt. |
-| `web.tls_cert` | Not set | A certificate of your own in PEM format, if you'd rather bring one. |
-| `web.tls_key` | Not set | The key that belongs to it. |
-| `web.redirect_port` | Not set, or 80 with `web.auto_certificate` | A port that sends people from `http://` to `https://`. |
-| `web.trusted_proxies` | None | The addresses of [load balancers](https.md#behind-a-load-balancer) in front of Gitango, one by one or as ranges. |
+| `web.host` | `127.0.0.1` | Address to listen on. Use `0.0.0.0` to accept connections from other machines. |
+| `web.port` | `3000` | Port to listen on. |
+| `web.workers` | Half your CPU cores, between 2 and 8 | Number of web workers. |
+| `web.transfers` | `24` | Maximum number of concurrent uploads and downloads. The same number can wait in a queue. |
+| `web.max_form_size` | `10485760` | Maximum size of a form or API request, in bytes. This doesn't limit pushes or file uploads. |
+| `web.auto_certificate` | `false` | Request and renew [HTTPS](https.md) certificates from Let's Encrypt. |
+| `web.acme_email` | None | Contact email address for Let's Encrypt. |
+| `web.acme_server` | `https://acme-v02.api.letsencrypt.org/directory` | ACME server to request certificates from. |
+| `web.tls_cert` | None | Path to your own TLS certificate in PEM format. |
+| `web.tls_key` | None | Path to the private key for your certificate. |
+| `web.redirect_port` | None, or 80 with `web.auto_certificate` | Port that redirects HTTP requests to HTTPS. |
+| `web.trusted_proxies` | None | IP addresses or ranges of your [load balancers](https.md#behind-a-load-balancer). |
 
 ## API
 
-| Setting | Default | What it does |
+| Setting | Default | Description |
 | --- | --- | --- |
-| `api.limit` | `5000` | How many requests each person may make in an hour, over all their tokens. `0` means there's no limit. |
-| `api.stranger_limit` | `60` | The same for each address that sends requests without a token. |
+| `api.limit` | `5000` | Requests per hour for each user. Set to `0` for no limit. |
+| `api.anonymous_limit` | `60` | Requests per hour for each IP address without an access token. Set to `0` for no limit. |
 
 ## Database
 
-| Setting | Default | What it does |
+| Setting | Default | Description |
 | --- | --- | --- |
-| `database.url` | SQLite, in the data folder | Which [database](databases.md) to use. |
-| `database.pool` | `2` | How many connections each part of Gitango may open. |
+| `database.url` | SQLite in the data folder | URL of your [database](databases.md). |
+| `database.pool` | `2` | Maximum number of database connections per worker. |
 
-## Mail
+## Email
 
-| Setting | Default | What it does |
+| Setting | Default | Description |
 | --- | --- | --- |
-| `mail.url` | Not set | The [mail server](mail.md) that sends letters, such as `smtp://name:password@mail.example.com:587`. Without one, Gitango sends nothing. |
-| `mail.from` | `gitango` at the host in `url` | The address letters come from. `Acme Git <git@example.com>` works too. |
-| `mail.tls` | `require` | Whether letters have to be encrypted on the way to the mail server. `prefer` encrypts when it can, and `disable` never does. |
+| `mail.url` | None | URL of your [SMTP server](mail.md), for example `smtp://user:password@mail.example.com:587`. Gitango can't send email without it. |
+| `mail.from` | `gitango` at the host in `url` | Sender address. You can include a name: `Acme Git <git@example.com>`. |
+| `mail.tls` | `require` | Encryption for SMTP connections. `require` only sends over encrypted connections, `prefer` uses encryption when available and `disable` turns it off. |
 
-## Background work
+## Background jobs
 
-| Setting | Default | What it does |
+| Setting | Default | Description |
 | --- | --- | --- |
-| `jobs.workers` | `2` | How many background jobs run at once. |
+| `jobs.workers` | `2` | Number of background workers. |
 
-## Log
+## Logging
 
-| Setting | Default | What it does |
+| Setting | Default | Description |
 | --- | --- | --- |
-| `log.level` | `info` | How much to write: `debug`, `info`, `warn` or `error`. |
-| `log.format` | `text` | `text` is for people, `json` is for programs. |
+| `log.level` | `info` | Minimum log level: `debug`, `info`, `warn` or `error`. |
+| `log.format` | `text` | Log format: `text` or `json`. |

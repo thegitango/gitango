@@ -1,62 +1,60 @@
-# Choosing a database
+# Databases
 
-Gitango works with SQLite, PostgreSQL, MySQL and MariaDB. Everything it does
-works on all four.
+Gitango supports SQLite, PostgreSQL, MySQL and MariaDB. All features work with
+every database.
 
-**Start with SQLite** unless you have a reason not to. There's nothing to
-install, and the whole database is one file in the data folder.
+**SQLite** is the default and works well for small and medium teams. There's
+nothing to install, and the database is a single file in your data folder.
 
-**Use PostgreSQL, MySQL or MariaDB** if your company already runs one and
-backs it up, or if many people will be busy at the same time. SQLite lets
-one change through at a time, while the others handle many at once.
+**PostgreSQL, MySQL or MariaDB** are better for large teams, or if you already
+run and back up a database server. SQLite can only process one write at a
+time.
 
-| Database | Oldest version that works |
+| Database | Minimum version |
 | --- | --- |
 | PostgreSQL | 12 |
 | MySQL | 8.0 |
 | MariaDB | 10.5 |
 
-Gitango checks the version when it starts and tells you if it's too old.
+## Set up a database server
 
-## Setting one up
-
-Make an empty database, and a user that owns it:
+Create an empty database and a user for Gitango:
 
 ```sql
 -- PostgreSQL
-create user gitango password 'something long';
+create user gitango password 'your password';
 create database gitango owner gitango;
 
 -- MySQL and MariaDB
 create database gitango;
-create user gitango identified by 'something long';
+create user gitango identified by 'your password';
 grant all on gitango.* to gitango;
 ```
 
-Then tell Gitango where it is, in `gitango.toml`:
+Then add the database URL to `gitango.toml`:
 
 ```toml
 [database]
-url = "postgresql://gitango:something%20long@localhost:5432/gitango"
+url = "postgresql://gitango:your%20password@localhost:5432/gitango"
 ```
 
-Start the address with `mysql://` or `mariadb://` for those. Characters such
-as spaces, `@`, `/` and `:` in a password have to be written the way they
-are in web addresses, so a space becomes `%20`.
+Use `mysql://` or `mariadb://` for MySQL and MariaDB. Special characters in
+the password need to be URL encoded. For example, a space becomes `%20` and
+`@` becomes `%40`.
 
-If you don't want the password in a file, leave it out of there and set
-`GITANGO_DATABASE_URL` in the environment.
+To keep the password out of the configuration file, set the URL in the
+`GITANGO_DATABASE_URL` environment variable instead.
 
-Gitango makes its tables the first time it starts. If the database server
-isn't up yet, it waits a minute for it.
+Gitango creates its tables the first time it starts. If the database server
+isn't available, Gitango waits up to 60 seconds for it.
 
 ## Connections
 
-Each part of Gitango opens up to two connections, which is the
-`database.pool` setting. On a machine with 16 cores that can add up to about
-70 when everything is busy. PostgreSQL allows 100 unless you've changed it.
+Each worker opens up to 2 database connections. You can change this with
+`database.pool`. On a server with 16 CPU cores, Gitango can use about 70
+connections under full load. PostgreSQL allows 100 by default.
 
-## Moving to another one later
+## Migrating between databases
 
-There's no tool for moving an install from one database to another yet, so
-choose with the next year or two in mind.
+Gitango doesn't have a tool to move data from one database to another yet, so
+choose your database before you start using it in production.

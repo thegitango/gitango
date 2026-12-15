@@ -1,13 +1,11 @@
-# Sending mail
+# Email
 
-Gitango writes to people when they have to confirm their address, when they
-forget their password, and when something changes that matters to the safety
-of their account. It needs a mail server for that.
+Gitango sends emails to confirm addresses, reset passwords, invite users and
+notify people about security changes. You need an SMTP server to send them.
 
-## Set it up
+## Set up email
 
-Any server that speaks SMTP will do, whether it's your own or one you pay
-for:
+Add your SMTP server to `gitango.toml`:
 
 ```toml
 [mail]
@@ -15,39 +13,38 @@ url = "smtp://gitango:secret@mail.example.com:587"
 from = "Acme Git <git@example.com>"
 ```
 
-Use `smtp://` for port 587, where the connection starts plain and is then
-encrypted, and `smtps://` for port 465, where it's encrypted from the start.
-If the name or the password has signs such as `@`, `/` or `#` in it, write
-them as `%40`, `%2F` and `%23`.
+Use `smtp://` for port 587 with STARTTLS, or `smtps://` for port 465. Special
+characters in the username or password need to be URL encoded. For example, `@`
+becomes `%40`, `/` becomes `%2F` and `#` becomes `%23`.
 
-Passwords don't have to be in the settings file. `GITANGO_MAIL_URL` in the
-environment does the same.
+To keep the password out of the configuration file, use the `GITANGO_MAIL_URL`
+environment variable instead.
 
-A mail server on the same machine usually has no certificate. Set `mail.tls`
-to `prefer` for one of those.
+If your mail server doesn't have a TLS certificate, set `mail.tls` to `prefer`.
 
-## Try it
+## Send a test email
 
 ```console
-$ gitango admin mail you@example.com
-Sent. Look for it at you@example.com.
+$ gitango admin test-email you@example.com
+Test email sent to you@example.com.
 ```
 
-If that fails, it shows what the mail server had to say. Admins can do the
-same on the website, under **Admin** and then **Mail**.
+You can also do this in **Administration > Email**.
 
-## When a letter doesn't go out
+## Failed emails
 
-Gitango keeps trying for about half a day if the mail server is away. If the
-server turns a letter down for good, such as for an address that doesn't
-exist, it's listed on that same page with the reason, and you can send it
-once more from there. Letters that failed are deleted after 30 days.
+If the mail server is unavailable, Gitango retries for about 12 hours. If the
+mail server rejects an email, for example because the address doesn't exist,
+Gitango doesn't retry.
 
-## Without a mail server
+Go to **Administration > Email** to see failed emails, view the error and
+retry. Failed emails are deleted after 30 days.
 
-Everything still works, with a few differences:
+## Use Gitango without email
 
-- Nobody has to confirm their address, since there's no way to ask them.
-- Nobody can reset their own password. An admin makes a link for them, under
-  **Admin** and then **People**, or with `gitango admin user password`.
-- Invitations are links that you pass on yourself.
+You can run Gitango without a mail server, with these differences:
+
+* Users don't need to confirm their email address.
+* Users can't reset their own password. You can create a reset link for them in
+  **Administration > Users** or with `gitango admin user password`.
+* You need to share invitation links yourself.

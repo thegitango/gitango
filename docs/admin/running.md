@@ -1,28 +1,28 @@
-# Installing and running
+# Installation
 
-## What you need
+## Requirements
 
 * Zuri 0.1
 * Git 2.40 or newer
-* A disk with room for your repositories
+* Enough disk space for your repositories
 
-That's all. A database server is optional, and [Choosing a
-database](databases.md) helps you decide.
+Gitango uses SQLite by default, so you don't need a database server. See
+[Databases](databases.md) to use PostgreSQL, MySQL or MariaDB instead.
 
-## Starting it
+## Start the server
 
-In these guides, `gitango` is short for `zuri run /path/to/gitango`.
+In this documentation, `gitango` is short for `zuri run /path/to/gitango`.
 
 ```sh
 gitango serve
 ```
 
-This runs the website and the background work together. It listens on
-`127.0.0.1:3000`, so only the machine itself can reach it until you change
-that.
+This starts the web server and the background workers. Gitango listens on
+`127.0.0.1:3000` by default, which only accepts connections from the same
+machine.
 
-Put your settings in a file called `gitango.toml` in the folder you start
-Gitango from:
+To change this, create a `gitango.toml` file in the folder you start Gitango
+from:
 
 ```toml
 name = "Acme Git"
@@ -33,10 +33,26 @@ data = "/var/lib/gitango"
 host = "0.0.0.0"
 ```
 
-If you keep the file somewhere else, point to it with `--config
-/etc/gitango.toml`. [Every setting](settings.md) explains the rest.
+Use `--config /etc/gitango.toml` to load the file from somewhere else. See
+[Configuration](settings.md) for all available settings.
 
-Before you open it up to others, check that everything is in place:
+Open your server in a browser to create the first account. This account is an
+administrator. Do this before you make the server public, because anyone who
+gets there first can create it. You can also create it from the command line:
+
+```sh
+gitango admin migrate
+```
+
+```console
+$ gitango admin user create ada --email ada@example.com
+Administrator ada created.
+Send this link to ada to set a password. It expires in 24 hours.
+
+https://git.example.com/reset-password/hEeLMg0pGh8mZ4nX...
+```
+
+Use `gitango admin health` to check your setup:
 
 ```console
 $ gitango admin health
@@ -45,45 +61,52 @@ ok       data folder: /var/lib/gitango
 ok       git: 2.54.0
 ```
 
-## What's in the data folder
+## Data folder
 
-Repositories, uploaded files and, with SQLite, the database. Run Gitango as
-a user of its own that can write here, and don't let other users read it.
+The data folder contains your repositories, uploaded files, encryption key
+and, if you use SQLite, the database. Run Gitango as a dedicated user, and
+make sure no other user can read this folder. Run `gitango admin` commands as
+the same user.
 
-The `assets` folder in it only holds the website's styles and scripts. Gitango
-makes it again when it starts, so there's no need to back it up.
+The `assets` folder inside it contains generated styles and scripts. You don't
+need to back it up.
 
-To make a backup, stop Gitango and copy the folder. If your database is on
-a server, back that up at the same moment.
+## Backups
 
-## Stopping and updating
+Stop Gitango and copy the data folder. If you use a database server, back up
+the database at the same time.
 
-Press Ctrl+C or send it a `TERM` signal. It stops taking new connections,
-gives uploads and downloads 30 seconds to finish, and then exits.
+Make sure your backup includes `secret.key`. Gitango uses it to encrypt
+two factor authentication secrets, and they can't be recovered without it.
 
-To update, stop it, put the new version in place and start it again. It
-brings the database up to date by itself, before anybody can connect. If
-you'd rather do that at a moment you choose, run `gitango admin migrate`.
+## Stop and upgrade
 
-## Website and background work apart
+Press Ctrl+C or send a `TERM` signal to stop Gitango. Running uploads and
+downloads get 30 seconds to finish.
 
-`gitango serve` is enough for most teams. If background work ever slows the
-website down, run them as two programs with the same settings:
+To upgrade, stop Gitango, install the new version and start it again. Database
+migrations run automatically on startup. To run them separately, use
+`gitango admin migrate`.
+
+## Run the web server and workers separately
+
+`gitango serve` works well for most teams. If background jobs slow down your
+website, you can run them in a separate process:
 
 ```sh
 gitango web
 gitango worker
 ```
 
-Both need the same data folder and the same database.
+Both processes need access to the same data folder and database.
 
-## Keeping memory down
+## Reduce memory usage
 
-Set this in the environment before Gitango starts:
+Set this environment variable before you start Gitango:
 
 ```sh
 export ZURI_GC_NURSERY_MB=4
 ```
 
-Without it, a 3 GB upload took Gitango to about 450 MB in our tests. With
-it, the same upload stayed around 400 MB and was just as fast.
+In our tests with a 3 GB upload, this reduced memory usage from 450 MB to
+400 MB with no change in speed.

@@ -50,9 +50,9 @@
       const gaveUp = ['NotAllowedError', 'AbortError'].includes(error.name);
 
       problem.textContent = gaveUp
-        ? 'Nothing came back from your passkey. Try again.'
+        ? 'Passkey request cancelled. Try again.'
         : error.name === 'InvalidStateError'
-          ? 'This device has a passkey for your account already.'
+          ? 'This device already has a passkey for your account.'
           : error.message;
       problem.hidden = false;
       button.disabled = false;

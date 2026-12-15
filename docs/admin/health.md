@@ -1,42 +1,40 @@
-# Health and logs
+# Monitoring
 
-## Is it working?
+## Health checks
 
-| Address | What it tells you |
+| Endpoint | Description |
 | --- | --- |
-| `/healthz` | Says `ok` as long as Gitango is running. If it doesn't answer, restart it. |
-| `/readyz` | Answers with status 200 when the database, the data folder and Git are all fine, and with 503 when one of them isn't. If it's 503, send visitors to another server. |
+| `/healthz` | Returns `ok` while Gitango is running. Use it to restart Gitango if it stops responding. |
+| `/readyz` | Returns 200 when the database, data folder and Git are available, and 503 when they aren't. Use it to stop sending traffic to a server that isn't ready. |
 
-Both are open to everyone, so `/readyz` names what's wrong without any
-details. For those, look in the log or ask on the server itself:
+Both endpoints are public. `/readyz` shows which check failed but not why. For
+details, look at the logs or run:
 
 ```console
 $ gitango admin health
-problem  database: MariaDB 10.4.34 is too old, 10.5 or newer is needed
+problem  database: MariaDB 10.4.34 isn't supported. Upgrade to 10.5 or newer.
 ok       data folder: /var/lib/gitango
 ok       git: 2.54.0
 ```
 
-It exits with status 1 if there's a problem, so you can use it in a script.
+The command exits with status 1 if a check fails.
 
 ## Logs
 
-Gitango writes its log to standard output, and errors to standard error.
-Whatever starts it, such as systemd or Docker, decides where that ends up.
+Gitango writes logs to standard output and errors to standard error.
 
 ```text
 2026-12-15T14:23:29+01:00 INFO [web]: GET / 200 14ms id=a4bf10308 ip=203.0.113.9
 ```
 
-When something breaks on our side, the error page shows that `id`. Ask for
-it when somebody reports a problem, and you'll find the exact line.
+When something goes wrong, the error page shows a request ID. Search your logs
+for this ID to find the error.
 
-Set `log.format` to `json` if a program reads your logs. Set `log.level` to
-`debug` to also see styles, scripts and health checks, which are left out
-otherwise because there are so many of them.
+Set `log.format` to `json` if you collect logs with another tool. Set
+`log.level` to `debug` to include requests for static files and health checks.
 
-## When people see "A bit busy right now"
+## Server busy errors
 
-That means every slot for large uploads and downloads is taken, and so is
-every place in line. Pages keep working meanwhile. If it happens often,
-raise `web.transfers`.
+Users see "Server busy" when all upload and download slots are in use and the
+queue is full. Other pages aren't affected. If this happens often, increase
+`web.transfers`.

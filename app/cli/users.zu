@@ -1,0 +1,344 @@
+/**
+ * @module app.cli.users
+ *
+ * `gitango admin user`: what an admin can do for people on the website,
+ * for when the website can't be reached or a script has to do it.
+ */
+
+import args
+import io
+
+import ..domain.accounts
+import ..domain.audit
+import ..domain.passwords
+import ..domain.people
+import ..domain.recovery
+import ..domain.roster
+import ..domain.sessions
+import ..domain.two_factor
+import ..errors { Invalid, NotFound }
+import ..words
+import .settings
+import .work
+
+# The commands that need nothing but a name, with what they're for.
+var _SIMPLE = {
+  promote: 'Make a user an administrator',
+  demote: "Remove a user's admin access",
+  'disable-two-factor': 'Turn off two factor authentication for a user',
+  'sign-out': 'Sign a user out of all devices',
+  suspend: 'Suspend a user',
+  unsuspend: 'Unsuspend a user',
+}
+
+/**
+ * @param list words: what came after `gitango admin user`
+ * @returns number: the exit code
+ */
+def run(words: list) {
+  var parser = args.Parser('gitango admin user', false)
+  var named = { type: args.STRING, metavar: 'name' }
+
+  parser.description = 'Manage user accounts.'
+
+  var list = parser.add_command('list', 'List users')
+
+  list.add_option('find', 'Filter by name, username or email address', {
+    short_name: 'f',
+    type: args.STRING,
+    metavar: 'text',
+  })
+
+  var create = parser.add_command('create', 'Create a user', named)
+
+  create.add_option('email', 'Email address', {
+    short_name: 'e',
+    type: args.STRING,
+    metavar: 'address',
+    required: true,
+  })
+  create.add_option('admin', 'Make the user an administrator', {
+    short_name: 'a',
+  })
+
+  var password = parser.add_command(
+    'password',
+    "Reset a user's password",
+    named,
+  )
+
+  for command in [create, password] {
+    command.add_option(
+      'ask-password',
+      'Prompt for a password instead of creating a reset link',
+      { short_name: 'p' },
+    )
+  }
+
+  for name, about in _SIMPLE {
+    parser.add_command(name, about, named)
+  }
+
+  var rename = parser.add_command('rename', "Change a user's username", named)
+
+  rename.add_option('to', 'New username', {
+    short_name: 't',
+    type: args.STRING,
+    metavar: 'name',
+    required: true,
+  })
+
+  parser
+      .add_command('delete', 'Delete a user and all of their data', named)
+      .add_option('yes', 'Skip the confirmation prompt', { short_name: 'y' })
+
+  for command in parser.commands {
+    settings.add_options(command)
+  }
+
+  var given = parser.parse(words)
+
+  if given.command == nil {
+    # Prints the help and ends the program.
+    parser.help()
+  }
+
+  var options = given.options
+  var name = given.command.value
+
+  return work.within(settings.read(options), @(context) {
+    using given.command.name {
+      when 'list' {
+        return _list(context, options.get('find', ''))
+      }
+      when 'create' {
+        return _create(context, name, options)
+      }
+    }
+
+    var account = _find(context, name)
+
+    using given.command.name {
+      when 'password' {
+        return _password(context, account, options)
+      }
+      when 'rename' {
+        return _rename(context, account, options.to)
+      }
+      when 'delete' {
+        return _delete(context, account, options.contains('yes'))
+      }
+    }
+
+    return _change(context, account, given.command.name)
+  })
+}
+
+# The account with exactly this name. A name somebody had before leads to
+# them on the website, but here it would be too easy to get the wrong one.
+def _find(context, name) {
+  var account = accounts.by_name(context, name)
+
+  if account == nil or account.kind != 'person' {
+    raise NotFound('user ${name} not found')
+  }
+
+  return account
+}
+
+def _state_of(row) {
+  var states = []
+
+  if row.account.is_admin {
+    states.append('admin')
+  }
+
+  if row.account.is_suspended() {
+    states.append('suspended')
+  }
+
+  return ', '.join(states)
+}
+
+def _list(context, wanted) {
+  var rows = [
+    ['USERNAME', 'EMAIL', 'JOINED', 'STATUS'],
+  ]
+  var page = 1
+  var found = nil
+
+  while found == nil or page <= found.pages {
+    found = accounts.search(context, wanted, page)
+
+    for row in roster.rows(context, found.records) {
+      rows.append([
+        row.account.name,
+        row.address == nil ? '' : row.address,
+        words.day(row.account.created_at),
+        _state_of(row),
+      ])
+    }
+
+    page++
+  }
+
+  if rows.length() == 1 {
+    echo wanted.is_empty() ? 'No users yet.' : "No users match '${wanted}'."
+
+    return 0
+  }
+
+  var widths = [0, 1, 2].map(@(column) {
+    return rows.map(@(row) => row[column].length()).sort().last()
+  })
+
+  for row in rows {
+    var cells = [0, 1, 2].map(@(column) => row[column].rpad(widths[column]))
+
+    echo '  '.join(cells + [row[3]]).rtrim()
+  }
+
+  return 0
+}
+
+# Reads a password without showing it, and twice, since a mistake in it
+# can't be seen either. A script can send one instead.
+def _ask_password(name) {
+  var password = nil
+
+  if io.stdin.is_tty() {
+    password = io.readline('Password for ${name}: ', true, '')
+
+    if password != io.readline('Confirm password: ', true, '') {
+      raise Invalid("The passwords don't match.", 'password')
+    }
+  } else {
+    password = io.readline()
+  }
+
+  if password.is_empty() {
+    raise Invalid('Enter a password.', 'password')
+  }
+
+  return password
+}
+
+def _show_link(context, account) {
+  echo 'Send this link to ${account.name} to set a password. It expires in 24 hours.'
+  echo ''
+  echo recovery.link_for(context, account)
+}
+
+def _create(context, name, options) {
+  var password = options.contains('ask-password') ? _ask_password(name) : nil
+  var account = people.create(context, {
+    name,
+    email: options.email,
+    password,
+    is_admin: options.contains('admin'),
+  })
+
+  echo '${account.is_admin ? "Administrator" : "User"} ${account.name} created.'
+
+  if password == nil {
+    _show_link(context, account)
+  }
+
+  return 0
+}
+
+def _password(context, account, options) {
+  if !options.contains('ask-password') {
+    _show_link(context, account)
+
+    return 0
+  }
+
+  var password = _ask_password(account.name)
+
+  passwords.check(password, [account.name])
+  passwords.set(context, account, password, 'password.set')
+  sessions.end_all(context, account)
+  echo 'Password changed. ${account.name} was signed out of all devices.'
+
+  return 0
+}
+
+def _rename(context, account, name) {
+  var before = account.name
+
+  people.rename(context, account, name)
+  echo before == account.name
+      ? '${before} already has this username.'
+      : 'Username changed from ${before} to ${account.name}.'
+
+  return 0
+}
+
+def _delete(context, account, is_sure) {
+  var name = account.name
+
+  if !is_sure {
+    if !io.stdin.is_tty() {
+      raise Invalid(
+        'Use --yes to delete ${name} without a confirmation prompt.',
+        'yes',
+      )
+    }
+
+    var typed = io.readline(
+      'This permanently deletes ${name} and all of their data.\nEnter ${name} to confirm: ',
+    )
+
+    if typed.trim().lower() != account.lower_name {
+      echo 'Cancelled.'
+
+      return 1
+    }
+  }
+
+  people.delete(context, account)
+  echo 'User ${name} deleted.'
+
+  return 0
+}
+
+def _change(context, account, command) {
+  var name = account.name
+
+  using command {
+    when 'promote' {
+      people.set_admin(context, account, true)
+      echo '${name} is now an administrator.'
+    }
+    when 'demote' {
+      people.set_admin(context, account, false)
+      echo '${name} is no longer an administrator.'
+    }
+    when 'disable-two-factor' {
+      if !two_factor.is_on(context, account) {
+        echo "${name} doesn't have two factor authentication turned on."
+
+        return 0
+      }
+
+      two_factor.turn_off(context, account, 'two_factor.reset')
+      echo 'Two factor authentication turned off for ${name}.'
+    }
+    when 'sign-out' {
+      sessions.end_all(context, account)
+      audit.record(context, 'session.end_all', account)
+      echo '${name} was signed out of all devices.'
+    }
+    when 'suspend' {
+      people.suspend(context, account)
+      echo '${name} suspended.'
+    }
+    when 'unsuspend' {
+      people.restore(context, account)
+      echo '${name} unsuspended.'
+    }
+  }
+
+  return 0
+}

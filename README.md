@@ -1,61 +1,73 @@
 # Gitango
 
-A home for your Git repositories that you run yourself.
+Self hosted Git repositories, code review and CI.
 
-Gitango is under construction. So far it starts, keeps its database up to
-date, does background work and serves its first pages. You can't push to it
-yet. Accounts come next, and repositories after that.
+Gitango is in development. User accounts, administration and the account API
+are ready. Repositories are next, so you can't push code to it yet.
 
-## Try it
+## Getting started
 
-You need [Zuri](https://github.com/zuri-lang/zuri) 0.1 and Git 2.40 or
-newer.
+You need [Zuri](https://github.com/zuri-lang/zuri) 0.1 and Git 2.40 or newer.
 
 ```sh
 zuri restore
 zuri run . serve
 ```
 
-Then open <http://localhost:3000>. Everything Gitango keeps goes in a `data`
-folder right here, and it uses SQLite unless you give it another database.
+Open <http://localhost:3000> and create your administrator account.
 
-While you're changing Gitango itself, add `--set dev=true` and it picks up
-edited templates and styles without a restart.
+By default, Gitango uses SQLite and stores everything in a `data` folder in
+the current directory. See [Configuration](docs/admin/settings.md) to change
+this.
 
-## Running it for other people
+## Documentation
 
-* [Installing and running](docs/admin/running.md)
-* [Every setting](docs/admin/settings.md)
-* [Choosing a database](docs/admin/databases.md)
+For administrators:
+
+* [Installation](docs/admin/running.md)
+* [Configuration](docs/admin/settings.md)
+* [Databases](docs/admin/databases.md)
 * [HTTPS](docs/admin/https.md)
-* [Health and logs](docs/admin/health.md)
+* [Email](docs/admin/mail.md)
+* [Managing users](docs/admin/users.md)
+* [Monitoring](docs/admin/health.md)
 
-## Working on it
+For users:
+
+* [Your account](docs/guide/account.md)
+* [Access tokens and the API](docs/guide/api.md)
+
+## Development
+
+Run Gitango with `--set dev=true` to reload templates and styles as you edit
+them.
+
+Run the tests with:
 
 ```sh
 zuri test
 ```
 
-That uses SQLite. To run the same tests on other databases as well, name
-some servers. Each test makes its own database there and removes it
-afterwards.
+Tests use SQLite by default. To also test against other databases, list your
+servers in `GITANGO_TEST_DATABASES`. Each test creates its own database and
+drops it when it's done.
 
 ```sh
 export GITANGO_TEST_DATABASES="postgresql://user:password@localhost:5432,mysql://root:password@localhost:3306"
 ```
 
-A commit message is a single line of lowercase words, 80 characters at the
-most. Run `zuri run tools/commit_message.zu --install` once and Git checks
-it for you.
+Commit messages are a single line of lowercase words, up to 80 characters.
+Run `zuri run tools/commit_message.zu --install` to check this automatically
+when you commit.
 
-| Folder | What's in it |
+| Folder | Contents |
 | --- | --- |
-| `app` | The program |
-| `templates`, `assets` | Pages, styles and scripts |
-| `migrations` | Changes to the database, in order |
-| `packages` | Libraries that could stand on their own |
-| `tests` | One file for each part |
-| `docs` | Guides for the people who run it |
+| `app` | Application code |
+| `templates`, `assets` | HTML templates, styles and scripts |
+| `migrations` | Database migrations |
+| `packages` | Standalone packages |
+| `tests` | Tests |
+| `docs` | Documentation |
 
 ## License
 
