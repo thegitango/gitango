@@ -34,7 +34,7 @@ a setup out.
 - `AcmeClient`: registers the account, or finds it again by its key, places
   an order, answers each HTTP challenge through `answer`, sends a signing
   request and returns the chain and the new key. A nonce the server has
-  stopped accepting is replaced once. A refusal raises `AcmeError`, with
+  stopped accepting is replaced, up to four times in a row. A refusal raises `AcmeError`, with
   the server's problem type, status and detail.
 - `signing_request(names, key)`: a PKCS #10 request in DER, as ACME's
   finalize step takes it.
