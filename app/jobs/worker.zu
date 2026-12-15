@@ -1,0 +1,229 @@
+/**
+ * @module app.jobs.worker
+ *
+ * The isolates that do background work.
+ */
+
+import os
+import zuri
+
+import ..db
+import ..logs
+import .handlers
+import .queue
+
+# How long a worker with nothing to do waits before looking again, in
+# seconds. It starts short and grows while the queue stays empty. Zuri
+# gives back an isolate's unused memory once it has waited for a second,
+# so the longest wait is longer than that.
+var _SHORTEST_NAP = 0.1
+var _LONGEST_NAP = 1.5
+
+# How often each worker looks for scheduled work that's due, in seconds.
+var _SCHEDULE_EVERY = 5
+
+/**
+ * What a job's handler is given besides its payload.
+ */
+class JobContext {
+
+  /**
+   * @type Connection
+   */
+  var db
+
+  /**
+   * @type Config
+   */
+  var config
+
+  /**
+   * @type Logger
+   */
+  var log
+
+  var _job
+  var _lease
+
+  @new(conn, config, log, job, lease: number) {
+    self.db = conn
+    self.config = config
+    self.log = log
+    self._job = job
+    self._lease = lease
+  }
+
+  /**
+   * Asks for as much time again. A handler that could take long calls it
+   * as it goes, or another worker will think this one has died.
+   */
+  renew() {
+    queue.renew(self.db, self._job, self._lease)
+  }
+}
+
+/**
+ * Does one job, if one is due.
+ *
+ * @param Connection conn
+ * @param Config config
+ * @param Logger log
+ * @param string name: who is doing it
+ * @param dict kinds: the handlers, as in `handlers.HANDLERS`
+ * @returns bool: whether there was one
+ */
+def work_once(conn, config, log, name: string, kinds: dict) {
+  # The lease for this kind is set as soon as the kind is known.
+  var job = queue.claim(conn, name, 60)
+
+  if job == nil {
+    return false
+  }
+
+  var kind = kinds.get(job.kind, nil)
+  var started = time()
+
+  catch {
+    if kind == nil {
+      raise Error("there's nothing here that can do '${job.kind}'")
+    }
+
+    queue.renew(conn, job, kind.lease)
+
+    var handle = kind.run
+
+    handle(JobContext(conn, config, log, job, kind.lease), job.payload)
+    queue.finish(conn, job)
+  } as problem
+
+  var took = ((time() - started) * 1000).round()
+
+  if problem == nil {
+    log.debug('${job.kind} done in ${took}ms', { job: job.id })
+
+    return true
+  }
+
+  var again = queue.fail(conn, job, problem.message)
+
+  log.error(
+    '${job.kind} failed${again ? " and will be tried again" : ""}: ' +
+        problem.message,
+    { job: job.id, attempt: job.attempts, trace: problem.stacktrace },
+  )
+
+  return true
+}
+
+/**
+ * Queues the scheduled work that's due. With several workers looking at
+ * once, only one of them gets to queue each piece.
+ *
+ * @param Connection conn
+ * @param list schedules: as in `handlers.SCHEDULES`
+ */
+def queue_scheduled(conn, schedules: list) {
+  var now = db.now_ms()
+
+  for schedule in schedules {
+    var row = conn.find_one('job_schedules', { name: schedule.kind })
+
+    if row == nil {
+      db.add_if_missing(conn, 'job_schedules', {
+        name: schedule.kind,
+        next_run_at: now,
+      })
+
+      row = conn.find_one('job_schedules', { name: schedule.kind })
+    }
+
+    if row.next_run_at > now {
+      continue
+    }
+
+    db.write(conn, @(conn) {
+      var mine = conn.update(
+        'job_schedules',
+        { next_run_at: now + schedule.every * 1000, last_run_at: now },
+        { name: schedule.kind, next_run_at: row.next_run_at },
+      )
+
+      if mine == 1 {
+        queue.enqueue(conn, schedule.kind, nil, { key: schedule.kind })
+      }
+    })
+  }
+}
+
+/**
+ * What a worker isolate runs until Gitango stops.
+ *
+ * @param dict wiring: the channels, of which it uses `halt` and `ready`
+ * @param Config config
+ * @param number index: which of the workers this is
+ */
+def run(wiring: dict, config, index: number) {
+  logs.start(config)
+
+  var log = logs.named('jobs')
+  var name = '${os.hostname()}:${os.pid()}:${index}'
+  var conn = db.open(config)
+  var nap = _SHORTEST_NAP
+  var look_at = 0
+
+  zuri.reflect.gc()
+  wiring.ready.send(true)
+
+  while !wiring.halt.is_closed() {
+    var busy = false
+
+    catch {
+      if time() >= look_at {
+        look_at = time() + _SCHEDULE_EVERY
+        queue_scheduled(conn, handlers.SCHEDULES)
+      }
+
+      busy = work_once(conn, config, log, name, handlers.HANDLERS)
+    } as problem
+
+    if problem != nil {
+      log.error('the job queue is out of reach: ${problem.message}')
+      conn = _reconnect(conn, config)
+      nap = _LONGEST_NAP
+    }
+
+    if busy {
+      nap = _SHORTEST_NAP
+    } else {
+      # Closing `halt` ends the wait early.
+      _wait(wiring.halt, nap)
+      nap = (nap * 1.5).min(_LONGEST_NAP)
+    }
+  }
+
+  conn.close()
+}
+
+def _wait(halt, seconds) {
+  catch {
+    halt.recv(seconds)
+  } as nothing_yet {
+    # The time is up, which is the usual way for this to end.
+  }
+}
+
+# A fresh connection, or the old one when there's still no database to
+# connect to.
+def _reconnect(conn, config) {
+  catch {
+    var fresh = db.open(config)
+
+    catch {
+      conn.close()
+    }
+
+    return fresh
+  } as problem {
+    return conn
+  }
+}

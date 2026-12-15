@@ -1,0 +1,268 @@
+/**
+ * @module app.jobs.queue
+ *
+ * The background queue, kept in the database so that a job is saved by
+ * the same transaction as the change that needs it.
+ *
+ * A worker claims a job for a limited time. If the worker disappears, the
+ * claim runs out and another one picks the job up, so every handler has
+ * to cope with running twice.
+ */
+
+import sql.model { Definition, Model }
+
+import ..db
+
+/**
+ * One piece of background work.
+ */
+class Job < Model {
+  var id
+  var queue
+  var kind
+  var payload
+  var unique_key
+  var state = 'ready'
+  var priority = 5
+  var attempts = 0
+  var max_attempts = 8
+  var run_at
+  var lease_until
+  var locked_by
+  var last_error
+  var created_at
+
+  static define(model: Definition) {
+    model.cast('payload', 'json')
+  }
+}
+
+# How many ready jobs a worker looks at before picking one. Workers that
+# all went for the first would spend their time losing to each other.
+var _CANDIDATES = 8
+
+# The longest error kept with a job.
+var _ERROR_LENGTH = 4000
+
+/**
+ * Adds a job. Call it inside the `db.write()` that makes the change the
+ * job follows from, so that neither is saved without the other.
+ *
+ * With a `key`, a job already waiting under the same key stands in for
+ * this one. A job that has started no longer counts, since it may have
+ * read things before they changed.
+ *
+ * @param Connection conn
+ * @param string kind: what to do, such as `push.process`. The part
+ *    before the dot is the queue.
+ * @param ?dict payload: anything JSON can hold
+ * @param ?dict options: `key`, `delay` in seconds, `priority` where a
+ *    lower number goes first, and `max_attempts`
+ * @returns bool: `false` when a job with the same key was waiting
+ */
+def enqueue(conn, kind: string, payload: ?dict, options: ?dict) {
+  var given = options == nil ? {} : options
+  var now = db.now_ms()
+  var row = {
+    queue: kind.split('.')[0],
+    kind,
+    payload: payload == nil ? {} : payload,
+    unique_key: given.get('key', nil),
+    state: 'ready',
+    priority: given.get('priority', 5),
+    attempts: 0,
+    max_attempts: given.get('max_attempts', 8),
+    run_at: now + given.get('delay', 0) * 1000,
+    created_at: now,
+  }
+
+  if row.unique_key == nil {
+    conn.insert_many('jobs', [row])
+
+    return true
+  }
+
+  if conn.count('jobs', { unique_key: row.unique_key }) > 0 {
+    return false
+  }
+
+  return db.add_if_missing(conn, 'jobs', row)
+}
+
+/**
+ * Takes the next job that's due.
+ *
+ * @param Connection conn
+ * @param string worker: who is asking, for the admin console
+ * @param number lease: how many seconds the worker has to finish
+ * @param ?list queues: only these queues, or every one
+ * @returns ?Job: `nil` when nothing is due
+ */
+def claim(conn, worker: string, lease: number, queues: ?list) {
+  var now = db.now_ms()
+  var due = conn
+      .model(Job)
+      .where({ state: 'ready' })
+      .where('run_at <= ?', [now])
+      .order(['priority', 'run_at', 'id'])
+      .limit(_CANDIDATES)
+
+  if queues != nil {
+    due = due.where({ queue: queues })
+  }
+
+  var found = due.all()
+
+  while !found.is_empty() {
+    var job = found.remove_at(rand(found.length()).floor())
+    var changes = {
+      state: 'running',
+      unique_key: nil,
+      locked_by: worker,
+      lease_until: now + lease * 1000,
+      attempts: job.attempts + 1,
+    }
+
+    # Only one worker can move a given job out of `ready`.
+    if conn.update('jobs', changes, { id: job.id, state: 'ready' }) == 1 {
+      return conn.model(Job).find(job.id)
+    }
+  }
+
+  return nil
+}
+
+/**
+ * Gives a worker more time on a job it's still working on.
+ *
+ * @param Connection conn
+ * @param Job job
+ * @param number lease: seconds from now
+ */
+def renew(conn, job, lease: number) {
+  conn.update(
+    'jobs',
+    { lease_until: db.now_ms() + lease * 1000 },
+    { id: job.id, locked_by: job.locked_by },
+  )
+}
+
+/**
+ * Removes a job that's done.
+ *
+ * @param Connection conn
+ * @param Job job
+ */
+def finish(conn, job) {
+  conn.delete('jobs', { id: job.id, locked_by: job.locked_by })
+}
+
+/**
+ * Seconds to wait before trying a job again: about 15 at first, growing
+ * to a few hours.
+ *
+ * @param number attempts
+ * @returns number
+ */
+def backoff(attempts: number) {
+  return 15 + attempts ** 4 + (rand(10) * attempts).floor()
+}
+
+/**
+ * Records that a job went wrong, and either tries again later or keeps
+ * it in the failed list for an admin to look at.
+ *
+ * @param Connection conn
+ * @param Job job
+ * @param string message
+ * @returns bool: whether it will be tried again
+ */
+def fail(conn, job, message: string) {
+  var again = job.attempts < job.max_attempts
+  var text = message.length() > _ERROR_LENGTH
+      ? message[0, _ERROR_LENGTH]
+      : message
+
+  conn.update(
+    'jobs',
+    {
+      state: again ? 'ready' : 'failed',
+      run_at: db.now_ms() + (again ? backoff(job.attempts) * 1000 : 0),
+      lease_until: nil,
+      locked_by: nil,
+      last_error: text,
+    },
+    { id: job.id, locked_by: job.locked_by },
+  )
+
+  return again
+}
+
+/**
+ * Puts back every job whose worker went quiet. One that has used up its
+ * attempts goes to the failed list, since it may be what stopped the
+ * worker.
+ *
+ * @param Connection conn
+ * @returns number: how many were put back
+ */
+def recover(conn) {
+  var now = db.now_ms()
+  var lost = conn
+      .model(Job)
+      .where({ state: 'running' })
+      .where('lease_until < ?', [now])
+      .limit(500)
+      .all()
+  var count = 0
+
+  for job in lost {
+    var again = job.attempts < job.max_attempts
+
+    count += conn.update(
+      'jobs',
+      {
+        state: again ? 'ready' : 'failed',
+        run_at: now,
+        lease_until: nil,
+        locked_by: nil,
+        last_error: 'the worker stopped before finishing',
+      },
+      { id: job.id, state: 'running', locked_by: job.locked_by },
+    )
+  }
+
+  return count
+}
+
+/**
+ * Sends a failed job round again from the start.
+ *
+ * @param Connection conn
+ * @param number id
+ * @returns bool
+ */
+def retry(conn, id: number) {
+  return conn.update(
+        'jobs',
+        { state: 'ready', attempts: 0, run_at: db.now_ms() },
+        { id, state: 'failed' },
+      ) ==
+      1
+}
+
+/**
+ * How many jobs are in each state.
+ *
+ * @param Connection conn
+ * @returns dict: `ready`, `running` and `failed`
+ */
+def counts(conn) {
+  var result = {}
+
+  for state in ['ready', 'running', 'failed'] {
+    result[state] = conn.count('jobs', { state })
+  }
+
+  return result
+}
