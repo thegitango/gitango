@@ -108,13 +108,14 @@ All processes need access to the same data folder and database.
 These environment variables change how much memory Gitango uses. Set them before
 you start it.
 
-| Settings | Idle | Uploads and page views |
-| --- | --- | --- |
-| Default | 360 MB | up to 650 MB |
-| `ZURI_GC_NURSERY_MB=4` | 370 MB | up to 550 MB |
-| `ZURI_GC_NURSERY_MB=4` and `ZURI_JIT=0` | 230 MB | up to 270 MB |
+| Settings | Idle | Uploads and page views | Large files and diffs |
+| --- | --- | --- | --- |
+| Default | 410 MB | up to 680 MB | up to 1.1 GB |
+| `ZURI_GC_NURSERY_MB=4` | 410 MB | up to 590 MB | up to 1.1 GB |
+| `ZURI_GC_NURSERY_MB=4` and `ZURI_JIT=0` | 250 MB | up to 290 MB | up to 880 MB |
 
-We measured this on a machine with 10 CPU cores.
+We measured this on a machine with 10 CPU cores and 16 GB of memory. The last
+column is for 8 people who constantly open large files and diffs.
 
 `ZURI_GC_NURSERY_MB=4` doesn't affect speed. `ZURI_JIT=0` turns off the JIT
 compiler, and each page then takes about twice as much CPU time. Only use it on
