@@ -1,0 +1,516 @@
+/**
+ * @module app.api.code
+ *
+ * Endpoints for the files of a repository.
+ */
+
+import base64
+
+import ..domain.access
+import ..domain.code
+import ..domain.edits
+import ..domain.languages
+import ..domain.licenses
+import ..errors { Conflict, Forbidden, Invalid, NotFound }
+import ..git.refs
+import ..git.trees
+import ..web.downloads
+import ..words { file_size }
+import .code_shapes
+import .endpoint { Endpoint }
+import .repositories { repository_in }
+
+# Larger files aren't included in a response, in bytes.
+var _LARGEST = 1048576
+
+# The largest Git object that's sent as JSON, in bytes.
+var _LARGEST_BLOB = 10485760
+
+# How many entries of a folder are listed with everything below it.
+var _MOST_ENTRIES = 100000
+
+var _REF = { ref: 'Branch, tag or commit. Defaults to the default branch.' }
+
+/**
+ * The repository in the path, if its files can be read.
+ *
+ * @param Call call
+ * @returns Repository
+ * @throws Conflict if it's still being created
+ */
+def ready_in(call) {
+  var repository = repository_in(call)
+
+  if repository.state != 'ready' {
+    raise Conflict('This repository is still being created. Try again soon.')
+  }
+
+  return repository
+}
+
+/**
+ * Finds a branch, tag or commit by its name.
+ *
+ * @param Call call
+ * @param Repository repository
+ * @param string name: empty for the default branch
+ * @returns Place: without a path
+ * @throws NotFound
+ */
+def place_in(call, repository, name: string) {
+  if repository.is_empty() {
+    raise NotFound('This repository is empty.')
+  }
+
+  # GitHub's API also accepts names such as `heads/main`.
+  var short = name.replace('/^(?:refs\\/)?(?:heads|tags)\\//', '')
+  var found = nil
+
+  for wanted in short == name ? [name] : [short, name] {
+    catch {
+      found = code.find(call.context(), repository, wanted)
+    } as problem {
+      if !instance_of(problem, NotFound) {
+        raise problem
+      }
+    }
+
+    if found != nil and found.path.is_empty() {
+      return found
+    }
+  }
+
+  raise NotFound('No branch, tag or commit named ${name}.')
+}
+
+# The branch or commit in `ref`, with the path.
+def _place(call, repository, path) {
+  var place = place_in(call, repository, call.query('ref'))
+
+  place.path = path.replace('/^\\/+|\\/+$/', '')
+
+  return place
+}
+
+# The record of a file or folder for the shapes.
+def _record(repository, place, entry) {
+  return { entry, repository, ref: place.ref.name }
+}
+
+# The same with the content of a file.
+def _with_content(repository, place, entry) {
+  var record = _record(repository, place, entry)
+
+  record['data'] = nil
+
+  if entry.kind == 'submodule' {
+    record['module'] = trees
+        .submodules(place.folder, place.ref.commit)
+        .get(entry.path, nil)
+  } else if entry.size <= _LARGEST {
+    record['data'] = trees.content(place.folder, entry.id)
+  }
+
+  return record
+}
+
+# Sends a file as JSON, or as it is if the client asks for that.
+def _give_file(call, repository, place, entry, license) {
+  if call.wants('raw') and entry.kind != 'submodule' {
+    if entry.size <= _LARGEST {
+      call.response.headers.set('Content-Type', 'application/octet-stream')
+      call.response.body = trees.content(place.folder, entry.id)
+
+      return
+    }
+
+    # Large files are sent by the isolates for downloads.
+    call.response.redirect(
+      code_shapes.ENTRY
+          .of(call, _record(repository, place, entry))
+          .download_url,
+      302,
+    )
+
+    return
+  }
+
+  var record = _with_content(repository, place, entry)
+
+  if license != nil {
+    record['license'] = license
+  }
+
+  call.give(record)
+}
+
+def _show(call) {
+  var repository = ready_in(call)
+  var place = _place(call, repository, call.param('path'))
+  var entry = trees.find(place.folder, place.ref.commit, place.path)
+
+  if entry == nil {
+    raise NotFound('${place.path} not found.')
+  }
+
+  if !entry.is_folder() {
+    _give_file(call, repository, place, entry)
+
+    return
+  }
+
+  call.give_list(
+    trees
+        .entries(place.folder, entry)
+        .map(@(each) => _record(repository, place, each)),
+  )
+}
+
+def _show_readme(call) {
+  var repository = ready_in(call)
+  var place = _place(call, repository, call.param('folder'))
+  var folder = trees.find(place.folder, place.ref.commit, place.path)
+  var entry = folder == nil or !folder.is_folder()
+      ? nil
+      : code.readme_in(trees.entries(place.folder, folder))
+
+  if entry == nil {
+    raise NotFound('README not found.')
+  }
+
+  _give_file(call, repository, place, entry)
+}
+
+def _show_license(call) {
+  var repository = ready_in(call)
+  var place = _place(call, repository, '')
+  var entry = licenses.file_in(
+    trees.entries(place.folder, trees.find(place.folder, place.ref.commit, '')),
+  )
+
+  if entry == nil {
+    raise NotFound('License not found.')
+  }
+
+  _give_file(
+    call,
+    repository,
+    place,
+    entry,
+    licenses.identify(trees.content(place.folder, entry.id).to_string()),
+  )
+}
+
+# Decodes the content of a file in a request.
+def _decoded(content) {
+  catch {
+    return base64.decode(content.replace('/\\s+/', ''))
+  } as _garbled {
+    raise Invalid('content must be Base64 encoded.', 'content')
+  }
+}
+
+# Splits a commit message into its first line and the rest.
+def _message_in(given) {
+  var message = given.get('message', nil)
+
+  if message == nil {
+    return {}
+  }
+
+  var parts = message.replace('\r\n', '\n').trim().split('\n')
+
+  return { message: parts[0], description: '\n'.join(parts[1,]).trim() }
+}
+
+# Creates a commit with a single change and responds with the new version.
+def _commit(call, change, is_new) {
+  var context = call.context()
+  var repository = ready_in(call)
+  var given = call.given
+  var branch = given.get('branch', nil)
+  var wanted = _message_in(given)
+
+  wanted.extend({
+    branch: branch == nil ? repository.default_branch : branch,
+    new_branch: given.get('new_branch', nil),
+    changes: [change],
+  })
+
+  var made = edits.commit(context, repository, wanted)
+  var place = code.find(context, repository, made.commit)
+  var commit = code.read(context, repository, [made.commit])[0]
+  var entry = change.get('is_deleted', false)
+      ? nil
+      : trees.find(place.folder, made.commit, change.path)
+
+  call.give({
+    entry: entry == nil ? nil : { entry, repository, ref: made.branch },
+    commit,
+  }, is_new ? 201 : 200)
+}
+
+# The path of the file to change.
+def _path_in(call) {
+  return call.param('path').replace('/^\\/+|\\/+$/', '')
+}
+
+def _save(call) {
+  var repository = ready_in(call)
+  var given = call.given
+  var path = _path_in(call)
+  var from = given.get('from_path', nil)
+  var sha = given.get('sha', nil)
+  var branch = given.get('branch', nil)
+  var change = {
+    path,
+    content: _decoded(given.content),
+    was: sha == nil ? '' : sha,
+  }
+
+  access.check(call.context(), repository, 'write')
+
+  if from != nil {
+    change['from'] = from
+  }
+
+  if sha == nil and !repository.is_empty() {
+    var place = place_in(call, repository, branch == nil ? '' : branch)
+    var entry = trees.find(
+      place.folder,
+      place.ref.commit,
+      from == nil ? path : from,
+    )
+
+    if entry != nil and !entry.is_folder() {
+      raise Invalid(
+        'sha is required to change a file that already exists.',
+        'sha',
+      )
+    }
+  }
+
+  _commit(call, change, sha == nil)
+}
+
+def _delete(call) {
+  _commit(call, {
+    path: _path_in(call),
+    is_deleted: true,
+    was: call.given.sha,
+  }, false)
+}
+
+# The folder of the repository and the hash in the path, for Git objects.
+def _object(call, types) {
+  var repository = ready_in(call)
+  var folder = code.folder_of(call.context(), repository)
+  var found = refs.object(folder, call.param('sha'))
+
+  if found == nil or !types.contains(found.type) {
+    raise NotFound('${call.param("sha")} not found.')
+  }
+
+  return { repository, folder, id: found.id }
+}
+
+def _show_tree(call) {
+  var repository = ready_in(call)
+  var folder = code.folder_of(call.context(), repository)
+  var found = refs.object(folder, call.param('sha'))
+  var id = found != nil and found.type == 'tree' ? found.id : nil
+
+  # A branch, tag or commit stands for its main folder.
+  if id == nil {
+    id = trees.id_of(
+      folder,
+      place_in(call, repository, call.param('sha')).ref.commit,
+    )
+  }
+
+  var entries = trees.all(
+    folder,
+    id,
+    !['', '0', 'false'].contains(call.query('recursive')),
+  )
+
+  call.give({
+    repository,
+    id,
+    entries: entries.take(_MOST_ENTRIES),
+    is_cut: entries.length() > _MOST_ENTRIES,
+  })
+}
+
+def _show_blob(call) {
+  var found = _object(call, ['blob'])
+  var size = trees.size_of(found.folder, found.id)
+  var is_raw = call.wants('raw')
+
+  if size > _LARGEST_BLOB {
+    raise Forbidden(
+      'This file is larger than ${file_size(_LARGEST_BLOB)}. Use /raw to download it.',
+    )
+  }
+
+  var data = trees.content(found.folder, found.id)
+
+  if is_raw {
+    call.response.headers.set('Content-Type', 'application/octet-stream')
+    call.response.body = data
+
+    return
+  }
+
+  call.give({ repository: found.repository, id: found.id, data })
+}
+
+def _send_raw(call) {
+  var repository = ready_in(call)
+  var place = _place(call, repository, call.param('path'))
+  var found = downloads.find(call.context(), repository, place)
+
+  call.site.release()
+  downloads.send_file(call.transfer, found, true)
+}
+
+def _send_archive(call, format) {
+  var repository = ready_in(call)
+  var place = place_in(call, repository, call.param('ref'))
+
+  call.site.release()
+  downloads.send_archive(call.transfer, repository, place, format)
+}
+
+var _MESSAGE = {
+  type: 'string',
+  about: 'Commit message. Defaults to a short description of the change.',
+}
+var _BRANCH = {
+  type: 'string',
+  about: 'Branch to commit to. Defaults to the default branch.',
+}
+var _NEW_BRANCH = {
+  type: 'string',
+  about: 'Name of a new branch for the commit. It starts from branch.',
+}
+
+/**
+ * @type list
+ */
+var ENDPOINTS = [
+  Endpoint('GET', '/repos/:owner/:repo/contents/*path', {
+    about: 'Get a file, or list the files in a folder. Leave out the path for the main folder.',
+    is_open: true,
+    query: _REF,
+    gives: code_shapes.FILE,
+    or_list: code_shapes.ENTRY,
+    run: _show,
+  }),
+
+  Endpoint('PUT', '/repos/:owner/:repo/contents/*path', {
+    about: 'Create or update a file',
+    scope: 'repo:write',
+    takes: {
+      content: {
+        type: 'string',
+        about: 'Base64 encoded content',
+        needed: true,
+      },
+      message: _MESSAGE,
+      sha: {
+        type: 'string',
+        about: 'Hash of the current content. Required to change a file.',
+      },
+      branch: _BRANCH,
+      new_branch: _NEW_BRANCH,
+      from_path: {
+        type: 'string',
+        about: 'Current path of the file, to move or rename it',
+      },
+    },
+    gives: code_shapes.FILE_COMMIT,
+    status: 201,
+    or_status: 200,
+    run: _save,
+  }),
+
+  Endpoint('DELETE', '/repos/:owner/:repo/contents/*path', {
+    about: 'Delete a file',
+    scope: 'repo:write',
+    takes: {
+      sha: {
+        type: 'string',
+        about: 'Hash of the current content',
+        needed: true,
+      },
+      message: _MESSAGE,
+      branch: _BRANCH,
+      new_branch: _NEW_BRANCH,
+    },
+    gives: code_shapes.FILE_COMMIT,
+    run: _delete,
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/raw/*path', {
+    about: 'Download a file. For files in Git LFS, this is the real file.',
+    is_open: true,
+    query: _REF,
+    sends_file: true,
+    run: _send_raw,
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/readme/*folder', {
+    about: 'Get the README of a repository or a folder',
+    is_open: true,
+    query: _REF,
+    gives: code_shapes.FILE,
+    run: _show_readme,
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/license', {
+    about: 'Get the license of a repository',
+    is_open: true,
+    query: _REF,
+    gives: code_shapes.LICENSE_FILE,
+    run: _show_license,
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/languages', {
+    about: 'Get the languages of a repository',
+    is_open: true,
+    gives: code_shapes.LANGUAGES,
+    run: @(call) {
+      call.give(languages.of(call.context(), repository_in(call)))
+    },
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/zipball/*ref', {
+    about: 'Download all files as a ZIP file',
+    is_open: true,
+    sends_file: true,
+    run: @(call) => _send_archive(call, 'zip'),
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/tarball/*ref', {
+    about: 'Download all files as a tar.gz file',
+    is_open: true,
+    sends_file: true,
+    run: @(call) => _send_archive(call, 'tar.gz'),
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/git/trees/*sha', {
+    about: 'Get a folder by its hash, or by a branch, tag or commit',
+    is_open: true,
+    query: { recursive: 'Set to 1 to include everything below the folder' },
+    gives: code_shapes.TREE,
+    run: _show_tree,
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/git/blobs/:sha', {
+    about: 'Get the content of a file by its hash',
+    is_open: true,
+    gives: code_shapes.BLOB,
+    run: _show_blob,
+  }),
+]

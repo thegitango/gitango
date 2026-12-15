@@ -1,0 +1,451 @@
+/**
+ * @module app.api.commits
+ *
+ * Endpoints for commits, comments on them, and comparisons.
+ */
+
+import ..domain.code
+import ..domain.commit_comments
+import ..domain.comparison
+import ..errors { Conflict, Forbidden, Invalid, NotFound }
+import ..git
+import ..git.commits
+import ..git.diffs
+import ..git.refs
+import ..words { file_size }
+import .code { place_in, ready_in }
+import .code_shapes
+import .endpoint { Endpoint }
+
+# How many files a response lists.
+var _MOST_FILES = 300
+
+# A file with more changed lines has no `patch`.
+var _LARGEST_FILE = 3000
+
+# How many changed lines a response has before the other files have no `patch`.
+var _MOST_LINES = 20000
+
+# The most text for a commit or a comparison as a patch, in bytes.
+var _LARGEST_PATCH = 10485760
+
+# How many branches and tags are listed for a commit.
+var _MOST_REFS = 100
+
+# A date or a time, such as 2026-01-31 or 2026-01-31T09:30:00Z.
+var _TIME = '/^\\d{4}-\\d\\d-\\d\\d(?:T\\d\\d:\\d\\d(?::\\d\\d)?(?:Z|[+-]\\d\\d:?\\d\\d)?)?$/i'
+
+def _filled(call) {
+  var repository = ready_in(call)
+
+  if repository.is_empty() {
+    raise Conflict('This repository is empty.')
+  }
+
+  return repository
+}
+
+# The commit in the path. Branches and tags work too.
+def _commit_in(call, repository) {
+  return place_in(call, repository, call.param('ref')).ref.commit
+}
+
+# A time in the query, or `nil`.
+def _time_in(call, name) {
+  var value = call.query(name)
+
+  if value.is_empty() {
+    return nil
+  }
+
+  if !value.match(_TIME) {
+    raise Invalid(
+      '${name} must be a date and time, such as 2026-01-31T09:30:00Z.',
+      name,
+    )
+  }
+
+  return value.length() == 10 ? value + 'T00:00:00Z' : value
+}
+
+def _list(call) {
+  var context = call.context()
+  var repository = _filled(call)
+  var place = place_in(call, repository, call.query('sha'))
+  var page = call.page()
+  var size = call.page_size()
+  var path = call.query('path').replace('/^\\/+|\\/+$/', '')
+  var author = call.query('author').trim()
+  var options = {
+    skip: (page - 1) * size,
+    limit: size,
+    since: _time_in(call, 'since'),
+    until: _time_in(call, 'until'),
+  }
+
+  if !path.is_empty() {
+    options['path'] = path
+  }
+
+  if !author.is_empty() {
+    options['author'] = code.authors_for(context, author)
+  }
+
+  var found = commits.log(place.folder, [place.ref.commit], options)
+
+  # Without filters, the number of commits is quick to find.
+  var is_all = path.is_empty() and
+      author.is_empty() and
+      options.since == nil and
+      options.until == nil
+  var pages = is_all and found.has_more
+      ? (commits.count(place.folder, [place.ref.commit]) / size).ceil()
+      : nil
+
+  call.link_pages(page, found.has_more, pages)
+  call.give(code.with_comments(context, repository, found.commits))
+}
+
+# Reads the changed sections of files, unless there are too many.
+def _read_changes(folder, from, to, files, env) {
+  var lines = 0
+
+  diffs.read(
+    folder,
+    from,
+    to,
+    files.filter(@(change) {
+      var total = change.total()
+
+      if change.is_binary() or
+          change.is_submodule() or
+          total > _LARGEST_FILE or
+          lines > _MOST_LINES {
+        return false
+      }
+
+      lines += total
+
+      return true
+    }),
+    nil,
+    env,
+  )
+}
+
+# Sends changes as text.
+def _give_patch(call, folder, words, env) {
+  var text = git.run_up_to(words, { folder, env }, _LARGEST_PATCH)
+
+  if text == nil {
+    raise Forbidden(
+      'These changes are larger than ${file_size(_LARGEST_PATCH)}. Use Git to get them.',
+    )
+  }
+
+  call.give_text(text)
+}
+
+def _show(call) {
+  var context = call.context()
+  var repository = _filled(call)
+  var folder = code.folder_of(context, repository)
+  var id = _commit_in(call, repository)
+
+  if call.wants('diff') or call.wants('patch') {
+    _give_patch(call, folder, diffs.arguments_for(id, call.wants('patch')))
+
+    return
+  }
+
+  var record = code.read(context, repository, [id])[0]
+  var parents = record.commit.parents
+  var from = parents.is_empty() ? nil : parents[0]
+  var all = diffs.changes(folder, from, id)
+  var page = call.page()
+  var size = call.page_size(_MOST_FILES)
+  var files = call.part_of(all, page, size)
+
+  _read_changes(folder, from, id, files)
+  record.extend({ files, totals: diffs.totals(all), end: id })
+  call.link_pages(
+    page,
+    all.length() > page * size,
+    (all.length() / size).ceil().max(1),
+  )
+  call.give(record)
+}
+
+def _compare(call) {
+  var context = call.context()
+  var repository = _filled(call)
+  var found = comparison.open(context, repository, call.param('basehead'))
+
+  if found.problem != nil {
+    raise NotFound(found.problem)
+  }
+
+  var end = found.head.ref.commit
+
+  if call.wants('diff') or call.wants('patch') {
+    _give_patch(
+      call,
+      found.folder,
+      diffs.arguments_between(found.start, end, call.wants('patch')),
+      found.env,
+    )
+
+    return
+  }
+
+  var page = call.page()
+  var size = call.page_size()
+  var distance = found.distance()
+
+  # The oldest commits are on the first page.
+  var end_at = (distance.ahead - (page - 1) * size).max(0)
+  var start_at = (end_at - size).max(0)
+  var list = found.commits(start_at, end_at - start_at).commits.reverse()
+  var files = []
+
+  if page == 1 {
+    files = diffs
+        .changes(found.folder, found.start, end, nil, found.env)
+        .take(_MOST_FILES)
+    _read_changes(found.folder, found.start, end, files, found.env)
+  }
+
+  # The commits of a fork belong to that fork.
+  var ends = code.read(context, found.base.repository, [
+    found.base.ref.commit,
+    found.start,
+  ])
+
+  call.link_pages(page, start_at > 0, (distance.ahead / size).ceil().max(1))
+  call.give({
+    home: repository,
+    repository: found.head.repository,
+    comparison: found,
+    distance,
+    first: ends[0],
+    in_common: ends[1],
+    commits: code.with_comments(context, found.head.repository, list),
+    files,
+    end,
+  })
+}
+
+def _show_containing(call) {
+  var repository = _filled(call)
+
+  call.give(
+    refs.containing(
+      code.folder_of(call.context(), repository),
+      _commit_in(call, repository),
+      _MOST_REFS,
+    ),
+  )
+}
+
+def _show_heads(call) {
+  var repository = _filled(call)
+  var id = _commit_in(call, repository)
+
+  call.give(
+    refs
+        .branches(code.folder_of(call.context(), repository))
+        .filter(@(branch) => branch.commit == id)
+        .map(@(branch) => { repository, name: branch.name, commit: id }),
+  )
+}
+
+# Comments.
+
+def _give_comment(call, repository, comment) {
+  call.give({ repository, comment })
+}
+
+def _list_comments(call, repository, commit_id) {
+  var list = commit_comments.listed(
+    call.context(),
+    repository,
+    commit_id,
+    call.page(),
+    call.page_size(),
+  )
+
+  list['records'] = list.records.map(@(comment) => { repository, comment })
+  call.give_page(list)
+}
+
+def _comment(call) {
+  var repository = _filled(call)
+  var given = call.given
+  var side = given.get('side', nil)
+
+  if side != nil and side != 'LEFT' and side != 'RIGHT' {
+    raise Invalid('side must be LEFT or RIGHT.', 'side')
+  }
+
+  if (given.get('path', nil) == nil) != (given.get('line', nil) == nil) {
+    raise Invalid('path and line must be sent together.', 'line')
+  }
+
+  _give_comment(
+    call,
+    repository,
+    commit_comments.add(
+      call.context(),
+      repository,
+      _commit_in(call, repository),
+      {
+        body: given.body,
+        path: given.get('path', nil),
+        line: given.get('line', nil),
+        side: side == 'LEFT' ? 'old' : 'new',
+      },
+    ),
+  )
+}
+
+/**
+ * @type list
+ */
+var ENDPOINTS = [
+  Endpoint('GET', '/repos/:owner/:repo/commits', {
+    about: 'List commits',
+    is_open: true,
+    query: {
+      sha: 'Branch, tag or commit to start from. Defaults to the default branch.',
+      path: 'Only commits that changed this file or folder',
+      author: 'Username, or part of a name or email address',
+      since: 'Only commits after this date and time',
+      until: 'Only commits before this date and time',
+    },
+    gives: code_shapes.COMMIT,
+    is_list: true,
+    is_paged: true,
+    run: _list,
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/commits/*ref', {
+    about: 'Get a commit with its changes',
+    is_open: true,
+    query: {
+      page: 'Page of the changed files',
+      per_page: 'Changed files per page. Defaults to 300.',
+    },
+    gives: code_shapes.FULL_COMMIT,
+    run: _show,
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/commits/*ref/refs', {
+    about: 'List the branches and tags that contain a commit',
+    is_open: true,
+    gives: code_shapes.CONTAINING,
+    run: _show_containing,
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/commits/*ref/branches-where-head', {
+    about: 'List the branches with this commit as the latest one',
+    is_open: true,
+    gives: code_shapes.BRANCH,
+    is_list: true,
+    run: _show_heads,
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/commits/*ref/comments', {
+    about: 'List the comments on a commit',
+    is_open: true,
+    gives: code_shapes.COMMIT_COMMENT,
+    is_list: true,
+    is_paged: true,
+    run: @(call) {
+      var repository = _filled(call)
+
+      _list_comments(call, repository, _commit_in(call, repository))
+    },
+  }),
+
+  Endpoint('POST', '/repos/:owner/:repo/commits/*ref/comments', {
+    about: 'Comment on a commit or on a line of it',
+    scope: 'repo:read',
+    takes: {
+      body: { type: 'string', about: 'Text in Markdown', needed: true },
+      path: { type: 'string', about: 'File to comment on' },
+      line: { type: 'integer', about: 'Line of the file' },
+      side: {
+        type: 'string',
+        about: 'RIGHT for the new version of the file, LEFT for the old one. Defaults to RIGHT.',
+      },
+    },
+    gives: code_shapes.COMMIT_COMMENT,
+    status: 201,
+    run: _comment,
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/comments', {
+    about: 'List the comments on all commits',
+    is_open: true,
+    gives: code_shapes.COMMIT_COMMENT,
+    is_list: true,
+    is_paged: true,
+    run: @(call) => _list_comments(call, ready_in(call), nil),
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/comments/:id', {
+    about: 'Get a comment on a commit',
+    is_open: true,
+    gives: code_shapes.COMMIT_COMMENT,
+    run: @(call) {
+      var repository = ready_in(call)
+
+      _give_comment(
+        call,
+        repository,
+        commit_comments.find(call.context(), repository, call.id('id')),
+      )
+    },
+  }),
+
+  Endpoint('PATCH', '/repos/:owner/:repo/comments/:id', {
+    about: 'Edit a comment on a commit',
+    scope: 'repo:read',
+    takes: {
+      body: { type: 'string', about: 'Text in Markdown', needed: true },
+    },
+    gives: code_shapes.COMMIT_COMMENT,
+    run: @(call) {
+      var repository = ready_in(call)
+
+      _give_comment(
+        call,
+        repository,
+        commit_comments.edit(
+          call.context(),
+          repository,
+          call.id('id'),
+          call.given,
+        ),
+      )
+    },
+  }),
+
+  Endpoint('DELETE', '/repos/:owner/:repo/comments/:id', {
+    about: 'Delete a comment on a commit',
+    scope: 'repo:read',
+    status: 204,
+    run: @(call) {
+      commit_comments.delete(call.context(), ready_in(call), call.id('id'))
+      call.give_nothing()
+    },
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/compare/*basehead', {
+    about: 'Compare two branches, tags or commits, such as main...fix/login. Use owner:branch for a fork.',
+    is_open: true,
+    gives: code_shapes.COMPARISON,
+    is_paged: true,
+    run: _compare,
+  }),
+]

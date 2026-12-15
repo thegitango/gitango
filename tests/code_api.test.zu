@@ -1,0 +1,958 @@
+import base64
+import http
+import json
+import os
+import test { * }
+
+import ..app.db
+import ..app.domain.access_tokens
+import ..app.domain.repositories
+import ..app.domain.starters
+import ._support.api { check_answer }
+import ._support.databases { TestDatabase, label, servers }
+import ._support.git { Client }
+import ._support.gitango { Gitango }
+import ._support.people { make, visitor, with_mail }
+
+for each in servers() {
+  var server = each
+
+  describe('The API for code on ${label(server)}', @{
+
+    var database = nil
+    var gitango = nil
+    var conn = nil
+    var context = nil
+    var ada = nil
+    var brook = nil
+    var client = nil
+    var git = nil
+    var ids = {}
+    var tokens = {}
+
+    # Sends a request as a user, or as a visitor if `who` is nil, and checks
+    # the response against the description.
+    var ask = @(who, method, path, body, accept) {
+      var sent = {
+        headers: who == nil ? {} : { authorization: 'Bearer ${tokens[who]}' },
+      }
+
+      if accept != nil {
+        sent.headers['accept'] = accept
+      }
+
+      if body != nil {
+        sent[is_string(body) or is_bytes(body) ? 'body' : 'json'] = body
+      }
+
+      var answer = client.request(method, '/api/v1${path}', sent)
+
+      check_answer(method, path, answer)
+
+      return answer
+    }
+
+    var get = @(path) {
+      var answer = ask('ada', 'GET', '/repos/ada/engine${path}')
+
+      if answer.status != 200 {
+        raise Error('GET ${path}: ${answer.status} ${answer.as_text()}')
+      }
+
+      return json.decode(answer.as_text())
+    }
+
+    var send = @(method, path, body, status) {
+      var answer = ask('ada', method, '/repos/ada/${path}', body)
+
+      if answer.status != (status == nil ? 200 : status) {
+        raise Error('${method} ${path}: ${answer.status} ${answer.as_text()}')
+      }
+
+      return answer.status == 204 ? nil : json.decode(answer.as_text())
+    }
+
+    # The message of a request that fails with a status.
+    var refused = @(who, method, path, body, status) {
+      var answer = ask(who, method, '/repos/ada/${path}', body)
+
+      expect(answer.status).to_be(status)
+
+      return answer.as_dict().message
+    }
+
+    var encoded = @(text) => base64.encode(text.to_bytes())
+    var decoded = @(text) => base64.decode(text).to_string()
+
+    # Creates an empty or prepared repository.
+    var add = @(name, given) {
+      var values = { name, visibility: 'private' }
+
+      values.extend(given)
+
+      return repositories.create(context.acting(ada), values)
+    }
+
+    before_all(@{
+      database = TestDatabase(server)
+      gitango = Gitango(
+        database.settings({
+          'mail.url': 'smtp://127.0.0.1:1',
+          'api.limit': '0',
+          'api.anonymous_limit': '0',
+        }),
+      )
+      conn = db.open(database.config())
+      client = http.HttpClient(gitango.url, { follow_redirects: true })
+      context = visitor(conn, with_mail(database))
+      ada = make(context, 'ada')
+      brook = make(context, 'brook')
+
+      for account in [ada, brook] {
+        tokens[account.name] = access_tokens.make(
+          context.acting(account),
+          account,
+          {
+            name: 'Test',
+            scopes: ['repo:admin'],
+            days: 7,
+          },
+        ).token
+      }
+
+      tokens['reader'] = access_tokens.make(context.acting(ada), ada, {
+        name: 'Test',
+        scopes: ['repo:read'],
+        days: 7,
+      }).token
+
+      add('engine', {})
+      git = Client()
+      git.must(['init', '--quiet', 'work'])
+      os.create_dir(
+        os.join_paths(git.folder, 'work', 'src', 'größe'),
+        0c755,
+        true,
+      )
+      git.save('work/README.md', '# Engine\n')
+      git.commit('work', 'LICENSE', starters.license('MIT').text)
+      git.save('work/src/größe/a b.txt', 'size\n')
+      git.save('work/src/logo.png', bytes([137, 80, 78, 71, 0, 1, 2]))
+      git.save('work/src/README.md', '# Source\n')
+      git.commit(
+        'work',
+        'src/main.zu',
+        'def start() {\n  echo 1\n}\n\ndef stop() {\n  echo 2\n}\n',
+      )
+      git.must(['tag', 'v1.0'], 'work')
+      git.must(['switch', '--quiet', '-c', 'fix/stop'], 'work')
+      git.commit(
+        'work',
+        'src/main.zu',
+        'def start() {\n  echo 1\n}\n\ndef stop() {\n  echo 3\n}\n',
+      )
+      git.must(['mv', 'src/README.md', 'src/INFO.md'], 'work')
+      git.save('work/big.txt', 'line\n' * 250000)
+      git.must(['rm', '--quiet', 'src/logo.png'], 'work')
+      git.must(['add', '.'], 'work')
+      git.must(['commit', '--quiet', '-m', 'clean up\n\nMoves a file.'], 'work')
+      git.must(['tag', '-a', 'v1.1', '-m', 'Second version'], 'work')
+      git.must(['switch', '--quiet', 'main'], 'work')
+      file('README.md').symlink(os.join_paths(git.folder, 'work', 'link'))
+      git.save(
+        'work/.gitmodules',
+        '[submodule "lib"]\n\tpath = lib\n\turl = ../lib.git\n',
+      )
+      git.must([
+        'update-index',
+        '--add',
+        '--cacheinfo',
+        '160000,' + '1' * 40 + ',lib',
+      ], 'work')
+      git.must(['add', '.gitmodules', 'link'], 'work')
+      git.must(['commit', '--quiet', '-m', 'link things'], 'work')
+
+      for name in ['main', 'fix/stop', 'v1.0', 'v1.1^{commit}', 'v1.1'] {
+        ids[name] = git.must(['rev-parse', name], 'work').trim()
+      }
+
+      git.must([
+        'push',
+        '--quiet',
+        '--follow-tags',
+        '${gitango.url.replace("://", "://ada:${tokens.ada}@", false)}/ada/engine.git',
+        'main',
+        'fix/stop',
+        'v1.0',
+        'v1.1',
+      ], 'work')
+    })
+
+    after_all(@{
+      if git != nil {
+        git.remove()
+      }
+
+      if client != nil {
+        client.close()
+      }
+
+      if conn != nil {
+        conn.close()
+      }
+
+      if gitango != nil {
+        gitango.stop()
+      }
+
+      database.remove()
+    })
+
+    describe('reads files', @{
+      it('in folders', @{
+        var found = get('/contents')
+
+        expect(found.map(@(entry) => [entry.type, entry.name]))
+            .to_be([
+              ['dir', 'src'],
+              ['file', '.gitmodules'],
+              ['file', 'LICENSE'],
+              ['file', 'README.md'],
+              ['submodule', 'lib'],
+              ['symlink', 'link'],
+            ])
+        expect(found[3].size).to_be(9)
+        expect(found[3].html_url).to_end_with('/ada/engine/blob/main/README.md')
+        expect(found[0].html_url).to_end_with('/ada/engine/tree/main/src')
+        expect(
+          get('/contents/src/').map(@(entry) => entry.path),
+        ).to_be(['src/größe', 'src/README.md', 'src/logo.png', 'src/main.zu'])
+      })
+
+      it('with their content', @{
+        var found = get('/contents/README.md')
+
+        expect(found.encoding).to_be('base64')
+        expect(decoded(found.content)).to_be('# Engine\n')
+
+        found = get('/contents/src/gr%C3%B6%C3%9Fe/a%20b.txt?ref=v1.0')
+        expect(decoded(found.content)).to_be('size\n')
+        expect(found.path).to_be('src/größe/a b.txt')
+
+        # The addresses in a response work.
+        for address in [found.url, found.git_url] {
+          var path = address[address.index_of('/repos/ada/engine') + 17,]
+
+          expect(decoded(get(path).content)).to_be('size\n')
+        }
+
+        found = client.get(found.download_url, {
+          headers: { authorization: 'Bearer ${tokens.ada}' },
+        })
+        expect(found.as_text()).to_be('size\n')
+      })
+
+      it('from a branch, a tag or a commit', @{
+        for ref, text in {
+          'fix/stop': 'echo 3',
+          'heads/fix/stop': 'echo 3',
+          'refs/tags/v1.0': 'echo 2',
+          'v1.1': 'echo 3',
+          '${ids["v1.0"]}': 'echo 2',
+        } {
+          expect(decoded(get('/contents/src/main.zu?ref=${ref}').content))
+              .to_contain(text)
+        }
+
+        expect(
+          refused('ada', 'GET', 'engine/contents/README.md?ref=fix', nil, 404),
+        ).to_be('No branch, tag or commit named fix.')
+        expect(refused('ada', 'GET', 'engine/contents/nothing', nil, 404))
+            .to_be('nothing not found.')
+      })
+
+      it('that are links or submodules', @{
+        var link = get('/contents/link')
+
+        expect(link.type).to_be('symlink')
+        expect(link.target).to_be('README.md')
+
+        var module = get('/contents/lib')
+
+        expect(module.type).to_be('submodule')
+        expect(module.sha).to_be('1' * 40)
+        expect(module.submodule_git_url).to_be('../lib.git')
+        expect(module.content).to_be(nil)
+        expect(module.download_url).to_be(nil)
+      })
+
+      it('that are too large for JSON', @{
+        var found = get('/contents/big.txt?ref=fix/stop')
+
+        expect([found.size, found.encoding, found.content])
+            .to_be([1250000, 'none', ''])
+
+        for path in [
+          '/contents/big.txt?ref=fix/stop',
+          '/raw/big.txt?ref=fix/stop',
+        ] {
+          var raw = ask(
+            'ada',
+            'GET',
+            '/repos/ada/engine${path}',
+            nil,
+            'application/vnd.github.raw+json',
+          )
+
+          expect(raw.status).to_be(200)
+          expect(raw.as_bytes().length()).to_be(1250000)
+        }
+      })
+
+      it('without JSON', @{
+        var raw = ask(
+          'ada',
+          'GET',
+          '/repos/ada/engine/contents/src/logo.png',
+          nil,
+          'application/vnd.github.v3.raw',
+        )
+
+        expect(raw.as_bytes()).to_be(bytes([137, 80, 78, 71, 0, 1, 2]))
+
+        raw = ask('ada', 'GET', '/repos/ada/engine/raw/src/logo.png')
+        expect(raw.as_bytes()).to_be(bytes([137, 80, 78, 71, 0, 1, 2]))
+        expect(raw.headers.get('content-type')).to_be('image/png')
+        expect(refused(nil, 'GET', 'engine/raw/src/logo.png', nil, 404))
+            .to_be('Repository not found.')
+      })
+
+      it('such as the README and the license', @{
+        expect(decoded(get('/readme').content)).to_be('# Engine\n')
+        expect(decoded(get('/readme/src').content)).to_be('# Source\n')
+        expect(refused('ada', 'GET', 'engine/readme/nothing', nil, 404))
+            .to_be('README not found.')
+
+        var found = get('/license')
+
+        expect(found.name).to_be('LICENSE')
+        expect(found.license.spdx_id).to_be('MIT')
+      })
+
+      it('in an archive', @{
+        for path, start in {
+          zipball: [80, 75],
+          'zipball/fix/stop': [80, 75],
+          'tarball/v1.0': [31, 139],
+        } {
+          var found = ask('ada', 'GET', '/repos/ada/engine/${path}')
+
+          expect(found.status).to_be(200)
+          expect(found.as_bytes()[0, 2]).to_be(bytes(start))
+        }
+
+        expect(
+          ask(
+            'ada',
+            'GET',
+            '/repos/ada/engine/tarball/v1.0',
+          ).headers.get('content-disposition'),
+        )
+            .to_contain('engine-1.0.tar.gz')
+      })
+
+      it('and their languages', @{
+        for _ in 0..200 {
+          if !get('/languages').is_empty() {
+            break
+          }
+
+          os.sleep(0.05)
+        }
+
+        expect(get('/languages')).to_be({ Zuri: 50 })
+        expect(get('').language).to_be('Zuri')
+        expect(get('').license.key).to_be('mit')
+      })
+    })
+
+    it('reads Git objects', @{
+      var tree = get('/git/trees/main')
+
+      expect(tree.tree.map(@(entry) => '${entry.type} ${entry.path}')).to_be([
+        'blob .gitmodules',
+        'blob LICENSE',
+        'blob README.md',
+        'commit lib',
+        'blob link',
+        'tree src',
+      ])
+      expect(tree.truncated).to_be(false)
+
+      var all = get('/git/trees/${tree.sha}?recursive=1').tree
+
+      expect(all.map(@(entry) => entry.path)).to_contain('src/größe')
+      expect(all.map(@(entry) => entry.path)).to_contain('src/größe/a b.txt')
+
+      var readme = tree.tree[2]
+      var blob = get('/git/blobs/${readme.sha}')
+
+      expect([blob.size, decoded(blob.content)]).to_be([9, '# Engine\n'])
+      expect(get('/git/commits/${ids.main}').tree.sha).to_be(tree.sha)
+      expect(refused('ada', 'GET', 'engine/git/blobs/${tree.sha}', nil, 404))
+          .to_contain('not found')
+
+      var tag = get('/git/tags/${ids["v1.1"]}')
+
+      expect([tag.tag, tag.message, tag.tagger.name, tag.object.type])
+          .to_be(['v1.1', 'Second version', 'Ada', 'commit'])
+      expect(tag.object.sha).to_be(ids['v1.1^{commit}'])
+      expect(refused('ada', 'GET', 'engine/git/tags/${ids.main}', nil, 404))
+          .to_be('Tag not found.')
+    })
+
+    describe('reads commits', @{
+      it('in a list', @{
+        var found = get('/commits')
+
+        expect(found.map(@(each) => each.commit.message))
+            .to_be(['link things', 'change src/main.zu', 'change LICENSE'])
+        expect(found[0].sha).to_be(ids.main)
+        expect(found[0].author.login).to_be('ada')
+        expect(found[0].commit.author.email).to_be('ada@example.com')
+        expect(found[0].commit.verification.reason).to_be('unsigned')
+        expect(found[0].parents[0].sha).to_be(ids['v1.0'])
+      })
+
+      it('in pages', @{
+        var answer = ask('ada', 'GET', '/repos/ada/engine/commits?per_page=1')
+
+        expect(answer.headers.get('link')).to_contain('page=2>; rel="next"')
+        expect(answer.headers.get('link')).to_contain('page=3>; rel="last"')
+        answer = ask(
+          'ada',
+          'GET',
+          '/repos/ada/engine/commits?per_page=1&page=3',
+        )
+        expect(answer.headers.get('link')).to_contain('page=2>; rel="prev"')
+        expect(answer.headers.get('link')).not.to_contain('next')
+        expect(json.decode(answer.as_text())[0].commit.message)
+            .to_be('change LICENSE')
+      })
+
+      it('that match filters', @{
+        var messages = @(query) {
+          return get('/commits?${query}')
+              .map(@(each) => each.commit.message.split('\n')[0])
+        }
+
+        expect(messages('sha=fix/stop&path=src/main.zu'))
+            .to_be(['change src/main.zu', 'change src/main.zu'])
+        expect(messages('author=ada')).to_have_length(3)
+        expect(messages('author=ada@example.com')).to_have_length(3)
+        expect(messages('author=brook')).to_be([])
+        expect(messages('until=2020-01-01')).to_be([])
+        expect(messages('since=2020-01-01T00:00:00Z')).to_have_length(3)
+        expect(
+          refused('ada', 'GET', 'engine/commits?since=yesterday', nil, 422),
+        ).to_contain('since must be a date')
+      })
+
+      it('with their changes', @{
+        var found = get('/commits/fix/stop')
+
+        expect(found.sha).to_be(ids['fix/stop'])
+        expect(found.commit.message).to_be('clean up\n\nMoves a file.')
+        expect(found.stats.additions).to_be(250000)
+        expect(
+          found.files.map(
+            @(each) => [each.status, each.filename, each.previous_filename],
+          ),
+        )
+            .to_be([
+              ['added', 'big.txt', nil],
+              ['renamed', 'src/INFO.md', 'src/README.md'],
+              ['removed', 'src/logo.png', nil],
+            ])
+
+        # Changes this large are left out.
+        expect(found.files[0].patch).to_be(nil)
+
+        found = get('/commits/${ids["fix/stop"]}')
+        expect(found.parents).to_have_length(1)
+        found = get('/commits/${found.parents[0].sha}')
+        expect(found.files[0].patch).to_be(
+          '@@ -3,5 +3,5 @@ def start() {\n }\n \n def stop() {\n-  echo 2\n+  echo 3\n }',
+        )
+        expect(get('/commits/fix/stop?per_page=1&page=2').files[0].filename)
+            .to_be('src/INFO.md')
+      })
+
+      it('as patches', @{
+        var text_as = @(format, path) {
+          var answer = ask(
+            'ada',
+            'GET',
+            '/repos/ada/engine${path}',
+            nil,
+            'application/vnd.github.${format}',
+          )
+
+          expect(answer.headers.get('content-type')).to_start_with('text/plain')
+
+          return answer.as_text()
+        }
+
+        expect(text_as('patch', '/commits/${ids["v1.0"]}'))
+            .to_contain('Subject: [PATCH] change src/main.zu')
+        expect(text_as('diff', '/commits/${ids["v1.0"]}'))
+            .to_start_with('diff --git a/src')
+        expect(text_as('diff', '/compare/v1.0...main'))
+            .to_contain('+[submodule "lib"]')
+        expect(text_as('patch', '/compare/v1.0...main'))
+            .to_contain('Subject: [PATCH] link things')
+      })
+
+      it('with the branches and tags they are in', @{
+        var found = get('/commits/v1.0/refs')
+
+        expect(found.branches.sort()).to_be(['fix/stop', 'main'])
+        expect(found.tags.sort()).to_be(['v1.0', 'v1.1'])
+        expect(
+          get('/commits/${ids.main}/branches-where-head')
+              .map(@(branch) => branch.name),
+        )
+            .to_be(['main'])
+        expect(get('/commits/v1.0/branches-where-head')).to_be([])
+      })
+
+      it('and compares them', @{
+        var found = get('/compare/main...fix/stop')
+
+        expect([found.status, found.ahead_by, found.behind_by])
+            .to_be(['diverged', 2, 1])
+        expect(found.base_commit.sha).to_be(ids.main)
+        expect(found.merge_base_commit.sha).to_be(ids['v1.0'])
+        expect(found.commits.map(@(each) => each.commit.message))
+            .to_be(['change src/main.zu', 'clean up\n\nMoves a file.'])
+        expect(found.files.map(@(each) => each.filename))
+            .to_be(['big.txt', 'src/INFO.md', 'src/logo.png', 'src/main.zu'])
+
+        found = get('/compare/main...fix/stop?per_page=1&page=2')
+        expect(found.commits.map(@(each) => each.sha)).to_be([ids['fix/stop']])
+        expect(found.files).to_be([])
+        expect(get('/compare/v1.0...v1.0').status).to_be('identical')
+        expect(get('/compare/fix/stop...v1.0').status).to_be('behind')
+        expect(refused('ada', 'GET', 'engine/compare/main...x', nil, 404))
+            .to_contain("x doesn't exist")
+      })
+    })
+
+    it('reads branches and tags', @{
+      expect(get('/branches').map(@(branch) => branch.name).sort())
+          .to_be(['fix/stop', 'main'])
+      expect(get('/branches/fix/stop').commit.sha).to_be(ids['fix/stop'])
+      expect(refused('ada', 'GET', 'engine/branches/fix', nil, 404))
+          .to_be('Branch fix not found.')
+
+      var tags = get('/tags').sort(@(a, b) => a.name.compare(b.name))
+
+      expect(tags.map(@(tag) => [tag.name, tag.message, tag.commit.sha]))
+          .to_be([
+            ['v1.0', nil, ids['v1.0']],
+            ['v1.1', 'Second version', ids['v1.1^{commit}']],
+          ])
+      expect(get('/tags?per_page=1&page=2')).to_have_length(1)
+
+      var ref = get('/git/ref/tags/v1.1')
+
+      expect([ref.ref, ref.object.type, ref.object.sha])
+          .to_be(['refs/tags/v1.1', 'tag', ids['v1.1']])
+      expect(get('/git/matching-refs/tags/v').map(@(each) => each.ref))
+          .to_be(['refs/tags/v1.0', 'refs/tags/v1.1'])
+      expect(get('/git/matching-refs/heads/fi').map(@(each) => each.object.sha))
+          .to_be([ids['fix/stop']])
+    })
+
+    describe('changes files', @{
+      it('in an empty repository and in others', @{
+        add('notes', {})
+        expect(refused('ada', 'GET', 'notes/contents', nil, 404))
+            .to_be('This repository is empty.')
+        expect(refused('ada', 'GET', 'notes/commits', nil, 409))
+            .to_be('This repository is empty.')
+
+        var made = send('PUT', 'notes/contents/a/one.txt', {
+          content: encoded('one\n'),
+        }, 201)
+
+        expect(made.content.path).to_be('a/one.txt')
+        expect(made.commit.message).to_be('Create one.txt')
+        expect(made.commit.verification.verified).to_be(true)
+        expect(made.commit.author.name).to_be('ada')
+
+        var changed = send('PUT', 'notes/contents/a/one.txt', {
+          content: encoded('two\n'),
+          message: 'Second try\n\nWith a reason.',
+          sha: made.content.sha,
+        })
+
+        expect(changed.commit.message).to_be('Second try\n\nWith a reason.')
+        expect(changed.commit.parents[0].sha).to_be(made.commit.sha)
+
+        var moved = send('PUT', 'notes/contents/b.txt', {
+          content: encoded('two\n'),
+          from_path: 'a/one.txt',
+          sha: changed.content.sha,
+          new_branch: 'move',
+        })
+
+        expect(moved.content.html_url).to_end_with('/ada/notes/blob/move/b.txt')
+
+        var gone = send('DELETE', 'notes/contents/b.txt', {
+          sha: moved.content.sha,
+          branch: 'move',
+        })
+
+        expect(gone.content).to_be(nil)
+        expect(gone.commit.message).to_be('Delete b.txt')
+        expect(
+          json
+              .decode(ask('ada', 'GET', '/repos/ada/notes/branches').as_text())
+              .length(),
+        )
+            .to_be(2)
+      })
+
+      it('only if nobody else has changed them', @{
+        add('shared', { readme: true })
+
+        var readme = send('GET', 'shared/readme')
+        var body = { content: encoded('new\n') }
+
+        expect(refused('ada', 'PUT', 'shared/contents/README.md', body, 422))
+            .to_be('sha is required to change a file that already exists.')
+        body['sha'] = readme.sha
+        send('PUT', 'shared/contents/README.md', body)
+        body['content'] = encoded('newer\n')
+        expect(refused('ada', 'PUT', 'shared/contents/README.md', body, 409))
+            .to_contain('was changed while you were editing it')
+        expect(
+          refused('ada', 'DELETE', 'shared/contents/README.md', {
+            sha: readme.sha,
+          }, 409),
+        )
+            .to_contain('was changed')
+      })
+
+      it('only with valid values', @{
+        add('strict', { readme: true })
+
+        for path, body in {
+          'x.txt': { content: '***' },
+          '.git/config': { content: encoded('x') },
+          'y.txt': { content: encoded('x'), message: 'x' * 300 },
+        } {
+          refused('ada', 'PUT', 'strict/contents/${path}', body, 422)
+        }
+
+        expect(
+          refused('ada', 'PUT', 'strict/contents/x.txt', {
+            content: encoded('x'),
+            branch: 'nothing',
+          }, 404),
+        )
+            .to_be('No branch, tag or commit named nothing.')
+      })
+
+      it('only with write access', @{
+        var body = { content: encoded('x') }
+
+        add('open', { readme: true, visibility: 'public' })
+        refused(nil, 'PUT', 'open/contents/x.txt', body, 401)
+        refused('brook', 'PUT', 'open/contents/x.txt', body, 403)
+        refused('brook', 'PUT', 'engine/contents/x.txt', body, 404)
+        refused('reader', 'PUT', 'open/contents/x.txt', body, 403)
+        expect(ask(nil, 'GET', '/repos/ada/open/contents').status).to_be(200)
+      })
+    })
+
+    it('changes branches and tags', @{
+      add('plans', { readme: true })
+
+      var first = send('GET', 'plans/commits')[0].sha
+      var made = send('POST', 'plans/git/refs', {
+        ref: 'refs/heads/next/one',
+        sha: first,
+      }, 201)
+
+      expect(made.object.sha).to_be(first)
+      expect(send('GET', 'plans/branches/next/one').commit.sha).to_be(first)
+
+      var second = send(
+        'PUT',
+        'plans/contents/x.txt',
+        { content: encoded('x'), branch: 'next/one' },
+        201,
+      ).commit.sha
+
+      # Forward is fine, and back only with force.
+      send('PATCH', 'plans/git/refs/heads/main', { sha: second })
+      expect(
+        refused('ada', 'PATCH', 'plans/git/refs/heads/main', {
+          sha: first,
+        }, 422),
+      )
+          .to_contain('would remove commits from main')
+      send('PATCH', 'plans/git/refs/heads/main', { sha: first, force: true })
+      expect(send('GET', 'plans/branches/main').commit.sha).to_be(first)
+
+      expect(
+        send(
+          'POST',
+          'plans/branches/next/one/rename',
+          { new_name: 'next/two' },
+          201,
+        ).name,
+      )
+          .to_be('next/two')
+      expect(refused('ada', 'GET', 'plans/branches/next/one', nil, 404))
+          .to_contain('not found')
+
+      send('POST', 'plans/git/refs', { ref: 'refs/tags/v1', sha: second }, 201)
+      expect(send('GET', 'plans/tags')[0].commit.sha).to_be(second)
+      send('DELETE', 'plans/git/refs/tags/v1', nil, 204)
+      send('DELETE', 'plans/git/refs/heads/next/two', nil, 204)
+      expect(send('GET', 'plans/tags')).to_be([])
+      expect(send('GET', 'plans/branches').map(@(branch) => branch.name))
+          .to_be(['main'])
+
+      for body, message in {
+        'fix': 'must be the full name',
+        'refs/heads/main': 'already exists',
+        'refs/heads/main/x': 'because there is a branch named main',
+        'refs/pull/1/head': 'must be the full name',
+        'refs/heads/..': 'must be the full name',
+      } {
+        expect(
+          refused('ada', 'POST', 'plans/git/refs', {
+            ref: body,
+            sha: first,
+          }, 422),
+        )
+            .to_contain(message)
+      }
+
+      expect(
+        refused('ada', 'POST', 'plans/git/refs', {
+          ref: 'refs/heads/x',
+          sha: '2' * 40,
+        }, 422),
+      )
+          .to_contain('There is no object with the hash')
+      expect(refused('ada', 'DELETE', 'plans/git/refs/heads/main', nil, 422))
+          .to_contain("can't be deleted")
+    })
+
+    it('comments on commits', @{
+      add('talk', { readme: true, visibility: 'public' })
+
+      var id = send('GET', 'talk/commits')[0].sha
+      var made = send('POST', 'talk/commits/main/comments', {
+        body: 'Looks **good**.',
+      }, 201)
+
+      expect([made.commit_id, made.body, made.user.login])
+          .to_be([id, 'Looks **good**.', 'ada'])
+
+      var answer = ask(
+        'brook',
+        'POST',
+        '/repos/ada/talk/commits/${id}/comments',
+        { body: 'Typo', path: 'README.md', line: 1 },
+      )
+
+      expect(answer.status).to_be(201)
+
+      var other = answer.as_dict()
+
+      expect([other.path, other.line, other.side])
+          .to_be(['README.md', 1, 'RIGHT'])
+      expect(send('GET', 'talk/commits/${id}/comments').map(@(each) => each.id))
+          .to_be([made.id, other.id])
+      expect(send('GET', 'talk/comments?per_page=1&page=2')[0].id)
+          .to_be(other.id)
+      expect(send('GET', 'talk/commits')[0].commit.comment_count).to_be(2)
+      expect(send('PATCH', 'talk/comments/${made.id}', { body: 'Fine.' }).body)
+          .to_be('Fine.')
+
+      # Others can't change it, but the owner can delete every comment.
+      refused('brook', 'PATCH', 'talk/comments/${made.id}', { body: 'x' }, 403)
+      send('DELETE', 'talk/comments/${other.id}', nil, 204)
+      refused('ada', 'GET', 'talk/comments/${other.id}', nil, 404)
+
+      for body in [
+        { body: '' },
+        { body: 'x', path: 'README.md' },
+        { body: 'x', path: 'README.md', line: 1, side: 'MIDDLE' },
+        { body: 'x', path: 'README.md', line: 1.5 },
+      ] {
+        refused('ada', 'POST', 'talk/commits/main/comments', body, 422)
+      }
+    })
+
+    it('publishes releases', @{
+      add('product', { readme: true, visibility: 'public' })
+      refused('ada', 'GET', 'product/releases/latest', nil, 404)
+
+      var draft = send('POST', 'product/releases', {
+        tag_name: 'v1.0',
+        name: 'First version',
+        body: 'Works.',
+        draft: true,
+      }, 201)
+
+      expect(draft.published_at).to_be(nil)
+      expect(
+        json.decode(
+          ask('brook', 'GET', '/repos/ada/product/releases').as_text(),
+        ),
+      )
+          .to_be([])
+      refused('brook', 'GET', 'product/releases/${draft.id}', nil, 404)
+      expect(send('GET', 'product/tags')).to_be([])
+
+      var added = ask(
+        'ada',
+        'POST',
+        '/repos/ada/product/releases/${draft.id}/assets?name=a%20b.txt',
+        'content',
+      )
+
+      expect(added.status).to_be(201)
+
+      var asset = added.as_dict()
+
+      expect([asset.name, asset.size, asset.uploader.login])
+          .to_be(['a.b.txt', 7, 'ada'])
+      expect(asset.digest).to_be(
+        'sha256:ed7002b439e9ac845f22357d822bac1444730fbdb6016d3ec9432297b9ec9f73',
+      )
+
+      for name in ['z.txt', 'B.txt'] {
+        ask(
+          'ada',
+          'POST',
+          '/repos/ada/product/releases/${draft.id}/assets?name=${name}',
+          name,
+        )
+      }
+
+      var release = send('PATCH', 'product/releases/${draft.id}', {
+        draft: false,
+      })
+
+      expect([release.draft, release.tag_name, release.body])
+          .to_be([false, 'v1.0', 'Works.'])
+      expect(release.assets.map(@(each) => each.name))
+          .to_be(['a.b.txt', 'B.txt', 'z.txt'])
+      expect(send('GET', 'product/tags')[0].name).to_be('v1.0')
+      expect(send('GET', 'product/releases/tags/v1.0').id).to_be(draft.id)
+      expect(send('GET', 'product/releases/latest').id).to_be(draft.id)
+
+      # The file itself, in both ways.
+      for path, accept in {
+        '${asset.id}/download': nil,
+        '${asset.id}': 'application/octet-stream',
+      } {
+        expect(
+          ask(
+            nil,
+            'GET',
+            '/repos/ada/product/releases/assets/${path}',
+            nil,
+            accept,
+          ).as_text(),
+        )
+            .to_be('content')
+      }
+
+      expect(send('GET', 'product/releases/assets/${asset.id}').download_count)
+          .to_be(2)
+      expect(
+        send(
+          'PATCH',
+          'product/releases/assets/${asset.id}',
+          { name: 'c.txt' },
+        ).name,
+      )
+          .to_be('c.txt')
+      refused(
+        'brook',
+        'DELETE',
+        'product/releases/assets/${asset.id}',
+        nil,
+        403,
+      )
+      send('DELETE', 'product/releases/assets/${asset.id}', nil, 204)
+      expect(send('GET', 'product/releases/${draft.id}/assets'))
+          .to_have_length(2)
+
+      # An older version that gets a fix isn't the latest one.
+      var fix = send('POST', 'product/releases', {
+        tag_name: 'v0.9.1',
+        make_latest: 'false',
+        generate_release_notes: true,
+      }, 201)
+
+      expect(fix.body).to_contain("What's changed")
+      expect(send('GET', 'product/releases/latest').id).to_be(draft.id)
+
+      var next = send('POST', 'product/releases', { tag_name: 'v1.1' }, 201)
+
+      expect(send('GET', 'product/releases/latest').id).to_be(next.id)
+      expect(
+        send(
+          'POST',
+          'product/releases/generate-notes',
+          { tag_name: 'v2', previous_tag_name: 'v1.0' },
+        ).body,
+      )
+          .to_contain('No changes since v1.0')
+      expect(
+        refused('ada', 'POST', 'product/releases', { tag_name: 'v1.1' }, 422),
+      ).to_be('There is already a release for the tag v1.1.')
+      send('DELETE', 'product/releases/${next.id}', nil, 204)
+      refused('ada', 'GET', 'product/releases/${next.id}', nil, 404)
+      expect(send('GET', 'product/releases').map(@(each) => each.tag_name))
+          .to_be(['v0.9.1', 'v1.0'])
+    })
+
+    it('keeps private repositories private', @{
+      for path in [
+        '/contents',
+        '/readme',
+        '/license',
+        '/languages',
+        '/raw/README.md',
+        '/zipball',
+        '/git/trees/main',
+        '/commits',
+        '/commits/main',
+        '/compare/main...fix/stop',
+        '/comments',
+        '/branches',
+        '/branches/main',
+        '/tags',
+        '/git/ref/heads/main',
+        '/releases',
+        '/releases/latest',
+      ] {
+        for who in [nil, 'brook'] {
+          expect(refused(who, 'GET', 'engine${path}', nil, 404))
+              .to_be('Repository not found.')
+        }
+      }
+    })
+  })
+}
