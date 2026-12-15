@@ -81,5 +81,9 @@ changes and new keys.
 
 ## Export or delete your account
 
-In **Settings > Account**, you can export your data as a ZIP file or delete
-your account. Deleting your account can't be undone.
+In **Settings > Account**, you can export your data as a ZIP file. The export
+lists your repositories but doesn't include their files. To back up those,
+[clone them](git.md).
+
+You can also delete your account there. This permanently deletes your
+repositories too, and it can't be undone.
