@@ -28,6 +28,7 @@ For administrators:
 * [Configuration](docs/admin/settings.md)
 * [Databases](docs/admin/databases.md)
 * [HTTPS](docs/admin/https.md)
+* [Git over SSH](docs/admin/ssh.md)
 * [Email](docs/admin/mail.md)
 * [Managing users](docs/admin/users.md)
 * [Monitoring](docs/admin/health.md)

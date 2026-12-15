@@ -1,0 +1,338 @@
+/**
+ * @module app.ssh.server
+ *
+ * Git over SSH. Each worker of the pool has its own server, and handles one
+ * connection at a time.
+ *
+ * Users and deploy keys are identified by their SSH key. Everyone connects
+ * with the username `git`.
+ */
+
+import json
+import ssh
+
+import ..db
+import ..domain.accounts
+import ..domain.addresses
+import ..domain.context { Context }
+import ..domain.deploy_keys
+import ..domain.repositories
+import ..domain.services
+import ..domain.ssh_keys
+import ..errors { GitangoError }
+import ..logs
+import ..words { timestamp }
+import .commands
+import .host_keys
+
+# How long a client can take to sign in, in milliseconds.
+var _SIGN_IN_WITHIN = 60000
+
+# How long a connection can be silent, in milliseconds. A client can take long
+# to compress a large push, and sends nothing in the meantime.
+var _SILENT_FOR = 3600000
+
+# How often the system checks whether an idle client is still there, in
+# milliseconds.
+var _CHECK_EVERY = 60000
+
+# The time between updates of the last use of a key, in milliseconds.
+var _NOTE_EVERY = 60000
+
+# The exit codes that Git clients expect.
+var _FAILED = 1
+var _UNKNOWN = 127
+
+/**
+ * Git over SSH in one worker.
+ */
+class GitServer {
+  var _config
+  var _log
+  var _server
+
+  /**
+   * @param Config config
+   */
+  @new(config) {
+    logs.start(config)
+
+    self._config = config
+    self._log = logs.named('ssh')
+    self._server = ssh.SshServer({
+      host_keys: host_keys.load(config),
+      login_grace: _SIGN_IN_WITHIN,
+      idle_timeout: _SILENT_FOR,
+      accept_env: ['GIT_PROTOCOL'],
+    })
+    self._server.on_publickey(@(session, key) => self._recognize(session, key))
+    self._server.on_shell(@(session, channel) {
+      self._greet(session, channel)
+    })
+    self._server.on_exec(@(session, channel, command) {
+      self._run(session, channel, command)
+    })
+    self._server.on_close(@(session) {
+      self._finish(session)
+    })
+    self._server.on_error(@(problem, session) {
+      self._note_problem(problem, session)
+    })
+  }
+
+  /**
+   * Handles a connection until it ends.
+   *
+   * @param TcpStream socket
+   */
+  serve_connection(socket) {
+    catch {
+      socket.set_keepalive(_CHECK_EVERY)
+    } as _gone
+
+    self._server.serve_connection(socket)
+  }
+
+  # Runs `body` with a context for the user of the connection. A connection can
+  # last for hours, so the database is only used for a moment.
+  _with_context(session, body) {
+    var conn = db.open(self._config)
+    var result = nil
+
+    catch {
+      var context = Context(conn, self._config, nil, session.peer)
+
+      if session.state.contains('account') {
+        context.actor = accounts.find(context, session.state.account)
+      }
+
+      if session.state.contains('deploy_key') {
+        context.deploy_key = deploy_keys.by_fingerprint(
+          context,
+          session.state.fingerprint,
+        )
+      }
+
+      result = body(context)
+    } as problem
+
+    conn.close()
+
+    if problem != nil {
+      raise problem
+    }
+
+    return result
+  }
+
+  # Finds the owner of a key. Clients offer each key first and then prove that
+  # they have it, so this runs twice for the same key.
+  _recognize(session, key) {
+    if session.username != addresses.USER or key.certificate != nil {
+      return false
+    }
+
+    var fingerprint = key.fingerprint(nil)
+
+    if session.state.get('fingerprint', nil) == fingerprint {
+      return true
+    }
+
+    session.state.remove('account')
+    session.state.remove('deploy_key')
+    session.state.remove('fingerprint')
+
+    return self._with_context(session, @(context) {
+      var found = ssh_keys.by_fingerprint(context, fingerprint)
+
+      if found != nil {
+        var account = accounts.find(context, found.account_id)
+
+        if account.is_suspended() {
+          return false
+        }
+
+        session.state['account'] = account.id
+        session.state['name'] = account.name
+      } else {
+        found = deploy_keys.by_fingerprint(context, fingerprint)
+
+        if found == nil {
+          return false
+        }
+
+        var repository = repositories.by_id(context, found.repository_id)
+
+        if repository == nil {
+          return false
+        }
+
+        session.state['deploy_key'] = found.id
+        session.state['name'] = repository.path()
+      }
+
+      session.state['fingerprint'] = fingerprint
+
+      return true
+    })
+  }
+
+  # Notes the last use of the key. This runs after the client has proved that
+  # it has the key.
+  _note_use(context, session) {
+    var key = context.deploy_key == nil
+        ? ssh_keys.by_fingerprint(context, session.state.fingerprint)
+        : context.deploy_key
+    var now = db.now_ms()
+
+    if key != nil and (key.used_at == nil or key.used_at < now - _NOTE_EVERY) {
+      db.change(context.db, key, { used_at: now })
+    }
+  }
+
+  # The answer to `ssh -T`, which people use to check their key.
+  _greet(session, channel) {
+    self._with_context(session, @(context) {
+      self._note_use(context, session)
+    })
+
+    # A terminal needs both characters to start a new line.
+    var end = channel.state.session.pty == nil ? '\n' : '\r\n'
+
+    channel.write(
+      "Hi ${session.state.name}! Your key works, but Gitango doesn't provide shell access.${end}",
+    )
+    channel.exit(_FAILED)
+  }
+
+  _refuse(channel, message, code) {
+    channel.write_stderr('ERROR: ${message}\n')
+    channel.exit(code)
+  }
+
+  _run(session, channel, text) {
+    var command = commands.read(text)
+
+    if command == nil {
+      self._refuse(
+        channel,
+        'This command is not supported. Only Git can be used over SSH.',
+        _UNKNOWN,
+      )
+
+      return
+    }
+
+    catch {
+      self._with_context(session, @(context) {
+        # The key or the account may have been removed since the sign in.
+        if context.deploy_key == nil and
+            ssh_keys.by_fingerprint(context, session.state.fingerprint) == nil {
+          raise GitangoError('This SSH key was deleted.')
+        }
+
+        self._note_use(context, session)
+
+        var repository = repositories.named(
+          context,
+          command.owner,
+          command.name,
+        )
+
+        if command.operation == nil {
+          self._start(context, session, channel, repository, command)
+        } else {
+          self._let_transfer(context, channel, repository, command)
+        }
+      })
+    } as problem
+
+    if problem == nil {
+      self._log.info(
+        '${session.state.name} ${command.service} ${command.owner}/${command.name}',
+        { ip: session.peer },
+      )
+
+      return
+    }
+
+    if instance_of(problem, GitangoError) {
+      self._log.info(
+        '${session.state.name} ${command.service} ${command.owner}/${command.name} refused',
+        { ip: session.peer },
+      )
+      self._refuse(channel, problem.message, _FAILED)
+
+      return
+    }
+
+    self._note_problem(problem, session)
+    self._refuse(
+      channel,
+      "Something went wrong on the server. Try again, and contact your administrator if it keeps happening.",
+      _FAILED,
+    )
+  }
+
+  _start(context, session, channel, repository, command) {
+    services.check(context, repository, command.service)
+
+    var running = services.start(context, repository, command.service, {
+      via: 'ssh',
+      protocol: channel.state.session.env.get('GIT_PROTOCOL', nil),
+      address: '${command.owner}/${command.name}',
+      notify: true,
+    })
+
+    if !session.state.contains('running') {
+      session.state['running'] = []
+    }
+
+    session.state.running.append(running)
+    session.state.loop.attach(running.process, channel)
+  }
+
+  # Git LFS gets a permission here and then transfers the files over HTTP.
+  _let_transfer(context, channel, repository, command) {
+    import ..web.lfs
+
+    services.check(context, repository, lfs.OPERATIONS[command.operation])
+
+    var pass = lfs.grant(context, repository, command.operation)
+
+    channel.write(
+      json.encode({
+            href: '${addresses.over_http(self._config, repository)}/info/lfs',
+            header: pass.header,
+            expires_in: pass.expires_in,
+            expires_at: timestamp(db.now_ms() + pass.expires_in * 1000),
+          }) +
+          '\n',
+    )
+    channel.exit(0)
+  }
+
+  # The connection has ended, and so have its commands.
+  _finish(session) {
+    for running in session.state.get('running', []) {
+      running.stop()
+      running.process.wait()
+      running.report(self._log)
+    }
+  }
+
+  # Clients that disconnect or send something else than SSH are normal on a
+  # public server.
+  _note_problem(problem, session) {
+    var details = { ip: session.peer }
+
+    if instance_of(problem, ssh.SshError) {
+      self._log.debug(problem.message, details)
+
+      return
+    }
+
+    details['trace'] = problem.stacktrace
+    self._log.error('connection failed: ${problem.message}', details)
+  }
+}

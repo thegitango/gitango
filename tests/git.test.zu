@@ -1,0 +1,498 @@
+import crypto
+import hash
+import os
+import test { * }
+
+import ..app.config
+import ..app.db
+import ..app.domain.access_tokens
+import ..app.domain.collaborators
+import ..app.domain.deploy_keys
+import ..app.domain.pushes { Push }
+import ..app.domain.repositories
+import ..app.domain.ssh_keys
+import ..app.git.store
+import ..app.ssh.host_keys
+import ._support.databases { TestDatabase, label, servers }
+import ._support.git { Client }
+import ._support.gitango { Gitango, free_port }
+import ._support.people { make, visitor }
+
+# Random data, so that it can't be compressed.
+def noise(size) {
+  var data = bytes(0)
+
+  while data.length() < size {
+    data.extend(crypto.random_bytes((size - data.length()).min(65536)))
+  }
+
+  return data
+}
+
+for each in servers() {
+  var server = each
+
+  describe('Git on ${label(server)}', @{
+
+    var database = nil
+    var settings = nil
+    var conn = nil
+    var gitango = nil
+    var ssh_port = nil
+    var ada = nil
+    var ben = nil
+    var as_ada = nil
+
+    # The clones and key of each test.
+    var client = nil
+
+    # Counts the repositories, so each test has its own.
+    var count = 0
+
+    before_all(@{
+      database = TestDatabase(server)
+      ssh_port = free_port()
+      gitango = Gitango(
+        database.settings({
+          'ssh.port': '${ssh_port}',
+          'ssh.workers': '4',
+          'git.max_file_size': '2000000',
+          'web.transfers': '3',
+          'log.level': 'debug',
+        }),
+      )
+
+      var values = database.settings({ url: gitango.url })
+
+      values['ssh.port'] = '${ssh_port}'
+      settings = config.load({ values })
+      conn = db.open(settings)
+
+      var context = visitor(conn, settings)
+
+      ada = make(context, 'ada')
+      ben = make(context, 'ben')
+      as_ada = context.acting(ada)
+    })
+
+    after_all(@{
+      if conn != nil {
+        conn.close()
+      }
+
+      if gitango != nil {
+        gitango.stop()
+      }
+
+      database.remove()
+    })
+
+    before_each(@{
+      client = Client()
+      count++
+    })
+
+    after_each(@{
+      client.remove()
+    })
+
+    def new(values) {
+      values['name'] = 'repo${count}'
+
+      return repositories.create(as_ada, values)
+    }
+
+    def token_for(account, scopes) {
+      return access_tokens.make(
+        visitor(conn, settings).acting(account),
+        account,
+        { name: 'test', scopes, days: 30 },
+      ).token
+    }
+
+    # The HTTP address with a token as the password.
+    def web_address(repository, token) {
+      var home = token == nil
+          ? gitango.url
+          : gitango.url.replace('://', '://x:${token}@')
+
+      return '${home}/${repository.path()}.git'
+    }
+
+    def ssh_address(repository) {
+      return 'ssh://git@localhost:${ssh_port}/${repository.path()}.git'
+    }
+
+    def add_key(account) {
+      ssh_keys.add(visitor(conn, settings).acting(account), account, {
+        title: 'laptop',
+        content: client.use_key(),
+      })
+    }
+
+    def last_push() {
+      return conn.model(Push).order('id desc').limit(1).all()[0]
+    }
+
+    def reload(repository) {
+      return repositories.by_id(as_ada, repository.id)
+    }
+
+    # Waits until a job has changed something.
+    def wait_for(check) {
+      var give_up_at = time() + 10
+
+      while !check() {
+        if time() > give_up_at {
+          raise Error('nothing happened:\n${gitango.log()}')
+        }
+
+        os.sleep(0.05)
+      }
+    }
+
+    it('clones public repositories without a password', @{
+      var repository = new({ visibility: 'public', readme: true })
+
+      client.must(['clone', '--quiet', web_address(repository, nil), 'copy'])
+      expect(client.read('copy/README.md')).to_be('# ${repository.name}\n')
+
+      # Without `.git`, and with older versions of the protocol.
+      for version in ['0', '1', '2'] {
+        var said = client.must([
+          '-c',
+          'protocol.version=${version}',
+          'ls-remote',
+          '${gitango.url}/ada/${repository.name}',
+        ])
+
+        expect(said).to_contain('refs/heads/main')
+      }
+    })
+
+    it('asks for a token where one is needed', @{
+      var secret = new({ readme: true })
+      var ask = @(token, words) {
+        return client.git(words + [web_address(secret, token)])
+      }
+
+      expect(ask(nil, ['ls-remote']).said).to_contain('could not read Username')
+      expect(client.git(['ls-remote', '${gitango.url}/ada/missing']).said)
+          .to_contain('could not read Username')
+      expect(ask('walking-the-dog', ['ls-remote']).said)
+          .to_contain("Passwords don't work with Git")
+      expect(ask(token_for(ben, ['repo:write']), ['ls-remote']).said)
+          .to_contain('Repository not found.')
+      expect(ask(token_for(ada, ['account:read']), ['ls-remote']).status).not
+          .to_be(0)
+      expect(ask(token_for(ada, ['repo:read']), ['ls-remote']).status).to_be(0)
+    })
+
+    it('accepts pushes over HTTP', @{
+      var repository = new({})
+      var url = web_address(repository, token_for(ada, ['repo:write']))
+
+      client.must(['clone', '--quiet', url, 'work'])
+      client.commit('work', 'one', 'hello\n')
+      client.must(['push', '--quiet', 'origin', 'main'], 'work')
+      client.must(['clone', '--quiet', url, 'copy'])
+      expect(client.read('copy/one')).to_be('hello\n')
+
+      var push = last_push()
+
+      expect(push.repository_id).to_be(repository.id)
+      expect(push.account_id).to_be(ada.id)
+      expect(push.via).to_be('http')
+      expect(push.refs[0].ref).to_be('refs/heads/main')
+      expect(reload(repository).is_empty()).to_be_false()
+      wait_for(@() => reload(repository).size > 0)
+    })
+
+    it('accepts pushes over SSH', @{
+      var repository = new({})
+
+      add_key(ada)
+      client.must(['clone', '--quiet', ssh_address(repository), 'work'])
+      client.commit('work', 'one', 'hello\n')
+      client.must(['push', '--quiet', 'origin', 'main'], 'work')
+      client.must(['clone', '--quiet', ssh_address(repository), 'copy'])
+      expect(client.read('copy/one')).to_be('hello\n')
+
+      var push = last_push()
+
+      expect(push.repository_id).to_be(repository.id)
+      expect(push.account_id).to_be(ada.id)
+      expect(push.via).to_be('ssh')
+      expect(ssh_keys.of(as_ada, ada)[0].used_at).not.to_be_nil()
+    })
+
+    it('transfers large files in both directions', @{
+      var repository = new({})
+      var token = token_for(ada, ['repo:write'])
+      var parts = []
+
+      client.must(['clone', '--quiet', web_address(repository, token), 'work'])
+
+      iter var i = 0; i < 15; i++ {
+        parts.append(noise(1900000))
+        client.save('work/part${i}', parts[i])
+      }
+
+      client.must(['add', '.'], 'work')
+      client.must(['commit', '--quiet', '-m', 'parts'], 'work')
+      client.must(['push', '--quiet', 'origin', 'main'], 'work')
+      add_key(ada)
+
+      for address in [web_address(repository, token), ssh_address(repository)] {
+        var name = 'copy${address.length()}'
+
+        client.must(['clone', '--quiet', address, name])
+        expect(
+          hash.sha256(
+            file(os.join_paths(client.folder, name, 'part14'), 'rb').read(),
+          ),
+        )
+            .to_be(hash.sha256(parts[14]))
+      }
+    })
+
+    it('refuses pushes without write access', @{
+      var repository = new({ visibility: 'public', readme: true })
+      var url = web_address(repository, token_for(ben, ['repo:write']))
+      var push = @() => client.git(['push', 'origin', 'main'], 'work')
+
+      client.must(['clone', '--quiet', url, 'work'])
+      client.commit('work', 'one', 'hello\n')
+      expect(push().said).to_contain("You don't have write access")
+
+      # Over SSH, and then with access.
+      ssh_keys.add(visitor(conn, settings).acting(ben), ben, {
+        title: 'laptop',
+        content: client.use_key(),
+      })
+
+      var over_ssh = ['push', ssh_address(repository), 'main']
+
+      expect(client.git(over_ssh, 'work').said)
+          .to_contain("ERROR: You don't have write access")
+      collaborators.add(as_ada, repository, 'ben', 'write')
+      expect(push().status).to_be(0)
+      client.commit('work', 'two', 'hello\n')
+      expect(client.git(over_ssh, 'work').status).to_be(0)
+
+      client.commit('work', 'three', 'hello\n')
+      repositories.set_archived(as_ada, reload(repository), true)
+      expect(push().said).to_contain('is archived and read only')
+
+      # Without a user, the client asks for a password.
+      expect(
+        client.git(['push', web_address(repository, nil), 'main'], 'work').said,
+      ).to_contain('could not read Username')
+    })
+
+    it('protects the default branch and checks names', @{
+      var repository = new({ readme: true })
+      var url = web_address(repository, token_for(ada, ['repo:write']))
+      var push = @(ref) => client.git(['push', 'origin', ref], 'work')
+
+      client.must(['clone', '--quiet', url, 'work'])
+      expect(push(':main').said)
+          .to_contain("main is the default branch and can't be deleted")
+      expect(push('main:refs/heads/${"ab" * 20}').said)
+          .to_contain("can't look like a commit hash")
+      expect(push('main:refs/pull/1/head').status).not.to_be(0)
+      expect(push('main:refs/gitango/x').status).not.to_be(0)
+      expect(push('main:refs/heads/ünïcode').status).to_be(0)
+      expect(push('main:next').status).to_be(0)
+      expect(push(':next').status).to_be(0)
+    })
+
+    it('uses the first pushed branch as the default', @{
+      var repository = new({})
+      var url = web_address(repository, token_for(ada, ['repo:write']))
+
+      client.must(['clone', '--quiet', url, 'work'])
+      client.commit('work', 'one', 'hello\n')
+      client.must(['push', '--quiet', 'origin', 'main:trunk'], 'work')
+      expect(reload(repository).default_branch).to_be('trunk')
+      client.must(['clone', '--quiet', url, 'copy'])
+      expect(client.read('copy/one')).to_be('hello\n')
+    })
+
+    it('rejects files that are too large', @{
+      var repository = new({})
+      var url = web_address(repository, token_for(ada, ['repo:write']))
+
+      client.must(['clone', '--quiet', url, 'work'])
+      client.commit('work', 'fine', bytes(2000000))
+      client.must(['push', '--quiet', 'origin', 'main'], 'work')
+      client.commit('work', 'too large.bin', bytes(2000001))
+
+      var said = client.git(['push', 'origin', 'main'], 'work').said
+
+      expect(said).to_contain('too large.bin (1.9 MB)')
+
+      # Nothing stays behind.
+      client.must(['reset', '--quiet', '--hard', 'HEAD~1'], 'work')
+      client.commit('work', 'small', 'hello\n')
+      client.must(['push', '--quiet', 'origin', 'main'], 'work')
+
+      var objects = os.join_paths(
+        store.path_of(settings, repository.id),
+        'objects',
+      )
+
+      expect(os.read_dir(objects).filter(@(name) => name.starts_with('tmp_')))
+          .to_be_empty()
+    })
+
+    it('redirects the old name of a repository', @{
+      var repository = new({ readme: true })
+      var token = token_for(ada, ['repo:write'])
+
+      client.must(['clone', '--quiet', web_address(repository, token), 'work'])
+      repositories.rename(as_ada, repository, 'moved${count}')
+      client.commit('work', 'one', 'hello\n')
+
+      var said = client.must(['push', 'origin', 'main'], 'work')
+
+      expect(said).to_contain('This repository has moved')
+      expect(said).to_contain('${gitango.url}/ada/moved${count}.git')
+      client.must(['fetch', '--quiet'], 'work')
+    })
+
+    it('gives deploy keys access to one repository', @{
+      var repository = new({ readme: true })
+      var key = deploy_keys.add(as_ada, repository, {
+        title: 'ci',
+        content: client.use_key(),
+      })
+      var push = @() => client.git(['push', 'origin', 'main'], 'work')
+
+      client.must(['clone', '--quiet', ssh_address(repository), 'work'])
+      client.commit('work', 'one', 'hello\n')
+      expect(push().said).to_contain("don't have write access")
+      conn.update('deploy_keys', { can_write: true }, { id: key.id })
+      expect(push().status).to_be(0)
+
+      var row = last_push()
+
+      expect(row.account_id).to_be_nil()
+      expect(row.deploy_key_id).to_be(key.id)
+      expect(client.ssh(ssh_port, ['git@localhost']).said)
+          .to_contain('Hi ${repository.path()}!')
+      deploy_keys.remove(as_ada, repository, key.id)
+      expect(client.git(['fetch'], 'work').said).to_contain('Permission denied')
+    })
+
+    it('greets users over SSH and runs nothing but Git', @{
+      for type in ['ed25519', 'ecdsa', 'rsa'] {
+        ssh_keys.add(as_ada, ada, {
+          title: type,
+          content: client.use_key(type),
+        })
+
+        var said = client.ssh(ssh_port, ['-T', 'git@localhost'])
+
+        expect(said.said).to_be(
+          "Hi ada! Your key works, but Gitango doesn't provide shell access.\n",
+        )
+        expect(said.status).to_be(1)
+      }
+
+      expect(client.ssh(ssh_port, ['git@localhost', 'id']).said)
+          .to_contain('Only Git can be used over SSH')
+      expect(client.ssh(ssh_port, ['root@localhost', 'id']).said)
+          .to_contain('Permission denied')
+      client.use_key()
+      expect(client.ssh(ssh_port, ['git@localhost']).said)
+          .to_contain('Permission denied')
+    })
+
+    it('refuses the keys of suspended users', @{
+      add_key(ben)
+      expect(client.ssh(ssh_port, ['git@localhost']).said).to_contain('Hi ben!')
+      conn.update('accounts', { suspended_at: 1 }, { id: ben.id })
+      expect(client.ssh(ssh_port, ['git@localhost']).said)
+          .to_contain('Permission denied')
+      conn.update('accounts', { suspended_at: nil }, { id: ben.id })
+    })
+
+    it('keeps its host keys', @{
+      var shown = host_keys.public(settings)
+
+      expect(shown.map(@(key) => key.type))
+          .to_be(['ssh-ed25519', 'ecdsa-sha2-nistp256', 'ssh-rsa'])
+      expect(shown[0].fingerprint).to_start_with('SHA256:')
+      expect(host_keys.prepare(settings)).to_be_empty()
+      expect(os.stat(settings.path('ssh', 'host_ed25519')).mode & 0c777)
+          .to_be(0c600)
+    })
+
+    it('leaves no process behind when a client disconnects', @{
+      var repository = new({})
+      var url = web_address(repository, token_for(ada, ['repo:write']))
+
+      client.must(['clone', '--quiet', url, 'work'])
+
+      iter var i = 0; i < 20; i++ {
+        client.save('work/part${i}', noise(1900000))
+      }
+
+      client.must(['add', '.'], 'work')
+      client.must(['commit', '--quiet', '-m', 'parts'], 'work')
+      client.must(['push', '--quiet', 'origin', 'main'], 'work')
+
+      var request = client.save(
+        'request',
+        '0011command=fetch0001000fno-progress' +
+            '0032want ${client.must(["rev-parse", "main"], "work").trim()}\n' +
+            '0009done\n0000',
+      )
+      var path = store.path_of(settings, repository.id)
+      var is_running = @() {
+        return os.exec('ps ax -o command').output.contains('${path}\n')
+      }
+
+      # Slow enough that the download is still running when curl is stopped.
+      var curl = os.spawn('curl', [
+        '-s',
+        '--limit-rate',
+        '1000000',
+        '-H',
+        'Git-Protocol: version=2',
+        '-H',
+        'Content-Type: application/x-git-upload-pack-request',
+        '--data-binary',
+        '@${request}',
+        '-o',
+        '/dev/null',
+        '${url}/git-upload-pack',
+      ])
+
+      wait_for(is_running)
+      os.sleep(0.5)
+      expect(is_running()).to_be_true()
+      curl.kill(9)
+      curl.wait()
+      wait_for(@() => !is_running())
+    })
+
+    it('never shows an internal error to the client', @{
+      var repository = new({ readme: true })
+      var url = web_address(repository, token_for(ada, ['repo:write']))
+
+      client.must(['clone', '--quiet', url, 'work'])
+      client.commit('work', 'one', 'hello\n')
+      conn.exec('alter table pushes rename to pushes_gone')
+
+      var said = client.git(['push', 'origin', 'main'], 'work').said
+
+      conn.exec('alter table pushes_gone rename to pushes')
+      expect(said).to_contain('Your push was saved')
+      expect(said).not.to_contain('pushes')
+      expect(said).not.to_contain('.zu')
+      wait_for(@() => gitango.log().contains('post-receive failed'))
+    })
+  })
+}

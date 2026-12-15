@@ -17,9 +17,9 @@ In this documentation, `gitango` is short for `zuri run /path/to/gitango`.
 gitango serve
 ```
 
-This starts the web server and the background workers. Gitango listens on
-`127.0.0.1:3000` by default, which only accepts connections from the same
-machine.
+This starts the web server, the SSH server and the background workers. Gitango
+listens on `127.0.0.1:3000` for HTTP and `127.0.0.1:2222` for [SSH](ssh.md) by
+default, which only accepts connections from the same machine.
 
 To change this, create a `gitango.toml` file in the folder you start Gitango
 from:
@@ -76,29 +76,32 @@ need to back it up.
 Stop Gitango and copy the data folder. If you use a database server, back up
 the database at the same time.
 
-Make sure your backup includes `secret.key`. Gitango uses it to encrypt
-two factor authentication secrets, and they can't be recovered without it.
+Make sure your backup includes `secret.key` and the `ssh` folder. Gitango uses
+`secret.key` to encrypt two factor authentication secrets, and they can't be
+recovered without it. The `ssh` folder contains the [host keys](ssh.md#host-keys)
+of the SSH server.
 
 ## Stop and upgrade
 
-Press Ctrl+C or send a `TERM` signal to stop Gitango. Running uploads and
-downloads get 30 seconds to finish.
+Press Ctrl+C or send a `TERM` signal to stop Gitango. Running pushes, clones,
+uploads and downloads get 30 seconds to finish.
 
 To upgrade, stop Gitango, install the new version and start it again. Database
 migrations run automatically on startup. To run them separately, use
 `gitango admin migrate`.
 
-## Run the web server and workers separately
+## Run the servers and workers separately
 
 `gitango serve` works well for most teams. If background jobs slow down your
-website, you can run them in a separate process:
+website, you can run each part in a separate process:
 
 ```sh
 gitango web
+gitango ssh
 gitango worker
 ```
 
-Both processes need access to the same data folder and database.
+All processes need access to the same data folder and database.
 
 ## Reduce memory usage
 
