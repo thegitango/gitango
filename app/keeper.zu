@@ -1,0 +1,176 @@
+/**
+ * @module app.keeper
+ *
+ * An isolate that looks after what isn't a web page. It keeps the job
+ * workers going and notices when the certificate has been renewed.
+ */
+
+import isolate
+import os
+
+import .jobs.worker
+import .logs
+import .web.certificate
+
+# How often to look for workers that have failed and for a renewed
+# certificate, in seconds.
+var _CHECK_EVERY = 1
+
+# The shortest time between two replacements, in seconds, so that a worker
+# that can't start doesn't keep the processor busy failing.
+var _REPLACE_EVERY = 2
+
+/**
+ * Runs until Gitango stops, and until every worker has finished what it
+ * was doing.
+ *
+ * @param dict wiring: the channels, of which it uses `halt`, `ready` and
+ *    `renewed`
+ * @param Config config
+ * @param number workers: how many job workers to run
+ * @param ?string stamp: what `certificate.stamp_of()` said about the
+ *    certificate in use, or `nil` when there's none to watch
+ */
+def run(wiring: dict, config, workers: number, stamp: ?string) {
+  logs.start(config)
+
+  Keeper(wiring, config, stamp).run(workers)
+}
+
+/**
+ * The one that does the looking.
+ */
+class Keeper {
+  var _wiring
+  var _config
+  var _stamp
+  var _log
+  var _tasks = []
+  var _replaced_at = 0
+
+  @new(wiring: dict, config, stamp: ?string) {
+    self._wiring = wiring
+    self._config = config
+    self._stamp = stamp
+    self._log = logs.named('gitango')
+    self._tasks = []
+  }
+
+  run(workers: number) {
+    self._start(workers)
+    self._wiring.ready.send('')
+
+    while !self._wait() {
+      self._replace_failed()
+      self._renew_certificate()
+    }
+
+    for task in self._tasks {
+      catch {
+        task.join()
+      }
+    }
+  }
+
+  # Returns whether Gitango is stopping.
+  _wait() {
+    catch {
+      self._wiring.halt.recv(_CHECK_EVERY)
+    } as _nothing_yet
+
+    return self._wiring.halt.is_closed()
+  }
+
+  # Waits until every worker says it's ready.
+  _start(workers: number) {
+    iter var i = 0; i < workers; i++ {
+      self._tasks.append(self._hire(i))
+    }
+
+    var ready = 0
+
+    while ready < workers {
+      if self._wiring.started.try_recv() != nil {
+        ready++
+
+        continue
+      }
+
+      for task in self._tasks {
+        if task.is_done() {
+          task.join()
+
+          raise Error('a job worker stopped while starting')
+        }
+      }
+
+      os.sleep(0.01)
+    }
+  }
+
+  _hire(position: number) {
+    return isolate.spawn(
+      worker.run,
+      { halt: self._wiring.halt, ready: self._wiring.started },
+      self._config,
+      position,
+    )
+  }
+
+  # A worker only ends early because of a mistake in Gitango. The others
+  # carry on, and a new one takes its place.
+  _replace_failed() {
+    while self._wiring.started.try_recv() != nil {}
+
+    for position, task in self._tasks {
+      if !task.is_done() or time() - self._replaced_at < _REPLACE_EVERY {
+        continue
+      }
+
+      var reason = 'it returned'
+
+      catch {
+        task.try_join()
+      } as problem {
+        reason = problem.message
+      }
+
+      self._log.error('a job worker failed: ${reason}')
+      self._replaced_at = time()
+      self._tasks[position] = self._hire(position)
+    }
+  }
+
+  # A certificate lasts a few weeks or months, and whatever renews it
+  # only replaces the files. New connections get the new one as soon as
+  # it has proven to work. Until then the old one stays.
+  _renew_certificate() {
+    if self._stamp == nil {
+      return
+    }
+
+    var stamp = certificate.stamp_of(self._config)
+
+    if stamp == self._stamp {
+      return
+    }
+
+    self._stamp = stamp
+
+    var identity
+
+    catch {
+      identity = certificate.check(self._config)
+    } as problem {
+      self._log.warn('still using the old certificate: ${problem.message}')
+
+      return
+    }
+
+    # Only the newest one matters.
+    while self._wiring.renewed.try_recv() != nil {}
+
+    self._wiring.renewed.send(identity)
+    self._log.info('using the new certificate from now on')
+  }
+}

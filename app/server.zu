@@ -1,12 +1,17 @@
 /**
  * @module app.server
  *
- * Starts the isolates that make up Gitango, replaces any that fail, and
- * stops them in the right order.
+ * Starts everything Gitango runs at once, and stops it again.
+ *
+ * `http.serve()` runs the website, with an isolate for each share of the
+ * pages and one for each large upload or download. Beside it are the
+ * keeper, which looks after the job workers and the certificate, and the
+ * port that leads from http to https.
  */
 
+import http
+import http.errors { HttpError }
 import isolate
-import net
 import os
 import zuri
 
@@ -14,76 +19,43 @@ import .certificates
 import .db
 import .errors { ConfigError }
 import .health
-import .jobs.worker
+import .keeper
 import .logs
 import .web.assets
-import .web.carrier
 import .web.certificate
-import .web.edge
-import .web.routes as default_routes
+import .web.front
+import .web.plain
+import .web.routes
 
 # How many page isolates there are when nobody has said. It's half the
 # processor cores, within these limits.
 var _FEWEST_PAGES = 2
 var _MOST_PAGES = 8
 
-# How many transfer isolates are there from the start. More are added
-# while transfers are waiting, up to `web.transfers`.
-var _FIRST_TRANSFERS = 2
+# How many connections one page isolate holds.
+var _CONNECTIONS = 512
 
-# How long a new isolate is given to say it's ready before another one
-# is added beside it, in seconds.
-var _START_WITHIN = 2
-
-# How long everything gets to finish what it's doing when Gitango stops,
-# in seconds.
+# How long jobs get to finish when Gitango stops, in seconds. The website
+# gives its uploads and downloads as long.
 var _GRACE = 30
 
 # How long to wait for a database server that isn't up yet, in seconds.
 var _DATABASE_PATIENCE = 60
 
-# How long to wait at the ports before looking at anything else, in
-# milliseconds.
-var _WAIT = 100
-
-# How often to look for isolates that have failed and for a renewed
-# certificate, in seconds.
-var _CHECK_EVERY = 1
-
-# The shortest time between two replacements in one group, in seconds, so
-# that one that can't start doesn't keep the processor busy failing.
-var _REPLACE_EVERY = 2
+# How often to look whether it's time to stop when there's no website, in
+# seconds.
+var _WAIT = 0.1
 
 # Isolate threads kept free for anything else that needs one.
 var _SPARE_THREADS = 4
-
-# A set of isolates that all do the same thing.
-class _Group {
-  var name
-  var start
-  var tasks = []
-  var limit
-  var replaced_at = 0
-
-  @new(name: string, limit: number, start) {
-    self.name = name
-    self.limit = limit
-    self.start = start
-    self.tasks = []
-  }
-
-  add() {
-    self.tasks.append(self.start(self.tasks.length()))
-  }
-}
 
 /**
  * Runs Gitango until it's told to stop.
  *
  * @param Config config
  * @param ?dict options: `web` and `jobs`, whether to run each part, both
- *    `true` by default. `routes`, the `pages` and `transfers` functions
- *    to use in place of Gitango's own. `on_ready`, called with the
+ *    `true` by default. `routes`, the function to use in place of
+ *    Gitango's own `routes.register()`. `on_ready`, called with the
  *    address and a function that stops everything.
  */
 def run(config, options: ?dict) {
@@ -98,37 +70,38 @@ class Server {
   var _options
   var _log
   var _wiring
-  var _groups = []
-  var _transfers
-  var _listener
-  var _stopping = false
+  var _web
+  var _jobs
 
-  # The port that only sends people on to https, when there is one.
-  var _plain_listener
+  # The styles, scripts and images that every isolate sends.
+  var _bundle
 
-  # The certificate in use, and what its files looked like when they were
-  # last read.
-  var _identity
+  # What the certificate's files looked like when they were read.
   var _stamp
 
-  # Tells every page isolate about a new one.
-  var _renewals
+  # The isolates beside the website.
+  var _tasks = []
 
-  # When the last extra transfer isolate was added, until it's ready.
-  var _added_at = 0
+  var _close_web
+  var _stopping = false
+  var _give_up_at
+
+  # Why it couldn't start, once the website was already up.
+  var _problem
 
   @new(config, options: dict) {
     self._config = config
     self._options = options
-    self._groups = []
+    self._web = options.get('web', true)
+    self._jobs = options.get('jobs', true)
     self._log = logs.named('gitango')
+    self._tasks = []
     self._wiring = {
-      connections: isolate.channel(64),
-      transfers: isolate.channel(),
       halt: isolate.channel(),
       ready: isolate.channel(),
+      started: isolate.channel(),
+      renewed: isolate.channel(),
     }
-    self._renewals = isolate.broadcast()
   }
 
   /**
@@ -136,168 +109,7 @@ class Server {
    * told to end, and then winds down.
    */
   run() {
-    var web = self._options.get('web', true)
-    var jobs = self._options.get('jobs', true)
-
     prepare(self._config)
-
-    if web {
-      self._listen()
-    }
-
-    self._plan(web, jobs)
-
-    var problem = nil
-
-    catch {
-      self._start()
-      self._serve()
-    } as failure {
-      problem = failure
-    }
-
-    self._wind_down()
-
-    if problem != nil {
-      raise problem
-    }
-  }
-
-  /**
-   * Asks everything to finish up. `run()` returns once it has.
-   */
-  stop() {
-    self._stopping = true
-  }
-
-  # The ports are taken first, so that a second Gitango on the same ones
-  # stops right away and says why.
-  _listen() {
-    self._listener = self._take_port('web.port')
-
-    if self._config.get('web.redirect_port') != nil {
-      self._plain_listener = self._take_port('web.redirect_port')
-    }
-  }
-
-  _take_port(setting: string) {
-    var address = '${self._config.get("web.host")}:${self._config.get(setting)}'
-    var listener = net.TcpStream()
-
-    catch {
-      listener.bind(address)
-    } as problem {
-      raise ConfigError(
-        "can't listen on ${address}: ${problem.message}",
-        setting,
-      )
-    }
-
-    return listener
-  }
-
-  _plan(web: bool, jobs: bool) {
-    var config = self._config
-    var wiring = self._wiring
-    var threads = _SPARE_THREADS
-
-    if web {
-      var routes = self._options.get('routes', {
-        pages: default_routes.pages,
-        transfers: default_routes.transfers,
-      })
-      var bundle = assets.build()
-      var pages = config.get('web.workers')
-
-      if pages == nil {
-        pages = (isolate.cpu_count() // 2).max(_FEWEST_PAGES).min(_MOST_PAGES)
-      }
-
-      self._groups.append(
-        _Group('page', pages, @(index) {
-          return isolate.spawn(
-            edge.run,
-            wiring,
-            config,
-            bundle,
-            routes,
-            self._identity,
-            self._renewals.subscribe(),
-          )
-        }),
-      )
-
-      self._transfers = _Group(
-        'transfer',
-        config.get('web.transfers'),
-        @(index) {
-          return isolate.spawn(carrier.run, wiring, config, bundle, routes)
-        },
-      )
-      self._groups.append(self._transfers)
-    }
-
-    if jobs {
-      self._groups.append(
-        _Group('job', config.get('jobs.workers'), @(index) {
-          return isolate.spawn(worker.run, wiring, config, index)
-        }),
-      )
-    }
-
-    for group in self._groups {
-      threads += group.limit
-    }
-
-    isolate.configure(threads)
-
-    if web {
-      certificates.prepare(config)
-      self._stamp = certificate.stamp_of(config)
-      self._identity = certificate.check(config)
-    }
-  }
-
-  # Starts every group and waits until each isolate says it's ready.
-  _start() {
-    var expected = 0
-
-    for group in self._groups {
-      var count = group == self._transfers
-          ? _FIRST_TRANSFERS.min(group.limit)
-          : group.limit
-
-      iter var i = 0; i < count; i++ {
-        group.add()
-      }
-
-      expected += count
-    }
-
-    var ready = 0
-
-    while ready < expected {
-      if self._wiring.ready.try_recv() != nil {
-        ready++
-        continue
-      }
-
-      for group in self._groups {
-        for task in group.tasks {
-          if task.is_done() {
-            task.try_join()
-
-            raise Error('a ${group.name} isolate stopped while starting')
-          }
-        }
-      }
-
-      os.sleep(0.01)
-    }
-  }
-
-  _serve() {
-    zuri.reflect.gc()
 
     for signal in ['INT', 'TERM'] {
       os.on_signal(signal, @() {
@@ -307,162 +119,197 @@ class Server {
       })
     }
 
-    var on_ready = self._options.get('on_ready', nil)
+    catch {
+      if self._web {
+        self._serve()
+      } else {
+        isolate.configure(self._threads_beside())
+        self._begin(nil)
 
-    if on_ready != nil {
-      on_ready(
-        self._listener == nil
-            ? nil
-            : self._listener.local_address().to_string(),
-        @() {
-          self.stop()
-        },
+        while !self._stopping {
+          os.sleep(_WAIT)
+        }
+      }
+    } as problem {
+      self._problem = problem
+    }
+
+    self._wind_down()
+
+    if self._problem != nil {
+      raise self._problem
+    }
+  }
+
+  /**
+   * Asks everything to finish up. `run()` returns once it has.
+   */
+  stop() {
+    if self._stopping {
+      return
+    }
+
+    self._stopping = true
+    self._give_up_at = time() + _GRACE
+    self._wiring.halt.close()
+
+    if self._close_web != nil {
+      var close = self._close_web
+
+      close()
+    }
+  }
+
+  # How many threads everything but the website needs.
+  _threads_beside() {
+    var workers = self._jobs ? self._config.get('jobs.workers') : 0
+
+    # The other two are the keeper and the port that leads to https.
+    return workers + 2 + _SPARE_THREADS
+  }
+
+  _serve() {
+    var config = self._config
+    var pages = config.get('web.workers')
+    var transfers = config.get('web.transfers')
+
+    if pages == nil {
+      pages = (isolate.cpu_count() // 2).max(_FEWEST_PAGES).min(_MOST_PAGES)
+    }
+
+    # Besides its pages and transfers, the website has one thread that
+    # passes messages between them.
+    isolate.configure(pages + transfers + 1 + self._threads_beside())
+
+    self._bundle = assets.build()
+    certificates.prepare(config)
+    self._stamp = certificate.stamp_of(config)
+
+    var identity = certificate.check(config)
+    var options = {
+      host: config.get('web.host'),
+      port: config.get('web.port'),
+      workers: pages,
+      transfers,
+      max_connections_per_worker: _CONNECTIONS,
+      on_ready: @(address, close) {
+        self._open(address, close)
+      },
+    }
+
+    if identity != nil {
+      options['cert_chain'] = identity.cert
+      options['private_key'] = identity.key
+    }
+
+    catch {
+      http.serve(
+        front.setup(
+          config,
+          self._bundle,
+          self._options.get('routes', routes.register),
+          self._wiring.renewed,
+        ),
+        options,
+      )
+    } as problem {
+      if !instance_of(problem, HttpError) {
+        raise problem
+      }
+
+      raise ConfigError(
+        problem.message.replace('could not bind', "can't listen on"),
+        'web.port',
+      )
+    }
+  }
+
+  # The website has its port and is about to let people in.
+  _open(address, close) {
+    self._close_web = close
+
+    catch {
+      self._begin(address.to_string())
+    } as problem {
+      self._problem = problem
+      close()
+    }
+
+    # Somebody may have had enough of waiting already.
+    if self._stopping {
+      close()
+    }
+  }
+
+  # Starts everything beside the website, waits until it's ready and says
+  # so.
+  _begin(address: ?string) {
+    var config = self._config
+    var workers = self._jobs ? config.get('jobs.workers') : 0
+
+    if workers > 0 or self._stamp != nil {
+      self._tasks.append(
+        isolate.spawn(keeper.run, self._wiring, config, workers, self._stamp),
       )
     }
 
-    var doors = []
-    var poller = net.Poller()
-    var check_at = 0
-
-    for listener in [self._listener, self._plain_listener] {
-      if listener != nil {
-        poller.add(listener, doors.length(), net.READABLE)
-        doors.append(net.Acceptor(listener))
-      }
+    if self._web and config.get('web.redirect_port') != nil {
+      self._tasks.append(
+        isolate.spawn(plain.run, self._wiring, config, self._bundle),
+      )
     }
 
-    while !self._stopping {
-      if doors.is_empty() {
-        os.sleep(0.1)
-      } else {
-        self._let_in(doors, poller)
-      }
+    var ready = 0
 
-      if self._transfers != nil and self._wiring.transfers.length() > 0 {
-        self._add_transfer()
+    while ready < self._tasks.length() and !self._stopping {
+      var complaint = self._wiring.ready.try_recv()
+
+      if complaint == '' {
+        ready++
+
+        continue
       }
 
-      if time() >= check_at {
-        check_at = time() + _CHECK_EVERY
-        self._replace_failed()
-        self._renew_certificate()
+      if complaint != nil {
+        raise ConfigError(complaint, 'web.redirect_port')
       }
-    }
-  }
 
-  # Takes whoever is waiting at either port. Comes back empty handed
-  # every so often, which is when a signal gets noticed.
-  _let_in(doors, poller) {
-    var found = false
+      for task in self._tasks {
+        if task.is_done() and self._wiring.ready.length() == 0 {
+          task.join()
 
-    for position, door in doors {
-      var client = door.take()
-
-      if client != nil {
-        found = true
-        self._wiring.connections.send(
-          position == 0 ? client : { plain: client },
-        )
-      }
-    }
-
-    if !found {
-      poller.wait(_WAIT)
-    }
-  }
-
-  # A certificate lasts a few weeks or months, and whatever renews it
-  # only replaces the files. New connections get the new one as soon as
-  # it has proven to work. Until then the old one stays.
-  _renew_certificate() {
-    var stamp = self._listener == nil ? nil : certificate.stamp_of(self._config)
-
-    if stamp == self._stamp {
-      return
-    }
-
-    self._stamp = stamp
-
-    catch {
-      self._identity = certificate.check(self._config)
-    } as problem {
-      self._log.warn('still using the old certificate: ${problem.message}')
-
-      return
-    }
-
-    self._renewals.send(self._identity)
-    self._log.info('using the new certificate from now on')
-  }
-
-  # One at a time, since the one that was just added may be all it takes.
-  _add_transfer() {
-    while self._wiring.ready.try_recv() != nil {
-      self._added_at = 0
-    }
-
-    if self._transfers.tasks.length() < self._transfers.limit and
-        time() - self._added_at > _START_WITHIN {
-      self._added_at = time()
-      self._transfers.add()
-    }
-  }
-
-  # An isolate only ends early because of a mistake in Gitango. The others
-  # carry on, and a new one takes its place.
-  _replace_failed() {
-    for group in self._groups {
-      for position, task in group.tasks {
-        if !task.is_done() or time() - group.replaced_at < _REPLACE_EVERY {
-          continue
+          raise Error('part of Gitango stopped while starting')
         }
-
-        var reason = 'it returned'
-
-        catch {
-          task.try_join()
-        } as problem {
-          reason = problem.message
-        }
-
-        self._log.error('a ${group.name} isolate failed: ${reason}')
-        group.replaced_at = time()
-        group.tasks[position] = group.start(position)
       }
+
+      os.sleep(0.01)
+    }
+
+    # Starting up leaves a lot behind that will never be needed again.
+    self._bundle = nil
+    zuri.reflect.gc()
+
+    var on_ready = self._options.get('on_ready', nil)
+
+    if on_ready != nil and !self._stopping {
+      on_ready(address, @() {
+        self.stop()
+      })
     }
   }
 
-  # New connections stop first, then everything gets a while to finish
-  # what it's doing. Jobs that don't make it are picked up again later.
+  # Everything gets a while to finish what it's doing. Jobs that don't
+  # make it are picked up again later.
   _wind_down() {
-    var tasks = []
+    self.stop()
 
-    for listener in [self._listener, self._plain_listener] {
-      catch {
-        if listener != nil {
-          listener.close()
-        }
-      }
-    }
-
-    for channel in ['halt', 'connections', 'transfers'] {
-      self._wiring[channel].close()
-    }
-
-    for group in self._groups {
-      tasks.extend(group.tasks)
-    }
-
-    var give_up_at = time() + _GRACE
-
-    while time() < give_up_at and tasks.some(@(task) => !task.is_done()) {
+    while time() < self._give_up_at and
+        self._tasks.some(@(task) => !task.is_done()) {
       os.sleep(0.02)
     }
 
-    var left = tasks.filter(@(task) => !task.is_done()).length()
-
-    if left > 0 {
-      self._log.warn('stopped with ${left} still busy')
+    if self._tasks.some(@(task) => !task.is_done()) {
+      self._log.warn('stopped in the middle of a job')
     }
   }
 }
