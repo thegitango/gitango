@@ -52,6 +52,13 @@ If a name is misspelled, Gitango says so and doesn't start.
 | `web.redirect_port` | Not set, or 80 with `web.auto_certificate` | A port that sends people from `http://` to `https://`. |
 | `web.trusted_proxies` | None | The addresses of [load balancers](https.md#behind-a-load-balancer) in front of Gitango, one by one or as ranges. |
 
+## API
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `api.limit` | `5000` | How many requests each person may make in an hour, over all their tokens. `0` means there's no limit. |
+| `api.stranger_limit` | `60` | The same for each address that sends requests without a token. |
+
 ## Database
 
 | Setting | Default | What it does |

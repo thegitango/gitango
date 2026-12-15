@@ -1,0 +1,648 @@
+import base64
+import http
+import json
+import os
+import test { * }
+
+import ..app.api { ENDPOINTS }
+import ..app.api.shapes
+import ..app.db
+import ..app.domain.access_tokens
+import ..app.domain.audit
+import ..app.domain.emails
+import ..app.domain.follows
+import ..app.domain.people
+import ..app.domain.settings
+import ..app.paths
+import ._support.browser { Browser }
+import ._support.databases { TestDatabase, label, servers }
+import ._support.gitango { Gitango }
+import ._support.people { PASSWORD, letters, make, stranger, with_mail }
+
+var SSH_KEY = 'ssh-ed25519 ' +
+    'AAAAC3NzaC1lZDI1NTE5AAAAIG4rT3vTt99Ox5kndS4HmgTrKBT8SKzhK4rhGkEVGlCI'
+
+var SAMPLES = os.join_paths(
+  paths.root(),
+  'packages',
+  'openpgp',
+  'tests',
+  'samples',
+)
+
+# What each type of field looks like.
+var LOOKS = {
+  string: @(value) => is_string(value),
+  integer: @(value) => is_number(value) and value == value // 1,
+  boolean: @(value) => is_bool(value),
+  uri: @(value) => is_string(value) and value.match('/^https?:\\/\\/\\S+$/'),
+  'date-time': @(value) {
+    return is_string(value) and
+        value.match('/^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\dZ$/')
+  },
+}
+
+# Everything about an answer that isn't as its shape says.
+def misfits(shape, value, where) {
+  if !is_dict(value) {
+    return ['${where} is not an object']
+  }
+
+  var found = []
+
+  for name in value.keys() {
+    if !shape.fields.contains(name) {
+      found.append('${where}.${name} is not in the description')
+    }
+  }
+
+  for name, field in shape.fields {
+    var here = '${where}.${name}'
+    var type = field[0]
+
+    if !value.contains(name) {
+      found.append('${here} is missing')
+    } else if is_list(type) {
+      for item in value[name] {
+        found.extend(misfits(type[0], item, here))
+      }
+    } else if !is_string(type) {
+      found.extend(misfits(type, value[name], here))
+    } else if value[name] != nil or !type.ends_with('?') {
+      var fits = LOOKS[type.replace('?', '', false)]
+
+      if !fits(value[name]) {
+        found.append('${here} is ${value[name]}')
+      }
+    }
+  }
+
+  return found
+}
+
+for each in servers() {
+  var server = each
+
+  describe('The API on ${label(server)}', @{
+
+    var database = nil
+    var gitango = nil
+    var conn = nil
+    var context = nil
+    var ada = nil
+    var token = nil
+    var client = nil
+
+    # The endpoint that answers, to see if it answers as it says.
+    var endpoint_for = @(method, path) {
+      return ENDPOINTS.filter(@(endpoint) {
+        return endpoint.method == method and
+            path
+                .split('?')[0]
+                .match(
+                  '/^' +
+                      endpoint.path
+                          .replace('/', '\\/', false)
+                          .replace('/:[a-z]+/', '[^\\/]+') +
+                      '$/',
+                )
+      }).sort(@(a, b) => a.path.count(':') - b.path.count(':')).first()
+    }
+
+    # Asks, and checks the answer against the description.
+    var ask = @(method, path, body, options) {
+      var sent = {
+        headers: { authorization: 'Bearer ${token}' },
+      }
+
+      if body != nil {
+        sent['json'] = body
+      }
+
+      if options != nil {
+        sent.extend(options)
+      }
+
+      var answer = client.request(method, '/api/v1${path}', sent)
+      var endpoint = endpoint_for(method, path)
+
+      if answer.status < 300 {
+        expect(answer.status).to_be(endpoint.status)
+
+        if endpoint.gives == nil {
+          expect(answer.as_text()).to_be('')
+        } else {
+          var shown = json.decode(answer.as_text())
+
+          for item in endpoint.is_list ? shown : [shown] {
+            expect(misfits(endpoint.gives, item, path)).to_equal([])
+          }
+        }
+      }
+
+      return answer
+    }
+
+    var with_scopes = @(scopes) {
+      return access_tokens.make(context, ada, {
+        name: 'Test',
+        scopes,
+        days: 7,
+      }).token
+    }
+
+    before_all(@{
+      database = TestDatabase(server)
+      gitango = Gitango(
+        database.settings({
+          'mail.url': 'smtp://127.0.0.1:1',
+          'api.limit': '200',
+          'api.stranger_limit': '20',
+        }),
+      )
+      conn = db.open(database.config())
+      client = http.HttpClient(gitango.url)
+    })
+
+    after_all(@{
+      if client != nil {
+        client.close()
+      }
+
+      if conn != nil {
+        conn.close()
+      }
+
+      if gitango != nil {
+        gitango.stop()
+      }
+
+      database.remove()
+    })
+
+    before_each(@{
+      for table in [
+        'sessions',
+        'settings',
+        'rate_limits',
+        'mail_links',
+        'mails',
+        'held_names',
+        'audit_log',
+        'jobs',
+        'accounts',
+      ] {
+        conn.delete(table)
+      }
+
+      context = stranger(conn, with_mail(database))
+      ada = make(context, 'ada')
+      token = with_scopes(['account:write'])
+    })
+
+    describe('who is asking', @{
+      it('is known by a token however it is sent', @{
+        var basic = @(text) => 'Basic ' + base64.encode(text.to_bytes())
+
+        for header in [
+          'Bearer ${token}',
+          'bearer   ${token}',
+          'token ${token}',
+          basic('ada:${token}'),
+          basic('anything:${token}'),
+          basic('${token}:x-oauth-basic'),
+          basic('${token}:'),
+        ] {
+          var answer = ask('GET', '/user', nil, {
+            headers: { authorization: header },
+          })
+
+          expect([header, answer.status]).to_equal([header, 200])
+        }
+      })
+
+      it('is never known by a password or a cookie', @{
+        var browser = Browser(gitango.url)
+
+        browser.open('/sign-in')
+        browser.send('/sign-in', { login: 'ada', password: PASSWORD })
+
+        for headers in [
+          {
+            authorization:
+                'Basic ' + base64.encode('ada:${PASSWORD}'.to_bytes()),
+          },
+          { cookie: 'gitango=${browser.session()}' },
+          {},
+        ] {
+          var answer = client.get('/api/v1/user', { headers })
+
+          expect(answer.status).to_be(401)
+          expect(answer.headers.get('www-authenticate', ''))
+              .to_start_with('Bearer')
+          expect(answer.headers.contains('set-cookie')).to_be_false()
+          expect(answer.as_dict().code).to_be('sign_in_needed')
+        }
+
+        browser.close()
+      })
+
+      it('is told when the token is no good', @{
+        var mine = access_tokens.of(context, ada)[0]
+
+        conn.update(
+          'access_tokens',
+          { expires_at: db.now_ms() - 1 },
+          { id: mine.id },
+        )
+
+        for wrong in [token, 'gtp_nonsense', ''] {
+          var answer = client.get('/api/v1/users/ada', {
+            headers: { authorization: 'Bearer ${wrong}' },
+          })
+
+          expect([wrong, answer.status]).to_equal([wrong, 401])
+          expect(answer.as_dict().message).to_contain("doesn't work")
+        }
+      })
+
+      it('can only do what the token is for', @{
+        token = with_scopes(['account:read'])
+        expect(ask('GET', '/user').status).to_be(200)
+
+        var answer = ask('PATCH', '/user', { bio: 'Hello' })
+
+        expect(answer.status).to_be(403)
+        expect(answer.as_dict().message).to_contain('account:write')
+        expect(answer.headers.get('x-oauth-scopes', '')).to_be('account:read')
+        expect(answer.headers.get('x-accepted-oauth-scopes', ''))
+            .to_be('account:write')
+      })
+
+      it('needs a token for everything that is not open', @{
+        conn.delete('rate_limits')
+
+        for endpoint in ENDPOINTS {
+          if endpoint.is_open {
+            continue
+          }
+
+          conn.delete('rate_limits')
+
+          var path = endpoint.path.replace('/:[a-z]+/', '1')
+          var answer = client.request(endpoint.method, '/api/v1${path}')
+
+          expect([endpoint.path, answer.status]).to_equal([endpoint.path, 401])
+        }
+      })
+
+      it('gets nothing once suspended', @{
+        var brook = make(context, 'brook')
+
+        token = access_tokens.make(context, brook, {
+          name: 'Test',
+          scopes: ['account:write'],
+          days: 7,
+        }).token
+        expect(ask('GET', '/user').status).to_be(200)
+        people.suspend(context, brook)
+        expect(ask('GET', '/user').status).to_be(401)
+      })
+    })
+
+    describe('limits', @{
+      it('count for each person and each address', @{
+        var first = client.get('/api/v1/users/ada')
+
+        expect(first.headers.get('x-ratelimit-limit', '')).to_be('20')
+        expect(first.headers.get('x-ratelimit-remaining', '')).to_be('19')
+
+        var mine = ask('GET', '/user')
+
+        expect(mine.headers.get('x-ratelimit-limit', '')).to_be('200')
+        expect(mine.headers.get('x-ratelimit-remaining', '')).to_be('199')
+
+        for _ in 0..19 {
+          client.get('/api/v1/users/ada')
+        }
+
+        var over = client.get('/api/v1/users/ada')
+
+        expect(over.status).to_be(429)
+        expect(over.headers.get('retry-after', '').to_number())
+            .to_be_greater_than(3500)
+        expect(over.as_dict().message).to_contain('20 requests in an hour')
+
+        # Somebody with a token isn't held up by that, and asking how many
+        # are left costs nothing.
+        expect(ask('GET', '/user').status).to_be(200)
+        ask('GET', '/rate_limit')
+
+        var rate = ask('GET', '/rate_limit').as_dict()
+
+        expect(rate.rate.used).to_be(2)
+        expect(rate.resources.core).to_equal(rate.rate)
+      })
+    })
+
+    describe('answers', @{
+      it('come with a tag that saves sending them again', @{
+        var first = ask('GET', '/user')
+        var again = ask('GET', '/user', nil, {
+          headers: {
+            authorization: 'Bearer ${token}',
+            'if-none-match': first.headers.get('etag', ''),
+          },
+        })
+
+        expect(again.status).to_be(304)
+        expect(again.as_text()).to_be('')
+        expect(first.headers.get('vary', '')).to_contain('Authorization')
+      })
+
+      it('are the same at both addresses', @{
+        var answer = client.get('/api/v3/users/ada').as_dict()
+
+        expect(answer.url).to_be('${gitango.url}/api/v3/users/ada')
+        expect(client.get('/api/v1/users/ada').as_dict().url)
+            .to_be('${gitango.url}/api/v1/users/ada')
+      })
+
+      it('say what is wrong with what was sent', @{
+        for body in ['{', '[1]', '"text"'] {
+          var answer = ask('PATCH', '/user', nil, {
+            body,
+            headers: { authorization: 'Bearer ${token}' },
+          })
+
+          expect([body, answer.status]).to_equal([body, 400])
+        }
+
+        var answer = ask('PATCH', '/user', { bio: 7, blog: 'nonsense' })
+
+        expect(answer.status).to_be(422)
+        expect(answer.as_dict().errors)
+            .to_equal([
+              { field: 'bio', message: 'bio should be text.' },
+            ])
+
+        # Also when it's found out further in, where fields have other names.
+        var deeper = ask('PATCH', '/user', { blog: 'nonsense' })
+
+        expect(deeper.as_dict().errors[0].field).to_be('blog')
+      })
+
+      it('split long lists and link the pages', @{
+        for name in ['ben', 'cleo', 'dana'] {
+          follows.follow(context, make(context, name), ada)
+        }
+
+        var answer = ask('GET', '/users/ada/followers?per_page=1&page=2')
+        var links = answer.headers.get('link', '')
+
+        expect(json.decode(answer.as_text()).map(@(each) => each.login))
+            .to_equal(['cleo'])
+        expect(links).to_contain(
+          '<${gitango.url}/api/v1/users/ada/followers?per_page=1&page=3>; rel="next"',
+        )
+        expect(links).to_contain('page=1>; rel="prev"')
+        expect(links).to_contain('page=3>; rel="last"')
+        expect(ask('GET', '/users/ada/followers').headers.contains('link'))
+            .to_be_false()
+      })
+    })
+
+    describe('profiles', @{
+      it('show only what their owner shows', @{
+        var brook = make(context, 'brook')
+
+        expect(ask('GET', '/users/brook').as_dict().email).to_be_nil()
+        emails.show_on_profile(
+          context,
+          brook,
+          emails.primary(context, brook).id,
+        )
+        expect(ask('GET', '/users/brook').as_dict().email)
+            .to_be('brook@example.com')
+        people.suspend(context, brook)
+        expect(ask('GET', '/users/brook').status).to_be(404)
+        expect(ask('GET', '/users/nobody').status).to_be(404)
+      })
+
+      it('change through the API', @{
+        var answer = ask('PATCH', '/user', {
+          login: 'ada-o',
+          name: 'Ada O.',
+          blog: 'ada.example',
+          bio: 'Compilers.',
+        })
+
+        expect(answer.as_dict().login).to_be('ada-o')
+        expect(answer.as_dict().blog).to_be('https://ada.example')
+        expect(ask('PATCH', '/user', { bio: nil }).as_dict().bio).to_be_nil()
+        expect(ask('GET', '/users/ada').as_dict().login).to_be('ada-o')
+        expect(
+          ask(
+            'PATCH',
+            '/user',
+            { login: 'settings' },
+          ).as_dict().errors[0].field,
+        )
+            .to_be('login')
+      })
+
+      it('take a picture and give it back', @{
+        import imagine
+
+        var png = imagine.create(300, 200, '#336699').to_png()
+        var answer = ask('PUT', '/user/avatar', { image: base64.encode(png) })
+        var address = answer.as_dict().avatar_url
+
+        expect(http.get(address).headers.get('content-type', ''))
+            .to_be('image/webp')
+        expect(
+          ask('PUT', '/user/avatar', { image: '!!' }).as_dict().errors[0].field,
+        ).to_be('image')
+        expect(ask('DELETE', '/user/avatar').status).to_be(204)
+        expect(ask('GET', '/user').as_dict().avatar_url).to_be_nil()
+      })
+
+      it('are found by part of a name', @{
+        make(context, 'brook')
+
+        var found = json.decode(ask('GET', '/users?q=bro').as_text())
+
+        expect(found.map(@(each) => each.login)).to_equal(['brook'])
+      })
+
+      it('follow each other', @{
+        make(context, 'brook')
+        expect(ask('GET', '/user/following/brook').status).to_be(404)
+        expect(ask('PUT', '/user/following/brook').status).to_be(204)
+        expect(ask('GET', '/user/following/brook').status).to_be(204)
+        expect(ask('GET', '/users/ada/following/brook').status).to_be(204)
+        expect(ask('GET', '/users/brook/following/ada').status).to_be(404)
+        expect(json.decode(ask('GET', '/user/following').as_text()).length())
+            .to_be(1)
+        expect(json.decode(ask('GET', '/user/followers').as_text()).length())
+            .to_be(0)
+        expect(ask('DELETE', '/user/following/brook').status).to_be(204)
+        expect(ask('PUT', '/user/following/ada').status).to_be(422)
+      })
+    })
+
+    describe('addresses', @{
+      it('are added, confirmed by a link, chosen and removed', @{
+        settings.change(context, { 'signup.confirm': true })
+
+        var added = json.decode(
+          ask('POST', '/user/emails', {
+            emails: ['ada@work.example', 'ada@home.example'],
+          }).as_text(),
+        )
+
+        expect(added.map(@(each) => each.verified)).to_equal([false, false])
+        expect(letters(conn, 'confirm').length()).to_be(2)
+
+        var work = emails.find(context, ada, added[0].id)
+
+        expect(
+          ask('PATCH', '/user/emails/${work.id}', { primary: true }).status,
+        ).to_be(409)
+        expect(ask('POST', '/user/emails/${work.id}/confirmation').status)
+            .to_be(204)
+        emails.confirm(context, ada, work)
+
+        var changed = ask(
+          'PATCH',
+          '/user/emails/${work.id}',
+          { primary: true, visibility: 'public' },
+        ).as_dict()
+
+        expect([changed.primary, changed.visibility]).to_equal([true, 'public'])
+        expect(
+          json.decode(ask('GET', '/user/public_emails').as_text())[0].email,
+        ).to_be('ada@work.example')
+        ask('PATCH', '/user/email/visibility', { visibility: 'private' })
+        expect(emails.shown(context, ada)).to_be_nil()
+
+        # The main one stays, and a list with it in it removes nothing.
+        expect(
+          ask('DELETE', '/user/emails', {
+            emails: ['ada@example.com', 'nobody@example.com'],
+          }).status,
+        ).to_be(404)
+        expect(
+          ask('DELETE', '/user/emails', { emails: 'ada@example.com' }).status,
+        ).to_be(204)
+        expect(
+          json
+              .decode(ask('GET', '/user/emails').as_text())
+              .map(@(each) => each.email),
+        )
+            .to_equal(['ada@work.example', 'ada@home.example'])
+      })
+
+      it('are all looked over before the first is added', @{
+        var answer = ask('POST', '/user/emails', {
+          emails: ['ada@work.example', 'nonsense', 'ada@example.com'],
+        })
+
+        expect(answer.status).to_be(422)
+        expect(answer.as_dict().errors.length()).to_be(2)
+        expect(emails.of(context, ada).length()).to_be(1)
+      })
+    })
+
+    describe('keys', @{
+      it('for SSH are added, read and deleted', @{
+        var added = ask(
+          'POST',
+          '/user/keys',
+          { title: 'Desk', key: '${SSH_KEY} ada@desk' },
+        ).as_dict()
+
+        expect(added.url).to_be('${gitango.url}/api/v1/user/keys/${added.id}')
+        expect(ask('GET', '/user/keys/${added.id}').as_dict()).to_equal(added)
+        expect(json.decode(ask('GET', '/user/keys').as_text()).length())
+            .to_be(1)
+        expect(json.decode(ask('GET', '/users/ada/keys').as_text()))
+            .to_equal([
+              { id: added.id, key: SSH_KEY },
+            ])
+
+        # One kind isn't found among the other.
+        expect(ask('GET', '/user/ssh_signing_keys/${added.id}').status)
+            .to_be(404)
+        expect(ask('DELETE', '/user/ssh_signing_keys/${added.id}').status)
+            .to_be(404)
+        expect(ask('DELETE', '/user/keys/${added.id}').status).to_be(204)
+        expect(ask('GET', '/user/keys/${added.id}').status).to_be(404)
+      })
+
+      it('say what is wrong under the name they were sent by', @{
+        expect(
+          ask(
+            'POST',
+            '/user/keys',
+            { key: 'nonsense' },
+          ).as_dict().errors[0].field,
+        )
+            .to_be('key')
+        expect(ask('POST', '/user/keys', {}).as_dict().errors)
+            .to_equal([
+              { field: 'key', message: 'key is missing.' },
+            ])
+        expect(
+          ask(
+            'POST',
+            '/user/gpg_keys',
+            { armored_public_key: 'nonsense' },
+          ).as_dict().errors[0].field,
+        )
+            .to_be('armored_public_key')
+      })
+
+      it('for GPG are added, read and deleted', @{
+        var armored = file(os.join_paths(SAMPLES, 'ada.asc')).read()
+        var added = ask(
+          'POST',
+          '/user/gpg_keys',
+          { armored_public_key: armored, name: 'Work' },
+        ).as_dict()
+
+        expect(added.name).to_be('Work')
+        expect(added.emails)
+            .to_equal([
+              { email: 'ada@example.com', verified: true },
+              { email: 'ada@work.example', verified: false },
+            ])
+        expect(ask('GET', '/user/gpg_keys/${added.id}').as_dict())
+            .to_equal(added)
+        expect(json.decode(ask('GET', '/users/ada/gpg_keys').as_text()))
+            .to_equal([added])
+        expect(json.decode(ask('GET', '/user/gpg_keys').as_text()).length())
+            .to_be(1)
+        expect(ask('DELETE', '/user/gpg_keys/${added.id}').status).to_be(204)
+      })
+    })
+
+    it('writes down which token did it', @{
+      ask('POST', '/user/keys', { title: 'Desk', key: SSH_KEY })
+
+      var entry = audit.about(context, ada, 1).records[0]
+
+      expect(entry.actor_name).to_be('ada')
+      expect(audit.sentence(entry))
+          .to_be('SSH key Desk added with the token Test')
+      expect(entry.address).not.to_be_nil()
+    })
+
+    it('says what this server is to anybody', @{
+      var about = client.get('/api/v1/meta').as_dict()
+
+      expect(misfits(shapes.SERVER, about, '/meta')).to_equal([])
+      expect(about.name).to_be('Gitango')
+    })
+  })
+}

@@ -1,0 +1,405 @@
+/**
+ * @module app.api.call
+ *
+ * One request to the API, and everything needed to answer it.
+ */
+
+import base64
+
+import ..domain.access_tokens
+import ..domain.context { Context }
+import ..domain.limits
+import ..errors { Forbidden, SignInNeeded, TooMany }
+import ..web.client
+import ..words { duration, read_number }
+
+# The time requests are counted over, in seconds.
+var _HOUR = 3600
+
+# How long a page of a list is, and how long it can be.
+var _PAGE = 30
+var _LONGEST_PAGE = 100
+
+/**
+ * What an endpoint is given.
+ */
+class Call {
+
+  /**
+   * @type Site
+   */
+  var site
+
+  /**
+   * @type HttpRequest
+   */
+  var request
+
+  /**
+   * @type HttpResponse
+   */
+  var response
+
+  /**
+   * Who is asking, or `nil`.
+   * @type ?Account
+   */
+  var account
+
+  /**
+   * The token they're asking with, or `nil`.
+   * @type ?AccessToken
+   */
+  var token
+
+  /**
+   * What was sent, checked against what the endpoint takes.
+   * @type dict
+   */
+  var given = {}
+
+  var _endpoint
+  var _root
+
+  /**
+   * @param Site site
+   * @param HttpRequest request
+   * @param HttpResponse response
+   * @param Endpoint endpoint
+   * @param string root: `/api/v1`, or `/api/v3` for tools made for GitHub
+   */
+  @new(site, request, response, endpoint, root: string) {
+    self.site = site
+    self.request = request
+    self.response = response
+    self.given = {}
+    self._endpoint = endpoint
+    self._root = root
+  }
+
+  /**
+   * Finds out who is asking, whether they may, and what they sent.
+   *
+   * @throws SignInNeeded
+   * @throws Forbidden
+   * @throws TooMany
+   * @throws Invalid
+   */
+  open() {
+    var token = _token_in(self.request)
+    var found = token == nil
+        ? nil
+        : access_tokens.find(self._plain_context(), token)
+
+    if found != nil {
+      self.account = found.account
+      self.token = found.token
+    }
+
+    self._count()
+
+    if token != nil and found == nil {
+      raise self._unknown(
+        "That token doesn't work. It may have expired, or somebody deleted it.",
+      )
+    }
+
+    self._check_scope()
+
+    if !self.request.is_safe() {
+      self.given = self._endpoint.read(client.json_of(self.request))
+    }
+  }
+
+  _unknown(message) {
+    self.response.headers.set('WWW-Authenticate', 'Bearer realm="Gitango"')
+
+    return SignInNeeded(message)
+  }
+
+  _check_scope() {
+    var headers = self.response.headers
+    var scope = self._endpoint.scope
+
+    if self.token == nil {
+      if !self._endpoint.is_open {
+        raise self._unknown(
+          'This needs an access token. Make one in your settings and send it ' +
+              'in the Authorization header, as: Bearer <token>',
+        )
+      }
+
+      return
+    }
+
+    headers.set('X-OAuth-Scopes', ', '.join(self.token.scopes))
+
+    if scope != nil {
+      headers.set('X-Accepted-OAuth-Scopes', scope)
+
+      if !self.token.allows(scope) {
+        raise Forbidden(
+          "That token can't do this. It takes one that is allowed ${scope}.",
+        )
+      }
+    }
+  }
+
+  # Under whose name requests are counted, and how many there may be.
+  _allowance() {
+    var config = self.site.config
+
+    return self.account == nil
+        ? {
+            name: 'api from ${limits.place(self._plain_context().address)}',
+            most: config.get('api.stranger_limit'),
+          }
+        : { name: 'api for ${self.account.id}', most: config.get('api.limit') }
+  }
+
+  _count() {
+    var allowance = self._allowance()
+
+    if allowance.most == 0 {
+      return
+    }
+
+    var state = self._endpoint.is_free
+        ? self.standing()
+        : limits.spend(
+            self._plain_context(),
+            allowance.name,
+            allowance.most,
+            _HOUR,
+          )
+    var headers = self.response.headers
+
+    headers.set('X-RateLimit-Limit', state.limit)
+    headers.set('X-RateLimit-Remaining', state.remaining)
+    headers.set('X-RateLimit-Used', state.used)
+    headers.set('X-RateLimit-Reset', (state.resets_at / 1000).ceil())
+
+    if state.is_over {
+      var left = (state.resets_at / 1000 - time()).ceil().max(1)
+
+      raise TooMany(
+        "That's ${state.limit} requests in an hour, which is all you have. " +
+            'You can go on in ${duration(left)}.',
+        left,
+      )
+    }
+  }
+
+  /**
+   * How many requests are left in this hour.
+   *
+   * @returns ?dict: as from `limits.standing()`, or `nil` when they aren't
+   *    counted
+   */
+  standing() {
+    var allowance = self._allowance()
+
+    return allowance.most == 0
+        ? nil
+        : limits.standing(
+            self._plain_context(),
+            allowance.name,
+            allowance.most,
+            _HOUR,
+          )
+  }
+
+  _plain_context() {
+    return Context(
+      self.site.connection(),
+      self.site.config,
+      nil,
+      self.site.address_of(self.request),
+    )
+  }
+
+  /**
+   * Who is doing this, for the functions in `app.domain`.
+   *
+   * @returns Context
+   */
+  context() {
+    var context = self._plain_context().acting(self.account)
+
+    context.token = self.token
+
+    return context
+  }
+
+  /**
+   * A piece of the address, such as `:name`.
+   *
+   * @param string name
+   * @returns string
+   */
+  param(name: string) {
+    return self.request.param(name, '')
+  }
+
+  /**
+   * The number in the address, such as `:id`, or `0` when it isn't one.
+   *
+   * @param string name
+   * @returns number
+   */
+  id(name: string) {
+    return read_number(self.param(name), 0)
+  }
+
+  /**
+   * Something after the `?`.
+   *
+   * @param string name
+   * @returns string: empty when it isn't there
+   */
+  query(name: string) {
+    var value = self.request.query_param(name, nil)
+
+    return value == nil ? '' : value
+  }
+
+  /**
+   * The page of a list that's wanted, from 1.
+   *
+   * @returns number
+   */
+  page() {
+    return read_number(self.query('page'), 1).max(1)
+  }
+
+  /**
+   * How many fit on it.
+   *
+   * @returns number
+   */
+  page_size() {
+    return read_number(self.query('per_page'), _PAGE).max(1).min(_LONGEST_PAGE)
+  }
+
+  /**
+   * The full address of something in the API.
+   *
+   * @param string path: such as `/users/ada`
+   * @returns string
+   */
+  url(path: string) {
+    return self.site.config.url(self._root + path)
+  }
+
+  /**
+   * The full address of a page for people.
+   *
+   * @param string path: such as `/ada`
+   * @returns string
+   */
+  page_url(path: string) {
+    return self.site.config.url(path)
+  }
+
+  /**
+   * Answers with what the endpoint says it gives.
+   *
+   * @param any record: one, or a list of them when it gives a list
+   */
+  give(record) {
+    var shape = self._endpoint.gives
+    var shown = self._endpoint.is_list
+        ? record.map(@(each) => shape.of(self, each))
+        : shape.of(self, record)
+
+    self.response.json(shown, self._endpoint.status)
+  }
+
+  /**
+   * Answers with one page of a list, and says in `Link` where the others
+   * are.
+   *
+   * @param dict list: `records`, `page` and `pages`
+   */
+  give_page(list: dict) {
+    self._link_pages(list.page, list.pages)
+    self.give(list.records)
+  }
+
+  _link_pages(page, pages) {
+    var links = []
+
+    for name, number in {
+      prev: page > 1 ? (page - 1).min(pages) : nil,
+      next: page < pages ? page + 1 : nil,
+      last: page < pages ? pages : nil,
+      first: page > 1 ? 1 : nil,
+    } {
+      if number != nil {
+        links.append('<${self._page_address(number)}>; rel="${name}"')
+      }
+    }
+
+    if !links.is_empty() {
+      self.response.headers.set('Link', ', '.join(links))
+    }
+  }
+
+  _page_address(number) {
+    var parts = []
+
+    for name, values in self.request.query {
+      if name != 'page' {
+        for value in values {
+          parts.append('${client.encoded(name)}=${client.encoded(value)}')
+        }
+      }
+    }
+
+    parts.append('page=${number}')
+
+    return self.page_url('${self.request.path}?${"&".join(parts)}')
+  }
+
+  /**
+   * Says that it's done, with nothing more to tell.
+   */
+  give_nothing() {
+    self.response.status = 204
+  }
+}
+
+# The token in the `Authorization` header: as `Bearer`, as `token` the way
+# older tools for GitHub write it, or as the password or the name in
+# `Basic`, which is what curl and Git send.
+def _token_in(request) {
+  var header = request.header('authorization', '').trim()
+
+  if header.is_empty() {
+    return nil
+  }
+
+  var parts = header.split('/\\s+/')
+  var kind = parts[0].lower()
+  var value = parts.get(1, '')
+
+  if kind != 'basic' {
+    return value
+  }
+
+  catch {
+    value = base64.decode(value).to_string()
+  } as _garbled {
+    return ''
+  }
+
+  var colon = value.index_of(':')
+
+  if colon < 0 {
+    return value
+  }
+
+  var password = value[colon + 1,]
+
+  return access_tokens.looks_right(password) ? password : value[0, colon]
+}
