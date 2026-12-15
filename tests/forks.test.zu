@@ -1,0 +1,347 @@
+import http
+import os
+import test { * }
+
+import ..app.db
+import ..app.domain.access_tokens
+import ..app.domain.edits
+import ..app.domain.forks
+import ..app.domain.lfs
+import ..app.domain.pushes
+import ..app.domain.repositories
+import ..app.errors { Conflict, Invalid, NotFound }
+import ..app.git
+import ..app.git.refs
+import ..app.git.store
+import ._support.api { check_answer }
+import ._support.browser { Browser }
+import ._support.databases { TestDatabase, label, servers }
+import ._support.gitango { Gitango }
+import ._support.people { PASSWORD, make, visitor, with_mail }
+
+for each in servers() {
+  var server = each
+
+  describe('Forks on ${label(server)}', @{
+
+    var database = nil
+    var gitango = nil
+    var conn = nil
+    var as_ada = nil
+    var as_brook = nil
+    var brook = nil
+    var origin = nil
+    var fork = nil
+    var count = 0
+
+    # Commits files, with their text by path.
+    var commit = @(context, repository, texts, branch) {
+      var changes = []
+
+      for path, text in texts {
+        changes.append({ path, content: text.to_bytes() })
+      }
+
+      return edits.commit(context, repository, {
+        branch: branch == nil ? 'main' : branch,
+        message: 'Change ${", ".join(texts.keys())}',
+        changes,
+      }).commit
+    }
+
+    var folder_of = @(repository) => store.path_of(as_ada.config, repository.id)
+
+    var head_of = @(repository, branch) {
+      return refs
+          .branch(folder_of(repository), branch == nil ? 'main' : branch)
+          .commit
+    }
+
+    var upstream = @(branch) {
+      return forks.upstream_of(
+        as_brook,
+        fork,
+        refs.branch(folder_of(fork), branch == nil ? 'main' : branch),
+        forks.origin_of(as_brook, fork),
+      )
+    }
+
+    var sync = @(given) => forks.sync(as_brook, fork, 'main', given)
+
+    var git_text = @(words) => git.text(words, { folder: folder_of(fork) })
+
+    before_all(@{
+      database = TestDatabase(server)
+      gitango = Gitango(
+        database.settings({ 'api.limit': '0', 'api.anonymous_limit': '0' }),
+      )
+      conn = db.open(database.config())
+
+      var context = visitor(conn, with_mail(database))
+
+      brook = make(context, 'brook')
+      as_ada = context.acting(make(context, 'ada'))
+      as_brook = context.acting(brook)
+    })
+
+    after_all(@{
+      if conn != nil {
+        conn.close()
+      }
+
+      if gitango != nil {
+        gitango.stop()
+      }
+
+      database.remove()
+    })
+
+    before_each(@{
+      count++
+      origin = repositories.create(as_ada, {
+        name: 'engine-${count}',
+        visibility: 'public',
+        readme: true,
+      })
+      commit(as_ada, origin, { 'a.txt': 'one\ntwo\nthree\n' })
+      fork = repositories.fork(
+        as_brook,
+        repositories.by_id(as_ada, origin.id),
+        {},
+      )
+
+      for _ in 0..400 {
+        fork = repositories.by_id(as_brook, fork.id)
+
+        if fork.state != 'preparing' {
+          break
+        }
+
+        os.sleep(0.05)
+      }
+
+      expect(fork.state).to_be('ready')
+    })
+
+    it('adds new commits of the original', @{
+      expect([upstream().title(), upstream().ahead, upstream().behind])
+          .to_equal(['ada:main', 0, 0])
+      expect(sync().type).to_be('none')
+
+      for number in 0..3 {
+        commit(as_ada, origin, { 'b.txt': 'number ${number}\n' })
+      }
+
+      expect([upstream().ahead, upstream().behind]).to_equal([0, 3])
+
+      var done = sync()
+
+      expect(done.type).to_be('fast-forward')
+      expect(done.message()).to_be('Updated main with 3 commits from ada:main.')
+      expect(head_of(fork)).to_be(head_of(origin))
+      expect([upstream().ahead, upstream().behind]).to_equal([0, 0])
+
+      # The fork works without the original.
+      store.remove(as_ada.config, origin.id)
+      expect(git_text(['show', 'main:b.txt'])).to_be('number 2')
+      git.run(['fsck', '--strict'], { folder: folder_of(fork) })
+    })
+
+    it('merges the commits of both', @{
+      var mine = commit(as_brook, fork, { 'c.txt': 'mine\n' })
+      var theirs = commit(as_ada, origin, { 'b.txt': 'theirs\n' })
+
+      expect([upstream().ahead, upstream().behind]).to_equal([1, 1])
+
+      var done = sync()
+
+      expect(done.type).to_be('merge')
+      expect(done.message()).to_be('Merged 1 commit from ada:main into main.')
+      expect(git_text(['log', '-1', '--format=%P|%an|%s', 'main']))
+          .to_be("${mine} ${theirs}|brook|Merge branch 'ada:main' into main")
+      expect(git_text(['ls-tree', '--name-only', 'main']).split('\n'))
+          .to_equal(['README.md', 'a.txt', 'b.txt', 'c.txt'])
+      expect([upstream().ahead, upstream().behind]).to_equal([2, 0])
+      git.run(['fsck', '--strict'], { folder: folder_of(fork) })
+    })
+
+    it('does not change the branch if there are conflicts', @{
+      var mine = commit(as_brook, fork, { 'a.txt': 'mine\ntwo\nthree\n' })
+      var theirs = commit(as_ada, origin, { 'a.txt': 'theirs\ntwo\nthree\n' })
+
+      expect(@{
+        sync()
+      }).to_raise(Conflict, 'conflicts in a.txt')
+      expect(head_of(fork)).to_be(mine)
+
+      # Only the commits that the user has seen are removed.
+      expect(@{
+        sync({ discards: true, was: theirs })
+      }).to_raise(Conflict, 'new commits')
+      expect(head_of(fork)).to_be(mine)
+
+      var done = sync({ discards: true, was: mine })
+
+      expect(done.type).to_be('reset')
+      expect(done.message()).to_be('main now matches ada:main.')
+      expect(head_of(fork)).to_be(theirs)
+    })
+
+    it('compares a branch with the one of the same name', @{
+      edits.create_branch(as_ada, origin, { name: 'next' })
+      edits.create_branch(as_brook, fork, { name: 'next' })
+      edits.create_branch(as_brook, fork, { name: 'mine' })
+
+      var last = commit(as_ada, origin, { 'b.txt': 'next\n' }, 'next')
+
+      expect([upstream('next').title(), upstream('next').behind])
+          .to_equal(['ada:next', 1])
+      expect([upstream('mine').title(), upstream('mine').behind])
+          .to_equal(['ada:main', 0])
+      forks.sync(as_brook, fork, 'next')
+      expect(head_of(fork, 'next')).to_be(last)
+      expect(head_of(fork)).to_be(head_of(origin))
+    })
+
+    it('includes large files', @{
+      var oid = 'ab' * 32
+      var pointer = '${lfs.POINTER}oid sha256:${oid}\nsize 5\n'
+
+      db.write(conn, @(tx) {
+        db.add_if_missing(tx, 'lfs_objects', {
+          oid,
+          size: 5,
+          created_at: db.now_ms(),
+        })
+        db.add_if_missing(tx, 'lfs_repos', {
+          repository_id: origin.id,
+          lfs_object_id: tx.find_one('lfs_objects', { oid }).id,
+        })
+      })
+      commit(as_ada, origin, { 'model.bin': pointer })
+      expect(lfs.find(as_brook, fork, oid)).to_be_nil()
+      sync()
+      expect(lfs.find(as_brook, fork, oid)).not.to_be_nil()
+
+      # A second time doesn't add it again.
+      commit(as_ada, origin, { 'b.txt': 'b\n' })
+      expect(sync().type).to_be('fast-forward')
+    })
+
+    it('needs access to both repositories', @{
+      commit(as_ada, origin, { 'b.txt': 'b\n' })
+      expect(@{
+        forks.sync(as_ada, fork, 'main')
+      }).to_raise()
+      expect(@{
+        forks.sync(as_ada, origin, 'main')
+      }).to_raise(Invalid, "isn't a fork")
+      expect(@{
+        forks.sync(as_brook, fork, 'nothing')
+      }).to_raise(NotFound)
+      repositories.set_visibility(as_ada, origin, 'private')
+      expect(forks.origin_of(as_brook, fork)).to_be_nil()
+      expect(@{
+        sync()
+      }).to_raise(Conflict, "isn't available anymore")
+    })
+
+    it('finds the repository of an owner', @{
+      var found = repositories.relative_of(as_brook, fork, 'Ada')
+
+      expect(found.id).to_be(origin.id)
+      expect(repositories.relative_of(as_ada, origin, 'brook').id)
+          .to_be(fork.id)
+      expect(repositories.relative_of(as_ada, origin, 'ada')).to_be_nil()
+      expect(repositories.relative_of(as_ada, origin, 'nobody')).to_be_nil()
+    })
+
+    it('updates a fork on its page', @{
+      var page = Browser(gitango.url)
+      var home = '/brook/engine-${count}'
+
+      page.open('/sign-in')
+      page.send('/sign-in', { login: 'brook', password: PASSWORD })
+      page.open(home)
+      expect(page.text()).to_contain('This branch is up to date with ada:main.')
+      commit(as_ada, origin, { 'b.txt': 'b\n' })
+      page.open(home)
+      expect(page.text()).to_contain('This branch is 1 commit behind ada:main.')
+      page.send('${home}/sync')
+      expect(page.path).to_be(home)
+      expect(page.text())
+          .to_contain('Updated main with 1 commit from ada:main.')
+
+      # The comparison starts with the original.
+      var before = head_of(fork)
+
+      commit(as_brook, fork, { 'a.txt': 'mine\n' })
+      page.open('${home}/compare')
+      expect(page.text()).to_contain('Change a.txt')
+      commit(as_ada, origin, { 'a.txt': 'theirs\n' })
+      page.open(home)
+      expect(page.text()).to_contain(
+        'This branch is 1 commit ahead of and 1 commit behind ada:main.',
+      )
+      expect(page.send('${home}/sync')).to_be(409)
+      expect(page.text()).to_contain('conflicts in a.txt')
+
+      # Another branch has its own page.
+      edits.create_branch(as_brook, fork, { name: 'old', from: before })
+      commit(as_brook, fork, { 'c.txt': 'c\n' }, 'old')
+      page.open('${home}/tree/old')
+      expect(page.text()).to_contain('1 commit ahead of and 1 commit behind')
+      page.send('${home}/sync')
+      expect(page.path).to_be('${home}/tree/old')
+      expect(page.text()).to_contain('Merged 1 commit from ada:main into old.')
+      page.send('${home}/sync')
+      expect(page.text()).to_contain('old now matches ada:main.')
+      page.close()
+
+      # Visitors only see the numbers.
+      var guest = Browser(gitango.url)
+
+      guest.open(home)
+      expect(guest.text()).to_contain('1 commit ahead of')
+      expect(guest.document.query_selector('form[action="${home}/sync"]'))
+          .to_be_nil()
+      guest.close()
+    })
+
+    it('updates a fork through the API', @{
+      var token = access_tokens.make(as_brook, brook, {
+        name: 'Test',
+        scopes: ['repo:write'],
+        days: 7,
+      }).token
+      var client = http.HttpClient(gitango.url)
+      var path = '/repos/brook/engine-${count}/merge-upstream'
+      var ask = @(body) {
+        var answer = client.request('POST', '/api/v1${path}', {
+          headers: { authorization: 'Bearer ${token}' },
+          json: body,
+        })
+
+        check_answer('POST', path, answer)
+
+        return answer
+      }
+
+      commit(as_ada, origin, { 'b.txt': 'b\n' })
+      expect(ask({ branch: 'main' }).as_dict()).to_equal({
+        message: 'Updated main with 1 commit from ada:main.',
+        merge_type: 'fast-forward',
+        base_branch: 'ada:main',
+      })
+      expect(ask({ branch: 'main' }).as_dict().merge_type).to_be('none')
+      commit(as_brook, fork, { 'b.txt': 'mine\n' })
+      commit(as_ada, origin, { 'b.txt': 'theirs\n' })
+      expect(ask({ branch: 'main' }).status).to_be(409)
+      expect(ask({ branch: 'main', discard: true }).as_dict().merge_type)
+          .to_be('reset')
+      expect(ask({}).status).to_be(422)
+      expect(ask({ branch: 'nothing' }).status).to_be(404)
+      client.close()
+    })
+  })
+}

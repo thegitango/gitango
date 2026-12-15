@@ -1,0 +1,275 @@
+/**
+ * @module app.domain.forks
+ *
+ * Keeps forks up to date with the repository they were forked from.
+ */
+
+import ..errors { Conflict, Invalid, NotFound }
+import ..git.refs
+import ..git.store
+import ..git.writer
+import ..secrets
+import .access
+import .comparison
+import .edits
+import .lfs
+import .pushes
+import .repositories
+
+/**
+ * The branch that a branch of a fork is compared with.
+ */
+class Upstream {
+
+  /**
+   * The repository the fork was made from.
+   * @type Repository
+   */
+  var repository
+
+  /**
+   * The name of the branch, and the hash of its latest commit.
+   * @type string
+   */
+  var branch
+  var commit
+
+  /**
+   * How many commits the fork has that aren't in this branch.
+   * @type number
+   */
+  var ahead
+
+  /**
+   * How many commits of this branch the fork doesn't have.
+   * @type number
+   */
+  var behind
+
+  @new(repository, branch: string, commit: string, distance: dict) {
+    self.repository = repository
+    self.branch = branch
+    self.commit = commit
+    self.ahead = distance.ahead
+    self.behind = distance.behind
+  }
+
+  /**
+   * The name with the owner in front of it, such as `ada:main`.
+   *
+   * @returns string
+   */
+  title() {
+    return '${self.repository.owner.name}:${self.branch}'
+  }
+}
+
+/**
+ * The result of updating a fork.
+ */
+class Sync {
+
+  /**
+   * The name of the branch that was updated.
+   * @type string
+   */
+  var branch
+
+  /**
+   * The branch of the original, as it was compared before the update.
+   * @type Upstream
+   */
+  var upstream
+
+  /**
+   * `none` if there was nothing to do, `fast-forward`, `merge`, or `reset` if
+   * commits were removed.
+   * @type string
+   */
+  var type
+
+  @new(branch: string, upstream, type: string) {
+    self.branch = branch
+    self.upstream = upstream
+    self.type = type
+  }
+
+  /**
+   * What was done.
+   *
+   * @returns string
+   */
+  message() {
+    var from = self.upstream.title()
+    var count = self.upstream.behind
+    var added = '${count} commit${count == 1 ? "" : "s"} from ${from}'
+
+    if self.type == 'none' {
+      return '${self.branch} is already up to date with ${from}.'
+    }
+
+    if self.type == 'reset' {
+      return '${self.branch} now matches ${from}.'
+    }
+
+    return self.type == 'merge'
+        ? 'Merged ${added} into ${self.branch}.'
+        : 'Updated ${self.branch} with ${added}.'
+  }
+}
+
+/**
+ * The repository a fork was made from.
+ *
+ * @param Context context
+ * @param Repository fork
+ * @returns ?Repository: `nil` if it isn't a fork, or if the original was
+ *    deleted or the current user can't see it
+ */
+def origin_of(context, fork) {
+  var origin = fork.origin_id == nil
+      ? nil
+      : repositories.by_id(context, fork.origin_id)
+
+  return origin != nil and access.can(context, origin, 'read') ? origin : nil
+}
+
+/**
+ * Compares a branch of a fork with the same branch of the original, or with
+ * the default branch if the original doesn't have one with that name.
+ *
+ * @param Context context
+ * @param Repository fork
+ * @param Ref branch
+ * @param ?Repository origin: from `origin_of()`
+ * @returns ?Upstream: `nil` if there is nothing to compare with
+ */
+def upstream_of(context, fork, branch, origin) {
+  if origin == nil or origin.state != 'ready' or origin.is_empty() {
+    return nil
+  }
+
+  var folder = store.path_of(context.config, origin.id)
+  var found = refs.branch(folder, branch.name)
+
+  if found == nil {
+    found = refs.branch(folder, origin.default_branch)
+  }
+
+  return found == nil
+      ? nil
+      : Upstream(
+          origin,
+          found.name,
+          found.commit,
+          refs.ahead_behind(
+            store.path_of(context.config, fork.id),
+            found.commit,
+            [branch.commit],
+            comparison.with_objects_of(context.config, origin),
+          )[0],
+        )
+}
+
+/**
+ * Adds the new commits of the original to a branch of a fork. If the fork has
+ * commits of its own, this creates a merge commit.
+ *
+ * @param Context context
+ * @param Repository fork
+ * @param string name: the branch
+ * @param ?dict given: `discards`, to remove the commits that only the fork has
+ *    instead, and `was`, the latest commit the user has seen
+ * @returns Sync
+ * @throws Invalid if it isn't a fork
+ * @throws Conflict if the commits can't be merged
+ */
+def sync(context, fork, name: string, given: ?dict) {
+  edits.check(context, fork)
+
+  if fork.origin_id == nil {
+    raise Invalid("${fork.path()} isn't a fork.")
+  }
+
+  var folder = store.path_of(context.config, fork.id)
+  var branch = refs.branch(folder, name)
+
+  if branch == nil {
+    raise NotFound("The branch ${name} doesn't exist.")
+  }
+
+  var upstream = upstream_of(context, fork, branch, origin_of(context, fork))
+
+  if upstream == nil {
+    raise Conflict("The original repository isn't available anymore.")
+  }
+
+  var discards = given != nil and given.get('discards', false)
+  var was = given == nil ? nil : given.get('was', nil)
+
+  if upstream.behind == 0 and (!discards or upstream.ahead == 0) {
+    return Sync(name, upstream, 'none')
+  }
+
+  if discards and was != nil and was != branch.commit {
+    raise Conflict(
+      '${name} has new commits. Check them before you discard them.',
+    )
+  }
+
+  var type = upstream.ahead == 0 ? 'fast-forward' : discards ? 'reset' : 'merge'
+  var builder = writer.CommitBuilder(
+    folder,
+    context.config.path('tmp', 'sync-${secrets.token()}'),
+  )
+
+  catch {
+    builder.fetch(
+      store.path_of(context.config, upstream.repository.id),
+      upstream.commit,
+    )
+    lfs.share(context.db, upstream.repository.id, fork.id)
+
+    var after = type == 'merge'
+        ? _merge(context, builder, branch, upstream)
+        : upstream.commit
+
+    if !pushes.apply(context, fork, [
+      { ref: 'refs/heads/${name}', before: branch.commit, after },
+    ], builder) {
+      raise Conflict(
+        'Someone else changed this branch at the same time. Try again.',
+      )
+    }
+  } as problem
+
+  builder.discard()
+
+  if problem != nil {
+    raise problem
+  }
+
+  return Sync(name, upstream, type)
+}
+
+def _merge(context, builder, branch, upstream) {
+  var merged = builder.merge(branch.commit, upstream.commit)
+
+  if !merged.conflicts.is_empty() {
+    raise Conflict(
+      "${upstream.title()} can't be merged automatically because of conflicts in ${_listed(merged.conflicts)}. Merge it on the command line, or discard your commits.",
+    )
+  }
+
+  return edits.add_commit(context, builder, merged.tree, [
+    branch.commit,
+    upstream.commit,
+  ], "Merge branch '${upstream.title()}' into ${branch.name}")
+}
+
+# The first few paths of a list.
+def _listed(paths) {
+  var rest = paths.length() - 3
+
+  return ', '.join(paths.take(3)) + (rest > 0 ? ' and ${rest} more' : '')
+}
