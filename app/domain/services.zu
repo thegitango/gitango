@@ -1,0 +1,184 @@
+/**
+ * @module app.domain.services
+ *
+ * The Git commands that clients run over HTTP and SSH.
+ */
+
+import json
+import os
+
+import ..errors { Conflict, Forbidden }
+import ..git
+import ..git.store
+import ..paths
+import ..secrets
+import .access
+
+/**
+ * The commands and the access level each one needs.
+ *
+ * @type dict
+ */
+var SERVICES = {
+  'git-upload-pack': 'read',
+  'git-upload-archive': 'read',
+  'git-receive-pack': 'write',
+}
+
+/**
+ * The environment variable with the details of a push, for the hooks.
+ *
+ * @type string
+ */
+var PUSH = 'GITANGO_PUSH'
+
+# How much output Git can produce before it has to wait for the client.
+var _BUFFER = 4194304
+
+/**
+ * Checks that the current user can run a command in a repository.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string service: one of `SERVICES`
+ * @throws NotFound
+ * @throws Forbidden
+ * @throws Conflict if the repository isn't ready yet
+ */
+def check(context, repository, service: string) {
+  access.check(context, repository, SERVICES[service])
+
+  if repository.state == 'failed' {
+    raise Conflict(
+      "${repository.path()} couldn't be created. Delete it and try again.",
+    )
+  }
+
+  if repository.state != 'ready' {
+    raise Conflict(
+      '${repository.path()} is still being created. Try again in a moment.',
+    )
+  }
+
+  if service == 'git-receive-pack' and repository.is_archived() {
+    raise Forbidden(
+      '${repository.path()} is archived and read only. Unarchive it to push.',
+    )
+  }
+}
+
+/**
+ * A command that was started.
+ */
+class Service {
+
+  /**
+   * @type Process
+   */
+  var process
+
+  # The file for errors of the hooks, which can't write to the log themselves.
+  var _notes
+
+  @new(process, notes: ?string) {
+    self.process = process
+    self._notes = notes
+  }
+
+  /**
+   * Writes the errors of the hooks to the log. Call this when the command has
+   * finished.
+   *
+   * @param Logger log
+   */
+  report(log) {
+    if self._notes == nil {
+      return
+    }
+
+    var notes = file(self._notes)
+
+    if notes.exists() {
+      log.error(notes.read())
+      notes.delete()
+    }
+  }
+
+  /**
+   * Stops the command, if it's still running.
+   */
+  stop() {
+    if self.process.try_wait() == nil {
+      self.process.kill()
+    }
+  }
+}
+
+/**
+ * Starts a command. Call `check()` first.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string service: one of `SERVICES`
+ * @param dict options: `via`, `http` or `ssh`. `words`, additional arguments.
+ *    `protocol`, the value of `GIT_PROTOCOL` sent by the client. `address`,
+ *    the owner and name the client used. `notify`, as in `os.spawn()`.
+ * @returns Service
+ */
+def start(context, repository, service: string, options: dict) {
+  var words = []
+  var env = {}
+  var notes = nil
+  var protocol = options.get('protocol', nil)
+
+  if protocol != nil and protocol.match('/^[a-z0-9=:]{1,100}$/') {
+    env['GIT_PROTOCOL'] = protocol
+  }
+
+  if service == 'git-receive-pack' {
+    notes = context.config.path('tmp', 'push-${secrets.token()}')
+    words.extend([
+      '-c',
+      'core.hooksPath=${paths.git_hooks()}',
+      '-c',
+      'receive.maxInputSize=${context.config.get("git.max_push_size")}',
+    ])
+    env.extend({
+      GITANGO_ZURI: os.exe_path,
+      GITANGO_ROOT: paths.root(),
+      GITANGO_PUSH: _push(context, repository, notes, options),
+    })
+  }
+
+  words.append(service[4,])
+  words.extend(options.get('words', []))
+  words.append(store.path_of(context.config, repository.id))
+
+  return Service(
+    git.start(words, {
+      env,
+      stdin: 'pipe',
+      max_buffer: _BUFFER,
+      notify: options.get('notify', false),
+    }),
+    notes,
+  )
+}
+
+# What the hooks need to know. They run in their own process.
+def _push(context, repository, notes, options) {
+  var address = options.get('address', nil)
+
+  return json.encode({
+    settings: context.config.values,
+    source: context.config.source,
+    repository: repository.id,
+    actor: context.actor == nil ? nil : context.actor.id,
+    token: context.token == nil ? nil : context.token.id,
+    deploy_key: context.deploy_key == nil ? nil : context.deploy_key.id,
+    address: context.address,
+    via: options.via,
+    notes,
+    moved: address != nil and address.lower() != repository.path().lower(),
+  })
+}

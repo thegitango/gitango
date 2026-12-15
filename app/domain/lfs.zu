@@ -1,0 +1,323 @@
+/**
+ * @module app.domain.lfs
+ *
+ * Git LFS: the content of large files, and locks on files.
+ *
+ * The content is stored once, even if several repositories have the same file.
+ * A repository only gets access to it by uploading it, because the identifier
+ * alone doesn't prove that someone has the file.
+ */
+
+import hash
+import sql { UniqueViolation }
+import sql.model { Definition, Model }
+
+import ..db
+import ..errors { Conflict, Forbidden, NotFound }
+import ..storage
+import .access
+import .accounts { Account }
+
+/**
+ * The content of a large file.
+ */
+class LfsObject < Model {
+  var id
+  var oid
+  var size
+  var created_at
+}
+
+/**
+ * A lock on a file, which tells others not to change it.
+ */
+class LfsLock < Model {
+  var id
+  var repository_id
+  var account_id
+  var path
+  var path_hash
+  var created_at
+
+  /**
+   * @type Account
+   */
+  var account
+
+  static define(model: Definition) {
+    model.belongs_to('account', Account)
+  }
+}
+
+/**
+ * The first line of the file that Git stores in place of the content.
+ *
+ * @type string
+ */
+var POINTER = 'version https://git-lfs.github.com/spec/v1\n'
+
+# How many objects are looked up at once.
+var _BATCH = 500
+
+# The minimum age of an unused object before it's deleted, in milliseconds.
+var _UNUSED_FOR = 86400000
+
+/**
+ * Whether a text is the identifier of an object.
+ *
+ * @param any oid
+ * @returns bool
+ */
+def is_oid(oid) {
+  return is_string(oid) and oid.match('/^[0-9a-f]{64}$/') != false
+}
+
+/**
+ * The storage key of an object.
+ *
+ * @param string oid
+ * @returns string
+ */
+def key_of(oid: string) {
+  return 'lfs/${oid[0, 2]}/${oid[2, 4]}/${oid}'
+}
+
+def _linked(context, repository) {
+  return context.db.model(LfsObject).where(
+    'id in (select lfs_object_id from lfs_repos where repository_id = ?)',
+    [repository.id],
+  )
+}
+
+/**
+ * Finds an object of a repository.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string oid
+ * @returns ?LfsObject
+ */
+def find(context, repository, oid: string) {
+  return _linked(context, repository).find_by({ oid })
+}
+
+/**
+ * The objects that a repository doesn't have.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param list oids
+ * @returns list
+ */
+def missing(context, repository, oids: list) {
+  var left = {}
+
+  for oid in oids {
+    left[oid] = true
+  }
+
+  iter var start = 0; start < oids.length(); start += _BATCH {
+    for oid in _linked(context, repository)
+        .where({ oid: oids[start, (start + _BATCH).min(oids.length())] })
+        .pluck('oid') {
+      left.remove(oid)
+    }
+  }
+
+  return left.keys()
+}
+
+/**
+ * Stores an uploaded object. Call this after the hash of the content was
+ * verified.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string oid
+ * @param number size
+ * @param string path: the uploaded file, which is moved or deleted
+ */
+def add(context, repository, oid: string, size: number, path: string) {
+  var files = storage.open(context.config)
+  var key = key_of(oid)
+
+  if files.exists(key) {
+    file(path).delete()
+  } else {
+    files.adopt(key, path)
+  }
+
+  db.write(context.db, @(conn) {
+    db.add_if_missing(conn, 'lfs_objects', {
+      oid,
+      size,
+      created_at: db.now_ms(),
+    })
+
+    var row = conn.find_one('lfs_objects', { oid })
+
+    db.add_if_missing(conn, 'lfs_repos', {
+      repository_id: repository.id,
+      lfs_object_id: row.id,
+    })
+  })
+
+  # The cleanup may have deleted an unused copy at the same moment.
+  if !files.exists(key) {
+    context.db.delete('lfs_repos', {
+      repository_id: repository.id,
+      lfs_object_id: find(context, repository, oid).id,
+    })
+
+    raise Conflict('This file was just deleted. Upload it again.')
+  }
+}
+
+/**
+ * Deletes objects that no repository uses anymore.
+ *
+ * @param JobContext context
+ * @param ?dict payload
+ */
+def sweep(context, payload) {
+  var files = storage.open(context.config)
+  var limit = db.now_ms() - _UNUSED_FOR
+
+  while true {
+    var found = context.db
+        .model(LfsObject)
+        .where('created_at < ?', [limit])
+        .where('id not in (select lfs_object_id from lfs_repos)')
+        .limit(_BATCH)
+        .all()
+
+    for object in found {
+      # Someone may have uploaded it again in the meantime.
+      var gone = context.db.exec(
+        'delete from lfs_objects where id = ? ' +
+            'and id not in (select lfs_object_id from lfs_repos)',
+        [object.id],
+      )
+
+      if gone.rows_affected > 0 {
+        files.delete(key_of(object.oid))
+      }
+    }
+
+    if found.length() < _BATCH {
+      return
+    }
+
+    context.renew()
+  }
+}
+
+/**
+ * Lists the locks in a repository.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param dict given: `id` and `path` to filter by, `after`, the id to continue
+ *    after, and `limit`
+ * @returns list
+ */
+def locks(context, repository, given: dict) {
+  var found = context.db.model(LfsLock).include('account').where({
+    repository_id: repository.id,
+  })
+
+  if given.get('path', nil) != nil {
+    found = found.where({ path_hash: hash.sha256(given.path) })
+  }
+
+  if given.get('id', nil) != nil {
+    found = found.where({ id: given.id })
+  }
+
+  if given.get('after', nil) != nil {
+    found = found.where('id > ?', [given.after])
+  }
+
+  return found.order('id').limit(given.get('limit', 100)).all()
+}
+
+/**
+ * Locks a file for the current user.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string path
+ * @returns dict: the `lock`, and `is_new`, which is `false` if the file was
+ *    already locked
+ */
+def lock(context, repository, path: string) {
+  access.check(context, repository, 'write')
+
+  if context.actor == nil {
+    raise Forbidden("Deploy keys can't lock files.")
+  }
+
+  catch {
+    var lock = context.db.model(LfsLock).create({
+      repository_id: repository.id,
+      account_id: context.actor.id,
+      path,
+      path_hash: hash.sha256(path),
+      created_at: db.now_ms(),
+    })
+
+    lock.account = context.actor
+
+    return { lock, is_new: true }
+  } as problem {
+    if !instance_of(problem, UniqueViolation) {
+      raise problem
+    }
+  }
+
+  var found = locks(context, repository, { path })
+
+  if found.is_empty() {
+    raise Conflict('The lock on ${path} was just released. Try again.')
+  }
+
+  return { lock: found[0], is_new: false }
+}
+
+/**
+ * Removes a lock. Users can only remove the locks of others with `force`, which
+ * requires maintain access.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param number id
+ * @param bool force
+ * @returns LfsLock: the removed lock
+ * @throws NotFound
+ * @throws Forbidden
+ */
+def unlock(context, repository, id: number, force: bool) {
+  access.check(context, repository, 'write')
+
+  var found = locks(context, repository, { id })
+
+  if found.is_empty() {
+    raise NotFound('Lock not found.')
+  }
+
+  var lock = found[0]
+
+  if context.actor == nil or lock.account_id != context.actor.id {
+    if !force {
+      raise Forbidden(
+        '${lock.path} is locked by ${lock.account.name}. Use --force to remove the lock.',
+      )
+    }
+
+    access.check(context, repository, 'maintain')
+  }
+
+  lock.delete(context.db)
+
+  return lock
+}

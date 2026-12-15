@@ -1,0 +1,1126 @@
+/**
+ * @module app.domain.repositories
+ *
+ * Repositories: creating, forking, changing, deleting and restoring them.
+ */
+
+import sql { UniqueViolation }
+import sql.model { Definition, Model }
+
+import ..db
+import ..errors { Conflict, Forbidden, Invalid, NotFound }
+import ..git.store
+import ..jobs.queue
+import .access
+import .accounts
+import .accounts { Account }
+import .audit
+import .checks { Checks }
+import .emails
+import .limits
+import .starters
+
+/**
+ * A repository.
+ */
+class Repository < Model {
+  var id
+  var owner_id
+  var name
+  var lower_name
+  var description
+  var website
+  var visibility = 'private'
+  var default_branch = 'main'
+  var is_template = false
+  var state = 'ready'
+  var origin_id
+  var next_number = 1
+  var size = 0
+  var pushed_at
+  var archived_at
+  var deleted_at
+  var deleted_by
+  var created_at
+  var updated_at
+
+  /**
+   * @type Account
+   */
+  var owner
+
+  /**
+   * The repository it was forked from.
+   * @type ?Repository
+   */
+  var origin
+
+  static define(model: Definition) {
+    model.table('repositories')
+    model.cast('is_template', 'bool')
+    model.belongs_to('owner', Account)
+    model.belongs_to('origin', Repository)
+  }
+
+  /**
+   * The owner and name, such as `ada/engine`.
+   *
+   * @returns string
+   */
+  path() {
+    return '${self.owner.name}/${self.name}'
+  }
+
+  /**
+   * @returns bool
+   */
+  is_archived() {
+    return self.archived_at != nil
+  }
+
+  /**
+   * @returns bool
+   */
+  is_deleted() {
+    return self.deleted_at != nil
+  }
+
+  /**
+   * Whether nothing has been pushed yet.
+   *
+   * @returns bool
+   */
+  is_empty() {
+    return self.pushed_at == nil
+  }
+}
+
+/**
+ * Who can see a repository, and the description of each choice.
+ *
+ * @type dict
+ */
+var VISIBILITIES = {
+  private: 'Only you and the people you add can see it.',
+  internal: 'Everyone with an account on this server can see it.',
+  public: 'Anyone who can reach this server can see it.',
+}
+
+# From the least to the most visible.
+var _ORDER = ['private', 'internal', 'public']
+
+/**
+ * The name of the first branch. If another branch is pushed to an empty
+ * repository, that one becomes the default.
+ *
+ * @type string
+ */
+var FIRST_BRANCH = 'main'
+
+/**
+ * How long deleted repositories can be restored, in days.
+ *
+ * @type number
+ */
+var KEPT_FOR = 30
+
+/**
+ * The maximum length of a name.
+ *
+ * @type number
+ */
+var LONGEST = 100
+
+# Names that are part of other URLs below a username.
+var _RESERVED = [
+  '.',
+  '..',
+  'activity',
+  'discussions',
+  'follow',
+  'followers',
+  'following',
+  'issues',
+  'members',
+  'packages',
+  'people',
+  'projects',
+  'pulls',
+  'repositories',
+  'settings',
+  'snippets',
+  'sponsors',
+  'stars',
+  'teams',
+  'unfollow',
+]
+
+# Names with these endings would be confused with a Git address, a wiki or a
+# feed.
+var _ENDINGS = ['.git', '.wiki', '.atom', '.rss', '.keys', '.gpg']
+
+# How many repositories a user can create per hour.
+var _PER_HOUR = 100
+
+/**
+ * Validates a repository name.
+ *
+ * @param string name
+ * @returns ?string: the problem, or `nil` if the name is valid
+ */
+def problem_with(name: string) {
+  if name.length() > LONGEST {
+    return "Repository names can't be longer than ${LONGEST} characters."
+  }
+
+  if !name.match('/^[A-Za-z0-9._-]+$/') {
+    return 'Repository names can only have letters, numbers, hyphens, underscores and periods.'
+  }
+
+  var lower = name.lower()
+
+  for ending in _ENDINGS {
+    if lower.ends_with(ending) {
+      return "Repository names can't end with ${ending}."
+    }
+  }
+
+  return _RESERVED.contains(lower)
+      ? "The name ${name} is reserved. Choose another one."
+      : nil
+}
+
+# Reads a name from a form. Spaces become hyphens.
+def _name_in(checks) {
+  var name = checks.line(
+    'name',
+    'Repository name',
+    1000,
+    'Enter a repository name.',
+  )
+
+  if name == nil {
+    return nil
+  }
+
+  name = name.replace('/\\s+/', '-')
+
+  var problem = problem_with(name)
+
+  if problem != nil {
+    checks.add('name', problem)
+  }
+
+  return name
+}
+
+# Runs `body` and explains a name that's already taken.
+def _with_name(name, body) {
+  catch {
+    return body()
+  } as problem {
+    if instance_of(problem, UniqueViolation) {
+      raise Invalid('You already have a repository named ${name}.', 'name')
+    }
+
+    raise problem
+  }
+}
+
+# The repositories that exist, with their owners.
+def _all(context) {
+  return context.db.model(Repository).include('owner').where({
+    deleted_at: nil,
+  })
+}
+
+/**
+ * Finds a repository by id, without checking permissions.
+ *
+ * @param Context context
+ * @param number id
+ * @returns ?Repository: `nil` if it doesn't exist or was deleted
+ */
+def by_id(context, id: number) {
+  return _all(context).find_by({ id })
+}
+
+/**
+ * Finds a repository by its current or an old address.
+ *
+ * @param Context context
+ * @param string owner_name
+ * @param string name: with or without `.git`
+ * @returns Repository
+ * @throws NotFound if it doesn't exist or the current user can't see it
+ */
+def named(context, owner_name: string, name: string) {
+  var found = _look(context, owner_name, name)
+
+  if found == nil or access.level_of(context, found) == nil {
+    raise NotFound('Repository not found.')
+  }
+
+  return found
+}
+
+def _look(context, owner_name, name) {
+  var owner = nil
+
+  catch {
+    owner = accounts.named(context, owner_name)
+  } as problem {
+    if instance_of(problem, NotFound) {
+      return nil
+    }
+
+    raise problem
+  }
+
+  var lower = name.lower().replace('/\\.git$/', '')
+
+  # Deleted repositories have a name that can't be in a URL.
+  if problem_with(lower) != nil {
+    return nil
+  }
+
+  var found = _all(context).find_by({ owner_id: owner.id, lower_name: lower })
+
+  if found != nil {
+    return found
+  }
+
+  var moved = context.db.find_one('repo_redirects', {
+    owner_id: owner.id,
+    lower_name: lower,
+  })
+
+  return moved == nil ? nil : by_id(context, moved.repository_id)
+}
+
+/**
+ * The options for a list of repositories.
+ *
+ * @param Context context
+ * @param dict given: `words` to search for, `owner`, an `Account`,
+ *    `visibility`, `is_mine` for repositories the current user owns or was
+ *    added to, `origin` for the forks of a repository, `page` and `size`
+ * @returns dict: `records`, `page`, `pages` and `total`
+ */
+def listed(context, given: dict) {
+  var seen = access.visible(context)
+  var found = _all(context).where(seen[0], seen[1])
+  var words = given.get('words', '').trim().lower()
+  var owner = given.get('owner', nil)
+  var origin = given.get('origin', nil)
+
+  if !words.is_empty() {
+    var part = '%' + words.replace('/([%_!])/', '!$1') + '%'
+
+    found = found.where(
+      "lower_name like ? escape '!' or lower(description) like ? escape '!'",
+      [part, part],
+    )
+  }
+
+  if owner != nil {
+    found = found.where({ owner_id: owner.id })
+  }
+
+  if origin != nil {
+    found = found.where({ origin_id: origin.id })
+  }
+
+  if given.get('visibility', nil) != nil {
+    found = found.where({ visibility: given.visibility })
+  }
+
+  if given.get('is_mine', false) {
+    found = found.where(
+      'owner_id = ? or id in ' +
+          '(select repository_id from collaborators where account_id = ?)',
+      [context.actor.id, context.actor.id],
+    )
+  }
+
+  # A push changes `updated_at` too.
+  return found
+      .order(['updated_at desc', 'id desc'])
+      .page(given.get('page', 1), given.get('size', 30))
+}
+
+/**
+ * The number of forks that the current user can see.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns number
+ */
+def count_forks(context, repository) {
+  var seen = access.visible(context)
+
+  return _all(context)
+      .where({ origin_id: repository.id })
+      .where(seen[0], seen[1])
+      .count()
+}
+
+# Adds the row of a new repository. Its files are created afterwards.
+def _add(context, owner, values) {
+  var now = db.now_ms()
+
+  return _with_name(values.name, @{
+    return db.write(context.db, @(conn) {
+      var row = {
+        owner_id: owner.id,
+        lower_name: values.name.lower(),
+        state: 'preparing',
+        created_at: now,
+        updated_at: now,
+      }
+
+      row.extend(values)
+
+      var repository = conn.model(Repository).create(row)
+
+      repository.owner = owner
+      _forget_redirect(conn, owner.id, row.lower_name)
+      audit.record(context, 'repository.create', owner, {
+        repository: repository.path(),
+      })
+
+      return repository
+    })
+  })
+}
+
+# An old address stops redirecting when a new repository takes it.
+def _forget_redirect(conn, owner_id, lower_name) {
+  conn.delete('repo_redirects', { owner_id, lower_name })
+}
+
+# Validates the fields that new repositories have in common.
+def _check(context, given) {
+  if context.token != nil and context.token.is_limited {
+    raise Forbidden(
+      "This access token only works for certain repositories, so it can't create new ones.",
+    )
+  }
+
+  var checks = Checks(given)
+  var values = {
+    name: _name_in(checks),
+    description: checks.line('description', 'The description', 350),
+    visibility: given.get('visibility', nil),
+  }
+
+  if values.visibility == nil {
+    values.visibility = 'private'
+  } else if !VISIBILITIES.contains(values.visibility) {
+    checks.add('visibility', 'Select who can see the repository.')
+  }
+
+  return { checks, values }
+}
+
+/**
+ * Creates a repository for the current user.
+ *
+ * @param Context context
+ * @param dict given: `name`, `description`, `visibility`, and the files to add:
+ *    `readme`, `license` and `ignore`
+ * @returns Repository
+ * @throws Invalid
+ */
+def create(context, given: dict) {
+  var owner = context.actor
+  var found = _check(context, given)
+
+  found.checks.done()
+
+  var files = starters.files({
+    name: found.values.name,
+    description: found.values.description,
+    holder: owner.title(),
+    readme: given.get('readme', false),
+    license: given.get('license', nil),
+    ignore: given.get('ignore', nil),
+  })
+
+  limits.take(context, 'repositories of ${owner.id}', _PER_HOUR, 3600)
+
+  var repository = _add(context, owner, found.values)
+
+  catch {
+    store.create(context.config, repository.id, FIRST_BRANCH)
+
+    if !files.is_empty() {
+      store.seed(context.config, repository.id, FIRST_BRANCH, {
+        name: owner.title(),
+        email: emails.for_commits(context, owner),
+        message: 'Initial commit\n',
+        files,
+      })
+    }
+  } as problem
+
+  if problem != nil {
+    # Without its files, the repository is of no use.
+    store.remove(context.config, repository.id)
+    repository.delete(context.db)
+
+    raise problem
+  }
+
+  db.change(context.db, repository, {
+    state: 'ready',
+    pushed_at: files.is_empty() ? nil : db.now_ms(),
+  })
+
+  return repository
+}
+
+/**
+ * The fork of a repository that an account already has.
+ *
+ * @param Context context
+ * @param Account account
+ * @param Repository origin
+ * @returns ?Repository
+ */
+def fork_of(context, account, origin) {
+  return _all(context).find_by({ owner_id: account.id, origin_id: origin.id })
+}
+
+/**
+ * Forks a repository for the current user. A background job copies the files.
+ *
+ * @param Context context
+ * @param Repository origin
+ * @param dict given: `name`, by default the same one, `description`, and
+ *    `only_default` to copy only the default branch
+ * @returns Repository
+ * @throws Invalid
+ * @throws Conflict if the user owns the repository or already has a fork
+ */
+def fork(context, origin, given: dict) {
+  var owner = context.actor
+
+  access.check(context, origin, 'read')
+
+  if origin.owner_id == owner.id {
+    raise Conflict("You can't fork your own repository.")
+  }
+
+  var before = fork_of(context, owner, origin)
+
+  if before != nil {
+    raise Conflict(
+      'You already have a fork of this repository: ${before.path()}.',
+    )
+  }
+
+  if origin.is_empty() {
+    raise Conflict("You can't fork an empty repository.")
+  }
+
+  var fields = given.clone()
+
+  if fields.get('name', nil) == nil {
+    fields['name'] = origin.name
+  }
+
+  if !fields.contains('description') {
+    fields['description'] = origin.description
+  }
+
+  # A fork is as private as the original.
+  fields['visibility'] = origin.visibility
+
+  var found = _check(context, fields)
+
+  found.checks.done()
+  limits.take(context, 'repositories of ${owner.id}', _PER_HOUR, 3600)
+
+  var values = found.values
+
+  values['origin_id'] = origin.id
+  values['website'] = origin.website
+  values['default_branch'] = origin.default_branch
+
+  return _prepare(context, owner, values, 'repos.fork', {
+    from: origin.id,
+    only_default: given.get('only_default', false),
+  })
+}
+
+/**
+ * Creates a repository with the files of a template and no history. A
+ * background job copies the files.
+ *
+ * @param Context context
+ * @param Repository template
+ * @param dict given: `name`, `description`, `visibility`, and `all_branches` to
+ *    copy more than the default branch
+ * @returns Repository
+ * @throws Invalid
+ * @throws Conflict if the repository isn't a template
+ */
+def generate(context, template, given: dict) {
+  var owner = context.actor
+
+  access.check(context, template, 'read')
+
+  if !template.is_template {
+    raise Conflict("${template.path()} isn't a template repository.")
+  }
+
+  if template.is_empty() {
+    raise Conflict('${template.path()} is empty.')
+  }
+
+  var found = _check(context, given)
+
+  found.checks.done()
+  limits.take(context, 'repositories of ${owner.id}', _PER_HOUR, 3600)
+
+  var values = found.values
+
+  values['default_branch'] = template.default_branch
+
+  return _prepare(context, owner, values, 'repos.generate', {
+    from: template.id,
+    by: owner.id,
+    all_branches: given.get('all_branches', false),
+  })
+}
+
+# Adds a repository and the job that copies its files.
+def _prepare(context, owner, values, kind, payload) {
+  return db.write(context.db, @(conn) {
+    var repository = _add(context, owner, values)
+
+    payload['id'] = repository.id
+    queue.enqueue(conn, kind, payload, { priority: 2, max_attempts: 3 })
+
+    return repository
+  })
+}
+
+/**
+ * The job that copies the files of a fork or a template.
+ *
+ * @param JobContext context
+ * @param dict payload
+ * @param function(2) copy: copies the files. Receives the original and the new
+ *    repository.
+ */
+def fill(context, payload: dict, copy) {
+  var repository = by_id(context, payload.id)
+
+  # It may have been deleted, or the job runs a second time.
+  if repository == nil or repository.state == 'ready' {
+    return
+  }
+
+  var source = by_id(context, payload.from)
+
+  if source == nil {
+    db.change(context.db, repository, { state: 'failed' })
+
+    return
+  }
+
+  # Removes what an interrupted attempt left behind.
+  store.remove(context.config, repository.id)
+
+  catch {
+    copy(source, repository)
+  } as problem
+
+  if problem != nil {
+    if context.is_last_try() {
+      db.change(context.db, repository, { state: 'failed' })
+    }
+
+    raise problem
+  }
+
+  var size = store.size(context.config, repository.id)
+
+  db.write(context.db, @(conn) {
+    # The original's large files are part of the copy.
+    conn.exec(
+      'insert into lfs_repos (repository_id, lfs_object_id) ' +
+          'select ?, lfs_object_id from lfs_repos where repository_id = ?',
+      [repository.id, source.id],
+    )
+    db.change(conn, repository, {
+      state: 'ready',
+      size,
+      pushed_at: db.now_ms(),
+      updated_at: db.now_ms(),
+    })
+  })
+}
+
+/**
+ * The job that copies the files of a fork.
+ *
+ * @param JobContext context
+ * @param dict payload: from `fork()`
+ */
+def fill_fork(context, payload: dict) {
+  fill(context, payload, @(source, repository) {
+    store.copy(
+      context.config,
+      source.id,
+      repository.id,
+      payload.only_default ? source.default_branch : nil,
+      @{
+        context.renew()
+      },
+    )
+  })
+}
+
+/**
+ * The job that copies the files of a template.
+ *
+ * @param JobContext context
+ * @param dict payload: from `generate()`
+ */
+def fill_from_template(context, payload: dict) {
+  fill(context, payload, @(source, repository) {
+    var branches = [source.default_branch]
+
+    if payload.all_branches {
+      for branch in store.branches(context.config, source.id) {
+        if branch.name != source.default_branch {
+          branches.append(branch.name)
+        }
+      }
+    }
+
+    store.copy_files(
+      context.config,
+      source.id,
+      repository.id,
+      {
+        name: repository.owner.title(),
+        email: emails.for_commits(context, repository.owner),
+        message: 'Initial commit',
+        branches,
+      },
+      @{
+        context.renew()
+      },
+    )
+  })
+}
+
+def _record(context, action, repository, details) {
+  var noted = { repository: repository.path() }
+
+  if details != nil {
+    noted.extend(details)
+  }
+
+  audit.record(context, action, repository.owner, noted)
+}
+
+/**
+ * Changes the description, the website, the default branch and whether it's a
+ * template. Missing fields stay unchanged.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param dict given: any of `description`, `website`, `default_branch` and
+ *    `is_template`
+ * @throws Invalid
+ */
+def edit(context, repository, given: dict) {
+  var checks = Checks(given)
+  var changes = {}
+
+  access.check(context, repository, 'maintain')
+
+  if given.contains('default_branch') or given.contains('is_template') {
+    access.check(context, repository, 'admin')
+  }
+
+  _check_not_archived(repository)
+
+  if given.contains('description') {
+    changes['description'] = checks.line('description', 'The description', 350)
+  }
+
+  if given.contains('website') {
+    changes['website'] = checks.address('website', 'The website')
+  }
+
+  if given.contains('is_template') {
+    changes['is_template'] = given.is_template
+  }
+
+  var branch = given.get('default_branch', nil)
+
+  if branch != nil and branch != repository.default_branch {
+    if !store.has_branch(context.config, repository.id, branch) {
+      checks.add('default_branch', "The branch ${branch} doesn't exist.")
+    }
+
+    changes['default_branch'] = branch
+  }
+
+  checks.done()
+
+  for name in changes.keys() {
+    if getprop(repository, name) == changes[name] {
+      changes.remove(name)
+    }
+  }
+
+  if changes.is_empty() {
+    return
+  }
+
+  if changes.contains('default_branch') {
+    store.set_head(context.config, repository.id, branch)
+  }
+
+  db.write(context.db, @(conn) {
+    db.change(conn, repository, changes)
+    _record(context, 'repository.edit', repository)
+  })
+}
+
+def _check_not_archived(repository) {
+  if repository.is_archived() {
+    raise Conflict(
+      '${repository.path()} is archived. Unarchive it to make changes.',
+    )
+  }
+}
+
+/**
+ * Renames a repository. The old address redirects to the new one.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string name
+ * @throws Invalid
+ */
+def rename(context, repository, name: string) {
+  access.check(context, repository, 'admin')
+  _check_not_archived(repository)
+
+  var checks = Checks({ name })
+  var wanted = _name_in(checks)
+
+  checks.done()
+
+  var before = repository.path()
+  var old = repository.lower_name
+
+  if wanted == repository.name {
+    return
+  }
+
+  _with_name(wanted, @{
+    db.write(context.db, @(conn) {
+      db.change(conn, repository, {
+        name: wanted,
+        lower_name: wanted.lower(),
+        updated_at: db.now_ms(),
+      })
+
+      if wanted.lower() != old {
+        _forget_redirect(conn, repository.owner_id, wanted.lower())
+        db.put(
+          conn,
+          'repo_redirects',
+          { owner_id: repository.owner_id, lower_name: old },
+          { repository_id: repository.id, created_at: db.now_ms() },
+        )
+      }
+
+      _record(context, 'repository.rename', repository, { before })
+    })
+  })
+}
+
+/**
+ * Changes who can see a repository.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string visibility: one of `VISIBILITIES`
+ * @throws Forbidden if a fork would be more visible than the original
+ */
+def set_visibility(context, repository, visibility: string) {
+  access.check(context, repository, 'admin')
+
+  if !VISIBILITIES.contains(visibility) {
+    raise Invalid('Select who can see the repository.', 'visibility')
+  }
+
+  if visibility == repository.visibility {
+    return
+  }
+
+  var origin = repository.origin_id == nil
+      ? nil
+      : by_id(context, repository.origin_id)
+
+  if origin != nil and
+      _ORDER.index_of(visibility) > _ORDER.index_of(origin.visibility) and
+      !access.can(context, origin, 'admin') {
+    raise Forbidden(
+      "This is a fork of ${origin.visibility == 'internal' ? 'an' : 'a'} ${origin.visibility} repository, so it can't be ${visibility}.",
+    )
+  }
+
+  db.write(context.db, @(conn) {
+    db.change(conn, repository, { visibility, updated_at: db.now_ms() })
+    _record(context, 'repository.visibility', repository, { visibility })
+  })
+}
+
+/**
+ * Archives a repository, which makes it read only, or undoes it.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param bool is_archived
+ */
+def set_archived(context, repository, is_archived: bool) {
+  access.check(context, repository, 'admin')
+
+  if repository.is_archived() == is_archived {
+    return
+  }
+
+  db.write(context.db, @(conn) {
+    db.change(conn, repository, {
+      archived_at: is_archived ? db.now_ms() : nil,
+      updated_at: db.now_ms(),
+    })
+    _record(
+      context,
+      is_archived ? 'repository.archive' : 'repository.unarchive',
+      repository,
+    )
+  })
+}
+
+/**
+ * Deletes a repository. It can be restored for `KEPT_FOR` days.
+ *
+ * @param Context context
+ * @param Repository repository
+ */
+def delete(context, repository) {
+  access.check(context, repository, 'admin')
+  _delete(context, repository)
+}
+
+def _delete(context, repository) {
+  db.write(context.db, @(conn) {
+    _record(context, 'repository.delete', repository)
+    db.change(conn, repository, {
+      lower_name: ':${repository.id}',
+      deleted_at: db.now_ms(),
+      deleted_by: context.actor == nil ? nil : context.actor.id,
+      updated_at: db.now_ms(),
+    })
+  })
+}
+
+def _deleted(context) {
+  return context.db
+      .model(Repository)
+      .include('owner')
+      .where('deleted_at is not null')
+}
+
+/**
+ * The deleted repositories of an account, with the latest first.
+ *
+ * @param Context context
+ * @param Account account
+ * @returns list
+ */
+def deleted_of(context, account) {
+  return _deleted(context)
+      .where({ owner_id: account.id })
+      .order('deleted_at desc')
+      .all()
+}
+
+/**
+ * When a deleted repository will be removed for good.
+ *
+ * @param Repository repository
+ * @returns number: in milliseconds since 1970
+ */
+def kept_until(repository) {
+  return repository.deleted_at + KEPT_FOR * 86400000
+}
+
+# Finds a deleted repository that the current user can restore.
+def _find_deleted(context, id) {
+  var repository = _deleted(context).find_by({ id })
+  var actor = context.actor
+
+  if repository == nil or
+      !(actor == nil or actor.is_admin or actor.id == repository.owner_id) {
+    raise NotFound('Repository not found.')
+  }
+
+  return repository
+}
+
+/**
+ * Restores a deleted repository.
+ *
+ * @param Context context
+ * @param number id
+ * @returns Repository
+ * @throws Conflict if the name is used by another repository
+ */
+def restore(context, id: number) {
+  var repository = _find_deleted(context, id)
+
+  catch {
+    db.write(context.db, @(conn) {
+      db.change(conn, repository, {
+        lower_name: repository.name.lower(),
+        deleted_at: nil,
+        deleted_by: nil,
+        updated_at: db.now_ms(),
+      })
+      _forget_redirect(conn, repository.owner_id, repository.lower_name)
+      _record(context, 'repository.restore', repository)
+    })
+  } as problem {
+    if instance_of(problem, UniqueViolation) {
+      raise Conflict(
+        'There is another repository named ${repository.path()}. Rename it first.',
+      )
+    }
+
+    raise problem
+  }
+
+  return repository
+}
+
+/**
+ * Permanently deletes a repository that was already deleted.
+ *
+ * @param Context context
+ * @param number id
+ */
+def purge(context, id: number) {
+  var repository = _find_deleted(context, id)
+
+  db.write(context.db, @(conn) {
+    _record(context, 'repository.purge', repository)
+    repository.delete(conn)
+    queue.enqueue(conn, 'repos.remove_files', {
+      ids: [repository.id],
+    })
+  })
+}
+
+/**
+ * The job that deletes the files of repositories.
+ *
+ * @param JobContext context
+ * @param dict payload: `ids`
+ */
+def remove_files(context, payload: dict) {
+  for id in payload.ids {
+    store.remove(context.config, id)
+    context.renew()
+  }
+}
+
+/**
+ * The job that permanently deletes repositories that were deleted a while ago.
+ *
+ * @param JobContext context
+ * @param ?dict payload
+ */
+def sweep(context, payload) {
+  var limit = db.now_ms() - KEPT_FOR * 86400000
+
+  for repository in _deleted(context)
+      .where('deleted_at < ?', [limit])
+      .limit(500)
+      .all() {
+    purge(context, repository.id)
+  }
+}
+
+/**
+ * Deletes the files of all repositories of an account that is about to be
+ * deleted. The rows are deleted together with the account.
+ *
+ * @param Connection conn
+ * @param Account account
+ */
+def forget_all_of(conn, account) {
+  var ids = conn.model(Repository).where({ owner_id: account.id }).pluck('id')
+
+  if !ids.is_empty() {
+    queue.enqueue(conn, 'repos.remove_files', { ids })
+  }
+}
+
+/**
+ * All repositories, for administrators.
+ *
+ * @param Context context
+ * @param dict given: `words` to search for, `is_deleted` and `page`
+ * @returns dict: `records`, `page`, `pages` and `total`
+ */
+def everything(context, given: dict) {
+  var words = given.get('words', '').trim().lower()
+  var found = given.get('is_deleted', false) ? _deleted(context) : _all(context)
+
+  if !words.is_empty() {
+    var part = '%' + words.replace('/([%_!])/', '!$1') + '%'
+
+    found = found.where(
+      "lower(name) like ? escape '!' or owner_id in " +
+          "(select id from accounts where lower_name like ? escape '!')",
+      [part, part],
+    )
+  }
+
+  return found
+      .order(['updated_at desc', 'id desc'])
+      .page(given.get('page', 1), 50)
+}
+
+/**
+ * Deletes any repository, as an administrator.
+ *
+ * @param Context context
+ * @param number id
+ * @returns Repository
+ * @throws NotFound
+ */
+def delete_any(context, id: number) {
+  var repository = by_id(context, id)
+
+  if repository == nil or (context.actor != nil and !context.actor.is_admin) {
+    raise NotFound('Repository not found.')
+  }
+
+  _delete(context, repository)
+
+  return repository
+}

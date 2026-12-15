@@ -1,0 +1,348 @@
+/**
+ * @module app.git.store
+ *
+ * Repositories on disk.
+ *
+ * The path of a repository contains its id and not its name, so renaming or
+ * transferring it doesn't move any files.
+ */
+
+import os
+
+import ..git
+
+# The object that Git uses for "doesn't exist" in a push.
+var NOTHING = '0' * 40
+
+# The number of folders that repositories are spread over.
+var _FOLDERS = 100
+
+/**
+ * The folder of a repository.
+ *
+ * @param Config config
+ * @param number id
+ * @returns string
+ */
+def path_of(config, id: number) {
+  return config.path(
+    'repositories',
+    '${id % _FOLDERS}'.lpad(2, '0'),
+    '${id}.git',
+  )
+}
+
+# Creates the folder that contains the repository, and checks that the
+# repository itself doesn't exist. An older backup of the database can give a
+# new repository the id of one that's still on disk.
+def _claim(config, id) {
+  var path = path_of(config, id)
+  var group = os.dir_name(path)
+
+  if os.dir_exists(path) {
+    raise Error('${path} already exists')
+  }
+
+  if !os.dir_exists(group) {
+    catch {
+      os.create_dir(group, 0c750, true)
+    } as problem
+
+    # Another process may have created it first.
+    if !os.dir_exists(group) {
+      raise problem
+    }
+  }
+
+  return path
+}
+
+/**
+ * Creates an empty repository.
+ *
+ * @param Config config
+ * @param number id
+ * @param string branch: the name of the default branch
+ */
+def create(config, id: number, branch: string) {
+  git.run([
+    'init',
+    '--quiet',
+    '--bare',
+    '--template=',
+    '--initial-branch=${branch}',
+    _claim(config, id),
+  ])
+}
+
+/**
+ * Creates a copy of a repository with all branches and tags, or only its
+ * default branch. Git links the objects instead of copying them, so this is
+ * quick and uses almost no space. Deleting the original doesn't affect the
+ * copy.
+ *
+ * @param Config config
+ * @param number from
+ * @param number to
+ * @param ?string only: the only branch to copy
+ * @param ?function(0) on_wait: called every few seconds
+ */
+def copy(config, from: number, to: number, only: ?string, on_wait) {
+  var words = ['clone', '--quiet', '--bare', '--local', '--template=']
+
+  if only != nil {
+    words.extend(['--single-branch', '--no-tags', '--branch', only])
+  }
+
+  var path = _claim(config, to)
+
+  git.run(words + ['--', path_of(config, from), path], { on_wait })
+
+  # A clone remembers where it came from.
+  git.run(
+    ['config', '--remove-section', 'remote.origin'],
+    {
+      folder: path,
+      allow: [128],
+    },
+  )
+}
+
+/**
+ * Creates a repository with the files of another one and no history. Each
+ * branch starts with a single commit.
+ *
+ * @param Config config
+ * @param number from
+ * @param number to
+ * @param dict commit: `name`, `email`, `message` and `branches`, the branches
+ *    to copy, with the default branch first
+ * @param ?function(0) on_wait: called every few seconds
+ */
+def copy_files(config, from: number, to: number, commit: dict, on_wait) {
+  var source = path_of(config, from)
+
+  create(config, to, commit.branches[0])
+
+  var folder = path_of(config, to)
+  var trees = commit.branches.map(@(branch) {
+    return git.text(
+      ['rev-parse', '--verify', 'refs/heads/${branch}^{tree}'],
+      { folder: source },
+    )
+  })
+
+  # Packs only the files, so the history of the original isn't included.
+  git.run(
+    [
+      'pack-objects',
+      '--quiet',
+      '--revs',
+      os.join_paths(folder, 'objects', 'pack', 'pack'),
+    ],
+    { folder: source, input: '\n'.join(trees) + '\n', on_wait },
+  )
+
+  for position, branch in commit.branches {
+    var made = git.text(
+      ['commit-tree', '-m', commit.message, trees[position]],
+      { folder, env: identity(commit.name, commit.email) },
+    )
+
+    git.run(['update-ref', 'refs/heads/${branch}', made], { folder })
+  }
+}
+
+/**
+ * The environment variables for the author and committer of a commit.
+ *
+ * @param string name
+ * @param string email
+ * @returns dict
+ */
+def identity(name: string, email: string) {
+  return {
+    GIT_AUTHOR_NAME: name,
+    GIT_AUTHOR_EMAIL: email,
+    GIT_COMMITTER_NAME: name,
+    GIT_COMMITTER_EMAIL: email,
+  }
+}
+
+/**
+ * Creates the first commit of an empty repository.
+ *
+ * @param Config config
+ * @param number id
+ * @param string branch
+ * @param dict commit: `name`, `email`, `message` and `files`, the content by
+ *    path
+ */
+def seed(config, id: number, branch: string, commit: dict) {
+  var who = '${_plain(commit.name)} <${_plain(commit.email)}> ${time().floor()} +0000'
+  var said = bytes(0)
+
+  # Counts bytes and not characters.
+  var add = @(text) {
+    var data = text.to_bytes()
+
+    said.extend('data ${data.length()}\n'.to_bytes())
+    said.extend(data)
+    said.extend('\n'.to_bytes())
+  }
+
+  said.extend(
+    'commit refs/heads/${branch}\nauthor ${who}\ncommitter ${who}\n'.to_bytes(),
+  )
+  add(commit.message)
+
+  for path, content in commit.files {
+    said.extend('M 100644 inline ${path}\n'.to_bytes())
+    add(content)
+  }
+
+  git.run(
+    ['fast-import', '--quiet'],
+    { folder: path_of(config, id), input: said },
+  )
+}
+
+# A name or an email address without the characters that end it in a commit.
+def _plain(text) {
+  var plain = text.replace('/[<>\\x00-\\x1f\\x7f]/', '').trim()
+
+  return plain.is_empty() ? 'unknown' : plain
+}
+
+/**
+ * The branches of a repository.
+ *
+ * @param Config config
+ * @param number id
+ * @returns list: `{ name, commit, subject, author, changed_at }`, with the
+ *    latest commit first. `changed_at` is in milliseconds.
+ */
+def branches(config, id: number) {
+  var format = '%00'.join([
+    '%(refname:lstrip=2)',
+    '%(objectname)',
+    '%(contents:subject)',
+    '%(authorname)',
+    '%(committerdate:unix)',
+  ])
+
+  return git
+      .lines(
+        [
+          'for-each-ref',
+          '--sort=-committerdate',
+          '--format=${format}',
+          'refs/heads',
+        ],
+        { folder: path_of(config, id) },
+      )
+      .map(@(line) {
+        var parts = line.split('\x00')
+
+        return {
+          name: parts[0],
+          commit: parts[1],
+          subject: parts[2],
+          author: parts[3],
+          changed_at: parts[4].to_number() * 1000,
+        }
+      })
+}
+
+/**
+ * Whether a branch exists.
+ *
+ * @param Config config
+ * @param number id
+ * @param string branch
+ * @returns bool
+ */
+def has_branch(config, id: number, branch: string) {
+  return git
+          .run(
+            ['show-ref', '--verify', '--quiet', 'refs/heads/${branch}'],
+            {
+              folder: path_of(config, id),
+              allow: [1, 128],
+            },
+          )
+          .status ==
+      0
+}
+
+/**
+ * Changes the branch that a clone checks out.
+ *
+ * @param Config config
+ * @param number id
+ * @param string branch
+ */
+def set_head(config, id: number, branch: string) {
+  git.run(
+    ['symbolic-ref', 'HEAD', 'refs/heads/${branch}'],
+    { folder: path_of(config, id) },
+  )
+}
+
+/**
+ * The size of all objects of a repository.
+ *
+ * @param Config config
+ * @param number id
+ * @returns number: in bytes
+ */
+def size(config, id: number) {
+  var total = 0
+
+  for line in git.lines(
+    ['count-objects', '-v'],
+    { folder: path_of(config, id) },
+  ) {
+    var parts = line.split(': ')
+
+    if ['size', 'size-pack', 'size-garbage'].contains(parts[0]) {
+      total += parts[1].to_number() * 1024
+    }
+  }
+
+  return total
+}
+
+/**
+ * Packs loose objects and deletes the ones that aren't used anymore, if there
+ * are enough of them to be worth it.
+ *
+ * @param Config config
+ * @param number id
+ * @param function(0) on_wait: called every few seconds
+ */
+def clean(config, id: number, on_wait) {
+  git.run(['gc', '--auto', '--quiet'], { folder: path_of(config, id), on_wait })
+}
+
+/**
+ * Deletes a repository from the disk.
+ *
+ * @param Config config
+ * @param number id
+ */
+def remove(config, id: number) {
+  var path = path_of(config, id)
+
+  if !os.dir_exists(path) {
+    return
+  }
+
+  # The folder is moved first. If deleting it is interrupted, the cleanup of
+  # temporary files finishes it.
+  var trash = config.path('tmp', 'repository-${id}-${rand(1000000000).floor()}')
+
+  os.create_dir(os.dir_name(trash), 0c750, true)
+  os.rename(path, trash)
+  os.remove_dir(trash, true)
+}

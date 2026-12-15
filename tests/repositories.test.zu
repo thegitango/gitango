@@ -1,0 +1,734 @@
+import os
+import test { * }
+
+import ..app.db
+import ..app.domain.access
+import ..app.domain.access_tokens
+import ..app.domain.accounts
+import ..app.domain.addresses
+import ..app.domain.audit
+import ..app.domain.collaborators
+import ..app.domain.deploy_keys
+import ..app.domain.people
+import ..app.domain.repositories
+import ..app.domain.ssh_keys
+import ..app.domain.starters
+import ..app.errors { Conflict, Forbidden, Invalid, NotFound }
+import ..app.git
+import ..app.git.store
+import ..app.ssh.commands
+import ._support.databases { TestDatabase, label, servers }
+import ._support.people { make, problems_of, sent_mail, visitor, with_mail }
+import ._support.work { finish_jobs }
+
+var KEY = 'ssh-ed25519 ' +
+    'AAAAC3NzaC1lZDI1NTE5AAAAIG4rT3vTt99Ox5kndS4HmgTrKBT8SKzhK4rhGkEVGlCI'
+
+describe('Repository names', @{
+  it('accepts letters, numbers, hyphens, underscores and periods', @{
+    for name in ['engine', 'Engine-2', 'my_app', '.github', 'a', '1.0'] {
+      expect(repositories.problem_with(name)).to_be_nil()
+    }
+  })
+
+  it('rejects names that would be confused with something else', @{
+    for name in [
+      '',
+      '..',
+      'two words',
+      'a/b',
+      'naïve',
+      'engine.git',
+      'engine.wiki',
+      'Settings',
+      'a' * 101,
+    ] {
+      expect(repositories.problem_with(name)).to_be_string()
+    }
+  })
+})
+
+describe('Commands over SSH', @{
+  it('reads the commands of Git and Git LFS', @{
+    for text in [
+      "git-upload-pack '/ada/engine.git'",
+      "git-upload-pack 'ada/engine'",
+      'git upload-pack ada/engine.git',
+      "git-upload-pack '/ada/engine.git/'",
+    ] {
+      var command = commands.read(text)
+
+      expect(command.service).to_be('git-upload-pack')
+      expect(command.owner).to_be('ada')
+      expect(command.name).to_be('engine')
+    }
+
+    var command = commands.read('git-lfs-authenticate ada/engine.git upload')
+
+    expect(command.operation).to_be('upload')
+    expect(command.name).to_be('engine')
+  })
+
+  it('rejects everything else', @{
+    for text in [
+      '',
+      'ls -la',
+      'git-upload-pack',
+      "git-upload-pack 'engine'",
+      "git-upload-pack '../../etc/passwd'",
+      "git-upload-pack 'ada/engine'; ls",
+      "git-upload-pack --upload-pack=x 'ada/engine'",
+      "git-upload-pack 'ada/engine",
+      'git-lfs-authenticate ada/engine delete',
+      'git-lfs-transfer ada/engine upload',
+      'git-shell',
+    ] {
+      expect(commands.read(text)).to_be_nil()
+    }
+  })
+})
+
+for each in servers() {
+  var server = each
+
+  describe('Repositories on ${label(server)}', @{
+
+    var database = nil
+    var conn = nil
+    var settings = nil
+    var ada = nil
+    var ben = nil
+    var eve = nil
+
+    # A context for each user, and one without a user.
+    var as_ada = nil
+    var as_ben = nil
+    var as_eve = nil
+    var as_visitor = nil
+
+    before_all(@{
+      database = TestDatabase(server)
+      conn = database.open()
+      settings = with_mail(database, { url: 'https://git.example.com' })
+    })
+
+    after_all(@{
+      if conn != nil {
+        conn.close()
+      }
+
+      database.remove()
+    })
+
+    before_each(@{
+      for table in [
+        'mails',
+        'jobs',
+        'settings',
+        'rate_limits',
+        'held_names',
+        'audit_log',
+        'accounts',
+      ] {
+        conn.delete(table)
+      }
+
+      as_visitor = visitor(conn, settings)
+      ada = make(as_visitor, 'ada')
+      ben = make(as_visitor, 'ben')
+      eve = make(as_visitor, 'eve')
+      as_ada = as_visitor.acting(ada)
+      as_ben = as_visitor.acting(ben)
+      as_eve = as_visitor.acting(eve)
+      conn.delete('audit_log')
+      conn.delete('mails')
+    })
+
+    def new(values) {
+      return repositories.create(as_ada, values)
+    }
+
+    def git_text(repository, words) {
+      return git.text(words, { folder: store.path_of(settings, repository.id) })
+    }
+
+    def last_audit() {
+      var row = conn.fetch_one('select * from audit_log order by id desc')
+
+      return row == nil ? nil : row.action
+    }
+
+    it('creates an empty repository', @{
+      var made = new({ name: 'engine' })
+
+      expect(made.path()).to_be('ada/engine')
+      expect(made.visibility).to_be('private')
+      expect(made.state).to_be('ready')
+      expect(made.is_empty()).to_be_true()
+      expect(git_text(made, ['rev-parse', '--is-bare-repository']))
+          .to_be('true')
+      expect(git_text(made, ['symbolic-ref', 'HEAD'])).to_be('refs/heads/main')
+      expect(last_audit()).to_be('repository.create')
+    })
+
+    it('creates a repository with a README, a license and an ignore file', @{
+      people.edit(as_ada, ada, { display_name: 'Ada Okafor' })
+
+      var made = new({
+        name: 'engine',
+        description: 'It runs.',
+        readme: true,
+        license: 'MIT',
+        ignore: 'Zuri',
+      })
+
+      expect(made.is_empty()).to_be_false()
+      expect(git_text(made, ['ls-tree', '--name-only', 'main']).split('\n'))
+          .to_be(['.gitignore', 'LICENSE', 'README.md'])
+      expect(git_text(made, ['show', 'main:README.md']))
+          .to_be('# engine\n\nIt runs.')
+      expect(git_text(made, ['show', 'main:LICENSE'])).to_contain('Ada Okafor')
+      expect(git_text(made, ['show', 'main:.gitignore'])).to_contain('.zuri')
+      expect(git_text(made, ['log', '--format=%an <%ae> %s'])).to_be(
+        'Ada Okafor <${ada.id}+ada@users.noreply.git.example.com> Initial commit',
+      )
+      expect(
+        git
+            .run(
+              ['fsck', '--strict'],
+              { folder: store.path_of(settings, made.id) },
+            )
+            .status,
+      )
+          .to_be(0)
+    })
+
+    it('has every license and ignore file that the form offers', @{
+      for license in starters.LICENSES.keys() {
+        expect(
+          starters.files({ name: 'a', holder: 'Ada', license }).LICENSE,
+        ).not.to_contain('[fullname]')
+      }
+
+      expect(starters.ignores()).to_contain('Zuri')
+
+      for ignore in starters.ignores() {
+        expect(
+          starters.files({ name: 'a', holder: 'Ada', ignore })['.gitignore'],
+        ).not.to_be_empty()
+      }
+    })
+
+    it('explains invalid input', @{
+      new({ name: 'engine' })
+
+      var problem = @(values) => problems_of(@{
+        new(values)
+      })
+
+      expect(problem({ name: 'Engine' }).name).to_contain('already have')
+      expect(problem({ name: '' }).name).to_be('Enter a repository name.')
+      expect(problem({ name: 'x.git' }).name).to_contain('.git')
+      expect(problem({ name: 'x', visibility: 'secret' }))
+          .to_have_key('visibility')
+      expect(problem({ name: 'x', license: 'None' })).to_have_key('license')
+      expect(problem({ name: 'x', ignore: '../README' })).to_have_key('ignore')
+      expect(conn.count('repositories')).to_be(1)
+    })
+
+    it('gives everyone the right access level', @{
+      var levels = @(repository) {
+        return [
+          as_visitor,
+          as_eve,
+          as_ben,
+          as_ada,
+        ].map(@(context) => access.level_of(context, repository))
+      }
+      var made = new({ name: 'engine' })
+
+      expect(levels(made)).to_be([nil, nil, nil, 'admin'])
+
+      for level in access.LEVELS {
+        collaborators.add(as_ada, made, 'ben', level)
+        expect(levels(made)).to_be([nil, nil, level, 'admin'])
+      }
+
+      collaborators.change(as_ada, made, ben, 'write')
+      repositories.set_visibility(as_ada, made, 'internal')
+      expect(levels(made)).to_be([nil, 'read', 'write', 'admin'])
+      repositories.set_visibility(as_ada, made, 'public')
+      expect(levels(made)).to_be(['read', 'read', 'write', 'admin'])
+
+      # A suspended user has the same access as a visitor.
+      ben.suspended_at = 1
+      expect(access.level_of(as_ben, made)).to_be('read')
+      repositories.set_visibility(as_ada, made, 'private')
+      expect(access.level_of(as_ben, made)).to_be_nil()
+    })
+
+    it('hides repositories and never says that they exist', @{
+      new({ name: 'engine' })
+
+      for context in [as_visitor, as_eve] {
+        expect(@{
+          repositories.named(context, 'ada', 'engine')
+        }).to_raise(NotFound)
+        expect(repositories.listed(context, {}).total).to_be(0)
+      }
+
+      expect(repositories.named(as_ada, 'ADA', 'Engine.git').name)
+          .to_be('engine')
+      expect(@{
+        repositories.named(as_ada, 'nobody', 'engine')
+      }).to_raise(NotFound)
+    })
+
+    it('lists only what the user can see', @{
+      var secret = new({ name: 'secret' })
+
+      new({ name: 'site', visibility: 'public', description: '100% static' })
+      new({ name: 'tools', visibility: 'internal' })
+
+      var names = @(context, given) {
+        return repositories
+            .listed(context, given)
+            .records
+            .map(@(repository) => repository.name)
+            .sort()
+      }
+
+      expect(names(as_visitor, {})).to_be(['site'])
+      expect(names(as_eve, {})).to_be(['site', 'tools'])
+      expect(names(as_ada, {})).to_be(['secret', 'site', 'tools'])
+      collaborators.add(as_ada, secret, 'ben', 'read')
+      expect(names(as_ben, {})).to_be(['secret', 'site', 'tools'])
+      expect(names(as_ben, { is_mine: true })).to_be(['secret'])
+      expect(names(as_ben, { owner: ben })).to_be([])
+      expect(names(as_ben, { words: '0%' })).to_be(['site'])
+      expect(names(as_ben, { words: 'S_T' })).to_be([])
+      expect(names(as_ada, { visibility: 'internal' })).to_be(['tools'])
+    })
+
+    it('limits what an access token can do', @{
+      var engine = new({ name: 'engine' })
+      var site = new({ name: 'site', visibility: 'public' })
+      var with_token = @(scopes, chosen) {
+        var context = as_visitor.acting(ada)
+
+        context.token = access_tokens.make(as_ada, ada, {
+          name: 'test',
+          scopes,
+          days: 30,
+          repositories: chosen,
+        }).record
+
+        return context
+      }
+
+      var context = with_token(['account:read'], nil)
+
+      expect(access.level_of(context, engine)).to_be_nil()
+      expect(access.level_of(context, site)).to_be('read')
+      expect(repositories.listed(context, {}).total).to_be(1)
+
+      context = with_token(['repo:read'], nil)
+      expect(access.level_of(context, engine)).to_be('read')
+      expect(@{
+        access.check(context, engine, 'write')
+      }).to_raise(Forbidden, 'access token')
+
+      context = with_token(['repo:write'], nil)
+      expect(access.level_of(context, engine)).to_be('write')
+      expect(@{
+        repositories.delete(context, engine)
+      }).to_raise(Forbidden)
+      expect(access.level_of(with_token(['repo:admin'], nil), engine))
+          .to_be('admin')
+
+      context = with_token(['repo:admin'], [site])
+      expect(access.level_of(context, engine)).to_be_nil()
+      expect(access.level_of(context, site)).to_be('admin')
+      expect(repositories.listed(context, {}).total).to_be(1)
+      expect(@{
+        repositories.create(context, { name: 'x' })
+      }).to_raise(Forbidden)
+    })
+
+    it('redirects the old name after a rename', @{
+      var made = new({ name: 'engine' })
+
+      repositories.rename(as_ada, made, 'Motor')
+      expect(made.path()).to_be('ada/Motor')
+      expect(repositories.named(as_ada, 'ada', 'engine').id).to_be(made.id)
+      expect(repositories.named(as_ada, 'ada', 'motor').id).to_be(made.id)
+
+      # The name can be used again, which ends the redirect.
+      var other = new({ name: 'engine' })
+
+      expect(repositories.named(as_ada, 'ada', 'engine').id).to_be(other.id)
+      expect(
+        problems_of(@{
+          repositories.rename(as_ada, made, 'ENGINE')
+        }).name,
+      ).to_contain('already have')
+
+      # Changing only the case isn't a new name.
+      repositories.rename(as_ada, made, 'motor')
+      expect(repositories.named(as_ada, 'ada', 'motor').name).to_be('motor')
+      expect(@{
+        repositories.rename(as_ben, made, 'mine')
+      }).to_raise(NotFound)
+    })
+
+    it('changes the description, website and default branch', @{
+      var made = new({ name: 'engine', readme: true })
+
+      repositories.edit(as_ada, made, {
+        description: ' A motor ',
+        website: 'example.com/motor',
+        is_template: true,
+      })
+      expect(made.description).to_be('A motor')
+      expect(made.website).to_be('https://example.com/motor')
+      expect(made.is_template).to_be_true()
+      expect(
+        problems_of(@{
+          repositories.edit(as_ada, made, { default_branch: 'nope' })
+        }).default_branch,
+      ).to_contain("doesn't exist")
+
+      git_text(made, ['branch', 'next', 'main'])
+      repositories.edit(as_ada, made, { default_branch: 'next' })
+      expect(git_text(made, ['symbolic-ref', 'HEAD'])).to_be('refs/heads/next')
+
+      collaborators.add(as_ada, made, 'ben', 'maintain')
+      repositories.edit(as_ben, made, { description: nil })
+      expect(made.description).to_be_nil()
+      expect(@{
+        repositories.edit(as_ben, made, { default_branch: 'main' })
+      }).to_raise(Forbidden)
+    })
+
+    it('makes archived repositories read only', @{
+      var made = new({ name: 'engine' })
+
+      repositories.set_archived(as_ada, made, true)
+      expect(made.is_archived()).to_be_true()
+      expect(@{
+        repositories.edit(as_ada, made, { description: 'x' })
+      }).to_raise(Conflict)
+      expect(@{
+        repositories.rename(as_ada, made, 'x')
+      }).to_raise(Conflict)
+      repositories.set_archived(as_ada, made, false)
+      repositories.edit(as_ada, made, { description: 'x' })
+      expect(last_audit()).to_be('repository.edit')
+    })
+
+    it('restores deleted repositories', @{
+      var made = new({ name: 'engine', readme: true })
+
+      repositories.delete(as_ada, made)
+      expect(@{
+        repositories.named(as_ada, 'ada', 'engine')
+      }).to_raise(NotFound)
+      expect(repositories.deleted_of(as_ada, ada).map(@(one) => one.name))
+          .to_be(['engine'])
+      expect(@{
+        repositories.restore(as_ben, made.id)
+      }).to_raise(NotFound)
+
+      var other = new({ name: 'engine' })
+
+      expect(@{
+        repositories.restore(as_ada, made.id)
+      }).to_raise(Conflict)
+      repositories.rename(as_ada, other, 'other')
+      repositories.restore(as_ada, made.id)
+      expect(repositories.named(as_ada, 'ada', 'engine').id).to_be(made.id)
+      expect(git_text(made, ['rev-parse', '--verify', 'main']))
+          .to_have_length(40)
+    })
+
+    it('deletes the files of repositories that were deleted a while ago', @{
+      var old = new({ name: 'old' })
+      var recent = new({ name: 'recent' })
+
+      repositories.delete(as_ada, old)
+      repositories.delete(as_ada, recent)
+      conn.update(
+        'repositories',
+        { deleted_at: db.now_ms() - 31 * 86400000 },
+        { id: old.id },
+      )
+      repositories.sweep(as_visitor, nil)
+      finish_jobs(conn, settings)
+      expect(os.dir_exists(store.path_of(settings, old.id))).to_be_false()
+      expect(os.dir_exists(store.path_of(settings, recent.id))).to_be_true()
+      expect(conn.count('repositories')).to_be(1)
+    })
+
+    it('deletes the repositories of a deleted account', @{
+      var made = new({ name: 'engine' })
+
+      conn.update('accounts', { is_admin: true }, { id: ben.id })
+      people.delete(as_ada, ada)
+      finish_jobs(conn, settings)
+      expect(conn.count('repositories')).to_be(0)
+      expect(os.dir_exists(store.path_of(settings, made.id))).to_be_false()
+    })
+
+    it('forks a repository with all branches and tags', @{
+      var made = new({ name: 'engine', visibility: 'public', readme: true })
+
+      git_text(made, ['branch', 'next', 'main'])
+      git_text(made, ['tag', 'v1', 'main'])
+
+      var fork = repositories.fork(as_ben, made, {})
+
+      expect(fork.state).to_be('preparing')
+      finish_jobs(conn, settings)
+      fork = repositories.named(as_ben, 'ben', 'engine')
+      expect(fork.state).to_be('ready')
+      expect(fork.origin_id).to_be(made.id)
+      expect(
+        git_text(fork, ['for-each-ref', '--format=%(refname)']).split('\n'),
+      ).to_be(['refs/heads/main', 'refs/heads/next', 'refs/tags/v1'])
+      expect(git_text(fork, ['config', '--list', '--local'])).not
+          .to_contain('remote.')
+      expect(repositories.count_forks(as_visitor, made)).to_be(1)
+
+      expect(@{
+        repositories.fork(as_ben, made, { name: 'b' })
+      }).to_raise(Conflict)
+      expect(@{
+        repositories.fork(as_ada, made, {})
+      }).to_raise(Conflict)
+
+      # A fork can't be seen by more people than the original.
+      repositories.set_visibility(as_ada, made, 'private')
+      expect(@{
+        repositories.fork(as_eve, made, {})
+      }).to_raise(NotFound)
+      repositories.set_visibility(as_ben, fork, 'private')
+      expect(@{
+        repositories.set_visibility(as_ben, fork, 'public')
+      }).to_raise(Forbidden)
+
+      # The fork keeps working without the original.
+      repositories.delete(as_ada, made)
+      repositories.purge(as_ada, made.id)
+      finish_jobs(conn, settings)
+      expect(
+        git.run(['fsck'], { folder: store.path_of(settings, fork.id) }).status,
+      ).to_be(0)
+      expect(repositories.named(as_ben, 'ben', 'engine').origin_id).to_be_nil()
+    })
+
+    it('forks only the default branch on request', @{
+      var made = new({ name: 'engine', visibility: 'public', readme: true })
+
+      git_text(made, ['branch', 'next', 'main'])
+
+      var fork = repositories.fork(as_ben, made, {
+        name: 'mine',
+        only_default: true,
+      })
+
+      finish_jobs(conn, settings)
+      expect(git_text(fork, ['for-each-ref', '--format=%(refname)']))
+          .to_be('refs/heads/main')
+    })
+
+    it('creates a repository from a template without its history', @{
+      var made = new({ name: 'starter', visibility: 'public', readme: true })
+      var begin = @(values) => repositories.generate(as_ben, made, values)
+
+      expect(@{
+        begin({ name: 'app' })
+      }).to_raise(Conflict)
+      repositories.edit(as_ada, made, { is_template: true })
+      git_text(made, ['branch', 'next', 'main'])
+
+      var app = begin({ name: 'app' })
+      var all = begin({ name: 'all', all_branches: true })
+
+      finish_jobs(conn, settings)
+      expect(git_text(app, ['log', '--format=%an %s', 'main']))
+          .to_be('ben Initial commit')
+      expect(git_text(app, ['show', 'main:README.md'])).to_be('# starter')
+      expect(git_text(all, ['for-each-ref', '--format=%(refname:short)']))
+          .to_be('main\nnext')
+      expect(git_text(app, ['rev-parse', 'main'])).not
+          .to_be(git_text(made, ['rev-parse', 'main']))
+      expect(
+        git.run(['fsck'], { folder: store.path_of(settings, app.id) }).status,
+      ).to_be(0)
+      expect(repositories.by_id(as_ben, app.id).visibility).to_be('private')
+    })
+
+    it('marks a copy as failed if its original is gone', @{
+      var made = new({ name: 'engine', visibility: 'public', readme: true })
+      var fork = repositories.fork(as_ben, made, {})
+
+      repositories.delete(as_ada, made)
+      finish_jobs(conn, settings)
+      expect(repositories.by_id(as_ben, fork.id).state).to_be('failed')
+      repositories.delete(as_ben, repositories.by_id(as_ben, fork.id))
+    })
+
+    it('tells new collaborators by email', @{
+      var made = new({ name: 'engine' })
+
+      collaborators.add(as_ada, made, 'Ben@example.com', 'write')
+
+      var sent = sent_mail(conn)
+
+      expect(sent).to_have_length(1)
+      expect(sent[0].recipient).to_be('ben@example.com')
+      expect(sent[0].body_text).to_contain('https://git.example.com/ada/engine')
+
+      # A change of the level doesn't send another one.
+      collaborators.add(as_ada, made, 'ben', 'admin')
+      expect(sent_mail(conn)).to_have_length(1)
+      expect(access.level_of(as_ben, made)).to_be('admin')
+
+      var problem = @(name, level) => problems_of(@{
+        collaborators.add(as_ada, made, name, level)
+      })
+
+      expect(problem('ada', 'read').name).to_contain('owns')
+      expect(problem('nobody', 'read').name).to_contain('not found')
+      expect(problem('', 'read').name).to_contain('Enter')
+      expect(problem('eve', 'owner')).to_have_key('level')
+    })
+
+    it('lets collaborators leave', @{
+      var made = new({ name: 'engine' })
+
+      collaborators.add(as_ada, made, 'ben', 'read')
+      collaborators.add(as_ada, made, 'eve', 'read')
+      expect(@{
+        collaborators.remove(as_ben, made, eve)
+      }).to_raise(Forbidden)
+      collaborators.remove(as_ben, made, ben)
+      expect(access.level_of(as_ben, made)).to_be_nil()
+      expect(
+        collaborators.of(as_ada, made).records.map(@(one) => one.account.name),
+      ).to_be(['eve'])
+    })
+
+    it('gives deploy keys access to one repository', @{
+      var engine = new({ name: 'engine' })
+      var other = new({ name: 'other' })
+      var key = deploy_keys.add(as_ada, engine, { title: '', content: KEY })
+      var context = visitor(conn, settings)
+
+      context.deploy_key = deploy_keys.by_fingerprint(
+        as_visitor,
+        key.fingerprint,
+      )
+      expect(key.title).to_be('ssh-ed25519')
+      expect(access.level_of(context, engine)).to_be('read')
+      expect(access.level_of(context, other)).to_be_nil()
+      context.deploy_key.can_write = true
+      expect(access.level_of(context, engine)).to_be('write')
+
+      # A key identifies either a user or a repository.
+      expect(
+        problems_of(@{
+          deploy_keys.add(as_ada, other, { title: 'x', content: KEY })
+        }),
+      ).to_have_key('content')
+      expect(
+        problems_of(@{
+          ssh_keys.add(as_ben, ben, { title: 'x', content: KEY })
+        }),
+      ).to_have_key('content')
+      expect(@{
+        deploy_keys.of(as_ben, engine)
+      }).to_raise(NotFound)
+      deploy_keys.remove(as_ada, engine, key.id)
+      expect(deploy_keys.of(as_ada, engine)).to_be_empty()
+      ssh_keys.add(as_ben, ben, { title: 'x', content: KEY })
+      expect(
+        problems_of(@{
+          deploy_keys.add(as_ada, other, { title: 'x', content: KEY })
+        }),
+      ).to_have_key('content')
+    })
+
+    it('describes every action in the audit log', @{
+      var made = new({ name: 'engine', readme: true })
+
+      collaborators.add(as_ada, made, 'ben', 'read')
+      collaborators.change(as_ada, made, ben, 'write')
+      collaborators.remove(as_ada, made, ben)
+
+      var key = deploy_keys.add(as_ada, made, { title: 'ci', content: KEY })
+
+      deploy_keys.remove(as_ada, made, key.id)
+      repositories.edit(as_ada, made, { description: 'x' })
+      repositories.rename(as_ada, made, 'motor')
+      repositories.set_visibility(as_ada, made, 'public')
+      repositories.set_archived(as_ada, made, true)
+      repositories.set_archived(as_ada, made, false)
+      repositories.delete(as_ada, made)
+      repositories.delete(as_ada, repositories.restore(as_ada, made.id))
+      repositories.purge(as_ada, made.id)
+
+      var entries = audit.about(as_ada, ada, 1).records
+
+      expect(entries).to_have_length(15)
+
+      # An unknown action would be shown as its internal name.
+      for entry in entries {
+        expect(audit.sentence(entry)).not.to_contain(entry.action)
+        expect(audit.sentence(entry)).to_contain('ada/')
+      }
+    })
+
+    it('gives administrators control without access to the content', @{
+      var made = new({ name: 'engine' })
+
+      conn.update('accounts', { is_admin: true }, { id: eve.id })
+      eve = accounts.find(as_visitor, eve.id)
+
+      var as_admin = as_visitor.acting(eve)
+
+      expect(access.level_of(as_admin, made)).to_be_nil()
+      expect(repositories.everything(as_admin, { words: 'ADA' }).total).to_be(1)
+      expect(@{
+        repositories.delete_any(as_ben, made.id)
+      }).to_raise(NotFound)
+      repositories.delete_any(as_admin, made.id)
+      expect(repositories.everything(as_admin, { is_deleted: true }).total)
+          .to_be(1)
+      repositories.restore(as_admin, made.id)
+      expect(repositories.everything(as_admin, {}).total).to_be(1)
+    })
+
+    it('builds the addresses for Git', @{
+      var made = new({ name: 'engine' })
+      var ssh_at = @(values) {
+        return addresses.over_ssh(with_mail(database, values), made)
+      }
+
+      expect(addresses.over_http(settings, made))
+          .to_be('https://git.example.com/ada/engine.git')
+      expect(addresses.over_ssh(settings, made))
+          .to_be('ssh://git@git.example.com:2222/ada/engine.git')
+      expect(
+        ssh_at({
+          url: 'https://git.example.com',
+          'ssh.public_host': 'ssh.example.com',
+          'ssh.public_port': '22',
+        }),
+      )
+          .to_be('git@ssh.example.com:ada/engine.git')
+      expect(ssh_at({ url: 'https://git.example.com', 'ssh.enabled': 'false' }))
+          .to_be_nil()
+    })
+  })
+}

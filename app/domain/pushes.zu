@@ -1,0 +1,444 @@
+/**
+ * @module app.domain.pushes
+ *
+ * The rules for pushes, and what happens after one.
+ *
+ * Git keeps new objects separate until `accept()` has approved the push, so a
+ * rejected push leaves nothing behind.
+ */
+
+import sql.model { Definition, Model }
+
+import ..db
+import ..errors { GitangoError }
+import ..git
+import ..git.store
+import ..jobs.queue
+import ..words { file_size }
+import .lfs
+
+/**
+ * A push.
+ */
+class Push < Model {
+  var id
+  var repository_id
+  var account_id
+  var deploy_key_id
+  var via
+  var refs
+  var created_at
+
+  static define(model: Definition) {
+    model.cast('refs', 'json')
+  }
+}
+
+/**
+ * Raised when a push isn't allowed. The message can have several lines.
+ */
+class Rejected < GitangoError {
+  @new(lines: list) {
+    parent('\n'.join(lines))
+    self.status = 422
+    self.code = 'push_rejected'
+  }
+}
+
+# The number of files or objects a message lists.
+var _SHOWN = 5
+
+# The number of new commits that are searched for the names of files.
+var _TIPS = 50
+
+# How much output is processed at once, in bytes.
+var _PIECE = 1048576
+
+# How long Git's cleanup waits after a push, in seconds, so it runs once for
+# several pushes.
+var _CLEAN_AFTER = 300
+
+var _BRANCHES = 'refs/heads/'
+
+/**
+ * Reads the changes that Git passes to a hook.
+ *
+ * @param bytes sent: a line with the old object, the new object and the ref
+ *    for each change
+ * @returns list: `{ ref, before, after }`
+ * @throws Rejected if a name isn't UTF-8
+ */
+def read(sent: bytes) {
+  var text = sent.to_string()
+
+  # Bytes that aren't UTF-8 are replaced in the text.
+  if text.to_bytes() != sent {
+    raise Rejected(['Branch and tag names have to be UTF-8.'])
+  }
+
+  return text.split('\n').filter(@(line) => !line.is_empty()).map(@(line) {
+    var parts = line.split(' ')
+
+    return { ref: ' '.join(parts[2,]), before: parts[0], after: parts[1] }
+  })
+}
+
+/**
+ * Checks a push before it's accepted.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param list refs: from `read()`
+ * @param ?string fresh: the folder with the new objects, or `nil` if there
+ *    aren't any
+ * @param ?string known: the folder with the repository's objects
+ * @throws Rejected
+ */
+def accept(context, repository, refs: list, fresh: ?string, known: ?string) {
+  var home = _BRANCHES + repository.default_branch
+
+  for change in refs {
+    if change.after == store.NOTHING {
+      if change.ref == home {
+        raise Rejected([
+          "${repository.default_branch} is the default branch and can't be deleted.",
+          'Change the default branch in the repository settings first.',
+        ])
+      }
+
+      continue
+    }
+
+    # Commits can be opened by their hash, so a branch with such a name would
+    # be ambiguous.
+    if change.ref.match('/^refs\\/(heads|tags)\\/[0-9a-f]{40}$/i') {
+      raise Rejected([
+        "A branch or tag name can't look like a commit hash: ${change.ref.split('/').last()}",
+      ])
+    }
+  }
+
+  if fresh != nil {
+    _check_objects(
+      context,
+      repository,
+      refs.filter(@(change) => change.after != store.NOTHING),
+      { GIT_OBJECT_DIRECTORY: fresh },
+      { GIT_OBJECT_DIRECTORY: fresh, GIT_ALTERNATE_OBJECT_DIRECTORIES: known },
+    )
+  }
+}
+
+# Checks the size of new files, and that the content of files in Git LFS was
+# uploaded. `only` is the environment for the new objects, and `all` the one
+# that includes the others.
+def _check_objects(context, repository, refs, only, all) {
+  var folder = store.path_of(context.config, repository.id)
+  var limit = context.config.get('git.max_file_size')
+  var large = []
+  var small = []
+
+  # Only numbers with as many digits as the limit can be over it.
+  var over = '/^blob ([0-9]{${"${limit}".length()},}) ([0-9a-f]{40})$/m'
+
+  _each_piece(folder, only, @(text) {
+    if limit > 0 {
+      var found = text.matches(over)
+
+      if found {
+        for position, size in found[1] {
+          if size.to_number() > limit {
+            large.append({ oid: found[2][position], size: size.to_number() })
+          }
+        }
+      }
+    }
+
+    # The files that Git LFS stores in place of the content are this long.
+    var found = text.matches('/^blob (1[0-9]{2}) ([0-9a-f]{40})$/m')
+
+    if found {
+      for position, size in found[1] {
+        small.append({ oid: found[2][position], size: size.to_number() })
+      }
+    }
+  })
+
+  # Git adds existing objects to the new ones if it needs them to unpack the
+  # others.
+  large = large.filter(@(blob) {
+    return git
+            .run(
+              ['cat-file', '-e', blob.oid],
+              {
+                folder,
+                allow: [1, 128],
+              },
+            )
+            .status !=
+        0
+  })
+
+  if !large.is_empty() {
+    raise _too_large(folder, all, refs, large, limit)
+  }
+
+  _check_lfs(context, repository, folder, only, all, refs, small)
+}
+
+# Passes the list of objects to `body` in pieces that end with a line break.
+def _each_piece(folder, env, body) {
+  var process = git.start(
+    [
+      'cat-file',
+      '--batch-all-objects',
+      '--unordered',
+      '--batch-check=%(objecttype) %(objectsize) %(objectname)',
+    ],
+    { folder, env, max_buffer: _PIECE * 4 },
+  )
+  var rest = ''
+
+  while true {
+    var data = process.read_stdout(_PIECE)
+
+    if data.is_empty() {
+      break
+    }
+
+    var text = rest + data.to_string()
+    var end = text.last_index_of('\n') + 1
+
+    body(text[0, end])
+    rest = text[end,]
+  }
+
+  if process.wait() != 0 {
+    raise Error(
+      "couldn't list the new objects: ${process.read_stderr().to_string()}",
+    )
+  }
+}
+
+# The paths of objects in the new commits, by object.
+def _paths_of(folder, env, refs, oids) {
+  var wanted = {}
+  var found = {}
+
+  for oid in oids {
+    wanted[oid] = true
+  }
+
+  for line in git.lines(
+    ['rev-list', '--objects'] +
+        refs.take(_TIPS).map(@(change) => change.after) +
+        ['--not', '--all'],
+    { folder, env },
+  ) {
+    var oid = line[0, 40]
+
+    if wanted.contains(oid) and line.length() > 41 {
+      found[oid] = line[41,]
+    }
+  }
+
+  return found
+}
+
+# The first few entries of a list for a message, and how many more there are.
+def _some(entries, describe) {
+  var lines = entries.take(_SHOWN).map(@(entry) => '  ' + describe(entry))
+
+  if entries.length() > _SHOWN {
+    lines.append('  and ${entries.length() - _SHOWN} more')
+  }
+
+  return lines
+}
+
+def _too_large(folder, env, refs, large, limit) {
+  var names = _paths_of(folder, env, refs, large.map(@(blob) => blob.oid))
+
+  return Rejected(
+    ["Files can't be larger than ${file_size(limit)}:"] +
+        _some(large, @(blob) {
+          return '${names.get(blob.oid, blob.oid)} (${file_size(blob.size)})'
+        }) +
+        [
+          'Remove them from your commits, or store them with Git LFS: https://git-lfs.com',
+        ],
+  )
+}
+
+def _check_lfs(context, repository, folder, only, all, refs, small) {
+  var pointers = _pointers(folder, only, small)
+
+  if pointers.is_empty() {
+    return
+  }
+
+  var missing = lfs.missing(context, repository, pointers.keys())
+
+  if missing.is_empty() {
+    return
+  }
+
+  var names = _paths_of(folder, all, refs, missing.map(@(oid) => pointers[oid]))
+
+  raise Rejected(
+    ["The content of these files wasn't uploaded to Git LFS:"] +
+        _some(missing, @(oid) => names.get(pointers[oid], oid)) +
+        [
+          'Install Git LFS and run: git lfs push --all origin',
+          'Then push again.',
+        ],
+  )
+}
+
+# Finds the files in Git LFS among small objects. Returns the Git object by the
+# identifier of the content.
+def _pointers(folder, env, small) {
+  var found = {}
+
+  if small.is_empty() {
+    return found
+  }
+
+  var data = git
+      .run(
+        ['cat-file', '--batch=%(objectname)'],
+        { folder, env, input: ''.join(small.map(@(blob) => blob.oid + '\n')) },
+      )
+      .output
+  var start = lfs.POINTER.to_bytes()
+  var at = 0
+
+  for blob in small {
+    # Each object follows its name, and ends with a line break.
+    at += 41
+
+    if data[at, at + start.length()] == start {
+      var oid = data[at, at + blob.size].to_string().match(
+        '/^oid sha256:([0-9a-f]{64})$/m',
+      )
+
+      if oid {
+        found[oid[1]] = blob.oid
+      }
+    }
+
+    at += blob.size + 1
+  }
+
+  return found
+}
+
+/**
+ * Records a push after Git has updated the refs, and queues the work that
+ * follows.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param list refs: from `read()`
+ * @param string via: `http`, `ssh` or `web`
+ */
+def record(context, repository, refs: list, via: string) {
+  var now = db.now_ms()
+  var changes = { pushed_at: now, updated_at: now }
+  var home = _new_home(context, repository, refs)
+
+  if home != nil {
+    store.set_head(context.config, repository.id, home)
+    changes['default_branch'] = home
+  }
+
+  db.write(context.db, @(conn) {
+    var push = conn.model(Push).create({
+      repository_id: repository.id,
+      account_id: context.actor == nil ? nil : context.actor.id,
+      deploy_key_id: context.deploy_key == nil ? nil : context.deploy_key.id,
+      via,
+      refs,
+      created_at: now,
+    })
+
+    db.change(conn, repository, changes)
+    queue.enqueue(conn, 'push.process', { id: push.id }, { priority: 1 })
+  })
+}
+
+# The new default branch, if the current one doesn't exist. This is the case
+# after the first push to an empty repository.
+def _new_home(context, repository, refs) {
+  var pushed = refs
+      .filter(
+        @(change) => change.ref.starts_with(_BRANCHES) and
+            change.after != store.NOTHING,
+      )
+      .map(@(change) => change.ref[_BRANCHES.length(),])
+
+  if pushed.is_empty() or
+      pushed.contains(repository.default_branch) or
+      store.has_branch(
+        context.config,
+        repository.id,
+        repository.default_branch,
+      ) {
+    return nil
+  }
+
+  return pushed.contains('master') ? 'master' : pushed[0]
+}
+
+/**
+ * The job that follows a push.
+ *
+ * @param JobContext context
+ * @param dict payload: the `id` of the push
+ */
+def process(context, payload: dict) {
+  var push = context.db.model(Push).find_by({ id: payload.id })
+
+  # The repository may have been deleted.
+  if push == nil {
+    return
+  }
+
+  _measure(context, push.repository_id)
+  queue.enqueue(
+    context.db,
+    'repos.clean',
+    { id: push.repository_id },
+    {
+      key: 'repos.clean:${push.repository_id}',
+      delay: _CLEAN_AFTER,
+      priority: 9,
+    },
+  )
+}
+
+# Updates the size without changing when the repository was updated.
+def _measure(context, id) {
+  context.db.update(
+    'repositories',
+    { size: store.size(context.config, id) },
+    { id },
+  )
+}
+
+/**
+ * The job that packs a repository.
+ *
+ * @param JobContext context
+ * @param dict payload: the `id` of the repository
+ */
+def clean(context, payload: dict) {
+  if context.db.count('repositories', { id: payload.id, state: 'ready' }) == 0 {
+    return
+  }
+
+  store.clean(context.config, payload.id, @{
+    context.renew()
+  })
+  _measure(context, payload.id)
+}

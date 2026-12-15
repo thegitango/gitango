@@ -53,6 +53,28 @@ Gitango won't start if the configuration contains an unknown setting.
 | `web.redirect_port` | None, or 80 with `web.auto_certificate` | Port that redirects HTTP requests to HTTPS. |
 | `web.trusted_proxies` | None | IP addresses or ranges of your [load balancers](https.md#behind-a-load-balancer). |
 
+## SSH
+
+See [Git over SSH](ssh.md).
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| `ssh.enabled` | `true` | Allow Git over SSH. |
+| `ssh.host` | The value of `web.host` | Address to listen on. |
+| `ssh.port` | `2222` | Port to listen on. |
+| `ssh.public_host` | The host in `url` | Host in the SSH addresses of repositories. |
+| `ssh.public_port` | The value of `ssh.port` | Port in the SSH addresses of repositories. Set this if a load balancer or container forwards a different port. |
+| `ssh.workers` | `32` | Maximum number of concurrent SSH connections. |
+| `ssh.max_per_address` | `16` | Maximum number of concurrent SSH connections for each IP address. Set to `0` for no limit. |
+
+## Git
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| `git.max_file_size` | `104857600` | Maximum size of a single file in a push, in bytes. Set to `0` for no limit. |
+| `git.max_push_size` | `2147483648` | Maximum size of a push, in bytes. Set to `0` for no limit. |
+| `lfs.max_file_size` | `5368709120` | Maximum size of a file in Git LFS, in bytes. Set to `0` for no limit. |
+
 ## API
 
 | Setting | Default | Description |

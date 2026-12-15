@@ -1,0 +1,241 @@
+/**
+ * @module app.domain.collaborators
+ *
+ * Users who were added to a repository.
+ */
+
+import sql.model { Definition, Model }
+
+import ..db
+import ..errors { Conflict, Invalid, NotFound }
+import ..mail
+import ..mail.messages
+import .access
+import .accounts
+import .accounts { Account }
+import .audit
+import .emails
+import .limits
+
+/**
+ * The access of a user to a repository.
+ */
+class Collaborator < Model {
+  var id
+  var repository_id
+  var account_id
+  var level = 'read'
+  var added_by
+  var created_at
+
+  /**
+   * @type Account
+   */
+  var account
+
+  static define(model: Definition) {
+    model.belongs_to('account', Account)
+  }
+}
+
+# Maximum number of collaborators per repository.
+var _MOST = 1000
+
+/**
+ * The collaborators of a repository.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param ?number page: starts at 1
+ * @param ?number size
+ * @returns dict: `records`, `page`, `pages` and `total`
+ */
+def of(context, repository, page: ?number, size: ?number) {
+  return context.db
+      .model(Collaborator)
+      .include('account')
+      .where({ repository_id: repository.id })
+      .where(
+        'account_id in (select id from accounts where suspended_at is null)',
+      )
+      .order('id')
+      .page(page == nil ? 1 : page, size == nil ? 50 : size)
+}
+
+def _find(context, repository, account) {
+  return context.db.model(Collaborator).find_by({
+    repository_id: repository.id,
+    account_id: account.id,
+  })
+}
+
+def _check_level(level) {
+  if !access.LEVELS.contains(level) {
+    raise Invalid('Select an access level.', 'level')
+  }
+}
+
+def _record(context, action, repository, account, details) {
+  var noted = { repository: repository.path(), user: account.name }
+
+  noted.extend(details)
+  audit.record(context, action, repository.owner, noted)
+}
+
+/**
+ * Adds a user, or changes the access of one who was added before. New
+ * collaborators get an email.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string name: a username or a confirmed email address
+ * @param string level: one of `access.LEVELS`
+ * @returns Collaborator
+ * @throws Invalid
+ */
+def add(context, repository, name: string, level: string) {
+  access.check(context, repository, 'admin')
+  _check_level(level)
+
+  var account = _person(context, name.trim())
+
+  if account.id == repository.owner_id {
+    raise Invalid('${account.name} owns this repository.', 'name')
+  }
+
+  var before = _find(context, repository, account)
+
+  if before != nil {
+    before.account = account
+    _change(context, repository, before, level)
+
+    return before
+  }
+
+  if context.db.count('collaborators', { repository_id: repository.id }) >=
+      _MOST {
+    raise Conflict('A repository can have up to ${_MOST} collaborators.')
+  }
+
+  limits.take(
+    context,
+    'collaborators added by ${context.actor == nil ? 0 : context.actor.id}',
+    200,
+    3600,
+  )
+
+  return db.write(context.db, @(conn) {
+    var added = conn.model(Collaborator).create({
+      repository_id: repository.id,
+      account_id: account.id,
+      level,
+      added_by: context.actor == nil ? nil : context.actor.id,
+      created_at: db.now_ms(),
+    })
+    var main = emails.primary(context, account)
+
+    added.account = account
+    _record(context, 'collaborator.add', repository, account, { level })
+
+    if main != nil and main.is_confirmed() {
+      mail.post(
+        context,
+        main.address,
+        messages.added_to_repository(
+          context.config,
+          account,
+          repository,
+          context.actor,
+          level,
+        ),
+      )
+    }
+
+    return added
+  })
+}
+
+# Finds the user that was entered in the form.
+def _person(context, name) {
+  if name.is_empty() {
+    raise Invalid('Enter a username or email address.', 'name')
+  }
+
+  var account = name.contains('@')
+      ? emails.owner_of(context, name)
+      : accounts.by_name(context, name)
+
+  if account == nil or account.kind != 'person' or account.is_suspended() {
+    raise Invalid('User ${name} not found.', 'name')
+  }
+
+  return account
+}
+
+def _change(context, repository, collaborator, level) {
+  if collaborator.level == level {
+    return
+  }
+
+  db.write(context.db, @(conn) {
+    db.change(conn, collaborator, { level })
+    _record(context, 'collaborator.change', repository, collaborator.account, {
+      level,
+    })
+  })
+}
+
+/**
+ * Finds a collaborator by account.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param Account account
+ * @returns Collaborator
+ * @throws NotFound
+ */
+def find(context, repository, account) {
+  var found = _find(context, repository, account)
+
+  if found == nil {
+    raise NotFound("${account.name} isn't a collaborator.")
+  }
+
+  found.account = account
+
+  return found
+}
+
+/**
+ * Changes the access level of a collaborator.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param Account account
+ * @param string level
+ */
+def change(context, repository, account, level: string) {
+  access.check(context, repository, 'admin')
+  _check_level(level)
+  _change(context, repository, find(context, repository, account), level)
+}
+
+/**
+ * Removes a collaborator. Users can also remove themselves.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param Account account
+ */
+def remove(context, repository, account) {
+  if context.actor == nil or context.actor.id != account.id {
+    access.check(context, repository, 'admin')
+  }
+
+  var found = find(context, repository, account)
+
+  db.write(context.db, @(conn) {
+    found.delete(conn)
+    _record(context, 'collaborator.remove', repository, account, {})
+  })
+}
