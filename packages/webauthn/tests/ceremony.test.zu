@@ -1,0 +1,327 @@
+import convert
+import crypto
+import hash
+import json
+import test { * }
+
+import ..app { WebAuthnError, authenticate, challenge, register }
+import ..app.cbor
+import ..app.encoding { decode, encode }
+
+# An authenticator that does what it's told, right or wrong.
+class Authenticator {
+  var key = crypto.ecdsa.generate('P-256')
+  var id = crypto.random_bytes(16)
+  var site = 'git.example.com'
+  var origin = 'https://git.example.com'
+  var flags = 0x1d
+  var count = 0
+
+  _data(with_key) {
+    var data = hash.sha256(self.site, true)
+
+    data.append(self.flags | (with_key ? 0x40 : 0))
+
+    for shift in [24, 16, 8, 0] {
+      data.append((self.count >> shift) & 255)
+    }
+
+    if with_key {
+      data.extend(bytes(16))
+      data.append(0)
+      data.append(self.id.length())
+      data.extend(self.id)
+
+      # The map { 1: 2, 3: -7, -1: 1, -2: x, -3: y }.
+      data.extend(convert.hex_to_bytes('a5010203262001215820'))
+      data.extend(self.key.public_key[1, 33])
+      data.extend(convert.hex_to_bytes('225820'))
+      data.extend(self.key.public_key[33, 65])
+    }
+
+    return data
+  }
+
+  _client(type, asked) {
+    return json.encode({
+      type,
+      challenge: asked,
+      origin: self.origin,
+      crossOrigin: false,
+    }).to_bytes()
+  }
+
+  create(asked) {
+    var data = self._data(true)
+    var statement = convert.hex_to_bytes(
+      'a363666d74646e6f6e656761747453746d74a068617574684461746158',
+    )
+
+    statement.append(data.length())
+    statement.extend(data)
+
+    return {
+      id: encode(self.id),
+      type: 'public-key',
+      response: {
+        clientDataJSON: encode(self._client('webauthn.create', asked)),
+        attestationObject: encode(statement),
+        transports: ['internal', 'hybrid', 7, '<b>'],
+      },
+    }
+  }
+
+  sign(asked) {
+    var data = self._data(false)
+    var client = self._client('webauthn.get', asked)
+    var signed = data.clone()
+
+    signed.extend(hash.sha256(client, true))
+
+    return {
+      id: encode(self.id),
+      type: 'public-key',
+      response: {
+        clientDataJSON: encode(client),
+        authenticatorData: encode(data),
+        signature: encode(crypto.ecdsa.sign(self.key.private_pem, signed)),
+      },
+    }
+  }
+}
+
+def expected(asked) {
+  return {
+    challenge: asked,
+    origins: ['https://git.example.com'],
+    site: 'git.example.com',
+    verify_user: true,
+  }
+}
+
+def reason_for(action) {
+  catch {
+    action()
+  } as problem
+
+  return instance_of(problem, WebAuthnError) ? problem.reason : problem
+}
+
+describe('A passkey', @{
+
+  var device = nil
+  var asked = nil
+  var known = nil
+
+  # A sign in with whatever the device has been changed to.
+  var try_signing = @{
+    return reason_for(@{
+      authenticate(device.sign(asked), known)
+    })
+  }
+
+  before_each(@{
+    device = Authenticator()
+    asked = challenge()
+    known = expected(asked)
+    known.extend(register(device.create(asked), known))
+  })
+
+  it('is described by what was sent', @{
+    expect(known.id).to_be(encode(device.id))
+    expect(known.public_key).to_start_with('-----BEGIN PUBLIC KEY-----')
+    expect(known.algorithm).to_be(-7)
+    expect(known.transports).to_equal(['internal', 'hybrid'])
+    expect(known.is_verified).to_be_true()
+    expect(known.is_backed_up).to_be_true()
+  })
+
+  it('signs in', @{
+    var seen = authenticate(device.sign(asked), known)
+
+    expect(seen)
+        .to_equal({ sign_count: 0, is_verified: true, is_backed_up: true })
+  })
+
+  it('answers only the challenge it was given', @{
+    expect(
+      reason_for(@{
+        authenticate(device.sign(challenge()), known)
+      }),
+    ).to_be('challenge')
+  })
+
+  it('works on its own site only', @{
+    device.origin = 'https://git.example.net'
+    expect(try_signing()).to_be('origin')
+
+    device.origin = 'https://git.example.com'
+    device.site = 'example.com'
+    expect(try_signing()).to_be('site')
+  })
+
+  it('has to say that somebody was there, and who', @{
+    device.flags = 0x04
+    expect(try_signing()).to_be('unverified')
+
+    device.flags = 0x01
+    expect(try_signing()).to_be('unverified')
+
+    known['verify_user'] = false
+    expect(try_signing()).to_be_nil()
+  })
+
+  it('fits one key', @{
+    var other = Authenticator()
+
+    other.id = device.id
+
+    expect(
+      reason_for(@{
+        authenticate(other.sign(asked), known)
+      }),
+    ).to_be('signature')
+  })
+
+  it('gives itself away when it has been copied', @{
+    device.count = 5
+    expect(authenticate(device.sign(asked), known).sign_count).to_be(5)
+
+    known['sign_count'] = 5
+    expect(try_signing()).to_be('copied')
+
+    device.count = 6
+    expect(try_signing()).to_be_nil()
+
+    device.count = 0
+    expect(try_signing()).to_be('copied')
+  })
+
+  it('is not taken for a new one, or the other way round', @{
+    var signing = device.sign(asked)
+    var making = device.create(asked)
+
+    signing.response['attestationObject'] = making.response.attestationObject
+
+    expect(
+      reason_for(@{
+        register(signing, known)
+      }),
+    ).to_be('malformed')
+  })
+
+  it('refuses anything that makes no sense', @{
+    var whole = device.create(asked)
+
+    for broken in [
+      nil,
+      'text',
+      {},
+      { type: 'public-key' },
+      { type: 'public-key', id: 'a', response: {} },
+      {
+        type: 'public-key',
+        id: 'a',
+        response: { clientDataJSON: 5 },
+      },
+      { type: 'public-key', id: 'other', response: whole.response },
+    ] {
+      var given = broken
+
+      expect(
+        reason_for(@{
+          register(given, known)
+        }),
+      ).to_be('malformed')
+    }
+  })
+
+  it('survives being cut off anywhere', @{
+    var whole = device.create(asked)
+    var statement = decode(whole.response.attestationObject)
+    var length = statement.length()
+
+    for end in 1..length {
+      whole.response['attestationObject'] = encode(statement[0, end])
+
+      expect(
+        reason_for(@{
+          register(whole, known)
+        }),
+      ).to_be('malformed')
+    }
+  })
+})
+
+describe('A challenge', @{
+  it('is never the same twice', @{
+    expect(challenge()).to_have_length(43)
+    expect(challenge() == challenge()).to_be_false()
+  })
+})
+
+describe('CBOR', @{
+
+  # From appendix A of RFC 8949.
+  for each in [
+    ['00', 0],
+    ['17', 23],
+    ['1818', 24],
+    ['1903e8', 1000],
+    ['1a000f4240', 1000000],
+    ['1b000000e8d4a51000', 1000000000000],
+    ['20', -1],
+    ['3863', -100],
+    ['3903e7', -1000],
+    ['f4', false],
+    ['f5', true],
+    ['f6', nil],
+    ['6449455446', 'IETF'],
+    ['62c3bc', 'ü'],
+    [
+      '8301820203820405',
+      [
+        1,
+        [2, 3],
+        [4, 5],
+      ],
+    ],
+    [
+      'a26161016162820203',
+      {
+        a: 1,
+        b: [2, 3],
+      },
+    ],
+    ['c074323031332d30332d32315432303a30343a30305a', '2013-03-21T20:04:00Z'],
+  ] {
+    var pair = each
+
+    it('reads ${pair[0]}', @{
+      var found = cbor.decode(convert.hex_to_bytes(pair[0]))
+
+      expect(found.value).to_equal(pair[1])
+      expect(found.end).to_be(pair[0].length() / 2)
+    })
+  }
+
+  for each in [
+    '',
+    '18',
+    '62',
+    '5f42010243030405ff',
+    '9f01ff',
+    'a2616101616102',
+    '81' * 12 + '00',
+    '9b00ffffffffffffff',
+    '1bffffffffffffffff',
+  ] {
+    var text = each
+
+    it('refuses ${text.is_empty() ? "nothing at all" : text}', @{
+      expect(@{
+        cbor.decode(convert.hex_to_bytes(text))
+      }).to_raise_instance_of(cbor.CborError)
+    })
+  }
+})

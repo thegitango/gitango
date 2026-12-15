@@ -1,0 +1,485 @@
+/**
+ * @module app.key
+ *
+ * Public keys. A key is a main key with the names of its owner and any
+ * number of subkeys, held together by signatures the main key makes. Only
+ * what those signatures vouch for counts.
+ */
+
+import hash
+
+import @.algorithms
+import @.armor
+import @.errors { OpenPgpError }
+import @.reader {
+  PUBLIC_KEY,
+  PUBLIC_SUBKEY,
+  Reader,
+  SIGNATURE,
+  USER,
+  hexadecimal,
+  packed,
+  packets,
+}
+import @.signature {
+  BY_SUBKEY,
+  KEY,
+  KEY_REVOKED,
+  NAMES,
+  NAME_REVOKED,
+  SUBKEY,
+  SUBKEY_REVOKED,
+  Signature,
+  key_id_of,
+}
+
+# The flag that says a key is for signing.
+var _SIGNS = 2
+
+/**
+ * A name on a key.
+ */
+class User {
+
+  /**
+   * The name as it was written, usually `Ada <ada@example.com>`.
+   * @type string
+   */
+  var text
+
+  /**
+   * The address in it, in lowercase, or `nil`.
+   * @type ?string
+   */
+  var email
+
+  /**
+   * Whether the key's owner took this name back.
+   * @type bool
+   */
+  var is_revoked = false
+
+  /**
+   * Whether it's the one the owner goes by.
+   * @type bool
+   */
+  var is_primary = false
+
+  @new(text: string) {
+    self.text = text
+
+    var found = text.match('/<([^<>\s]+@[^<>\s]+)>\s*$/')
+
+    if !found {
+      found = text.match('/^([^<>\s]+@[^<>\s]+)$/')
+    }
+
+    self.email = found ? found[1].lower() : nil
+  }
+}
+
+/**
+ * A subkey, and the part a main key has in common with one.
+ */
+class SubKey {
+
+  /**
+   * The full name: 40 hexadecimal digits, or 64 for the newest kind.
+   * @type string
+   */
+  var fingerprint
+
+  /**
+   * The short name: 16 hexadecimal digits.
+   * @type string
+   */
+  var key_id
+
+  /**
+   * What kind of key it is, such as `Ed25519` or `RSA 4096`.
+   * @type string
+   */
+  var kind
+
+  /**
+   * In seconds since 1970.
+   * @type number
+   */
+  var created_at
+
+  /**
+   * When it runs out, or `nil`.
+   * @type ?number
+   */
+  var expires_at
+
+  /**
+   * When it was taken back, or `nil`.
+   * @type ?number
+   */
+  var revoked_at
+
+  /**
+   * Whether signatures from before it was taken back stay good.
+   * @type bool
+   */
+  var is_soft = false
+
+  /**
+   * Whether it may sign documents.
+   * @type bool
+   */
+  var can_sign = false
+
+  /**
+   * The number OpenPGP has for its kind.
+   * @type number
+   */
+  var algorithm
+
+  /**
+   * What's needed to check a signature, or `nil` when it can't make any.
+   * @type ?dict
+   */
+  var material
+
+  # The bytes other signatures are put under.
+  var framed
+
+  /**
+   * @param bytes body: the packet, without its header
+   */
+  @new(body: bytes) {
+    var reader = Reader(body)
+    var version = reader.number(1)
+
+    if version != 4 and version != 6 {
+      raise OpenPgpError(
+        version < 4
+            ? 'This key is of a kind that was given up in 1998. Make a new one.'
+            : "This key is of a kind we can't read.",
+      )
+    }
+
+    self.created_at = reader.number(4)
+    self.algorithm = reader.number(1)
+
+    if version == 6 {
+      reader.number(4)
+    }
+
+    var found = algorithms.public_key(self.algorithm, reader)
+
+    self.kind = found.name
+    self.material = found.material
+    self.framed = bytes(0)
+    self.framed.append(version == 6 ? 0x9b : 0x99)
+    self.framed.extend(packed(body.length(), version == 6 ? 4 : 2))
+    self.framed.extend(body)
+    self.fingerprint = hexadecimal(
+      version == 6
+          ? hash.sha256(self.framed, true)
+          : hash.sha1(self.framed, true),
+    )
+    self.key_id = key_id_of(self.fingerprint)
+  }
+
+  /**
+   * Takes over what the signature that vouches for it says.
+   *
+   * @param Signature vouching
+   */
+  follow(vouching) {
+    self.can_sign = self.material != nil and
+        (vouching.key_flags == nil or vouching.key_flags & _SIGNS != 0)
+    self.expires_at = vouching.key_lasts == nil
+        ? nil
+        : self.created_at + vouching.key_lasts
+  }
+
+  /**
+   * Takes it back.
+   *
+   * @param Signature revocation
+   */
+  revoke(revocation) {
+    # One without a good excuse spoils everything the key ever signed.
+    if self.revoked_at == nil or (self.is_soft and !revocation.is_soft) {
+      self.revoked_at = revocation.created_at
+      self.is_soft = revocation.is_soft
+    }
+  }
+}
+
+/**
+ * Somebody's public key.
+ */
+class Key < SubKey {
+
+  /**
+   * The names on it, the main one first.
+   * @type list
+   */
+  var users = []
+
+  /**
+   * @type list
+   */
+  var subkeys = []
+
+  /**
+   * @param bytes body: the packet of the main key
+   */
+  @new(body: bytes) {
+    parent(body)
+    self.users = []
+    self.subkeys = []
+  }
+
+  /**
+   * Addresses on the key that its owner hasn't taken back.
+   *
+   * @returns list
+   */
+  emails() {
+    var found = []
+
+    for user in self.users {
+      if !user.is_revoked and
+          user.email != nil and
+          !found.contains(user.email) {
+        found.append(user.email)
+      }
+    }
+
+    return found
+  }
+
+  /**
+   * The main key or the subkey with this name.
+   *
+   * @param ?string fingerprint
+   * @param ?string key_id: used when there's no fingerprint
+   * @returns Key|SubKey|nil
+   */
+  part_named(fingerprint: ?string, key_id: ?string) {
+    for part in [self] + self.subkeys {
+      if fingerprint == nil
+          ? part.key_id == key_id
+          : part.fingerprint == fingerprint {
+        return part
+      }
+    }
+
+    return nil
+  }
+}
+
+/**
+ * Reads every public key in a text.
+ *
+ * @param string text: from `-----BEGIN PGP PUBLIC KEY BLOCK-----` on
+ * @returns list: of `Key`
+ * @throws OpenPgpError when there's none, or one that isn't held together
+ *    by proper signatures
+ */
+def read_keys(text: string) {
+  if text.contains('-----BEGIN PGP PRIVATE KEY BLOCK-----') {
+    raise OpenPgpError(
+      "That's your private key. Keep it to yourself, and paste the public one instead.",
+    )
+  }
+
+  var keys = []
+
+  for block in armor.open(text, 'PUBLIC KEY BLOCK') {
+    for group in _groups(packets(block)) {
+      keys.append(_key(group))
+    }
+  }
+
+  if keys.is_empty() {
+    raise OpenPgpError("There's no public key in it.")
+  }
+
+  return keys
+}
+
+# Puts the packets of each key together: the main key, then each name and
+# subkey with the signatures under it.
+def _groups(list_of_packets) {
+  var groups = []
+  var part = nil
+
+  for packet in list_of_packets {
+    if packet.tag == PUBLIC_KEY {
+      part = { tag: PUBLIC_KEY, body: packet.body, signatures: [] }
+      groups.append([part])
+
+      continue
+    }
+
+    if groups.is_empty() {
+      raise OpenPgpError("There's no public key in it.")
+    }
+
+    if packet.tag == SIGNATURE {
+      # One that can't be read is as good as none.
+      catch {
+        part.signatures.append(Signature(packet.body))
+      } as _unreadable
+
+      continue
+    }
+
+    part = { tag: packet.tag, body: packet.body, signatures: [] }
+    groups.last().append(part)
+  }
+
+  return groups
+}
+
+def _key(parts) {
+  var key = Key(parts[0].body)
+
+  if key.material == nil {
+    raise OpenPgpError(
+      "We can't check signatures from this kind of key (${key.kind}). " +
+          'Make one with Ed25519, or RSA with at least 2048 bits.',
+    )
+  }
+
+  var vouching = _newest(parts[0].signatures, @(signature) {
+    return signature.type == KEY and signature.fits(key, key.framed)
+  })
+
+  for signature in parts[0].signatures {
+    if signature.type == KEY_REVOKED and signature.fits(key, key.framed) {
+      key.revoke(signature)
+    }
+  }
+
+  for part in parts {
+    if part.tag != USER {
+      continue
+    }
+
+    var found = _user(key, part)
+
+    if found == nil {
+      continue
+    }
+
+    if found.user.is_primary {
+      key.users.insert(found.user, 0)
+    } else {
+      key.users.append(found.user)
+    }
+
+    if !found.user.is_revoked and
+        (vouching == nil or found.by.created_at > vouching.created_at) {
+      vouching = found.by
+    }
+  }
+
+  if vouching == nil and key.revoked_at == nil {
+    raise OpenPgpError(
+      "This key has no name on it that it signed itself, so we can't trust it.",
+    )
+  }
+
+  if vouching != nil {
+    key.follow(vouching)
+  }
+
+  for part in parts {
+    if part.tag == PUBLIC_SUBKEY {
+      _add_subkey(key, part)
+    }
+  }
+
+  return key
+}
+
+# A name the key vouches for, and the signature that does.
+def _user(key, part) {
+  var framed = key.framed.clone()
+
+  framed.append(0xb4)
+  framed.extend(packed(part.body.length(), 4))
+  framed.extend(part.body)
+
+  var by = _newest(part.signatures, @(signature) {
+    return NAMES.contains(signature.type) and signature.fits(key, framed)
+  })
+
+  if by == nil {
+    return nil
+  }
+
+  var user = User(part.body.to_string())
+
+  user.is_primary = by.is_primary
+  user.is_revoked = _newest(part.signatures, @(signature) {
+        return signature.type == NAME_REVOKED and
+            signature.created_at >= by.created_at and
+            signature.fits(key, framed)
+      }) !=
+      nil
+
+  return { user, by }
+}
+
+def _add_subkey(key, part) {
+  var subkey = nil
+
+  catch {
+    subkey = SubKey(part.body)
+  } as _unreadable {
+    return
+  }
+
+  var framed = key.framed.clone()
+
+  framed.extend(subkey.framed)
+
+  var by = _newest(part.signatures, @(signature) {
+    return signature.type == SUBKEY and signature.fits(key, framed)
+  })
+
+  if by == nil {
+    return
+  }
+
+  subkey.follow(by)
+
+  # A subkey that signs has to agree. Otherwise anybody could put
+  # somebody else's subkey on their own key and pass for them.
+  if by.embedded == nil or
+      by.embedded.type != BY_SUBKEY or
+      !by.embedded.fits(subkey, framed) {
+    subkey.can_sign = false
+  }
+
+  for signature in part.signatures {
+    if signature.type == SUBKEY_REVOKED and signature.fits(key, framed) {
+      subkey.revoke(signature)
+    }
+  }
+
+  key.subkeys.append(subkey)
+}
+
+# The last one made of those that pass, or `nil`.
+def _newest(signatures, passes) {
+  var newest = nil
+
+  for signature in signatures {
+    if (newest == nil or signature.created_at >= newest.created_at) and
+        passes(signature) {
+      newest = signature
+    }
+  }
+
+  return newest
+}

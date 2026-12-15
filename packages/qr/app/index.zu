@@ -1,0 +1,276 @@
+/**
+ * @module qr
+ *
+ * A QR code encoder. `encode()` turns text into a `QrCode`, which holds the
+ * matrix of modules and nothing about how to draw it, so the same symbol can
+ * be drawn into a PDF, an SVG or anything else that can fill squares.
+ *
+ * ```zuri
+ * import qr
+ *
+ * var code = qr.encode('https://git.example.com/7KQ2M9XA')
+ *
+ * echo code.version
+ * echo code.size
+ * echo code.is_dark(0, 0)
+ * ```
+ *
+ * The matrix leaves out the quiet zone, the light border four modules wide
+ * that readers need around a symbol. Whatever draws the symbol adds it.
+ */
+
+import .tables
+import .segments
+import .reed_solomon
+import .matrix { Matrix, penalty }
+
+/**
+ * Raised when text cannot be encoded with the options given.
+ */
+class QrError < Error {
+
+  /**
+   * @param string message
+   */
+  @new(message) {
+    parent(message)
+    self.type = 'QrError'
+  }
+}
+
+/**
+ * An encoded symbol.
+ */
+class QrCode {
+
+  /** The text it carries. */
+  var text = ''
+
+  /** The version, 1 to 40, which sets the size. */
+  var version = 1
+
+  /** The error correction level: `L`, `M`, `Q` or `H`. */
+  var level = 'M'
+
+  /** The mask, 0 to 7. */
+  var mask = 0
+
+  /** The mode the text was written in: `numeric`, `alphanumeric` or `byte`. */
+  var mode = 'byte'
+
+  /** The side of the symbol, in modules, without the quiet zone. */
+  var size = 21
+
+  /** One list of booleans per row, from the top; `true` is dark. */
+  var modules = []
+
+  /**
+   * @param dict fields: `text`, `version`, `level`, `mask`, `mode` and the
+   *    finished `Matrix`
+   */
+  @new(fields) {
+    self.text = fields.text
+    self.version = fields.version
+    self.level = fields.level
+    self.mask = fields.mask
+    self.mode = fields.mode
+    self.size = fields.matrix.size
+    self.modules = fields.matrix.modules
+  }
+
+  /**
+   * Whether the module in column `x` of row `y` is dark. Both count from the
+   * top left, from 0.
+   *
+   * @param number x
+   * @param number y
+   * @returns bool
+   */
+  is_dark(x: number, y: number) {
+    return self.modules[y][x]
+  }
+
+  /**
+   * The dark modules as runs along each row: one `{ x, y, length }` for
+   * every horizontal stretch of dark modules. Drawing these as rectangles
+   * draws the symbol with far fewer shapes than one square per module.
+   *
+   * @returns list
+   */
+  dark_runs() {
+    var runs = []
+
+    iter var y = 0; y < self.size; y++ {
+      var row = self.modules[y]
+      var x = 0
+
+      while x < self.size {
+        if row[x] {
+          var start = x
+
+          while x < self.size and row[x] {
+            x++
+          }
+
+          runs.append({ x: start, y, length: x - start })
+        } else {
+          x++
+        }
+      }
+    }
+
+    return runs
+  }
+
+  /**
+   * The symbol as text, `#` for dark and a space for light, one line per
+   * row, for looking at it while debugging.
+   *
+   * @returns string
+   */
+  to_text() {
+    return '\n'.join(
+      self.modules.map(@(row) => ''.join(row.map(@(dark) => dark ? '#' : ' '))),
+    )
+  }
+
+  @to_string() {
+    return '<QrCode version ${self.version}-${self.level}, mask ${self.mask}>'
+  }
+}
+
+/**
+ * Encodes `text` as a QR code, in the smallest version that holds it.
+ *
+ * @param string text
+ * @param ?dict options: `level` (`L`, `M`, `Q` or `H`, default `M`),
+ *    `min_version` (default 1), `max_version` (default 40), and `mask` (0 to
+ *    7) to use that mask instead of the one with the lowest penalty
+ * @returns QrCode
+ * @throws QrError when the text is too long for every version allowed, or
+ *    an option is out of range
+ */
+def encode(text: string, options: ?dict) {
+  options = options or {}
+
+  var level = options.get('level', 'M')
+  var min_version = options.get('min_version', 1)
+  var max_version = options.get('max_version', 40)
+  var forced_mask = options.get('mask', nil)
+
+  if !tables.LEVELS.contains(level) {
+    raise QrError('unknown error correction level "${level}"; use L, M, Q or H')
+  }
+
+  if !is_int(min_version) or
+      !is_int(max_version) or
+      min_version < 1 or
+      max_version > 40 or
+      min_version > max_version {
+    raise QrError(
+      'versions run from 1 to 40, not ${min_version} to ${max_version}',
+    )
+  }
+
+  if forced_mask != nil and
+      (!is_int(forced_mask) or forced_mask < 0 or forced_mask > 7) {
+    raise QrError('a mask is 0 to 7, not ${forced_mask}')
+  }
+
+  var mode = segments.mode_for(text)
+  var version = _smallest_version(text, mode, level, min_version, max_version)
+  var spec = tables.blocks(version, level)
+  var data = segments.codewords(text, mode, version, spec.data_bits())
+  var layout = Matrix(version)
+
+  layout.place(interleave(data, spec))
+
+  var chosen = forced_mask
+  var best = nil
+
+  if chosen == nil {
+    var lowest = nil
+
+    iter var pattern = 0; pattern < 8; pattern++ {
+      var candidate = _masked(layout, level, pattern)
+      var score = penalty(candidate)
+
+      if lowest == nil or score < lowest {
+        lowest = score
+        chosen = pattern
+        best = candidate
+      }
+    }
+  } else {
+    best = _masked(layout, level, chosen)
+  }
+
+  return QrCode({ text, version, level, mask: chosen, mode, matrix: best })
+}
+
+/**
+ * Splits data codewords into the version's blocks, adds each block's error
+ * correction, and interleaves them: the first codeword of every block, then
+ * the second, and so on, followed by the error correction codewords in the
+ * same order.
+ *
+ * @param list data: the data codewords
+ * @param BlockSpec spec
+ * @returns list
+ */
+def interleave(data: list, spec) {
+  var blocks = []
+  var corrections = []
+  var offset = 0
+
+  for block_size in spec.block_sizes {
+    var block = data[offset, offset + block_size]
+
+    blocks.append(block)
+    corrections.append(reed_solomon.remainder(block, spec.ec_per_block))
+    offset += block_size
+  }
+
+  var result = []
+  var longest = spec.block_sizes.reduce(@(most, n) => most.max(n), 0)
+
+  iter var i = 0; i < longest; i++ {
+    for block in blocks {
+      if i < block.length() {
+        result.append(block[i])
+      }
+    }
+  }
+
+  iter var i = 0; i < spec.ec_per_block; i++ {
+    for correction in corrections {
+      result.append(correction[i])
+    }
+  }
+
+  return result
+}
+
+def _smallest_version(text, mode, level, min_version, max_version) {
+  iter var version = min_version; version <= max_version; version++ {
+    var spec = tables.blocks(version, level)
+
+    if segments.fits(text, mode, version, spec.data_bits()) {
+      return version
+    }
+  }
+
+  raise QrError(
+    'the text is too long for a QR code at level ${level} up to version ${max_version}',
+  )
+}
+
+def _masked(layout, level, pattern) {
+  var candidate = layout.copy()
+
+  candidate.apply_mask(pattern)
+  candidate.draw_format(level, pattern)
+  candidate.draw_version()
+
+  return candidate
+}

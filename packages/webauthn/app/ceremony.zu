@@ -1,0 +1,278 @@
+/**
+ * @module app.ceremony
+ *
+ * The two things a browser does with a passkey: make one, and sign in
+ * with it. Both answer a challenge, and both are checked step by step as
+ * sections 7.1 and 7.2 of the standard lay out.
+ *
+ * The steps that tell which company made an authenticator are left out.
+ * Ask browsers for `attestation: 'none'`, so they don't send that.
+ */
+
+import crypto
+import hash
+import json
+
+import @.cbor
+import @.encoding
+import @.keys { ALGORITHMS, read, verify }
+
+# What the bits in the authenticator's flags mean.
+var _PRESENT = 1
+var _VERIFIED = 4
+var _CAN_BACK_UP = 8
+var _BACKED_UP = 16
+var _HAS_KEY = 64
+
+# The longest name an authenticator may give a passkey, in bytes.
+var _LONGEST_ID = 1023
+
+/**
+ * Raised when what a browser sent doesn't prove anything. The message is
+ * for a log. `reason` is a short word for programs: `malformed`,
+ * `challenge`, `origin`, `site`, `unverified`, `unsupported`, `signature`
+ * or `copied`.
+ */
+class WebAuthnError < Error {
+
+  /**
+   * @type string
+   */
+  var reason
+
+  @new(reason: string, message: string) {
+    parent(message)
+    self.reason = reason
+  }
+}
+
+/**
+ * Something new for a browser to sign. Keep it on the server, use it once,
+ * and forget it after a few minutes.
+ *
+ * @returns string: 32 random bytes, in base64url
+ */
+def challenge() {
+  return encoding.encode(crypto.random_bytes(32))
+}
+
+/**
+ * Checks a new passkey.
+ *
+ * @param any response: the credential, as `toJSON()` gives it
+ * @param dict expected: the `challenge`, the `origins` the page may be on,
+ *    the `site`, which is the host name the passkey is for, and
+ *    `verify_user`, whether a fingerprint, face or PIN is a must
+ * @returns dict: the passkey's `id`, its `public_key` as PEM and the
+ *    `algorithm`, to keep for `authenticate()`, with `sign_count`,
+ *    `transports`, `is_verified`, `can_back_up` and `is_backed_up`
+ * @throws WebAuthnError
+ */
+def register(response, expected: dict) {
+  var parts = _parts(response, ['clientDataJSON', 'attestationObject'])
+
+  _check_client(parts.clientDataJSON, 'webauthn.create', expected)
+
+  var statement = nil
+
+  catch {
+    statement = cbor.decode(parts.attestationObject).value
+  } as problem {
+    raise WebAuthnError('malformed', problem.message)
+  }
+
+  if !is_dict(statement) or !is_bytes(statement.get('authData', nil)) {
+    raise WebAuthnError('malformed', 'there is no authenticator data')
+  }
+
+  var found = _authenticator(statement.authData, expected)
+
+  if !found.contains('id') {
+    raise WebAuthnError('malformed', 'there is no key in it')
+  }
+
+  if encoding.encode(found.id) != response.id {
+    raise WebAuthnError('malformed', 'it goes by two different names')
+  }
+
+  var key = read(found.key)
+
+  if key == nil {
+    raise WebAuthnError('unsupported', 'the key is of a kind not asked for')
+  }
+
+  var transports = response.response.get('transports', [])
+
+  return {
+    id: response.id,
+    public_key: key.pem,
+    algorithm: key.algorithm,
+    sign_count: found.sign_count,
+    transports: is_list(transports)
+        ? transports.filter(@(name) {
+            return is_string(name) and name.match('/^[a-z-]{1,32}$/')
+          })
+        : [],
+    is_verified: found.is_verified,
+    can_back_up: found.can_back_up,
+    is_backed_up: found.is_backed_up,
+  }
+}
+
+/**
+ * Checks somebody signing in. The caller finds the passkey by
+ * `response.id` first.
+ *
+ * @param any response: the credential, as `toJSON()` gives it
+ * @param dict expected: what `register()` takes, and the passkey's
+ *    `public_key`, `algorithm` and `sign_count`
+ * @returns dict: the new `sign_count` to keep, with `is_verified` and
+ *    `is_backed_up`
+ * @throws WebAuthnError
+ */
+def authenticate(response, expected: dict) {
+  var parts = _parts(response, [
+    'clientDataJSON',
+    'authenticatorData',
+    'signature',
+  ])
+
+  _check_client(parts.clientDataJSON, 'webauthn.get', expected)
+
+  var found = _authenticator(parts.authenticatorData, expected)
+  var signed = parts.authenticatorData.clone()
+
+  signed.extend(hash.sha256(parts.clientDataJSON, true))
+
+  if !verify(expected.public_key, expected.algorithm, signed, parts.signature) {
+    raise WebAuthnError('signature', "the signature doesn't fit the key")
+  }
+
+  # Passkeys that sync between devices don't count and always say zero.
+  # One that does count has been copied when its number doesn't go up.
+  if (found.sign_count > 0 or expected.sign_count > 0) and
+      found.sign_count <= expected.sign_count {
+    raise WebAuthnError(
+      'copied',
+      'the count went from ${expected.sign_count} to ${found.sign_count}',
+    )
+  }
+
+  return {
+    sign_count: found.sign_count,
+    is_verified: found.is_verified,
+    is_backed_up: found.is_backed_up,
+  }
+}
+
+# The named parts of a response, as bytes.
+def _parts(response, names) {
+  if !is_dict(response) or
+      response.get('type', nil) != 'public-key' or
+      !is_string(response.get('id', nil)) or
+      !is_dict(response.get('response', nil)) {
+    raise WebAuthnError('malformed', 'it is not a public key credential')
+  }
+
+  var parts = {}
+
+  for name in names {
+    var value = encoding.decode(response.response.get(name, nil))
+
+    if value == nil or value.is_empty() {
+      raise WebAuthnError('malformed', 'there is no ${name}')
+    }
+
+    parts[name] = value
+  }
+
+  return parts
+}
+
+# What the browser says it was doing, and where.
+def _check_client(data, kind, expected) {
+  var client = nil
+
+  catch {
+    client = json.decode(data.to_string())
+  } as _broken
+
+  if !is_dict(client) or client.get('type', nil) != kind {
+    raise WebAuthnError('malformed', 'the browser was doing something else')
+  }
+
+  var answered = client.get('challenge', nil)
+
+  if !is_string(answered) or
+      !crypto.secure_equals(answered, expected.challenge) {
+    raise WebAuthnError('challenge', 'it answers another challenge')
+  }
+
+  var origin = client.get('origin', nil)
+
+  if !expected.origins.contains(origin) {
+    raise WebAuthnError('origin', 'it comes from ${origin}')
+  }
+
+  if client.get('crossOrigin', false) == true {
+    raise WebAuthnError('origin', 'the page was inside one from elsewhere')
+  }
+}
+
+# The part the authenticator fills in: which site, a set of flags, a
+# count, and the key when it's new.
+def _authenticator(data, expected) {
+  if data.length() < 37 {
+    raise WebAuthnError('malformed', 'the authenticator data is too short')
+  }
+
+  if !crypto.secure_equals(data[0, 32], hash.sha256(expected.site, true)) {
+    raise WebAuthnError('site', 'the passkey is for another site')
+  }
+
+  var flags = data[32]
+
+  if flags & _PRESENT == 0 {
+    raise WebAuthnError('unverified', 'nobody was there')
+  }
+
+  if expected.get('verify_user', false) and flags & _VERIFIED == 0 {
+    raise WebAuthnError('unverified', 'nobody proved who they are')
+  }
+
+  if flags & _BACKED_UP != 0 and flags & _CAN_BACK_UP == 0 {
+    raise WebAuthnError('malformed', 'it is backed up but cannot be')
+  }
+
+  var found = {
+    sign_count: ((data[33] * 256 + data[34]) * 256 + data[35]) * 256 + data[36],
+    is_verified: flags & _VERIFIED != 0,
+    can_back_up: flags & _CAN_BACK_UP != 0,
+    is_backed_up: flags & _BACKED_UP != 0,
+  }
+
+  if flags & _HAS_KEY == 0 {
+    return found
+  }
+
+  # 16 bytes say which model it is, and the next two how long the name.
+  var length = data.length() < 55 ? 0 : data[53] * 256 + data[54]
+
+  if length == 0 or length > _LONGEST_ID or data.length() < 55 + length {
+    raise WebAuthnError('malformed', 'the key has no proper name')
+  }
+
+  found['id'] = data[55, 55 + length]
+
+  catch {
+    found['key'] = cbor.decode(data, 55 + length).value
+  } as problem {
+    raise WebAuthnError('malformed', problem.message)
+  }
+
+  if !is_dict(found.key) {
+    raise WebAuthnError('malformed', 'the key is not a map')
+  }
+
+  return found
+}

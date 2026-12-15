@@ -1,0 +1,383 @@
+/**
+ * @module app.signature
+ *
+ * Signatures: the ones people put under documents, and the ones that hold
+ * a key together.
+ */
+
+import @.algorithms
+import @.armor
+import @.errors { OpenPgpError }
+import @.reader { Reader, SIGNATURE, fields, hexadecimal, packed, packets }
+
+# What a signature is put under.
+var DOCUMENT = 0
+var TEXT = 1
+var NAMES = [16, 17, 18, 19]
+var SUBKEY = 24
+var BY_SUBKEY = 25
+var KEY = 31
+var KEY_REVOKED = 32
+var SUBKEY_REVOKED = 40
+var NAME_REVOKED = 48
+
+# The fields inside a signature that mean something here.
+var _MADE_AT = 2
+var _LASTS = 3
+var _KEY_LASTS = 9
+var _ISSUER = 16
+var _IS_PRIMARY = 25
+var _FLAGS = 27
+var _REASON = 29
+var _EMBEDDED = 32
+var _ISSUER_KEY = 33
+
+# Others that can be skipped, even when they're marked as a must. They
+# tell which hashes and ciphers somebody likes and where to find their key,
+# and leave the signature meaning what it did.
+var _HARMLESS = [4, 5, 7, 11, 20, 21, 22, 23, 24, 26, 28, 30, 34, 35, 39]
+
+# Reasons for taking a key back that leave older signatures good: it was
+# replaced, or isn't used any more.
+var _SOFT_REASONS = [1, 3]
+
+/**
+ * One signature.
+ */
+class Signature {
+
+  /**
+   * What it's put under, as RFC 9580 numbers it. 0 is a document and 1 is
+   * a text whose line endings don't matter.
+   * @type number
+   */
+  var type
+
+  /**
+   * When it was made, in seconds since 1970.
+   * @type number
+   */
+  var created_at
+
+  /**
+   * When it stops counting, or `nil`.
+   * @type ?number
+   */
+  var expires_at
+
+  /**
+   * The short name of the key that made it: 16 hexadecimal digits. It's a
+   * hint for finding the key, and proves nothing.
+   * @type ?string
+   */
+  var key_id
+
+  /**
+   * The full name of that key, when the signature says.
+   * @type ?string
+   */
+  var fingerprint
+
+  /**
+   * How many seconds the key under it lasts, or `nil`.
+   * @type ?number
+   */
+  var key_lasts
+
+  /**
+   * What the key under it is for, or `nil` when it doesn't say.
+   * @type ?number
+   */
+  var key_flags
+
+  /**
+   * Whether the name under it is the main one.
+   * @type bool
+   */
+  var is_primary = false
+
+  /**
+   * For a revocation, whether older signatures stay good.
+   * @type bool
+   */
+  var is_soft = false
+
+  /**
+   * A signing subkey's own signature, which says it belongs to the key.
+   * @type ?Signature
+   */
+  var embedded
+
+  var _algorithm
+  var _digest
+  var _parts
+  var _before
+  var _after
+
+  # Whether it has something in it that must be understood and isn't.
+  var _is_strange = false
+
+  /**
+   * @param bytes body: the packet, without its header
+   */
+  @new(body: bytes) {
+    var reader = Reader(body)
+    var version = reader.number(1)
+
+    if version != 4 and version != 6 {
+      raise OpenPgpError(
+        'It was made by a program too old, or too new, for us to check.',
+      )
+    }
+
+    var width = version == 6 ? 4 : 2
+
+    self.type = reader.number(1)
+    self._algorithm = reader.number(1)
+    self._digest = reader.number(1)
+
+    var length = reader.number(width)
+    var hashed = reader.take(length)
+
+    self._read(fields(hashed), true)
+    self._read(fields(reader.take(reader.number(width))), false)
+
+    # The first two bytes of the hash, for giving up early.
+    reader.take(2)
+
+    self._before = version == 6 ? reader.take(reader.number(1)) : bytes(0)
+    self._after = self._trailer(version, hashed, width)
+    self._parts = algorithms.signature(self._algorithm, reader)
+
+    if self.created_at == nil {
+      raise OpenPgpError("It doesn't say when it was made.")
+    }
+
+    if self.expires_at != nil {
+      self.expires_at += self.created_at
+    }
+  }
+
+  _read(entries, is_hashed) {
+    for field in entries {
+      var body = field.body
+
+      # Anybody can change what isn't hashed, so only hints are read there,
+      # and the subkey's signature, which proves itself.
+      if field.kind == _ISSUER and body.length() == 8 {
+        self.key_id = hexadecimal(body)
+
+        continue
+      }
+
+      if field.kind == _ISSUER_KEY and body.length() > 20 {
+        self.fingerprint = hexadecimal(body[1, body.length()])
+
+        continue
+      }
+
+      if field.kind == _EMBEDDED {
+        catch {
+          self.embedded = Signature(body)
+        } as _unreadable
+
+        continue
+      }
+
+      if is_hashed {
+        self._read_hashed(field, body)
+      }
+    }
+
+    if self.key_id == nil and self.fingerprint != nil {
+      self.key_id = key_id_of(self.fingerprint)
+    }
+  }
+
+  _read_hashed(field, body) {
+    using field.kind {
+      when _MADE_AT {
+        self.created_at = Reader(body).number(4)
+      }
+      when _LASTS {
+        self.expires_at = _none_if_zero(Reader(body).number(4))
+      }
+      when _KEY_LASTS {
+        self.key_lasts = _none_if_zero(Reader(body).number(4))
+      }
+      when _IS_PRIMARY {
+        self.is_primary = Reader(body).number(1) != 0
+      }
+      when _FLAGS {
+        self.key_flags = body.is_empty() ? 0 : body[0]
+      }
+      when _REASON {
+        self.is_soft = _SOFT_REASONS.contains(Reader(body).number(1))
+      }
+      default {
+        if field.is_critical and !_HARMLESS.contains(field.kind) {
+          self._is_strange = true
+        }
+      }
+    }
+  }
+
+  # What's hashed after the document.
+  _trailer(version, hashed, width) {
+    var result = bytes(0)
+
+    for value in [version, self.type, self._algorithm, self._digest] {
+      result.append(value)
+    }
+
+    result.extend(packed(hashed.length(), width))
+    result.extend(hashed)
+
+    var length = result.length()
+
+    result.append(version)
+    result.append(255)
+    result.extend(packed(length, 4))
+
+    return result
+  }
+
+  /**
+   * Whether `part` made this signature over exactly `data`. That says
+   * nothing yet about whether the key was any good at the time.
+   *
+   * @param Key|SubKey part
+   * @param bytes data
+   * @returns bool
+   */
+  fits(part, data: bytes) {
+    if self._is_strange or
+        self._parts == nil or
+        part.material == nil or
+        part.algorithm != self._algorithm {
+      return false
+    }
+
+    var message = self._before.clone()
+
+    message.extend(data)
+    message.extend(self._after)
+
+    catch {
+      return algorithms.verify(
+        self._algorithm,
+        part.material,
+        self._digest,
+        message,
+        self._parts,
+      )
+    } as _unusable
+
+    return false
+  }
+
+  /**
+   * Checks a signature under a document.
+   *
+   * @param Key key
+   * @param bytes document
+   * @returns ?string: `nil` when it's good. Otherwise `unknown_key` when
+   *    another key made it, `unsupported` when there's no telling,
+   *    `weak` when the hash is too weak to trust, `bad` when the document or
+   *    the signature has been changed, `expired` when the key or the
+   *    signature had run out, and `revoked` when the key was taken back.
+   */
+  problem_with(key, document: bytes) {
+    var part = key.part_named(self.fingerprint, self.key_id)
+
+    if part == nil {
+      return 'unknown_key'
+    }
+
+    if self._is_strange or
+        self._parts == nil or
+        part.material == nil or
+        !part.can_sign or
+        (self.type != DOCUMENT and self.type != TEXT) {
+      return 'unsupported'
+    }
+
+    if !algorithms.is_strong(self._digest) {
+      return 'weak'
+    }
+
+    var data = self.type == TEXT ? _with_full_line_ends(document) : document
+
+    if !self.fits(part, data) {
+      return 'bad'
+    }
+
+    for one in [key, part] {
+      if one.revoked_at != nil and
+          (!one.is_soft or self.created_at >= one.revoked_at) {
+        return 'revoked'
+      }
+    }
+
+    for one in [key, part] {
+      if self.created_at < one.created_at or
+          (one.expires_at != nil and self.created_at >= one.expires_at) {
+        return 'expired'
+      }
+    }
+
+    return self.expires_at != nil and time() >= self.expires_at
+        ? 'expired'
+        : nil
+  }
+}
+
+def _none_if_zero(value) {
+  return value == 0 ? nil : value
+}
+
+# A text is hashed with a carriage return before every line feed.
+def _with_full_line_ends(document) {
+  var result = bytes(0)
+  var last = 0
+
+  for byte in document {
+    if byte == 10 and last != 13 {
+      result.append(13)
+    }
+
+    result.append(byte)
+    last = byte
+  }
+
+  return result
+}
+
+/**
+ * The short name of a key.
+ *
+ * @param string fingerprint
+ * @returns string: 16 hexadecimal digits
+ */
+def key_id_of(fingerprint: string) {
+  return fingerprint.length() == 64
+      ? fingerprint[0, 16]
+      : fingerprint[fingerprint.length() - 16,]
+}
+
+/**
+ * Reads a signature that's in a file or header of its own.
+ *
+ * @param string text: from `-----BEGIN PGP SIGNATURE-----` on
+ * @returns Signature: the first, when there are several
+ * @throws OpenPgpError
+ */
+def read_signature(text: string) {
+  for packet in packets(armor.open(text, 'SIGNATURE')[0]) {
+    if packet.tag == SIGNATURE {
+      return Signature(packet.body)
+    }
+  }
+
+  raise OpenPgpError("There's no signature in it.")
+}
