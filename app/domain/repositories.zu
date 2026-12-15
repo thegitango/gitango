@@ -224,12 +224,17 @@ def _name_in(checks) {
 }
 
 # Runs `body` and explains a name that's already taken.
-def _with_name(name, body) {
+def _with_name(context, owner, name, body) {
   catch {
     return body()
   } as problem {
     if instance_of(problem, UniqueViolation) {
-      raise Invalid('You already have a repository named ${name}.', 'name')
+      var is_own = context.actor != nil and context.actor.id == owner.id
+
+      raise Invalid(
+        '${is_own ? "You already have" : owner.name + " already has"} a repository named ${name}.',
+        'name',
+      )
     }
 
     raise problem
@@ -266,9 +271,11 @@ def by_id(context, id: number) {
 def named(context, owner_name: string, name: string) {
   var found = _look(context, owner_name, name)
 
-  if found == nil or access.level_of(context, found) == nil {
+  if found == nil {
     raise NotFound('Repository not found.')
   }
+
+  access.check_visible(context, found)
 
   return found
 }
@@ -323,8 +330,8 @@ var ORDERS = {
  *
  * @param Context context
  * @param dict given: `words` to search for, `owner`, an `Account`,
- *    `visibility`, `is_mine` for repositories the current user owns or was
- *    added to, `is_shared` for only the latter, `origin` for the forks of a
+ *    `visibility`, `ways`, how the current user got access, with the names in
+ *    `access.ways()`, `is_mine` for any of them, `origin` for the forks of a
  *    repository, `order`, one of `ORDERS`, `page` and `size`
  * @returns dict: `records`, `page`, `pages` and `total`
  */
@@ -356,19 +363,13 @@ def listed(context, given: dict) {
     found = found.where({ visibility: given.visibility })
   }
 
-  if given.get('is_mine', false) {
-    found = found.where(
-      'owner_id = ? or id in ' +
-          '(select repository_id from collaborators where account_id = ?)',
-      [context.actor.id, context.actor.id],
+  if given.get('is_mine', false) or given.contains('ways') {
+    var ways = access.ways(context)
+    var mine = access.either(
+      given.get('ways', ways.keys()).map(@(way) => ways[way]),
     )
-  }
 
-  if given.get('is_shared', false) {
-    found = found.where(
-      'id in (select repository_id from collaborators where account_id = ?)',
-      [context.actor.id],
-    )
+    found = found.where(mine[0], mine[1])
   }
 
   # A push changes `updated_at` too.
@@ -508,7 +509,7 @@ def fork_counts(context, repositories: list) {
 def _add(context, owner, values) {
   var now = db.now_ms()
 
-  return _with_name(values.name, @{
+  return _with_name(context, owner, values.name, @{
     return db.write(context.db, @(conn) {
       var row = {
         owner_id: owner.id,
@@ -528,6 +529,19 @@ def _add(context, owner, values) {
         repository: repository.path(),
       })
 
+      # Members have full access to what they create in an organization.
+      if !access.can(context, repository, 'admin') {
+        import .collaborators
+
+        collaborators.put(
+          context,
+          repository,
+          context.actor,
+          'admin',
+          context.actor,
+        )
+      }
+
       return repository
     })
   })
@@ -536,6 +550,34 @@ def _add(context, owner, values) {
 # An old address stops redirecting when a new repository takes it.
 def _forget_redirect(conn, owner_id, lower_name) {
   conn.delete('repo_redirects', { owner_id, lower_name })
+}
+
+# The owner of a new repository: the one in the form, or the current user.
+def _owner_in(context, given) {
+  var owner = given.get('owner', nil)
+
+  if owner == nil {
+    return context.actor
+  }
+
+  if !access.can_create_for(context, owner) {
+    var standing = owner.is_organization()
+        ? access.standing_in(context, owner)
+        : nil
+
+    raise Invalid(
+      standing != nil and standing.is_blocked
+          ? '${owner.name} requires two factor authentication. Turn it on in your security settings first.'
+          : "You can't create repositories in ${owner.name}.",
+      'owner',
+    )
+  }
+
+  return owner
+}
+
+def _take_from_limit(context) {
+  limits.take(context, 'repositories of ${context.actor.id}', _PER_HOUR, 3600)
 }
 
 # Validates the fields that new repositories have in common.
@@ -563,16 +605,17 @@ def _check(context, given) {
 }
 
 /**
- * Creates a repository for the current user.
+ * Creates a repository.
  *
  * @param Context context
- * @param dict given: `name`, `description`, `website`, `visibility`,
- *    `is_template`, and the files to add: `readme`, `license` and `ignore`
+ * @param dict given: `owner`, an `Account`, by default the current user, `name`,
+ *    `description`, `website`, `visibility`, `is_template`, and the files to add:
+ *    `readme`, `license` and `ignore`
  * @returns Repository
  * @throws Invalid
  */
 def create(context, given: dict) {
-  var owner = context.actor
+  var owner = _owner_in(context, given)
   var found = _check(context, given)
 
   found.values['website'] = found.checks.address('website', 'The website')
@@ -588,7 +631,7 @@ def create(context, given: dict) {
     ignore: given.get('ignore', nil),
   })
 
-  limits.take(context, 'repositories of ${owner.id}', _PER_HOUR, 3600)
+  _take_from_limit(context)
 
   var repository = _add(context, owner, found.values)
 
@@ -597,8 +640,8 @@ def create(context, given: dict) {
 
     if !files.is_empty() {
       store.seed(context.config, repository.id, FIRST_BRANCH, {
-        name: owner.title(),
-        email: emails.for_commits(context, owner),
+        name: context.actor.title(),
+        email: emails.for_commits(context, context.actor),
         message: 'Initial commit\n',
         files,
       })
@@ -635,30 +678,36 @@ def fork_of(context, account, origin) {
 }
 
 /**
- * Forks a repository for the current user. A background job copies the files.
+ * Forks a repository. A background job copies the files.
  *
  * @param Context context
  * @param Repository origin
- * @param dict given: `name`, by default the same one, `description`, and
- *    `only_default` to copy only the default branch
+ * @param dict given: `owner`, an `Account`, by default the current user, `name`,
+ *    by default the same one, `description`, and `only_default` to copy only the
+ *    default branch
  * @returns Repository
  * @throws Invalid
- * @throws Conflict if the user owns the repository or already has a fork
+ * @throws Conflict if the new owner owns the repository or already has a fork
  */
 def fork(context, origin, given: dict) {
-  var owner = context.actor
-
   access.check(context, origin, 'read')
 
+  var owner = _owner_in(context, given)
+  var is_own = owner.id == context.actor.id
+
   if origin.owner_id == owner.id {
-    raise Conflict("You can't fork your own repository.")
+    raise Conflict(
+      is_own
+          ? "You can't fork your own repository."
+          : '${owner.name} already owns this repository.',
+    )
   }
 
   var before = fork_of(context, owner, origin)
 
   if before != nil {
     raise Conflict(
-      'You already have a fork of this repository: ${before.path()}.',
+      '${is_own ? "You already have" : owner.name + " already has"} a fork of this repository: ${before.path()}.',
     )
   }
 
@@ -682,7 +731,7 @@ def fork(context, origin, given: dict) {
   var found = _check(context, fields)
 
   found.checks.done()
-  limits.take(context, 'repositories of ${owner.id}', _PER_HOUR, 3600)
+  _take_from_limit(context)
 
   var values = found.values
 
@@ -702,16 +751,17 @@ def fork(context, origin, given: dict) {
  *
  * @param Context context
  * @param Repository template
- * @param dict given: `name`, `description`, `visibility`, and `all_branches` to
- *    copy more than the default branch
+ * @param dict given: `owner`, an `Account`, by default the current user, `name`,
+ *    `description`, `visibility`, and `all_branches` to copy more than the default
+ *    branch
  * @returns Repository
  * @throws Invalid
  * @throws Conflict if the repository isn't a template
  */
 def generate(context, template, given: dict) {
-  var owner = context.actor
-
   access.check(context, template, 'read')
+
+  var owner = _owner_in(context, given)
 
   if !template.is_template {
     raise Conflict("${template.path()} isn't a template repository.")
@@ -724,7 +774,7 @@ def generate(context, template, given: dict) {
   var found = _check(context, given)
 
   found.checks.done()
-  limits.take(context, 'repositories of ${owner.id}', _PER_HOUR, 3600)
+  _take_from_limit(context)
 
   var values = found.values
 
@@ -732,7 +782,7 @@ def generate(context, template, given: dict) {
 
   return _prepare(context, owner, values, 'repos.generate', {
     from: template.id,
-    by: owner.id,
+    by: context.actor.id,
     all_branches: given.get('all_branches', false),
   })
 }
@@ -830,7 +880,13 @@ def fill_fork(context, payload: dict) {
  */
 def fill_from_template(context, payload: dict) {
   fill(context, payload, @(source, repository) {
+    var author = accounts.find(context, payload.by)
     var branches = [source.default_branch]
+
+    # The user may have deleted their account in the meantime.
+    if author == nil {
+      author = repository.owner
+    }
 
     if payload.all_branches {
       for branch in store.branches(context.config, source.id) {
@@ -845,8 +901,8 @@ def fill_from_template(context, payload: dict) {
       source.id,
       repository.id,
       {
-        name: repository.owner.title(),
-        email: emails.for_commits(context, repository.owner),
+        name: author.title(),
+        email: emails.for_commits(context, author),
         message: 'Initial commit',
         branches,
       },
@@ -965,7 +1021,7 @@ def rename(context, repository, name: string) {
     return
   }
 
-  _with_name(wanted, @{
+  _with_name(context, repository.owner, wanted, @{
     db.write(context.db, @(conn) {
       db.change(conn, repository, {
         name: wanted,
@@ -975,17 +1031,47 @@ def rename(context, repository, name: string) {
 
       if wanted.lower() != old {
         _forget_redirect(conn, repository.owner_id, wanted.lower())
-        db.put(
-          conn,
-          'repo_redirects',
-          { owner_id: repository.owner_id, lower_name: old },
-          { repository_id: repository.id, created_at: db.now_ms() },
-        )
+        _redirect(conn, repository.owner_id, old, repository)
       }
 
       _record(context, 'repository.rename', repository, { before })
     })
   })
+}
+
+def _redirect(conn, owner_id, lower_name, repository) {
+  db.put(
+    conn,
+    'repo_redirects',
+    { owner_id, lower_name },
+    { repository_id: repository.id, created_at: db.now_ms() },
+  )
+}
+
+/**
+ * Moves a repository to another owner. The old address redirects to the new one.
+ *
+ * @param Connection conn
+ * @param Repository repository
+ * @param Account owner
+ * @throws UniqueViolation if the new owner has a repository with this name
+ */
+def change_owner(conn, repository, owner) {
+  var before = repository.owner
+
+  # Saving copies the key of the loaded owner.
+  repository.owner = owner
+
+  catch {
+    db.change(conn, repository, { owner_id: owner.id, updated_at: db.now_ms() })
+  } as problem {
+    repository.owner = before
+
+    raise problem
+  }
+
+  _forget_redirect(conn, owner.id, repository.lower_name)
+  _redirect(conn, before.id, repository.lower_name, repository)
 }
 
 /**
@@ -1112,7 +1198,9 @@ def _find_deleted(context, id) {
   var actor = context.actor
 
   if repository == nil or
-      !(actor == nil or actor.is_admin or actor.id == repository.owner_id) {
+      !(actor == nil or
+          actor.is_admin or
+          access.controls(context, repository.owner)) {
     raise NotFound('Repository not found.')
   }
 

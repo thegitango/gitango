@@ -1,8 +1,12 @@
 /**
  * @module app.domain.access
  *
- * Who can do what in a repository. The website, the API and Git all use this
- * module, so the rules are the same everywhere.
+ * Who can do what in a repository and an organization. The website, the API and
+ * Git all use this module, so the rules are the same everywhere.
+ *
+ * In a repository, someone gets the highest level from being its owner or a
+ * collaborator, from their teams and the teams above them, and from the base
+ * access of the organization.
  *
  * Someone who can't see a repository gets "not found" and never "forbidden",
  * which would reveal that it exists.
@@ -44,34 +48,102 @@ def _lower(one, other) {
   return _rank(one) <= _rank(other) ? one : other
 }
 
-# The levels of the user as a collaborator, by repository.
+# One `?` for each value.
+def _marks(values) {
+  return ', '.join(['?'] * values.length())
+}
+
+# The teams of a user and the teams above them, for the repositories they give
+# access to.
+var _THROUGH_TEAMS = 'from team_repositories ' +
+    'join team_ancestors on ancestor_id = team_repositories.team_id ' +
+    'join team_members on team_members.team_id = team_ancestors.team_id ' +
+    'where account_id = ?'
+
+# The levels that repositories give the user directly or through a team.
 def _levels_in(context, repositories) {
-  var ids = repositories
-      .filter(@(repository) => repository.owner_id != context.actor.id)
-      .map(@(repository) => repository.id)
+  var ids = repositories.map(@(repository) => repository.id)
+  var marks = _marks(ids)
   var found = {}
 
-  if !ids.is_empty() {
-    for row in context.db.fetch_all(
-      'select repository_id, level from collaborators ' +
-          'where account_id = ? and repository_id in (${", ".join(["?"] * ids.length())})',
-      [context.actor.id] + ids,
-    ) {
-      found[row.repository_id] = row.level
+  for row in context.db.fetch_all(
+    'select repository_id, level from collaborators ' +
+        'where account_id = ? and repository_id in (${marks}) ' +
+        'union all select repository_id, level ${_THROUGH_TEAMS} ' +
+        'and repository_id in (${marks})',
+    [context.actor.id] + ids + [context.actor.id] + ids,
+  ) {
+    found[row.repository_id] = _higher(
+      found.get(row.repository_id, nil),
+      row.level,
+    )
+  }
+
+  return found
+}
+
+# The user's role in some organizations and what it allows, by the ID of the
+# organization. `role` is `nil` if they aren't a member.
+def _roles_in(context, ids) {
+  var found = {}
+
+  for row in context.db.fetch_all(
+    'select org_settings.account_id, base_level, creators, role, ' +
+        'case when needs_two_factor = true then 1 else 0 end as is_strict ' +
+        'from org_settings left join org_members ' +
+        'on org_id = org_settings.account_id and org_members.account_id = ? ' +
+        'where org_settings.account_id in (${_marks(ids)})',
+    [context.actor.id] + ids,
+  ) {
+    found[row.account_id] = {
+      role: row.role,
+      creators: row.creators,
+      level: row.role == 'owner'
+          ? 'admin'
+          : row.role == nil or row.base_level == 'none'
+          ? nil
+          : row.base_level,
+
+      # Whether the user has to turn on two factor authentication first.
+      is_blocked: row.is_strict == 1 and !context.is_protected(),
     }
   }
 
   return found
 }
 
-# The level of a user without the limits of a token. `added` is their level as
-# a collaborator.
-def _own_level(context, repository, added) {
-  if repository.owner_id == context.actor.id {
-    return 'admin'
-  }
+# What the user may do in each repository, without the limits of a token:
+# `level`, and `blocked`, the level they would have with two factor
+# authentication if the organization requires it.
+def _standings(context, repositories) {
+  var actor = context.actor
+  var others = repositories.filter(
+    @(repository) => repository.owner_id != actor.id,
+  )
+  var added = others.is_empty() ? {} : _levels_in(context, others)
+  var roles = others.is_empty()
+      ? {}
+      : _roles_in(
+          context,
+          others.map(@(repository) => repository.owner_id).unique(),
+        )
 
-  return _higher(added, repository.visibility == 'private' ? nil : 'read')
+  return repositories.map(@(repository) {
+    if repository.owner_id == actor.id {
+      return { level: 'admin', blocked: nil }
+    }
+
+    var open = repository.visibility == 'private' ? nil : 'read'
+    var role = roles.get(repository.owner_id, nil)
+    var given = _higher(
+      added.get(repository.id, nil),
+      role == nil ? nil : role.level,
+    )
+
+    return role != nil and role.is_blocked
+        ? { level: open, blocked: given }
+        : { level: _higher(given, open), blocked: nil }
+  })
 }
 
 # Access tokens can only reduce the access of their owner.
@@ -120,17 +192,13 @@ def levels_of(context, repositories: list) {
   var is_user = key == nil and
       context.actor != nil and
       !context.actor.is_suspended()
-  var added = is_user ? _levels_in(context, repositories) : {}
+  var standings = is_user ? _standings(context, repositories) : []
 
-  return repositories.map(@(repository) {
+  return repositories.map(@(repository, i) {
     var level = nil
 
     if is_user {
-      level = _limited(
-        context,
-        repository,
-        _own_level(context, repository, added.get(repository.id, nil)),
-      )
+      level = _limited(context, repository, standings[i].level)
     } else if key != nil and key.repository_id == repository.id {
       level = key.can_write ? 'write' : 'read'
     }
@@ -162,6 +230,27 @@ def can(context, repository, least: string) {
   return includes(level_of(context, repository), least)
 }
 
+# The error for an organization that requires two factor authentication.
+def _locked(organization) {
+  return Forbidden(
+    '${organization.name} requires two factor authentication. Turn it on in your security settings to get access.',
+  )
+}
+
+/**
+ * Raises an error if the current user can't see a repository.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @throws NotFound
+ * @throws Forbidden if they only have to turn on two factor authentication
+ */
+def check_visible(context, repository) {
+  if level_of(context, repository) == nil {
+    _refuse(context, repository, 'read')
+  }
+}
+
 /**
  * Raises an error unless the current user has at least this access level.
  *
@@ -174,26 +263,28 @@ def can(context, repository, least: string) {
 def check(context, repository, least: string) {
   var level = level_of(context, repository)
 
+  if !includes(level, least) {
+    _refuse(context, repository, least, level)
+  }
+}
+
+def _refuse(context, repository, least, level) {
+  var standing = context.actor == nil or
+          context.actor.is_suspended() or
+          context.deploy_key != nil
+      ? { level: nil, blocked: nil }
+      : _standings(context, [repository])[0]
+
+  if standing.blocked != nil and includes(standing.blocked, least) {
+    raise _locked(repository.owner)
+  }
+
   if level == nil {
     raise NotFound('Repository not found.')
   }
 
-  if includes(level, least) {
-    return
-  }
-
-  var token = context.token
-
   # Explains a token without the permission, if the user has access.
-  if token != nil and
-      includes(
-        _own_level(
-          context,
-          repository,
-          _levels_in(context, [repository]).get(repository.id, nil),
-        ),
-        least,
-      ) {
+  if context.token != nil and includes(standing.level, least) {
     raise Forbidden(
       "This access token doesn't have permission to do this in ${repository.path()}.",
     )
@@ -204,6 +295,64 @@ def check(context, repository, least: string) {
         ? "You don't have write access to ${repository.path()}."
         : "You don't have ${least} access to ${repository.path()}.",
   )
+}
+
+/**
+ * The ways someone gets access to repositories other than their visibility. Each
+ * one is an SQL condition and its parameters.
+ *
+ * @param Context context
+ * @returns dict: `owner`, `collaborator` and `organization_member`, as in the
+ *    API
+ */
+def ways(context) {
+  var id = context.actor.id
+
+  # Organizations that require two factor authentication don't count without it.
+  var unlocked = context.is_protected()
+      ? ''
+      : ' and owner_id not in ' +
+            '(select account_id from org_settings where needs_two_factor = true)'
+
+  return {
+    owner: [
+      'owner_id = ?',
+      [id],
+    ],
+    collaborator: [
+      'id in (select repository_id from collaborators where account_id = ?)' +
+          unlocked,
+      [id],
+    ],
+    organization_member: [
+      '(id in (select repository_id ${_THROUGH_TEAMS}) or owner_id in ' +
+          '(select org_id from org_members join org_settings ' +
+          'on org_settings.account_id = org_id ' +
+          'where org_members.account_id = ? ' +
+          "and (role = 'owner' or base_level <> 'none')))" +
+          unlocked,
+      [id, id],
+    ],
+  }
+}
+
+/**
+ * Combines conditions with "or".
+ *
+ * @param list conditions: each with its parameters
+ * @returns list: the condition and its parameters, for `where()`
+ */
+def either(conditions: list) {
+  var values = []
+
+  for condition in conditions {
+    values.extend(condition[1])
+  }
+
+  return [
+    ' or '.join(conditions.map(@(condition) => '(${condition[0]})')),
+    values,
+  ]
 }
 
 /**
@@ -222,15 +371,132 @@ def visible(context) {
     return ["visibility = 'public'", []]
   }
 
-  var granted = "visibility = 'internal' or owner_id = ? or " +
-      'id in (select repository_id from collaborators where account_id = ?)'
-  var values = [actor.id, actor.id]
+  var granted = either(
+    [
+          ["visibility = 'internal'", []],
+        ] +
+        ways(context).values(),
+  )
 
   if token != nil and token.is_limited {
-    granted = '(${granted}) and ' +
-        'id in (select repository_id from token_repositories where token_id = ?)'
-    values.append(token.id)
+    granted = [
+      '(${granted[0]}) and ' +
+          'id in (select repository_id from token_repositories where token_id = ?)',
+      granted[1] + [token.id],
+    ]
   }
 
-  return ["visibility = 'public' or (${granted})", values]
+  return either([
+    ["visibility = 'public'", []],
+    granted,
+  ])
+}
+
+/**
+ * What the current user can do in an organization.
+ *
+ * @param Context context
+ * @param Account organization
+ * @returns dict: `role`, which is `owner`, `member` or `nil`, `can_create`,
+ *    whether they can create repositories, and `is_blocked`, whether they have
+ *    to turn on two factor authentication first. Until then, `role` is `nil`.
+ */
+def standing_in(context, organization) {
+  var found = context.actor == nil or context.actor.is_suspended()
+      ? nil
+      : _roles_in(context, [organization.id]).get(organization.id, nil)
+
+  if found == nil or found.role == nil or found.is_blocked {
+    return {
+      role: nil,
+      can_create: false,
+      is_blocked: found != nil and found.role != nil,
+    }
+  }
+
+  return {
+    role: found.role,
+    can_create: found.role == 'owner' or found.creators == 'members',
+    is_blocked: false,
+  }
+}
+
+/**
+ * The current user's role in an organization.
+ *
+ * @param Context context
+ * @param Account organization
+ * @returns ?string: `owner`, `member` or `nil`
+ */
+def role_in(context, organization) {
+  return standing_in(context, organization).role
+}
+
+/**
+ * Raises an error unless the current user is a member of an organization.
+ *
+ * @param Context context
+ * @param Account organization
+ * @throws NotFound
+ */
+def check_member(context, organization) {
+  _check_role(context, organization, ['member', 'owner'])
+}
+
+/**
+ * Raises an error unless the current user is an owner of an organization.
+ * Commands on the server have no user and can do everything.
+ *
+ * @param Context context
+ * @param Account organization
+ * @throws NotFound if they aren't a member
+ * @throws Forbidden
+ */
+def check_owner(context, organization) {
+  if context.actor != nil or context.program == nil {
+    _check_role(context, organization, ['owner'])
+  }
+}
+
+def _check_role(context, organization, roles) {
+  var standing = standing_in(context, organization)
+
+  if standing.is_blocked {
+    raise _locked(organization)
+  }
+
+  if standing.role == nil {
+    raise NotFound("You aren't a member of ${organization.name}.")
+  }
+
+  if !roles.contains(standing.role) {
+    raise Forbidden('Only owners of ${organization.name} can do this.')
+  }
+}
+
+/**
+ * Whether the current user can create repositories for an account.
+ *
+ * @param Context context
+ * @param Account account: a user or an organization
+ * @returns bool
+ */
+def can_create_for(context, account) {
+  return account.is_organization()
+      ? standing_in(context, account).can_create
+      : context.actor != nil and context.actor.id == account.id
+}
+
+/**
+ * Whether the current user has full control over an account: their own, or an
+ * organization they own.
+ *
+ * @param Context context
+ * @param Account account
+ * @returns bool
+ */
+def controls(context, account) {
+  return account.is_organization()
+      ? role_in(context, account) == 'owner'
+      : context.actor != nil and context.actor.id == account.id
 }

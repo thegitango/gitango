@@ -1,0 +1,995 @@
+/**
+ * @module app.domain.teams
+ *
+ * Teams of an organization. Teams can be nested, and the members of a team also
+ * get the access of the teams above it.
+ */
+
+import sql { UniqueViolation }
+import sql.model { Definition, Model }
+
+import ..db
+import ..errors { Conflict, Forbidden, Invalid, NotFound }
+import .access
+import .accounts { Account }
+import .audit
+import .checks { Checks }
+import .members
+import .repositories
+import .repositories { Repository }
+
+/**
+ * A team.
+ */
+class Team < Model {
+  var id
+  var org_id
+  var parent_id
+  var name
+  var slug
+  var description
+  var is_secret = false
+  var created_at
+  var updated_at
+
+  /**
+   * @type Account
+   */
+  var organization
+
+  /**
+   * The team above it.
+   * @type ?Team
+   */
+  var parent_team
+
+  static define(model: Definition) {
+    model.table('teams')
+    model.cast('is_secret', 'bool')
+    model.belongs_to('organization', Account, { foreign_key: 'org_id' })
+    model.belongs_to('parent_team', Team, { foreign_key: 'parent_id' })
+  }
+}
+
+/**
+ * A member of a team.
+ */
+class TeamMember < Model {
+  var id
+  var team_id
+  var account_id
+  var role = 'member'
+  var created_at
+
+  /**
+   * @type Account
+   */
+  var account
+
+  static define(model: Definition) {
+    model.belongs_to('account', Account)
+  }
+}
+
+/**
+ * The access of a team to a repository.
+ */
+class TeamRepository < Model {
+  var id
+  var team_id
+  var repository_id
+  var level = 'read'
+  var created_at
+
+  /**
+   * @type Team
+   */
+  var team
+
+  /**
+   * @type Repository
+   */
+  var repository
+
+  static define(model: Definition) {
+    model.table('team_repositories')
+    model.belongs_to('team', Team)
+    model.belongs_to('repository', Repository)
+  }
+}
+
+/**
+ * The roles in a team and what each one allows.
+ *
+ * @type dict
+ */
+var ROLES = {
+  member: 'Gets the access of the team',
+  maintainer: 'Can also change the team and manage its members',
+}
+
+# How deep teams can be nested.
+var _DEEPEST = 8
+
+/**
+ * The part of a team's address, such as `web-platform` for `Web Platform`.
+ *
+ * @param string name
+ * @returns string: an empty string if the name has no letters or numbers
+ */
+def slug_of(name: string) {
+  return name
+      .lower()
+      .replace('/[^\\p{L}\\p{N}]+/u', '-')
+      .replace('/^-+|-+$/', '')
+}
+
+def _teams_in(context, organization) {
+  return context.db.model(Team).include(['organization', 'parent_team']).where({
+    org_id: organization.id,
+  })
+}
+
+# The teams that the current user can see. Secret teams are only shown to their
+# members and to owners.
+def _seen(context, organization) {
+  access.check_member(context, organization)
+
+  var found = _teams_in(context, organization)
+
+  return access.role_in(context, organization) == 'owner'
+      ? found
+      : found.where(
+          'is_secret = false or ' +
+              'id in (select team_id from team_members where account_id = ?)',
+          [context.actor.id],
+        )
+}
+
+/**
+ * Finds a team by the name in its address.
+ *
+ * @param Context context
+ * @param Account organization
+ * @param string slug
+ * @returns Team: with its `organization` and `parent_team`
+ * @throws NotFound if it doesn't exist or the current user can't see it
+ */
+def named(context, organization, slug: string) {
+  var found = _seen(context, organization).find_by({ slug: slug.lower() })
+
+  if found == nil {
+    raise NotFound('Team ${slug} not found.')
+  }
+
+  return found
+}
+
+/**
+ * Lists the teams that the current user can see.
+ *
+ * @param Context context
+ * @param Account organization
+ * @param ?dict given: `words` to search for, `above`, a `Team` for the teams
+ *    directly below it, `is_top` for only the ones at the top, `member`, an
+ *    `Account`, `repository`, for the teams with access to it, `page` and
+ *    `size`
+ * @returns dict: `records`, `page`, `pages` and `total`
+ */
+def of(context, organization, given: ?dict) {
+  var options = given == nil ? {} : given
+  var found = _seen(context, organization)
+  var words = options.get('words', '').trim().lower()
+
+  if !words.is_empty() {
+    var part = '%' + words.replace('/([%_!])/', '!$1') + '%'
+
+    found = found.where(
+      "lower(name) like ? escape '!' or lower(description) like ? escape '!'",
+      [part, part],
+    )
+  }
+
+  if options.get('above', nil) != nil {
+    found = found.where({ parent_id: options.above.id })
+  }
+
+  if options.get('is_top', false) {
+    found = found.where({ parent_id: nil })
+  }
+
+  if options.get('member', nil) != nil {
+    found = found.where(
+      'id in (select team_id from team_members where account_id = ?)',
+      [options.member.id],
+    )
+  }
+
+  return found
+      .order(['name', 'id'])
+      .page(options.get('page', 1), options.get('size', 50))
+}
+
+/**
+ * Every team that the current user can see, with the teams below another one
+ * after it.
+ *
+ * @param Context context
+ * @param Account organization
+ * @returns list: a list of `{ team, depth }`
+ */
+def tree(context, organization) {
+  var below = {}
+  var known = {}
+  var found = _seen(context, organization).order(['name', 'id']).all()
+
+  for team in found {
+    known[team.id] = true
+  }
+
+  for team in found {
+    # A team below one that the user can't see is shown at the top.
+    var key = known.contains(team.parent_id) ? team.parent_id : 0
+
+    if !below.contains(key) {
+      below[key] = []
+    }
+
+    below[key].append(team)
+  }
+
+  var out = []
+
+  _add_below(out, below, 0, 0)
+
+  return out
+}
+
+def _add_below(out, below, id, depth) {
+  for team in below.get(id, []) {
+    out.append({ team, depth })
+    _add_below(out, below, team.id, depth + 1)
+  }
+}
+
+# The number of rows for each team, by the ID of the team.
+def _counts(context, sql, teams) {
+  var found = {}
+
+  for row in context.db.fetch_all(
+    sql.replace('{these}', ', '.join(['?'] * teams.length()), false),
+    teams.map(@(team) => team.id),
+  ) {
+    found[row.id] = row.number
+  }
+
+  return found
+}
+
+/**
+ * The number of members, repositories and teams below each team.
+ *
+ * @param Context context
+ * @param list teams
+ * @returns list: a list of `{ members, repositories, teams }`
+ */
+def counts(context, teams: list) {
+  if teams.is_empty() {
+    return []
+  }
+
+  var people = _counts(
+    context,
+    'select team_id as id, count(*) as number from team_members ' +
+        'join accounts on accounts.id = account_id ' +
+        'where suspended_at is null and team_id in ({these}) group by team_id',
+    teams,
+  )
+  var projects = _counts(
+    context,
+    'select team_id as id, count(*) as number from team_repositories ' +
+        'join repositories on repositories.id = repository_id ' +
+        'where deleted_at is null and team_id in ({these}) group by team_id',
+    teams,
+  )
+  var below = _counts(
+    context,
+    'select parent_id as id, count(*) as number from teams ' +
+        'where parent_id in ({these}) group by parent_id',
+    teams,
+  )
+
+  return teams.map(@(team) {
+    return {
+      members: people.get(team.id, 0),
+      repositories: projects.get(team.id, 0),
+      teams: below.get(team.id, 0),
+    }
+  })
+}
+
+/**
+ * Whether the current user can change a team and its members: owners of the
+ * organization, and maintainers of the team or of one above it.
+ *
+ * @param Context context
+ * @param Team team
+ * @returns bool
+ */
+def can_manage(context, team) {
+  var role = access.role_in(context, team.organization)
+
+  return role == 'owner' or
+      (role == 'member' and
+          context.db.fetch_value(
+                'select count(*) from team_members ' +
+                    'join team_ancestors on ancestor_id = team_members.team_id ' +
+                    "where team_ancestors.team_id = ? and account_id = ? and role = 'maintainer'",
+                [team.id, context.actor.id],
+              ) >
+              0)
+}
+
+def _check_manage(context, team) {
+  access.check_member(context, team.organization)
+
+  if !can_manage(context, team) {
+    raise Forbidden(
+      'Only owners of ${team.organization.name} and maintainers of ${team.name} can do this.',
+    )
+  }
+}
+
+def _record(context, action, team, details) {
+  var noted = { team: team.name }
+
+  noted.extend(details)
+  audit.record(context, action, team.organization, noted)
+}
+
+# Reads the fields of a team and their errors.
+def _read(given) {
+  var checks = Checks(given)
+  var values = {}
+
+  if given.contains('name') {
+    values['name'] = checks.line('name', 'The name', 100, 'Enter a name.')
+
+    if values.name != nil {
+      values['slug'] = slug_of(values.name)
+
+      if values.slug.is_empty() {
+        checks.add('name', 'The name needs at least one letter or number.')
+      } else if values.slug == 'new' {
+        checks.add('name', 'This name is reserved. Choose another one.')
+      }
+    }
+  }
+
+  if given.contains('description') {
+    values['description'] = checks.line('description', 'The description', 350)
+  }
+
+  if given.contains('is_secret') {
+    values['is_secret'] = given.is_secret
+  }
+
+  return { checks, values }
+}
+
+def _with_name(name, body) {
+  catch {
+    return body()
+  } as problem {
+    if instance_of(problem, UniqueViolation) {
+      raise Invalid('There is already a team named ${name}.', 'name')
+    }
+
+    raise problem
+  }
+}
+
+# A secret team can't have teams above or below it, because they would reveal
+# each other.
+def _check_not_secret(team) {
+  if team.is_secret {
+    raise Invalid("Secret teams can't have a parent or child teams.", 'above')
+  }
+}
+
+# The depth of a team below the top, starting at 0.
+def _depth_of(conn, team) {
+  return conn.fetch_value(
+    'select max(depth) from team_ancestors where team_id = ?',
+    [team.id],
+  )
+}
+
+/**
+ * Creates a team. The user who creates it becomes its maintainer, unless they
+ * own the organization.
+ *
+ * @param Context context
+ * @param Account organization
+ * @param dict given: `name`, `description`, `is_secret` and `above`, the parent
+ *    `Team`
+ * @returns Team
+ * @throws Invalid
+ */
+def create(context, organization, given: dict) {
+  var above = given.get('above', nil)
+
+  if above == nil {
+    access.check_owner(context, organization)
+  } else {
+    _check_manage(context, above)
+  }
+
+  var fields = given.clone()
+
+  if !fields.contains('name') {
+    fields['name'] = ''
+  }
+
+  var found = _read(fields)
+  var values = found.values
+
+  if above != nil {
+    _check_not_secret(above)
+
+    if values.get('is_secret', false) {
+      _check_not_secret({ is_secret: true })
+    }
+  }
+
+  found.checks.done()
+
+  var now = db.now_ms()
+
+  values.extend({
+    org_id: organization.id,
+    parent_id: above == nil ? nil : above.id,
+    created_at: now,
+    updated_at: now,
+  })
+
+  return _with_name(values.name, @{
+    return db.write(context.db, @(conn) {
+      var team = conn.model(Team).create(values)
+
+      team.organization = organization
+      team.parent_team = above
+      conn.insert('team_ancestors', {
+        team_id: team.id,
+        ancestor_id: team.id,
+        depth: 0,
+      })
+
+      if above != nil {
+        _connect(conn, team, above)
+      }
+
+      _record(context, 'team.create', team, {})
+
+      if access.role_in(context, organization) == 'member' {
+        _put_member(context, team, context.actor, 'maintainer')
+      }
+
+      return team
+    })
+  })
+}
+
+# Puts a team and everything below it under another team.
+def _connect(conn, team, above) {
+  var lower = conn.fetch_all(
+    'select team_id, depth from team_ancestors where ancestor_id = ?',
+    [team.id],
+  )
+  var upper = conn.fetch_all(
+    'select ancestor_id, depth from team_ancestors where team_id = ?',
+    [above.id],
+  )
+
+  if _highest(lower) + _highest(upper) + 1 >= _DEEPEST {
+    raise Invalid('Teams can only be nested ${_DEEPEST} levels deep.', 'above')
+  }
+
+  var rows = []
+
+  for low in lower {
+    for high in upper {
+      rows.append({
+        team_id: low.team_id,
+        ancestor_id: high.ancestor_id,
+        depth: low.depth + high.depth + 1,
+      })
+    }
+  }
+
+  conn.insert_many('team_ancestors', rows)
+}
+
+def _highest(rows) {
+  return rows.reduce(@(most, row) => most.max(row.depth), 0)
+}
+
+# Takes a team and everything below it out of the team above.
+def _disconnect(conn, team) {
+  var lower = conn.fetch_column(
+    'select team_id from team_ancestors where ancestor_id = ?',
+    [team.id],
+  )
+  var upper = conn.fetch_column(
+    'select ancestor_id from team_ancestors where team_id = ? and depth > 0',
+    [team.id],
+  )
+
+  if !upper.is_empty() {
+    conn.delete('team_ancestors', { team_id: lower, ancestor_id: upper })
+  }
+}
+
+/**
+ * Changes a team. Missing fields stay unchanged.
+ *
+ * @param Context context
+ * @param Team team
+ * @param dict given: any of `name`, `description`, `is_secret` and `above`, the
+ *    new parent `Team`, or `nil` for none. Only owners can move a team.
+ * @throws Invalid
+ */
+def edit(context, team, given: dict) {
+  _check_manage(context, team)
+
+  var found = _read(given)
+  var changes = found.values
+  var moves = given.contains('above') and
+      team.parent_id != (given.above == nil ? nil : given.above.id)
+  var above = moves ? given.above : team.parent_team
+
+  if changes.get('is_secret', team.is_secret) and
+      (above != nil or context.db.count('teams', { parent_id: team.id }) > 0) {
+    found.checks.add(
+      moves ? 'above' : 'is_secret',
+      "Secret teams can't have a parent or child teams.",
+    )
+  }
+
+  if above != nil and above.is_secret {
+    found.checks.add('above', "Secret teams can't have child teams.")
+  }
+
+  found.checks.done()
+
+  for name in changes.keys() {
+    if getprop(team, name) == changes[name] {
+      changes.remove(name)
+    }
+  }
+
+  if moves {
+    access.check_owner(context, team.organization)
+  }
+
+  if changes.is_empty() and !moves {
+    return
+  }
+
+  var before = team.name
+
+  _with_name(changes.get('name', before), @{
+    db.write(context.db, @(conn) {
+      if moves {
+        _move(context, conn, team, above)
+      }
+
+      if !changes.is_empty() {
+        changes['updated_at'] = db.now_ms()
+        db.change(conn, team, changes)
+
+        if before != team.name {
+          _record(context, 'team.rename', team, { before })
+        } else {
+          _record(context, 'team.edit', team, {})
+        }
+      }
+    })
+  })
+}
+
+def _move(context, conn, team, above) {
+  if above != nil and
+      conn.count('team_ancestors', {
+            team_id: above.id,
+            ancestor_id: team.id,
+          }) >
+          0 {
+    raise Invalid("A team can't be below itself.", 'above')
+  }
+
+  _disconnect(conn, team)
+
+  if above != nil {
+    _connect(conn, team, above)
+  }
+
+  # Saving copies the key of the loaded parent team.
+  team.parent_team = above
+  db.change(conn, team, {
+    parent_id: above == nil ? nil : above.id,
+    updated_at: db.now_ms(),
+  })
+  _record(
+    context,
+    above == nil ? 'team.move_to_top' : 'team.move',
+    team,
+    above == nil ? {} : { above: above.name },
+  )
+}
+
+/**
+ * Deletes a team and all teams below it. The members stay in the organization.
+ *
+ * @param Context context
+ * @param Team team
+ */
+def delete(context, team) {
+  _check_manage(context, team)
+
+  db.write(context.db, @(conn) {
+    var below = conn.model(Team).where(
+      'id in (select team_id from team_ancestors where ancestor_id = ?)',
+      [team.id],
+    ).all()
+
+    for each in below {
+      each.organization = team.organization
+      _record(context, 'team.delete', each, {})
+    }
+
+    # The teams below are deleted with it.
+    team.delete(conn)
+  })
+}
+
+/**
+ * The members of a team, with maintainers first.
+ *
+ * @param Context context
+ * @param Team team
+ * @param ?dict given: `role`, `page` and `size`
+ * @returns dict: `records`, a list of `TeamMember` with their `account`, `page`,
+ *    `pages` and `total`
+ */
+def members_of(context, team, given: ?dict) {
+  var options = given == nil ? {} : given
+  var found = context.db
+      .model(TeamMember)
+      .include('account')
+      .where({ team_id: team.id })
+      .where(
+        'account_id in (select id from accounts where suspended_at is null)',
+      )
+
+  if options.get('role', nil) != nil {
+    found = found.where({ role: options.role })
+  }
+
+  # `maintainer` comes before `member` in the alphabet.
+  return found
+      .order(['role', 'id'])
+      .page(options.get('page', 1), options.get('size', 50))
+}
+
+def _find_member(context, team, account) {
+  return context.db.model(TeamMember).find_by({
+    team_id: team.id,
+    account_id: account.id,
+  })
+}
+
+/**
+ * Finds a member of a team.
+ *
+ * @param Context context
+ * @param Team team
+ * @param Account account
+ * @returns TeamMember
+ * @throws NotFound
+ */
+def find_member(context, team, account) {
+  var found = _find_member(context, team, account)
+
+  if found == nil {
+    raise NotFound("${account.name} isn't a member of ${team.name}.")
+  }
+
+  found.account = account
+
+  return found
+}
+
+# Adds someone or changes their role, without checking permissions.
+def _put_member(context, team, account, role) {
+  return db.write(context.db, @(conn) {
+    var member = _find_member(context, team, account)
+
+    if member == nil {
+      member = conn.model(TeamMember).create({
+        team_id: team.id,
+        account_id: account.id,
+        role,
+        created_at: db.now_ms(),
+      })
+      _record(context, 'team.add_member', team, { user: account.name, role })
+    } else if member.role != role {
+      db.change(conn, member, { role })
+      _record(context, 'team.role', team, { user: account.name, role })
+    }
+
+    member.account = account
+
+    return member
+  })
+}
+
+/**
+ * Adds a member of the organization to a team, or changes their role in it.
+ *
+ * @param Context context
+ * @param Team team
+ * @param Account account
+ * @param string role: one of `ROLES`
+ * @returns TeamMember
+ * @throws Invalid if they aren't a member of the organization
+ */
+def add_member(context, team, account, role: string) {
+  _check_manage(context, team)
+
+  if !ROLES.contains(role) {
+    raise Invalid('Select a role.', 'role')
+  }
+
+  if !members.includes(context, team.organization, account) {
+    raise Invalid(
+      "${account.name} isn't a member of ${team.organization.name}.",
+      'name',
+    )
+  }
+
+  return _put_member(context, team, account, role)
+}
+
+/**
+ * Adds someone to the teams of their invitation.
+ *
+ * @param Context context
+ * @param Account organization
+ * @param Account account
+ * @param list ids: the IDs of the teams
+ */
+def add_to(context, organization, account, ids: list) {
+  for team in _teams_in(context, organization).where({ id: ids }).all() {
+    if _find_member(context, team, account) == nil {
+      _put_member(context, team, account, 'member')
+    }
+  }
+}
+
+/**
+ * Removes someone from a team. Members can also leave by themselves.
+ *
+ * @param Context context
+ * @param Team team
+ * @param Account account
+ */
+def remove_member(context, team, account) {
+  if context.actor == nil or context.actor.id != account.id {
+    _check_manage(context, team)
+  }
+
+  var member = find_member(context, team, account)
+
+  db.write(context.db, @(conn) {
+    member.delete(conn)
+    _record(context, 'team.remove_member', team, { user: account.name })
+  })
+}
+
+/**
+ * The repositories a team has access to, including through the teams above it.
+ *
+ * @param Context context
+ * @param Team team
+ * @param ?number page: starts at 1
+ * @param ?number size
+ * @returns dict: `records`, a list of `{ repository, level, through }`, where
+ *    `through` is the team above that gives the access, or `nil`, `page`,
+ *    `pages` and `total`
+ */
+def repositories_of(context, team, page: ?number, size: ?number) {
+  var seen = access.visible(context)
+  var list = context.db
+      .model(Repository)
+      .include('owner')
+      .where({ deleted_at: nil })
+      .where(seen[0], seen[1])
+      .where(
+        'id in (select repository_id from team_repositories ' +
+            'join team_ancestors on ancestor_id = team_repositories.team_id ' +
+            'where team_ancestors.team_id = ?)',
+        [team.id],
+      )
+      .order(['lower_name', 'id'])
+      .page(page == nil ? 1 : page, size == nil ? 50 : size)
+  var ids = list.records.map(@(repository) => repository.id)
+  var best = {}
+
+  if !ids.is_empty() {
+    for row in context.db.fetch_all(
+      'select repository_id, level, depth, teams.name from team_repositories ' +
+          'join team_ancestors on ancestor_id = team_repositories.team_id ' +
+          'join teams on teams.id = team_repositories.team_id ' +
+          'where team_ancestors.team_id = ? and repository_id in ' +
+          '(${", ".join(["?"] * ids.length())}) order by depth',
+      [team.id] + ids,
+    ) {
+      var before = best.get(row.repository_id, nil)
+
+      if before == nil or !access.includes(before.level, row.level) {
+        best[row.repository_id] = row
+      }
+    }
+  }
+
+  list['records'] = list.records.map(@(repository) {
+    var row = best[repository.id]
+
+    return {
+      repository,
+      level: row.level,
+      through: row.depth == 0 ? nil : row.name,
+    }
+  })
+
+  return list
+}
+
+def _find_repository(context, team, repository) {
+  return context.db.model(TeamRepository).find_by({
+    team_id: team.id,
+    repository_id: repository.id,
+  })
+}
+
+/**
+ * The access that a team gives to a repository itself, without the teams above
+ * it.
+ *
+ * @param Context context
+ * @param Team team
+ * @param Repository repository
+ * @returns string: the level
+ * @throws NotFound
+ */
+def level_in(context, team, repository) {
+  var found = _find_repository(context, team, repository)
+
+  if found == nil {
+    raise NotFound("${team.name} doesn't have access to ${repository.path()}.")
+  }
+
+  return found.level
+}
+
+/**
+ * Gives a team access to a repository, or changes it.
+ *
+ * @param Context context
+ * @param Team team
+ * @param Repository repository: one that belongs to the organization
+ * @param string level: one of `access.LEVELS`
+ * @throws Invalid
+ */
+def set_repository(context, team, repository, level: string) {
+  access.check(context, repository, 'admin')
+
+  if !access.LEVELS.contains(level) {
+    raise Invalid('Select an access level.', 'level')
+  }
+
+  if repository.owner_id != team.org_id {
+    raise Invalid(
+      "${repository.path()} doesn't belong to ${team.organization.name}.",
+      'repository',
+    )
+  }
+
+  var found = _find_repository(context, team, repository)
+
+  if found != nil and found.level == level {
+    return
+  }
+
+  db.write(context.db, @(conn) {
+    if found == nil {
+      conn.model(TeamRepository).create({
+        team_id: team.id,
+        repository_id: repository.id,
+        level,
+        created_at: db.now_ms(),
+      })
+    } else {
+      db.change(conn, found, { level })
+    }
+
+    _record(
+      context,
+      found == nil ? 'team.add_repository' : 'team.level',
+      team,
+      { repository: repository.path(), level },
+    )
+  })
+}
+
+/**
+ * Removes the access of a team to a repository. Administrators of the repository
+ * and maintainers of the team can do this.
+ *
+ * @param Context context
+ * @param Team team
+ * @param Repository repository
+ */
+def remove_repository(context, team, repository) {
+  if !can_manage(context, team) {
+    access.check(context, repository, 'admin')
+  }
+
+  level_in(context, team, repository)
+  db.write(context.db, @(conn) {
+    _find_repository(context, team, repository).delete(conn)
+    _record(context, 'team.remove_repository', team, {
+      repository: repository.path(),
+    })
+  })
+}
+
+/**
+ * The teams that were given access to a repository, for people who can change
+ * its access. This includes secret teams.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns list: a list of `TeamRepository` with their `team`
+ */
+def with_access_to(context, repository) {
+  access.check(context, repository, 'admin')
+
+  return context.db
+      .model(TeamRepository)
+      .include(['team.organization'])
+      .where({ repository_id: repository.id })
+      .order('id')
+      .all()
+}
+
+/**
+ * The teams of an account in all of its organizations.
+ *
+ * @param Context context
+ * @param Account account: the current user
+ * @param number page: starts at 1
+ * @param number size
+ * @returns dict: `records`, `page`, `pages` and `total`
+ */
+def all_of(context, account, page: number, size: number) {
+  return context.db
+      .model(Team)
+      .include(['organization', 'parent_team'])
+      .where('id in (select team_id from team_members where account_id = ?)', [
+        account.id,
+      ])
+      .order('id')
+      .page(page, size)
+}

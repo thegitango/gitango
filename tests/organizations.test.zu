@@ -1,0 +1,988 @@
+import test { * }
+
+import ..app.domain.access
+import ..app.domain.access_tokens
+import ..app.domain.accounts
+import ..app.domain.audit
+import ..app.domain.collaborators
+import ..app.domain.emails
+import ..app.domain.members
+import ..app.domain.org_invitations
+import ..app.domain.organizations
+import ..app.domain.people
+import ..app.domain.repo_transfers
+import ..app.domain.repositories
+import ..app.domain.settings
+import ..app.domain.teams
+import ..app.domain.totp
+import ..app.domain.two_factor
+import ..app.errors { Conflict, Forbidden, Invalid, NotFound }
+import ..app.git
+import ..app.git.store
+import ._support.databases { TestDatabase, label, servers }
+import ._support.people { make, problems_of, sent_mail, visitor, with_mail }
+import ._support.work { finish_jobs }
+
+for each in servers() {
+  var server = each
+
+  describe('Organizations on ${label(server)}', @{
+    var database = nil
+    var conn = nil
+    var settings_file = nil
+
+    # A context for each user, by username, and one without a user.
+    var by = nil
+    var as_visitor = nil
+    var acme = nil
+
+    before_all(@{
+      database = TestDatabase(server)
+      conn = database.open()
+      settings_file = with_mail(database, { url: 'https://git.example.com' })
+    })
+
+    after_all(@{
+      if conn != nil {
+        conn.close()
+      }
+
+      database.remove()
+    })
+
+    before_each(@{
+      for table in [
+        'mails',
+        'jobs',
+        'settings',
+        'rate_limits',
+        'held_names',
+        'audit_log',
+        'accounts',
+      ] {
+        conn.delete(table)
+      }
+
+      as_visitor = visitor(conn, settings_file)
+      by = {}
+
+      for name in ['ada', 'olu', 'mia', 'ben', 'eve'] {
+        by[name] = as_visitor.acting(make(as_visitor, name))
+      }
+
+      acme = organizations.create(by.olu, by.olu.actor, { name: 'acme' })
+      conn.delete('mails')
+      conn.delete('audit_log')
+    })
+
+    # A context without what it remembers about the user.
+    def fresh(name) {
+      return as_visitor.acting(accounts.by_name(as_visitor, name))
+    }
+
+    def join(names, role) {
+      for name in names {
+        members.put(by.olu, acme, by[name].actor, role == nil ? 'member' : role)
+      }
+    }
+
+    def repo(name, visibility, context) {
+      return repositories.create(context == nil ? by.olu : context, {
+        owner: acme,
+        name,
+        visibility: visibility == nil ? 'private' : visibility,
+      })
+    }
+
+    def team(name, above) {
+      return teams.create(by.olu, acme, { name, above })
+    }
+
+    def protect(name) {
+      var secret = totp.new_secret()
+
+      two_factor.turn_on(
+        by[name],
+        by[name].actor,
+        secret,
+        totp.code_at(secret, totp.step_at(time())),
+      )
+    }
+
+    def actions() {
+      return conn.fetch_column('select action from audit_log order by id')
+    }
+
+    it('are created with an owner and share names with users', @{
+      expect(acme.is_organization()).to_be_true()
+      expect(access.role_in(by.olu, acme)).to_be('owner')
+      expect(access.role_in(by.mia, acme)).to_be_nil()
+
+      var problem = @(values) => problems_of(@{
+        organizations.create(by.mia, by.mia.actor, values)
+      })
+
+      expect(problem({ name: 'Acme' }).name).to_contain('already taken')
+      expect(problem({ name: 'olu' }).name).to_contain('already taken')
+      expect(problem({ name: 'settings' }).name).to_contain('taken')
+      expect(problem({ name: '' }).name).to_be('Enter a name.')
+      expect(problem({ name: 'a--b' }).name).to_contain('Organization names')
+      expect(
+        problems_of(@{
+          people.create(as_visitor, {
+            name: 'ACME',
+            email: 'x@example.com',
+            password: 'walking the dog at noon',
+          })
+        }).name,
+      ).to_contain('already taken')
+    })
+
+    it('can be limited to administrators', @{
+      settings.change(by.ada, { 'organizations.creators': 'admins' })
+
+      expect(organizations.can_create(by.mia)).to_be_false()
+      expect(organizations.can_create(by.ada)).to_be_true()
+      expect(@{
+        organizations.create(by.mia, by.mia.actor, { name: 'other' })
+      }).to_raise(Forbidden)
+    })
+
+    it('can be changed, renamed and deleted by owners only', @{
+      join(['mia'])
+
+      for action in [
+        @(context) => organizations.edit(context, acme, { location: 'Lagos' }),
+        @(context) => organizations.rename(context, acme, 'acme-labs'),
+        @(context) => organizations.change_settings(context, acme, {
+          base_level: 'none',
+        }),
+        @(context) => organizations.delete(context, acme),
+      ] {
+        expect(@{
+          action(by.mia)
+        }).to_raise(Forbidden)
+        expect(@{
+          action(by.eve)
+        }).to_raise(NotFound)
+      }
+
+      organizations.edit(by.olu, acme, {
+        display_name: 'Acme Inc.',
+        description: 'Anvils',
+        website: 'acme.example',
+      })
+      organizations.rename(by.olu, acme, 'acme-labs')
+
+      var found = organizations.named(as_visitor, 'acme')
+
+      expect(found.name).to_be('acme-labs')
+      expect(found.title()).to_be('Acme Inc.')
+      expect(found.website).to_be('https://acme.example')
+      expect(actions()).to_contain('organization.rename')
+    })
+
+    it('take their repositories and teams with them', @{
+      var engine = repo('engine', 'public')
+      var path = store.path_of(settings_file, engine.id)
+
+      team('Core')
+      join(['mia'], 'owner')
+      organizations.delete(by.olu, acme)
+      finish_jobs(conn, settings_file)
+
+      expect(conn.count('repositories')).to_be(0)
+      expect(conn.count('teams')).to_be(0)
+      expect(conn.count('org_members')).to_be(0)
+      expect(sent_mail(conn, 'organization_deleted').length()).to_be(2)
+
+      # Nobody else can take the name for a while.
+      expect(
+        problems_of(@{
+          organizations.create(by.eve, by.eve.actor, { name: 'acme' })
+        }),
+      ).to_have_key('name')
+    })
+
+    it('give everyone the right access level', @{
+      # `mia` is in the lower of two nested teams, `ben` in the upper one. `eve`
+      # was added to a repository without being a member.
+      join(['mia', 'ben', 'ada'])
+
+      var upper = team('Platform')
+      var middle = team('Web', upper)
+      var lower = team('Design', middle)
+
+      teams.add_member(by.olu, lower, by.mia.actor, 'member')
+      teams.add_member(by.olu, upper, by.ben.actor, 'member')
+
+      var found = {}
+
+      for visibility in repositories.VISIBILITIES.keys() {
+        var repository = repo(visibility, visibility)
+
+        teams.set_repository(by.olu, upper, repository, 'triage')
+        teams.set_repository(by.olu, lower, repository, 'maintain')
+        collaborators.add(by.olu, repository, 'eve', 'write')
+        found[visibility] = repository
+      }
+
+      var plain = repo('plain')
+
+      teams.set_repository(by.olu, middle, plain, 'write')
+      found['only_middle'] = plain
+      found['untouched'] = repo('untouched')
+
+      people.create(as_visitor, {
+        name: 'stranger',
+        email: 'stranger@example.com',
+        password: 'walking the dog at noon',
+      })
+
+      # The columns are the base access of the organization.
+      var bases = ['none', 'read', 'write', 'admin']
+      var expected = {
+        private: {
+          olu: ['admin', 'admin', 'admin', 'admin'],
+          mia: ['maintain', 'maintain', 'maintain', 'admin'],
+          ben: ['triage', 'triage', 'write', 'admin'],
+          ada: [nil, 'read', 'write', 'admin'],
+          eve: ['write', 'write', 'write', 'write'],
+          stranger: [nil, nil, nil, nil],
+        },
+        internal: {
+          olu: ['admin', 'admin', 'admin', 'admin'],
+          mia: ['maintain', 'maintain', 'maintain', 'admin'],
+          ben: ['triage', 'triage', 'write', 'admin'],
+          ada: ['read', 'read', 'write', 'admin'],
+          eve: ['write', 'write', 'write', 'write'],
+          stranger: ['read', 'read', 'read', 'read'],
+        },
+        public: {
+          olu: ['admin', 'admin', 'admin', 'admin'],
+          mia: ['maintain', 'maintain', 'maintain', 'admin'],
+          ben: ['triage', 'triage', 'write', 'admin'],
+          ada: ['read', 'read', 'write', 'admin'],
+          eve: ['write', 'write', 'write', 'write'],
+          stranger: ['read', 'read', 'read', 'read'],
+        },
+        only_middle: {
+          olu: ['admin', 'admin', 'admin', 'admin'],
+          mia: ['write', 'write', 'write', 'admin'],
+          ben: [nil, 'read', 'write', 'admin'],
+          eve: [nil, nil, nil, nil],
+        },
+        untouched: {
+          olu: ['admin', 'admin', 'admin', 'admin'],
+          mia: [nil, 'read', 'write', 'admin'],
+          ben: [nil, 'read', 'write', 'admin'],
+          eve: [nil, nil, nil, nil],
+        },
+      }
+
+      for i, base in bases {
+        organizations.change_settings(by.olu, acme, { base_level: base })
+
+        for kind, levels in expected {
+          for name, wanted in levels {
+            var context = fresh(name)
+            var place = '${name} in ${kind} with ${base}'
+            var seen = access.level_of(context, found[kind])
+
+            expect('${place}: ${seen}').to_be('${place}: ${wanted[i]}')
+
+            # The list shows exactly what they can open.
+            var listed = repositories
+                .listed(context, { owner: acme, size: 100 })
+                .records
+                .some(@(each) => each.id == found[kind].id)
+
+            expect('${place}: ${listed}').to_be('${place}: ${wanted[i] != nil}')
+          }
+
+          expect(access.level_of(as_visitor, found[kind]))
+              .to_be(kind == 'public' ? 'read' : nil)
+        }
+      }
+
+      # Nested access ends with the team in between.
+      teams.edit(by.olu, middle, { above: nil })
+      organizations.change_settings(by.olu, acme, { base_level: 'none' })
+      expect(access.level_of(by.mia, found.only_middle)).to_be('write')
+      teams.remove_repository(by.olu, lower, found.private)
+      expect(access.level_of(by.mia, found.private)).to_be_nil()
+
+      people.suspend(by.ada, by.mia.actor)
+      expect(access.level_of(fresh('mia'), found.only_middle)).to_be_nil()
+    })
+
+    it('limit what access tokens can do', @{
+      var engine = repo('engine')
+
+      join(['mia'])
+
+      var with_scopes = @(name, scopes) {
+        var context = fresh(name)
+
+        context.token = access_tokens.make(context, context.actor, {
+          name: 'x',
+          scopes,
+        }).record
+
+        return context
+      }
+
+      expect(access.level_of(with_scopes('olu', ['repo:read']), engine))
+          .to_be('read')
+      expect(access.level_of(with_scopes('olu', ['org:admin']), engine))
+          .to_be_nil()
+      expect(members.sees_all(with_scopes('mia', ['repo:read']), acme))
+          .to_be_false()
+      expect(members.sees_all(with_scopes('mia', ['org:write']), acme))
+          .to_be_true()
+    })
+
+    it('let members create repositories with full access', @{
+      join(['mia'])
+
+      var engine = repo('engine', nil, by.mia)
+
+      expect(engine.path()).to_be('acme/engine')
+      expect(access.level_of(by.mia, engine)).to_be('admin')
+      expect(
+        problems_of(@{
+          repo('engine', nil, by.mia)
+        }).name,
+      ).to_contain('acme already has')
+      expect(
+        organizations.for_new_repositories(by.mia).map(@(each) => each.name),
+      ).to_be(['acme'])
+
+      organizations.change_settings(by.olu, acme, { creators: 'owners' })
+      expect(
+        problems_of(@{
+          repo('other', nil, by.mia)
+        }).owner,
+      ).to_contain("can't create")
+      expect(organizations.for_new_repositories(by.mia)).to_be_empty()
+      expect(
+        problems_of(@{
+          repo('other', nil, by.eve)
+        }),
+      ).to_have_key('owner')
+    })
+
+    it('sign the first commit with the name of the user', @{
+      people.edit(by.olu, by.olu.actor, { display_name: 'Olu Bello' })
+
+      var engine = repositories.create(by.olu, {
+        owner: acme,
+        name: 'engine',
+        readme: true,
+        license: 'MIT',
+      })
+      var read = @(words) => git.text(words, {
+        folder: store.path_of(settings_file, engine.id),
+      })
+
+      expect(read(['log', '--format=%an'])).to_be('Olu Bello')
+      expect(read(['show', 'main:LICENSE'])).to_contain('acme')
+    })
+
+    it('can own forks and copies of templates', @{
+      var engine = repositories.create(by.olu, {
+        name: 'engine',
+        visibility: 'public',
+        is_template: true,
+        readme: true,
+      })
+      var fork = repositories.fork(by.olu, engine, { owner: acme })
+
+      finish_jobs(conn, settings_file)
+      expect(fork.path()).to_be('acme/engine')
+      expect(@{
+        repositories.fork(by.olu, engine, { owner: acme })
+      }).to_raise(Conflict)
+
+      var copy = repositories.generate(by.olu, engine, {
+        owner: acme,
+        name: 'copy',
+      })
+
+      finish_jobs(conn, settings_file)
+      expect(repositories.by_id(by.olu, copy.id).state).to_be('ready')
+    })
+
+    it('invite users by name and others by email', @{
+      var core = team('Core')
+      var sent = org_invitations.invite(by.olu, acme, 'mia', 'member', [
+        core.id,
+      ])
+
+      expect(sent.was_sent).to_be_true()
+      expect(sent_mail(conn, 'joining')[0].recipient).to_be('mia@example.com')
+      expect(access.role_in(by.mia, acme)).to_be_nil()
+
+      var mine = org_invitations.mine(by.mia)
+
+      expect(mine.length()).to_be(1)
+      expect(mine[0].target()).to_be('acme')
+      expect(org_invitations.mine(by.ben)).to_be_empty()
+      org_invitations.accept(by.mia, mine[0])
+      expect(access.role_in(by.mia, acme)).to_be('member')
+      expect(teams.find_member(by.olu, core, by.mia.actor).role).to_be('member')
+      expect(org_invitations.mine(by.mia)).to_be_empty()
+
+      # An answered invitation can't be used again.
+      expect(@{
+        org_invitations.accept(by.mia, mine[0])
+      }).to_raise(NotFound)
+
+      var problem = @(name, role) => problems_of(@{
+        org_invitations.invite(by.olu, acme, name, role)
+      })
+
+      expect(problem('mia', 'member').name).to_contain('already a member')
+      expect(problem('nobody', 'member').name).to_contain('not found')
+      expect(problem('acme', 'member').name).to_contain('not found')
+      expect(problem('', 'member').name).to_contain('Enter')
+      expect(problem('ben', 'boss')).to_have_key('role')
+      expect(@{
+        org_invitations.invite(by.mia, acme, 'ben', 'member')
+      }).to_raise(Forbidden)
+    })
+
+    it('replace, revoke and decline invitations', @{
+      org_invitations.invite(by.olu, acme, 'mia', 'member')
+      org_invitations.invite(by.olu, acme, 'mia', 'owner')
+
+      var list = org_invitations.of(by.olu, acme).records
+
+      expect(list.length()).to_be(1)
+      expect(list[0].role).to_be('owner')
+      org_invitations.revoke(by.olu, acme, list[0].id)
+      expect(org_invitations.mine(by.mia)).to_be_empty()
+
+      org_invitations.invite(by.olu, acme, 'mia@example.com', 'member')
+
+      # The page doesn't reveal whose address it is.
+      expect(org_invitations.of(by.olu, acme).records[0].invitee())
+          .to_be('mia@example.com')
+      org_invitations.decline(by.mia, org_invitations.mine(by.mia)[0])
+      expect(conn.count('invitations')).to_be(0)
+      expect(actions()).to_be([
+        'member.invite',
+        'member.invite',
+        'member.revoke',
+        'member.invite',
+        'member.decline',
+      ])
+    })
+
+    it('let people sign up with an invitation', @{
+      settings.change(by.ada, { 'signup.mode': 'invite' })
+
+      # Only administrators can let new people in.
+      expect(
+        problems_of(@{
+          org_invitations.invite(by.olu, acme, 'new@example.com', 'member')
+        }).name,
+      ).to_contain('Ask an administrator')
+
+      join(['ada'], 'owner')
+
+      var sent = org_invitations.invite(
+        by.ada,
+        acme,
+        'New@example.com',
+        'member',
+      )
+      var token = sent.url.split('/').last()
+
+      expect(people.closed_because(as_visitor, nil)).not.to_be_nil()
+
+      var account = people.sign_up(as_visitor, {
+        name: 'newcomer',
+        email: 'new@example.com',
+        password: 'walking the dog at noon',
+        invitation: token,
+      })
+      var context = as_visitor.acting(account)
+
+      # The address is confirmed, because the link was sent to it.
+      expect(emails.primary(context, account).is_confirmed()).to_be_true()
+      org_invitations.accept(context, org_invitations.for_link(context, token))
+      expect(access.role_in(context, acme)).to_be('member')
+    })
+
+    it('keep at least one owner', @{
+      for action in [
+        @{
+          members.remove(by.olu, acme, by.olu.actor)
+        },
+        @{
+          members.set_role(by.olu, acme, by.olu.actor, 'member')
+        },
+        @{
+          people.delete(by.olu, by.olu.actor)
+        },
+      ] {
+        expect(action).to_raise(Conflict)
+      }
+
+      join(['mia'], 'owner')
+      people.suspend(by.ada, by.mia.actor)
+
+      # A suspended owner doesn't count.
+      expect(@{
+        members.remove(by.olu, acme, by.olu.actor)
+      }).to_raise(Conflict)
+
+      people.restore(by.ada, by.mia.actor)
+      members.remove(by.olu, acme, by.olu.actor)
+      expect(access.role_in(by.olu, acme)).to_be_nil()
+    })
+
+    it('take away all access of people who leave', @{
+      var engine = repo('engine')
+      var core = team('Core')
+
+      join(['mia'])
+      teams.add_member(by.olu, core, by.mia.actor, 'member')
+      teams.set_repository(by.olu, core, engine, 'write')
+      collaborators.add(by.olu, engine, 'mia', 'admin')
+      expect(access.level_of(by.mia, engine)).to_be('admin')
+      members.remove(by.olu, acme, by.mia.actor)
+      expect(access.level_of(by.mia, engine)).to_be_nil()
+      expect(conn.count('team_members')).to_be(0)
+
+      join(['mia'])
+      members.remove(by.mia, acme, by.mia.actor)
+      expect(actions().last()).to_be('member.leave')
+      expect(@{
+        members.remove(by.eve, acme, by.olu.actor)
+      }).to_raise(NotFound)
+    })
+
+    it('show only public members to outsiders', @{
+      join(['mia', 'ben'])
+
+      var names = @(context) => members
+          .of(context, acme)
+          .records
+          .map(@(each) => each.account.name)
+
+      expect(names(by.ben)).to_be(['olu', 'mia', 'ben'])
+      expect(names(by.eve)).to_be_empty()
+      members.set_public(by.mia, acme, by.mia.actor, true)
+      expect(names(by.eve)).to_be(['mia'])
+      expect(names(as_visitor)).to_be(['mia'])
+      expect(@{
+        members.set_public(by.olu, acme, by.ben.actor, true)
+      }).to_raise(Forbidden)
+      members.set_public(by.olu, acme, by.mia.actor, false)
+      expect(names(as_visitor)).to_be_empty()
+      expect(members.memberships_of(by.eve, by.mia.actor).total).to_be(0)
+      expect(members.memberships_of(by.ben, by.mia.actor).total).to_be(1)
+      expect(@{
+        members.find(by.eve, acme, by.mia.actor)
+      }).to_raise(NotFound)
+    })
+
+    it('list people from outside and remove them', @{
+      var engine = repo('engine')
+
+      join(['mia'])
+      collaborators.add(by.olu, engine, 'eve', 'read')
+      collaborators.add(by.olu, engine, 'mia', 'write')
+
+      var list = members.outsiders(by.olu, acme).records
+
+      expect(list.length()).to_be(1)
+      expect(list[0].account.name).to_be('eve')
+      expect(list[0].repositories).to_be(1)
+      expect(@{
+        members.remove_outsider(by.olu, acme, by.mia.actor)
+      }).to_raise(Conflict)
+      members.remove_outsider(by.olu, acme, by.eve.actor)
+      expect(access.level_of(by.eve, engine)).to_be_nil()
+    })
+
+    it('can require two factor authentication', @{
+      var engine = repo('engine')
+      var open = repo('open', 'internal')
+      var off = @{
+        organizations.change_settings(by.olu, acme, { needs_two_factor: true })
+      }
+
+      join(['mia'])
+      collaborators.add(by.olu, engine, 'eve', 'write')
+
+      # Owners can't lock themselves out.
+      expect(off).to_raise(Conflict)
+      protect('olu')
+      by.olu = fresh('olu')
+      conn.delete('mails')
+      organizations.change_settings(by.olu, acme, { needs_two_factor: true })
+      finish_jobs(conn, settings_file)
+      expect(
+        sent_mail(
+          conn,
+          'two_factor_needed',
+        ).map(@(message) => message.recipient).sort(),
+      )
+          .to_be(['eve@example.com', 'mia@example.com'])
+
+      for name in ['mia', 'eve'] {
+        var context = fresh(name)
+
+        expect(access.level_of(context, engine)).to_be_nil()
+        expect(access.level_of(context, open)).to_be('read')
+        expect(
+          repositories
+              .listed(context, { owner: acme })
+              .records
+              .map(@(each) => each.name),
+        )
+            .to_be(['open'])
+
+        # They learn why, because they would have access.
+        expect(@{
+          repositories.named(context, 'acme', 'engine')
+        }).to_raise(Forbidden)
+        expect(@{
+          access.check(context, open, 'write')
+        }).to_raise(Forbidden)
+      }
+
+      expect(@{
+        repositories.named(fresh('ben'), 'acme', 'engine')
+      }).to_raise(NotFound)
+      expect(access.standing_in(fresh('mia'), acme).is_blocked).to_be_true()
+      protect('mia')
+      expect(access.level_of(fresh('mia'), engine)).to_be('read')
+      expect(access.level_of(by.olu, engine)).to_be('admin')
+
+      # Nobody joins without it.
+      org_invitations.invite(by.olu, acme, 'ben', 'member')
+
+      var invitation = org_invitations.mine(by.ben)[0]
+
+      expect(@{
+        org_invitations.accept(by.ben, invitation)
+      }).to_raise(Conflict)
+      protect('ben')
+      org_invitations.accept(fresh('ben'), invitation)
+    })
+
+    it('have nested teams with maintainers', @{
+      join(['mia', 'ben'])
+
+      var upper = team('Platform')
+      var lower = team('Web Platform', upper)
+
+      expect(lower.slug).to_be('web-platform')
+      expect(
+        teams.tree(by.ben, acme).map(@(each) => [each.team.name, each.depth]),
+      ).to_be([
+        ['Platform', 0],
+        ['Web Platform', 1],
+      ])
+
+      # A maintainer also manages the teams below.
+      teams.add_member(by.olu, upper, by.mia.actor, 'maintainer')
+      teams.add_member(by.mia, lower, by.ben.actor, 'member')
+      expect(teams.can_manage(by.mia, lower)).to_be_true()
+      expect(teams.can_manage(by.ben, lower)).to_be_false()
+      expect(@{
+        teams.edit(by.ben, lower, { name: 'Mine' })
+      }).to_raise(Forbidden)
+      teams.edit(by.mia, lower, { name: 'Site', description: 'All pages' })
+      expect(teams.named(by.ben, acme, 'site').description).to_be('All pages')
+
+      # Only owners can move a team, because it changes its access.
+      expect(@{
+        teams.edit(by.mia, lower, { above: nil })
+      }).to_raise(Forbidden)
+
+      var third = teams.create(by.mia, acme, { name: 'Third', above: lower })
+
+      expect(teams.find_member(by.mia, third, by.mia.actor).role)
+          .to_be('maintainer')
+      expect(@{
+        teams.create(by.mia, acme, { name: 'Top' })
+      }).to_raise(Forbidden)
+      expect(
+        problems_of(@{
+          teams.edit(by.olu, upper, { above: third })
+        }).above,
+      ).to_contain('below itself')
+      expect(
+        problems_of(@{
+          team('platform')
+        }).name,
+      ).to_contain('already a team')
+      expect(
+        problems_of(@{
+          team('!!!')
+        }),
+      ).to_have_key('name')
+      expect(
+        problems_of(@{
+          teams.add_member(by.olu, upper, by.eve.actor, 'member')
+        }).name,
+      ).to_contain("isn't a member")
+
+      # Moves are saved, also when the team was read together with its parent.
+      teams.edit(by.olu, teams.named(by.olu, acme, 'third'), { above: upper })
+      expect(teams.named(by.olu, acme, 'third').parent_team.name)
+          .to_be('Platform')
+      teams.edit(by.olu, teams.named(by.olu, acme, 'third'), { above: nil })
+      expect(teams.named(by.olu, acme, 'third').parent_team).to_be_nil()
+      teams.edit(by.olu, teams.named(by.olu, acme, 'third'), { above: upper })
+
+      teams.delete(by.mia, upper)
+      expect(conn.count('teams')).to_be(0)
+      expect(conn.count('team_ancestors')).to_be(0)
+    })
+
+    it('limit how deep teams are nested', @{
+      var above = nil
+
+      for i in 0..8 {
+        above = team('Team ${i}', above)
+      }
+
+      expect(
+        problems_of(@{
+          team('Too deep', above)
+        }).above,
+      ).to_contain('8 levels')
+
+      # Moving a team counts the teams below it too.
+      var other = team('Other')
+
+      team('Below', other)
+      expect(
+        problems_of(@{
+          teams.edit(by.olu, other, {
+            above: teams.named(by.olu, acme, 'team-6'),
+          })
+        }),
+      ).to_have_key('above')
+      expect(conn.count('team_ancestors', { team_id: other.id })).to_be(1)
+    })
+
+    it('hide secret teams', @{
+      join(['mia', 'ben'])
+
+      var secret = teams.create(by.olu, acme, {
+        name: 'Mergers',
+        is_secret: true,
+      })
+
+      teams.add_member(by.olu, secret, by.mia.actor, 'member')
+      expect(teams.named(by.mia, acme, 'mergers').id).to_be(secret.id)
+      expect(teams.of(by.ben, acme).total).to_be(0)
+      expect(@{
+        teams.named(by.ben, acme, 'mergers')
+      }).to_raise(NotFound)
+      expect(@{
+        teams.of(by.eve, acme)
+      }).to_raise(NotFound)
+      expect(
+        problems_of(@{
+          team('Below', secret)
+        }),
+      ).to_have_key('above')
+      expect(
+        problems_of(@{
+          teams.edit(by.olu, team('Open', team('Top')), { is_secret: true })
+        }),
+      ).to_have_key('is_secret')
+    })
+
+    it('show the repositories of a team and the teams of a repository', @{
+      var engine = repo('engine')
+      var site = repo('site')
+      var upper = team('Platform')
+      var lower = team('Web', upper)
+
+      join(['mia'])
+      organizations.change_settings(by.olu, acme, { base_level: 'none' })
+      teams.set_repository(by.olu, upper, engine, 'write')
+      teams.set_repository(by.olu, lower, engine, 'read')
+      teams.set_repository(by.olu, lower, site, 'admin')
+      teams.add_member(by.olu, lower, by.mia.actor, 'member')
+
+      expect(
+        teams
+            .repositories_of(by.mia, lower)
+            .records
+            .map(@(each) => [each.repository.name, each.level, each.through]),
+      )
+          .to_be([
+            ['engine', 'write', 'Platform'],
+            ['site', 'admin', nil],
+          ])
+      expect(teams.with_access_to(by.olu, engine).map(@(each) => each.level))
+          .to_be(['write', 'read'])
+      expect(teams.counts(by.olu, [upper, lower]))
+          .to_be([
+            { members: 0, repositories: 1, teams: 1 },
+            { members: 1, repositories: 2, teams: 0 },
+          ])
+
+      # It takes admin access to the repository.
+      expect(@{
+        teams.set_repository(by.mia, lower, engine, 'admin')
+      }).to_raise(Forbidden)
+      teams.set_repository(by.mia, upper, site, 'read')
+
+      var own = repositories.create(by.olu, { name: 'own' })
+
+      expect(
+        problems_of(@{
+          teams.set_repository(by.olu, lower, own, 'read')
+        }).repository,
+      ).to_contain("doesn't belong")
+    })
+
+    it('receive and give away repositories', @{
+      var engine = repositories.create(by.mia, { name: 'engine' })
+
+      join(['mia'])
+      expect(repo_transfers.start(by.mia, engine, 'acme')).to_be_nil()
+      expect(engine.path()).to_be('acme/engine')
+      expect(access.level_of(by.mia, engine)).to_be('admin')
+
+      # The old address still works.
+      expect(repositories.named(by.mia, 'mia', 'engine').id).to_be(engine.id)
+
+      # Admin access isn't enough to take it out of the organization.
+      expect(@{
+        repo_transfers.start(by.mia, engine, 'mia')
+      }).to_raise(Forbidden)
+
+      teams.set_repository(by.olu, team('Core'), engine, 'write')
+
+      var waiting = repo_transfers.start(by.olu, engine, 'eve')
+
+      expect(waiting.account.name).to_be('eve')
+      expect(sent_mail(conn, 'repository_offered')[0].recipient)
+          .to_be('eve@example.com')
+      expect(access.level_of(by.eve, engine)).to_be_nil()
+      expect(repo_transfers.mine(by.ben)).to_be_empty()
+      repo_transfers.accept(by.eve, repo_transfers.mine(by.eve)[0])
+      engine = repositories.named(by.eve, 'acme', 'engine')
+      expect(engine.path()).to_be('eve/engine')
+      expect(access.level_of(by.eve, engine)).to_be('admin')
+      expect(conn.count('team_repositories')).to_be(0)
+      expect(access.level_of(by.olu, engine)).to_be_nil()
+    })
+
+    it('ask before someone else gets a repository', @{
+      var engine = repositories.create(by.mia, { name: 'engine' })
+      var problem = @(name) => problems_of(@{
+        repo_transfers.start(by.mia, engine, name)
+      }).owner
+
+      collaborators.add(by.mia, engine, 'ben', 'admin')
+      repositories.create(by.eve, { name: 'Engine' })
+
+      expect(problem('')).to_contain('Enter')
+      expect(problem('nobody')).to_contain('no user or organization')
+      expect(problem('mia')).to_contain('already owns')
+      expect(problem('acme')).to_contain("can't create")
+      expect(problem('eve')).to_contain('already has')
+      expect(@{
+        repo_transfers.start(by.ben, engine, 'ben')
+      }).to_raise(Forbidden)
+
+      repo_transfers.start(by.mia, engine, 'ben')
+      repo_transfers.cancel(by.mia, engine)
+      expect(repo_transfers.mine(by.ben)).to_be_empty()
+      repo_transfers.start(by.mia, engine, 'ben')
+      repo_transfers.decline(by.ben, repo_transfers.mine(by.ben)[0])
+      repo_transfers.start(by.mia, engine, 'ben')
+      repo_transfers.accept(by.ben, repo_transfers.mine(by.ben)[0])
+
+      var moved = repositories.by_id(by.ben, engine.id)
+
+      expect(moved.path()).to_be('ben/engine')
+      expect(access.level_of(by.ben, moved)).to_be('admin')
+      expect(access.level_of(by.mia, moved)).to_be('write')
+    })
+
+    it('describe every action in the log', @{
+      join(['mia'])
+      org_invitations.invite(by.olu, acme, 'ben', 'owner')
+      organizations.change_settings(by.olu, acme, {
+        base_level: 'none',
+        creators: 'owners',
+      })
+      members.set_role(by.olu, acme, by.mia.actor, 'owner')
+
+      var core = team('Core')
+      var web = team('Web')
+      var engine = repo('engine')
+
+      teams.edit(by.olu, web, { above: core })
+      teams.edit(by.olu, web, { name: 'Site' })
+      teams.add_member(by.olu, core, by.mia.actor, 'member')
+      teams.set_repository(by.olu, core, engine, 'write')
+      repo_transfers.start(by.olu, engine, 'olu')
+
+      var said = audit
+          .about(by.olu, acme, 1)
+          .records
+          .reverse()
+          .map(@(entry) => audit.sentence(entry))
+
+      expect(said).to_be([
+        'mia joined as member',
+        'ben invited as owner',
+        'Base access of members changed to none',
+        'Repository creation limited to owners',
+        'Role of mia changed to owner',
+        'Team Core created',
+        'Team Web created',
+        'Repository acme/engine created',
+        'Team Web moved below Core',
+        'Team Web renamed to Site',
+        'mia added to team Core as member',
+        'Team Core got write access to acme/engine',
+        'Repository acme/engine transferred to olu/engine',
+      ])
+    })
+
+    it('invite people without an account to a repository', @{
+      var engine = repositories.create(by.mia, { name: 'engine' })
+      var sent = org_invitations.invite_to(
+        by.mia,
+        engine,
+        'new@example.com',
+        'write',
+      )
+
+      expect(sent.was_sent).to_be_true()
+      expect(org_invitations.of_repository(by.mia, engine).length()).to_be(1)
+      expect(@{
+        org_invitations.invite_to(by.mia, engine, 'ben@example.com', 'read')
+      }).to_raise(Conflict)
+      expect(@{
+        org_invitations.invite_to(by.ben, engine, 'x@example.com', 'read')
+      }).to_raise(NotFound)
+
+      var newcomer = people.create(as_visitor, {
+        name: 'newcomer',
+        email: 'new@example.com',
+        password: 'walking the dog at noon',
+      })
+      var context = as_visitor.acting(newcomer)
+
+      org_invitations.accept(context, org_invitations.mine(context)[0])
+      expect(access.level_of(context, engine)).to_be('write')
+    })
+  })
+}

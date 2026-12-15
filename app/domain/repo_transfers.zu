@@ -1,0 +1,365 @@
+/**
+ * @module app.domain.repo_transfers
+ *
+ * Transferring a repository to another owner. Another user has to accept it
+ * first. A transfer to an organization where the user can create repositories
+ * takes place immediately.
+ */
+
+import sql { UniqueViolation }
+import sql.model { Definition, Model }
+
+import ..db
+import ..errors { Conflict, Forbidden, Invalid, NotFound }
+import ..mail
+import ..mail.messages
+import .access
+import .accounts
+import .accounts { Account }
+import .audit
+import .collaborators
+import .emails
+import .limits
+import .repositories
+import .repositories { Repository }
+
+/**
+ * A transfer that the new owner hasn't accepted yet.
+ */
+class RepositoryTransfer < Model {
+  var id
+  var repository_id
+  var account_id
+  var sent_by
+  var created_at
+  var expires_at
+
+  /**
+   * @type Repository
+   */
+  var repository
+
+  /**
+   * The new owner.
+   * @type Account
+   */
+  var account
+
+  /**
+   * @type Account
+   */
+  var sender
+
+  static define(model: Definition) {
+    model.table('repo_transfers')
+    model.belongs_to('repository', Repository)
+    model.belongs_to('account', Account)
+    model.belongs_to('sender', Account, { foreign_key: 'sent_by' })
+  }
+}
+
+# How long the new owner has to accept, in days.
+var _LASTS = 7
+
+def _pending(context) {
+  return context.db
+      .model(RepositoryTransfer)
+      .include(['repository.owner', 'account', 'sender'])
+      .where('expires_at > ?', [db.now_ms()])
+      .where(
+        'repository_id in (select id from repositories where deleted_at is null)',
+      )
+}
+
+/**
+ * The pending transfer of a repository.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns ?RepositoryTransfer
+ */
+def of(context, repository) {
+  return _pending(context).find_by({ repository_id: repository.id })
+}
+
+/**
+ * The transfers that wait for the current user, newest first.
+ *
+ * @param Context context
+ * @returns list
+ */
+def mine(context) {
+  return _pending(context)
+      .where({ account_id: context.actor.id })
+      .order('id desc')
+      .all()
+}
+
+/**
+ * The number of transfers that wait for the current user.
+ *
+ * @param Context context
+ * @returns number
+ */
+def count_mine(context) {
+  return _pending(context).where({ account_id: context.actor.id }).count()
+}
+
+/**
+ * Finds a transfer that waits for the current user.
+ *
+ * @param Context context
+ * @param number id
+ * @returns RepositoryTransfer
+ * @throws NotFound
+ */
+def find_mine(context, id: number) {
+  var found = _pending(context).find_by({ id, account_id: context.actor.id })
+
+  if found == nil {
+    raise NotFound(
+      'This transfer was cancelled, already answered or has expired.',
+    )
+  }
+
+  return found
+}
+
+# Finds the new owner and checks that they can own the repository.
+def _new_owner(context, repository, name) {
+  var wanted = name.trim()
+
+  if wanted.is_empty() {
+    raise Invalid('Enter the new owner.', 'owner')
+  }
+
+  var account = accounts.by_name(context, wanted)
+
+  if account == nil or account.is_suspended() {
+    raise Invalid('There is no user or organization named ${wanted}.', 'owner')
+  }
+
+  if account.id == repository.owner_id {
+    raise Invalid('${account.name} already owns this repository.', 'owner')
+  }
+
+  if account.is_organization() and !access.can_create_for(context, account) {
+    raise Invalid("You can't create repositories in ${account.name}.", 'owner')
+  }
+
+  _check_free(context, repository, account)
+
+  return account
+}
+
+# Giving a repository away is up to its owner, not to everyone with admin access.
+def _check_owner(context, repository) {
+  access.check(context, repository, 'admin')
+
+  if !access.controls(context, repository.owner) {
+    raise Forbidden(
+      repository.owner.is_organization()
+          ? 'Only owners of ${repository.owner.name} can transfer this repository.'
+          : 'Only ${repository.owner.name} can transfer this repository.',
+    )
+  }
+}
+
+def _check_free(context, repository, account) {
+  if context.db.count('repositories', {
+        owner_id: account.id,
+        lower_name: repository.lower_name,
+      }) >
+      0 {
+    raise Invalid(
+      '${account.name} already has a repository named ${repository.name}.',
+      'owner',
+    )
+  }
+}
+
+/**
+ * Transfers a repository, or asks the new owner to accept it.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string name: a user or an organization
+ * @returns ?RepositoryTransfer: `nil` if the repository was transferred
+ *    immediately
+ * @throws Invalid
+ */
+def start(context, repository, name: string) {
+  _check_owner(context, repository)
+
+  if repository.state != 'ready' {
+    raise Conflict("This repository isn't ready yet. Try again in a moment.")
+  }
+
+  if context.token != nil and context.token.is_limited {
+    raise Forbidden(
+      "This access token only works for certain repositories, so it can't transfer them.",
+    )
+  }
+
+  var account = _new_owner(context, repository, name)
+
+  if access.can_create_for(context, account) {
+    _move(context, repository, account, context.actor)
+
+    return nil
+  }
+
+  limits.take(context, 'transfers by ${context.actor.id}', 50, 3600)
+
+  var now = db.now_ms()
+
+  return db.write(context.db, @(conn) {
+    conn.delete('repo_transfers', { repository_id: repository.id })
+
+    var transfer = conn.model(RepositoryTransfer).create({
+      repository_id: repository.id,
+      account_id: account.id,
+      sent_by: context.actor.id,
+      created_at: now,
+      expires_at: now + _LASTS * 86400000,
+    })
+
+    transfer.repository = repository
+    transfer.account = account
+    transfer.sender = context.actor
+    audit.record(context, 'repository.transfer_start', repository.owner, {
+      repository: repository.path(),
+      to: account.name,
+    })
+
+    var main = emails.primary(context, account)
+
+    if main != nil and main.is_confirmed() {
+      mail.post(
+        context,
+        main.address,
+        messages.repository_offered(context.config, transfer),
+      )
+    }
+
+    return transfer
+  })
+}
+
+# Changes the owner. `from` is the user who started the transfer.
+def _move(context, repository, account, from) {
+  var before = repository.owner
+  var path = repository.path()
+
+  catch {
+    db.write(context.db, @(conn) {
+      repositories.change_owner(conn, repository, account)
+      conn.delete('repo_transfers', { repository_id: repository.id })
+
+      # Teams belong to the previous organization.
+      conn.delete('team_repositories', { repository_id: repository.id })
+      conn.delete('collaborators', {
+        repository_id: repository.id,
+        account_id: account.id,
+      })
+
+      _keep_access(context, repository, before, from)
+
+      for owner in [before, account] {
+        audit.record(context, 'repository.transfer', owner, {
+          before: path,
+          repository: repository.path(),
+        })
+      }
+    })
+  } as problem {
+    if instance_of(problem, UniqueViolation) {
+      raise Invalid(
+        '${account.name} already has a repository named ${repository.name}.',
+        'owner',
+      )
+    }
+
+    raise problem
+  }
+}
+
+# The user who transfers a repository can still work on it. In an organization
+# they get the same access as if they had created it there.
+def _keep_access(context, repository, before, from) {
+  var is_shared = repository.owner.is_organization()
+  var level = is_shared ? 'admin' : 'write'
+
+  if (is_shared or before.id == from.id) and
+      !access.can(context.acting(from), repository, level) {
+    collaborators.put(context, repository, from, level, from)
+  }
+}
+
+/**
+ * Accepts a transfer as the new owner.
+ *
+ * @param Context context
+ * @param RepositoryTransfer transfer: from `find_mine()`
+ * @throws Conflict if the sender can't transfer the repository anymore
+ */
+def accept(context, transfer) {
+  var repository = transfer.repository
+  var sender = transfer.sender
+
+  if sender.is_suspended() or
+      !access.controls(context.acting(sender), repository.owner) {
+    raise Conflict("${sender.name} can't transfer this repository anymore.")
+  }
+
+  _check_free(context, repository, transfer.account)
+  _move(context, repository, transfer.account, sender)
+}
+
+/**
+ * Declines a transfer.
+ *
+ * @param Context context
+ * @param RepositoryTransfer transfer: from `find_mine()`
+ */
+def decline(context, transfer) {
+  _end(context, transfer, 'repository.transfer_decline')
+}
+
+/**
+ * Cancels the pending transfer of a repository.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @throws NotFound if there's none
+ */
+def cancel(context, repository) {
+  _check_owner(context, repository)
+
+  var transfer = of(context, repository)
+
+  if transfer == nil {
+    raise NotFound('This repository has no pending transfer.')
+  }
+
+  _end(context, transfer, 'repository.transfer_cancel')
+}
+
+def _end(context, transfer, action) {
+  db.write(context.db, @(conn) {
+    audit.record(context, action, transfer.repository.owner, {
+      repository: transfer.repository.path(),
+      to: transfer.account.name,
+    })
+    transfer.delete(conn)
+  })
+}
+
+/**
+ * Deletes expired transfers.
+ *
+ * @param Connection conn
+ */
+def sweep(conn) {
+  conn.exec('delete from repo_transfers where expires_at < ?', [db.now_ms()])
+}

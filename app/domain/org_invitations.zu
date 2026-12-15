@@ -1,0 +1,615 @@
+/**
+ * @module app.domain.org_invitations
+ *
+ * Invitations to organizations and repositories. Someone with an account is
+ * invited by name and answers on the website. Anyone else gets a link by email,
+ * and can create an account with it.
+ */
+
+import hash
+import sql.model { Definition, Model }
+
+import ..db
+import ..errors { Conflict, Invalid, NotFound }
+import ..mail
+import ..mail.messages
+import ..secrets
+import .access
+import .accounts
+import .accounts { Account }
+import .audit
+import .collaborators
+import .emails
+import .limits
+import .members
+import .repositories { Repository }
+import .settings
+import .teams
+import .teams { Team }
+
+/**
+ * A pending invitation.
+ */
+class Invitation < Model {
+  var id
+  var org_id
+  var repository_id
+  var account_id
+  var address
+  var role = 'member'
+  var token_hash
+  var can_sign_up = false
+  var sent_by
+  var created_at
+  var expires_at
+
+  /**
+   * The organization, or `nil` if it's for a repository.
+   * @type ?Account
+   */
+  var organization
+
+  /**
+   * @type ?Repository
+   */
+  var repository
+
+  /**
+   * Who is invited, or `nil` if they were invited by email address.
+   * @type ?Account
+   */
+  var account
+
+  /**
+   * Who sent it, or `nil` if their account was deleted.
+   * @type ?Account
+   */
+  var sender
+
+  static define(model: Definition) {
+    model.cast('can_sign_up', 'bool')
+    model.hidden(['token_hash'])
+    model.belongs_to('organization', Account, { foreign_key: 'org_id' })
+    model.belongs_to('repository', Repository)
+    model.belongs_to('account', Account)
+    model.belongs_to('sender', Account, { foreign_key: 'sent_by' })
+  }
+
+  /**
+   * What the invitation is for, such as `acme` or `ada/engine`.
+   *
+   * @returns string
+   */
+  target() {
+    return self.repository == nil
+        ? self.organization.name
+        : self.repository.path()
+  }
+
+  /**
+   * The username or email address of the person who is invited.
+   *
+   * @returns string
+   */
+  invitee() {
+    return self.account == nil ? self.address : self.account.name
+  }
+}
+
+# How long invitations are valid, in days.
+var _LASTS = 7
+
+# How many invitations someone can send per hour.
+var _PER_HOUR = 100
+
+def _pending(context) {
+  return context.db
+      .model(Invitation)
+      .include(['organization', 'repository.owner', 'account', 'sender'])
+      .where('expires_at > ?', [db.now_ms()])
+      .where(
+        'repository_id is null or repository_id in ' +
+            '(select id from repositories where deleted_at is null)',
+      )
+}
+
+# The person or email address that was entered: `{ account, address }`. An
+# address is kept even if it belongs to an account, because it may be private.
+def _invitee(context, text) {
+  var wanted = text.trim()
+
+  if wanted.is_empty() {
+    raise Invalid('Enter a username or email address.', 'name')
+  }
+
+  if wanted.contains('@') {
+    var problem = emails.problem_with(wanted)
+
+    if problem != nil {
+      raise Invalid(problem, 'name')
+    }
+
+    return {
+      account: emails.owner_of(context, wanted),
+      address: wanted.lower(),
+    }
+  }
+
+  var account = accounts.by_name(context, wanted)
+
+  if account == nil or account.is_organization() or account.is_suspended() {
+    raise Invalid('User ${wanted} not found.', 'name')
+  }
+
+  return { account, address: nil }
+}
+
+# Whether someone without an account could sign up with this address by
+# themselves.
+def _is_open_to(context, address) {
+  return settings.get(context, 'signup.mode') == 'open' and
+      emails.is_welcome(context, address)
+}
+
+# Replaces an earlier invitation and sends the new one. `about` has the target,
+# the invitee and the role.
+def _send(context, about, team_ids) {
+  var actor = context.actor
+  var is_admin = actor == nil or actor.is_admin
+
+  if about.address != nil and
+      about.known == nil and
+      !is_admin and
+      !_is_open_to(context, about.address) {
+    raise Invalid(
+      'No account uses ${about.address}. Ask an administrator to invite them to ${context.config.get("name")} first.',
+      'name',
+    )
+  }
+
+  limits.take(
+    context,
+    'invitations by ${actor == nil ? 0 : actor.id}',
+    _PER_HOUR,
+    3600,
+  )
+
+  var token = secrets.token()
+  var now = db.now_ms()
+  var row = {
+    org_id: about.get('org_id', nil),
+    repository_id: about.get('repository_id', nil),
+    account_id: about.address == nil ? about.known.id : nil,
+    address: about.address,
+  }
+
+  return db.write(context.db, @(conn) {
+    conn.delete('invitations', row)
+    row.extend({
+      role: about.role,
+      token_hash: hash.sha256(token),
+      can_sign_up: is_admin,
+      sent_by: actor == nil ? nil : actor.id,
+      created_at: now,
+      expires_at: now + _LASTS * 86400000,
+    })
+
+    var invitation = conn.model(Invitation).create(row)
+
+    if !team_ids.is_empty() {
+      conn.insert_many(
+        'invitation_teams',
+        team_ids.map(@(id) {
+          return { invitation_id: invitation.id, team_id: id }
+        }),
+      )
+    }
+
+    invitation = _pending(context).find_by({ id: invitation.id })
+
+    var to = about.address
+
+    if to == nil {
+      var main = emails.primary(context, about.known)
+
+      to = main != nil and main.is_confirmed() ? main.address : nil
+    }
+
+    var was_sent = to != nil and
+        mail.post(
+          context,
+          to,
+          messages.joining(context.config, invitation, actor, '/join/${token}'),
+        )
+
+    return { invitation, was_sent, url: context.config.url('/join/${token}') }
+  })
+}
+
+/**
+ * Invites someone to an organization.
+ *
+ * @param Context context
+ * @param Account organization
+ * @param string name: a username or email address
+ * @param string role: one of `members.ROLES`
+ * @param ?list team_ids: the IDs of teams to join
+ * @returns dict: the `invitation`, its `url`, and `was_sent`, whether an email
+ *    was sent
+ * @throws Invalid
+ */
+def invite(context, organization, name: string, role: string, team_ids: ?list) {
+  access.check_owner(context, organization)
+
+  if !members.ROLES.contains(role) {
+    raise Invalid('Select a role.', 'role')
+  }
+
+  var found = _invitee(context, name)
+
+  if found.account != nil and
+      members.includes(context, organization, found.account) {
+    raise Invalid(
+      '${found.address == nil ? found.account.name : found.address} is already a member of ${organization.name}.',
+      'name',
+    )
+  }
+
+  var ids = team_ids == nil ? [] : team_ids.unique()
+
+  if context.db.model(Team).where({
+        org_id: organization.id,
+        id: ids,
+      }).count() !=
+      ids.length() {
+    raise Invalid('Select teams of ${organization.name}.', 'teams')
+  }
+
+  return db.write(context.db, @(conn) {
+    var sent = _send(context, {
+      org_id: organization.id,
+      known: found.account,
+      address: found.address,
+      role,
+    }, ids)
+
+    audit.record(context, 'member.invite', organization, {
+      user: sent.invitation.invitee(),
+      role,
+    })
+
+    return sent
+  })
+}
+
+/**
+ * Invites someone without an account to a repository.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string address
+ * @param string level: one of `access.LEVELS`
+ * @returns dict: as in `invite()`
+ * @throws Invalid
+ */
+def invite_to(context, repository, address: string, level: string) {
+  access.check(context, repository, 'admin')
+
+  if !access.LEVELS.contains(level) {
+    raise Invalid('Select an access level.', 'level')
+  }
+
+  var found = _invitee(context, address)
+
+  if found.account != nil {
+    raise Conflict('${found.account.name} already has an account.')
+  }
+
+  return db.write(context.db, @(conn) {
+    var sent = _send(context, {
+      repository_id: repository.id,
+      known: nil,
+      address: found.address,
+      role: level,
+    }, [])
+
+    audit.record(context, 'collaborator.invite', repository.owner, {
+      user: found.address,
+      repository: repository.path(),
+      level,
+    })
+
+    return sent
+  })
+}
+
+/**
+ * The pending invitations to an organization, newest first.
+ *
+ * @param Context context
+ * @param Account organization
+ * @param ?number page: starts at 1
+ * @param ?number size
+ * @returns dict: `records`, `page`, `pages` and `total`
+ */
+def of(context, organization, page: ?number, size: ?number) {
+  access.check_owner(context, organization)
+
+  return _pending(context)
+      .where({ org_id: organization.id })
+      .order('id desc')
+      .page(page == nil ? 1 : page, size == nil ? 50 : size)
+}
+
+/**
+ * The pending invitations to a repository, newest first.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns list
+ */
+def of_repository(context, repository) {
+  access.check(context, repository, 'admin')
+
+  return _pending(context)
+      .where({ repository_id: repository.id })
+      .order('id desc')
+      .all()
+}
+
+/**
+ * The teams that come with an invitation.
+ *
+ * @param Context context
+ * @param Invitation invitation
+ * @returns list
+ */
+def teams_of(context, invitation) {
+  return context.db
+      .model(Team)
+      .where(
+        'id in (select team_id from invitation_teams where invitation_id = ?)',
+        [invitation.id],
+      )
+      .order(['name', 'id'])
+      .all()
+}
+
+/**
+ * Finds a pending invitation of an organization.
+ *
+ * @param Context context
+ * @param Account organization
+ * @param number id
+ * @returns Invitation
+ * @throws NotFound
+ */
+def find(context, organization, id: number) {
+  access.check_owner(context, organization)
+
+  return _found(_pending(context).find_by({ id, org_id: organization.id }))
+}
+
+/**
+ * Finds the pending invitation of a user to an organization.
+ *
+ * @param Context context
+ * @param Account organization
+ * @param Account account
+ * @returns ?Invitation
+ */
+def for_account(context, organization, account) {
+  return _for(
+    _pending(context),
+    context,
+    account,
+  ).find_by({ org_id: organization.id })
+}
+
+def _found(invitation) {
+  if invitation == nil {
+    raise NotFound(
+      'This invitation was revoked, already answered or has expired.',
+    )
+  }
+
+  return invitation
+}
+
+/**
+ * Revokes an invitation to an organization.
+ *
+ * @param Context context
+ * @param Account organization
+ * @param number id
+ * @returns Invitation
+ */
+def revoke(context, organization, id: number) {
+  var invitation = find(context, organization, id)
+
+  db.write(context.db, @(conn) {
+    invitation.delete(conn)
+    audit.record(context, 'member.revoke', organization, {
+      user: invitation.invitee(),
+    })
+  })
+
+  return invitation
+}
+
+/**
+ * Revokes an invitation to a repository.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param number id
+ * @returns Invitation
+ */
+def revoke_from(context, repository, id: number) {
+  access.check(context, repository, 'admin')
+
+  var invitation = _found(
+    _pending(context).find_by({ id, repository_id: repository.id }),
+  )
+
+  db.write(context.db, @(conn) {
+    invitation.delete(conn)
+    audit.record(context, 'collaborator.revoke', repository.owner, {
+      user: invitation.invitee(),
+      repository: repository.path(),
+    })
+  })
+
+  return invitation
+}
+
+# Only the invitations for an account or one of its confirmed addresses.
+def _for(query, context, account) {
+  return query.where(
+    'account_id = ? or address in ' +
+        '(select confirmed_address from emails where account_id = ? ' +
+        'and confirmed_address is not null)',
+    [account.id, account.id],
+  )
+}
+
+/**
+ * The invitations for the current user, newest first.
+ *
+ * @param Context context
+ * @returns list
+ */
+def mine(context) {
+  return _for(_pending(context), context, context.actor).order('id desc').all()
+}
+
+/**
+ * The number of invitations for the current user.
+ *
+ * @param Context context
+ * @returns number
+ */
+def count_mine(context) {
+  return _for(_pending(context), context, context.actor).count()
+}
+
+/**
+ * Finds an invitation for the current user.
+ *
+ * @param Context context
+ * @param number id
+ * @returns Invitation
+ * @throws NotFound
+ */
+def find_mine(context, id: number) {
+  return _found(_for(_pending(context), context, context.actor).find_by({ id }))
+}
+
+/**
+ * Finds an invitation by the token of its link.
+ *
+ * @param Context context
+ * @param ?string token
+ * @returns Invitation
+ * @throws NotFound
+ */
+def for_link(context, token: ?string) {
+  return _found(
+    token == nil
+        ? nil
+        : _pending(context).find_by({ token_hash: hash.sha256(token) }),
+  )
+}
+
+/**
+ * Accepts an invitation as the current user.
+ *
+ * @param Context context
+ * @param Invitation invitation: from `find_mine()` or `for_link()`
+ * @throws Conflict if they have to turn on two factor authentication first
+ */
+def accept(context, invitation) {
+  var account = context.actor
+
+  if invitation.repository == nil {
+    import .organizations
+
+    var organization = invitation.organization
+
+    if organizations.settings_of(context, organization).needs_two_factor and
+        !context.is_protected() {
+      raise Conflict(
+        '${organization.name} requires two factor authentication. Turn it on in your security settings before you join.',
+      )
+    }
+  }
+
+  db.write(context.db, @(conn) {
+    # Only one of two simultaneous requests succeeds.
+    if conn.count('invitations', { id: invitation.id }) == 0 {
+      _found(nil)
+    }
+
+    if invitation.repository != nil {
+      _join_repository(context, invitation, account)
+    } else if !members.includes(context, invitation.organization, account) {
+      members.put(context, invitation.organization, account, invitation.role)
+    }
+
+    if invitation.repository == nil {
+      teams.add_to(
+        context,
+        invitation.organization,
+        account,
+        teams_of(context, invitation).map(@(team) => team.id),
+      )
+    }
+
+    if conn.delete('invitations', { id: invitation.id }) != 1 {
+      _found(nil)
+    }
+  })
+}
+
+def _join_repository(context, invitation, account) {
+  var repository = invitation.repository
+
+  if repository.owner_id == account.id {
+    return
+  }
+
+  collaborators.put(
+    context,
+    repository,
+    account,
+    invitation.role,
+    invitation.sender,
+  )
+}
+
+/**
+ * Declines an invitation.
+ *
+ * @param Context context
+ * @param Invitation invitation
+ */
+def decline(context, invitation) {
+  db.write(context.db, @(conn) {
+    invitation.delete(conn)
+
+    if invitation.organization != nil {
+      audit.record(context, 'member.decline', invitation.organization, {
+        user: context.actor.name,
+      })
+    }
+  })
+}
+
+/**
+ * Deletes expired invitations.
+ *
+ * @param Connection conn
+ */
+def sweep(conn) {
+  conn.exec('delete from invitations where expires_at < ?', [db.now_ms()])
+}

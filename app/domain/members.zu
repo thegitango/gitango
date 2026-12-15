@@ -1,0 +1,478 @@
+/**
+ * @module app.domain.members
+ *
+ * The members and owners of an organization, and the people who only have access
+ * to some of its repositories.
+ */
+
+import sql.model { Definition, Model }
+
+import ..db
+import ..errors { Conflict, Forbidden, Invalid, NotFound }
+import .access
+import .accounts { Account }
+import .audit
+
+/**
+ * A member of an organization.
+ */
+class Member < Model {
+  var id
+  var org_id
+  var account_id
+  var role = 'member'
+  var is_public = false
+  var created_at
+
+  /**
+   * @type Account
+   */
+  var account
+
+  /**
+   * @type Account
+   */
+  var organization
+
+  static define(model: Definition) {
+    model.table('org_members')
+    model.cast('is_public', 'bool')
+    model.belongs_to('account', Account)
+    model.belongs_to('organization', Account, { foreign_key: 'org_id' })
+  }
+}
+
+/**
+ * The roles and what each one allows.
+ *
+ * @type dict
+ */
+var ROLES = {
+  member: 'See all members and teams, and work on repositories with the access they get',
+  owner: 'Full access to the organization, its repositories, teams and settings',
+}
+
+/**
+ * Whether the current user can see all members. Everyone else only sees the
+ * ones who made their membership public.
+ *
+ * @param Context context
+ * @param Account organization
+ * @returns bool
+ */
+def sees_all(context, organization) {
+  var token = context.token
+
+  return (token == nil or token.allows('org:read')) and
+      access.role_in(context, organization) != nil
+}
+
+def _active(context, organization) {
+  return context.db
+      .model(Member)
+      .where({ org_id: organization.id })
+      .where(
+        'account_id in (select id from accounts where suspended_at is null)',
+      )
+}
+
+# The members that the current user can see.
+def _seen(context, organization) {
+  var found = _active(context, organization)
+
+  if sees_all(context, organization) {
+    return found
+  }
+
+  return context.actor == nil
+      ? found.where({ is_public: true })
+      : found.where('is_public = true or account_id = ?', [context.actor.id])
+}
+
+/**
+ * Lists the members that the current user can see.
+ *
+ * @param Context context
+ * @param Account organization
+ * @param ?dict given: `words` to search for, `role`, `is_public` for only the
+ *    public ones, `page` and `size`
+ * @returns dict: `records`, a list of `Member` with their `account`, `page`,
+ *    `pages` and `total`
+ */
+def of(context, organization, given: ?dict) {
+  var options = given == nil ? {} : given
+  var found = _seen(context, organization).include('account')
+  var words = options.get('words', '').trim().lower()
+
+  if !words.is_empty() {
+    var part = '%' + words.replace('/([%_!])/', '!$1') + '%'
+
+    found = found.where(
+      "account_id in (select id from accounts where lower_name like ? escape '!' " +
+          "or lower(display_name) like ? escape '!')",
+      [part, part],
+    )
+  }
+
+  if options.get('role', nil) != nil {
+    found = found.where({ role: options.role })
+  }
+
+  if options.get('is_public', false) {
+    found = found.where({ is_public: true })
+  }
+
+  # `owner` comes after `member` in the alphabet.
+  return found
+      .order(['role desc', 'id'])
+      .page(options.get('page', 1), options.get('size', 50))
+}
+
+/**
+ * The number of members that the current user can see.
+ *
+ * @param Context context
+ * @param Account organization
+ * @returns number
+ */
+def count(context, organization) {
+  return _seen(context, organization).count()
+}
+
+def _find(context, organization, account) {
+  return context.db.model(Member).find_by({
+    org_id: organization.id,
+    account_id: account.id,
+  })
+}
+
+/**
+ * Whether an account is a member, without checking permissions.
+ *
+ * @param Context context
+ * @param Account organization
+ * @param Account account
+ * @returns bool
+ */
+def includes(context, organization, account) {
+  return _find(context, organization, account) != nil
+}
+
+/**
+ * Finds a member that the current user can see.
+ *
+ * @param Context context
+ * @param Account organization
+ * @param Account account
+ * @returns Member
+ * @throws NotFound
+ */
+def find(context, organization, account) {
+  var found = _seen(context, organization).find_by({ account_id: account.id })
+
+  if found == nil {
+    raise NotFound("${account.name} isn't a member of ${organization.name}.")
+  }
+
+  found.account = account
+  found.organization = organization
+
+  return found
+}
+
+/**
+ * The memberships of an account that the current user can see: all of their own,
+ * public ones, and the ones in organizations they share.
+ *
+ * @param Context context
+ * @param Account account
+ * @param ?number page: starts at 1
+ * @param ?number size
+ * @returns dict: `records`, a list of `Member` with their `organization`,
+ *    `page`, `pages` and `total`
+ */
+def memberships_of(context, account, page: ?number, size: ?number) {
+  var found = context.db.model(Member).include('organization').where({
+    account_id: account.id,
+  })
+  var actor = context.actor
+  var token = context.token
+
+  if actor == nil or (token != nil and !token.allows('org:read')) {
+    found = found.where({ is_public: true })
+  } else if actor.id != account.id {
+    found = found.where(
+      'is_public = true or org_id in ' +
+          '(select org_id from org_members where account_id = ?)',
+      [actor.id],
+    )
+  }
+
+  return found.order('id').page(page == nil ? 1 : page, size == nil ? 50 : size)
+}
+
+# Makes simultaneous changes of the owners wait for each other.
+def _hold(conn, organization) {
+  conn.update(
+    'org_settings',
+    { updated_at: db.now_ms() },
+    { account_id: organization.id },
+  )
+}
+
+def _check_other_owner(context, organization, member) {
+  if member.role != 'owner' {
+    return
+  }
+
+  var others = _active(context, organization).where({ role: 'owner' }).where(
+    'account_id <> ?',
+    [member.account_id],
+  ).count()
+
+  if others == 0 {
+    raise Conflict(
+      '${member.account.name} is the only owner of ${organization.name}. Make someone else an owner first.',
+    )
+  }
+}
+
+/**
+ * Adds someone, or changes the role of a member. Doesn't check permissions.
+ *
+ * @param Context context
+ * @param Account organization
+ * @param Account account
+ * @param string role
+ * @returns Member
+ */
+def put(context, organization, account, role: string) {
+  return db.write(context.db, @(conn) {
+    var member = _find(context, organization, account)
+
+    if member != nil {
+      if member.role != role {
+        _hold(conn, organization)
+        member.account = account
+        _check_other_owner(context, organization, member)
+        db.change(conn, member, { role })
+        audit.record(context, 'member.role', organization, {
+          user: account.name,
+          role,
+        })
+      }
+    } else {
+      member = conn.model(Member).create({
+        org_id: organization.id,
+        account_id: account.id,
+        role,
+        is_public: false,
+        created_at: db.now_ms(),
+      })
+      audit.record(context, 'member.add', organization, {
+        user: account.name,
+        role,
+      })
+    }
+
+    member.account = account
+    member.organization = organization
+
+    return member
+  })
+}
+
+/**
+ * Changes the role of a member.
+ *
+ * @param Context context
+ * @param Account organization
+ * @param Account account
+ * @param string role: one of `ROLES`
+ * @returns Member
+ * @throws Conflict if they're the only owner
+ */
+def set_role(context, organization, account, role: string) {
+  access.check_owner(context, organization)
+
+  if !ROLES.contains(role) {
+    raise Invalid('Select a role.', 'role')
+  }
+
+  find(context, organization, account)
+
+  return put(context, organization, account, role)
+}
+
+/**
+ * Shows or hides a membership on the profile. Only the members themselves can
+ * show it, but owners can hide it.
+ *
+ * @param Context context
+ * @param Account organization
+ * @param Account account
+ * @param bool is_public
+ */
+def set_public(context, organization, account, is_public: bool) {
+  var member = find(context, organization, account)
+
+  if context.actor == nil or context.actor.id != account.id {
+    access.check_owner(context, organization)
+
+    if is_public {
+      raise Forbidden('Members can only make their own membership public.')
+    }
+  }
+
+  if member.is_public != is_public {
+    db.change(context.db, member, { is_public })
+  }
+}
+
+# Removes all access of someone to an organization.
+def _remove_access(conn, organization, account) {
+  conn.exec(
+    'delete from team_members where account_id = ? and ' +
+        'team_id in (select id from teams where org_id = ?)',
+    [account.id, organization.id],
+  )
+  conn.exec(
+    'delete from collaborators where account_id = ? and ' +
+        'repository_id in (select id from repositories where owner_id = ?)',
+    [account.id, organization.id],
+  )
+}
+
+/**
+ * Removes a member from the organization, its teams and its repositories. Members
+ * can also leave by themselves.
+ *
+ * @param Context context
+ * @param Account organization
+ * @param Account account
+ * @throws Conflict if they're the only owner
+ */
+def remove(context, organization, account) {
+  var is_own = context.actor != nil and context.actor.id == account.id
+
+  # Someone can leave even if they're locked out.
+  if !is_own {
+    access.check_owner(context, organization)
+  }
+
+  db.write(context.db, @(conn) {
+    _hold(conn, organization)
+
+    var member = _find(context, organization, account)
+
+    if member == nil {
+      raise NotFound("${account.name} isn't a member of ${organization.name}.")
+    }
+
+    member.account = account
+    _check_other_owner(context, organization, member)
+    _remove_access(conn, organization, account)
+    member.delete(conn)
+    audit.record(
+      context,
+      is_own ? 'member.leave' : 'member.remove',
+      organization,
+      { user: account.name },
+    )
+  })
+}
+
+/**
+ * The organizations where an account is the only owner.
+ *
+ * @param Context context
+ * @param Account account
+ * @returns list
+ */
+def owned_alone_by(context, account) {
+  return context.db
+      .model(Account)
+      .where(
+        'id in (select org_id from org_members ' +
+            "where account_id = ? and role = 'owner')",
+        [account.id],
+      )
+      .where(
+        'id not in (select org_id from org_members ' +
+            'join accounts others on others.id = account_id ' +
+            "where role = 'owner' and account_id <> ? and others.suspended_at is null)",
+        [account.id],
+      )
+      .order('lower_name')
+      .all()
+}
+
+var _OUTSIDERS = 'select account_id from collaborators ' +
+    'join repositories on repositories.id = repository_id ' +
+    'where owner_id = ? and deleted_at is null and account_id not in ' +
+    '(select account_id from org_members where org_id = ?)'
+
+/**
+ * The people who aren't members but have access to some repositories.
+ *
+ * @param Context context
+ * @param Account organization
+ * @param ?number page: starts at 1
+ * @param ?number size
+ * @returns dict: `records`, a list of `{ account, repositories }` with the
+ *    number of repositories, `page`, `pages` and `total`
+ */
+def outsiders(context, organization, page: ?number, size: ?number) {
+  access.check_member(context, organization)
+
+  var list = context.db
+      .model(Account)
+      .where({ suspended_at: nil })
+      .where('id in (${_OUTSIDERS})', [organization.id, organization.id])
+      .order('lower_name')
+      .page(page == nil ? 1 : page, size == nil ? 50 : size)
+  var ids = list.records.map(@(account) => account.id)
+  var numbers = {}
+
+  if !ids.is_empty() {
+    for row in context.db.fetch_all(
+      'select account_id, count(*) as number from collaborators ' +
+          'join repositories on repositories.id = repository_id ' +
+          'where owner_id = ? and deleted_at is null ' +
+          'and account_id in (${", ".join(["?"] * ids.length())}) ' +
+          'group by account_id',
+      [organization.id] + ids,
+    ) {
+      numbers[row.account_id] = row.number
+    }
+  }
+
+  list['records'] = list.records.map(@(account) {
+    return { account, repositories: numbers.get(account.id, 0) }
+  })
+
+  return list
+}
+
+/**
+ * Removes someone who isn't a member from all repositories of the organization.
+ *
+ * @param Context context
+ * @param Account organization
+ * @param Account account
+ * @throws Conflict if they're a member
+ */
+def remove_outsider(context, organization, account) {
+  access.check_owner(context, organization)
+
+  if includes(context, organization, account) {
+    raise Conflict('${account.name} is a member of ${organization.name}.')
+  }
+
+  db.write(context.db, @(conn) {
+    _remove_access(conn, organization, account)
+    audit.record(context, 'member.remove_outsider', organization, {
+      user: account.name,
+    })
+  })
+}
