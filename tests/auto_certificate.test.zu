@@ -1,0 +1,413 @@
+import acme
+import http
+import json
+import net
+import net.tls
+import os
+import test { * }
+
+import ..app.certificates
+import ..app.config
+import ..app.health
+import ..app.paths
+import ..app.web.certificate
+import ._support.acme_server { AcmeServer }
+import ._support.databases { TestDatabase }
+import ._support.gitango { Gitango, free_port }
+
+var _HOST = 'git.example.test'
+
+# Looks again until `done()` is happy, for ten seconds at most.
+def until(done) {
+  var give_up_at = time() + 10
+
+  while time() < give_up_at {
+    if done() {
+      return true
+    }
+
+    os.sleep(0.05)
+  }
+
+  return false
+}
+
+describe('The automatic certificate', @{
+
+  var folder = nil
+
+  before_each(@{
+    folder = os.join_paths(
+      os.temp_dir(),
+      'gitango-auto-${rand(1000000000).floor()}',
+    )
+    os.create_dir(os.join_paths(folder, 'certificates'), 0c700, true)
+  })
+
+  after_each(@{
+    os.remove_dir(folder, true)
+  })
+
+  var settings = @(more) {
+    var values = { data: folder, url: 'https://${_HOST}' }
+
+    values['web.auto_certificate'] = 'true'
+
+    if more != nil {
+      values.extend(more)
+    }
+
+    return config.load({ values })
+  }
+
+  # Puts a certificate there as if the server had given it out.
+  var issue = @(given, options) {
+    var made = acme.self_signed([_HOST], options)
+
+    for name, text in {
+      '${_HOST}.pem': made.certificate + made.key,
+      '${_HOST}.json': json.encode({ server: given.get('web.acme_server') }),
+    } {
+      var target = file(given.path('certificates', name), 'w')
+
+      target.write(text)
+      target.close()
+    }
+  }
+
+  it('listens on port 80 too, since that is where the name is checked', @{
+    expect(settings().get('web.redirect_port')).to_be(80)
+    expect(settings({ 'web.redirect_port': '8080' }).get('web.redirect_port'))
+        .to_be(8080)
+  })
+
+  it('needs a name that other machines can look up', @{
+    for url in [
+      'http://git.example.test',
+      'https://localhost:8443',
+      'https://git.localhost',
+      'https://192.0.2.7',
+      'https://[2001:db8::7]:8443',
+    ] {
+      expect(@{
+        settings({ url })
+      }).to_raise_with_message('needs a url with a name')
+    }
+  })
+
+  it('does not mix with one of your own', @{
+    expect(@{
+      settings({ 'web.tls_cert': 'a.pem', 'web.tls_key': 'b.pem' })
+    }).to_raise_with_message('only one can be used')
+  })
+
+  it('starts out with a temporary one, and says so', @{
+    var given = settings()
+
+    expect(certificates.is_due(given)).to_be_true()
+
+    certificates.prepare(given)
+
+    var path = certificates.files(given).cert
+    var first = file(path).read()
+
+    expect(certificate.check(given).until).to_be_greater_than(time())
+    expect(file(path).stats().mode & 0c077).to_be(0)
+    expect(certificates.is_due(given)).to_be_true()
+    expect(health.check_certificate(given).ok).to_be_false()
+    expect(health.check_certificate(given).detail).to_contain('temporary')
+
+    # A restart goes on with the same one.
+    certificates.prepare(given)
+    expect(file(path).read()).to_be(first)
+  })
+
+  it('replaces the temporary one before it runs out', @{
+    var given = settings()
+
+    certificates.prepare(given)
+
+    var path = certificates.files(given).cert
+    var old = acme.self_signed(
+      [_HOST],
+      { days: 365, now: time() - 300 * 86400 },
+    )
+    var target = file(path, 'w')
+
+    target.write(old.certificate + old.key)
+    target.close()
+    certificates.prepare(given)
+
+    expect(file(path).read().contains(old.key)).to_be_false()
+  })
+
+  it('renews once two thirds of the time are over', @{
+    var given = settings()
+
+    issue(given, { days: 90, now: time() - 59 * 86400 })
+    expect(certificates.is_due(given)).to_be_false()
+    expect(health.check_certificate(given).ok).to_be_true()
+
+    issue(given, { days: 90, now: time() - 61 * 86400 })
+    expect(certificates.is_due(given)).to_be_true()
+    expect(health.check_certificate(given).ok).to_be_true()
+  })
+
+  it('goes back to a temporary one when the real one has run out', @{
+    var given = settings()
+
+    issue(given, { days: 90, now: time() - 91 * 86400 })
+    certificates.prepare(given)
+
+    expect(certificates.files(given).cert).to_contain('standby')
+    expect(certificate.check(given).until).to_be_greater_than(time())
+  })
+
+  it('gets a new one when the server changes', @{
+    var given = settings()
+
+    issue(given, { days: 90 })
+    expect(certificates.is_due(given)).to_be_false()
+
+    expect(
+      certificates.is_due(
+        settings({ 'web.acme_server': 'https://ca.example.test/directory' }),
+      ),
+    )
+        .to_be_true()
+  })
+
+  it('only shows proofs, and nothing else in that folder', @{
+    var given = settings()
+    var proofs = given.path('certificates', 'challenges')
+
+    os.create_dir(proofs, 0c700, true)
+
+    for path in [
+      os.join_paths(proofs, 'a-token_1'),
+      given.path('certificates', 'account.pem'),
+    ] {
+      var target = file(path, 'w')
+
+      target.write('from ${os.base_name(path)}')
+      target.close()
+    }
+
+    var at = @(path) => certificates.challenge_at(
+      given,
+      '/.well-known/acme-challenge/${path}',
+    )
+
+    expect(at('a-token_1')).to_be('from a-token_1')
+
+    for path in [
+      '',
+      '.',
+      '..',
+      '../account.pem',
+      '..%2faccount.pem',
+      'a-token_1/',
+      'a-token_1\n',
+      'another',
+    ] {
+      expect(at(path)).to_be_nil()
+    }
+
+    expect(certificates.challenge_at(given, '/a-token_1')).to_be_nil()
+  })
+})
+
+describe('Getting a certificate', @{
+
+  var database = nil
+  var authority = nil
+  var gitango = nil
+  var given = nil
+  var plain_port = nil
+
+  before_all(@{
+    plain_port = free_port()
+    database = TestDatabase()
+    authority = AcmeServer(database.settings().data, plain_port)
+    given = database.settings({
+      url: 'https://${_HOST}',
+      'web.auto_certificate': 'true',
+      'web.acme_email': 'admin@example.test',
+      'web.acme_server': authority.url,
+      'web.redirect_port': '${plain_port}',
+    })
+    gitango = Gitango(given, { SSL_CERT_FILE: authority.root })
+  })
+
+  after_all(@{
+    if gitango != nil {
+      gitango.stop()
+    }
+
+    if authority != nil {
+      authority.stop()
+    }
+
+    if database != nil {
+      database.remove()
+    }
+  })
+
+  # Who signed the certificate a new visitor gets to see, and its bytes.
+  var shown = @() {
+    var socket = net.TcpStream()
+    var config = tls.TlsConfig()
+
+    config.set_insecure(true)
+    socket.connect('127.0.0.1:${gitango.port}')
+
+    var secured = tls.TlsStream.connect(socket, config, _HOST)
+    var found = secured.peer_certificate()
+    var result = { issuer: found.issuer(), der: found.der() }
+
+    secured.close()
+
+    return result
+  }
+
+  # Types `gitango admin certificate` next to the running one.
+  var ask_now = @() {
+    var words = ['run', paths.root(), 'admin', 'certificate']
+
+    for name, value in given {
+      words.extend(['-s', '${name}=${value}'])
+    }
+
+    var process = os.spawn(os.exe_path, words, {
+      stdin: 'null',
+      stdout: 'pipe',
+      stderr: 'pipe',
+      env: { SSL_CERT_FILE: authority.root },
+    })
+    var code = process.wait()
+
+    return {
+      code,
+      said: process.read_stdout().to_string(),
+      complained: process.read_stderr().to_string(),
+    }
+  }
+
+  # Moves the next look at the certificate up to now.
+  var look_again = @() {
+    var conn = database.open()
+
+    conn.update(
+      'job_schedules',
+      { next_run_at: 0 },
+      { name: 'care.certificate' },
+    )
+    conn.close()
+  }
+
+  it('happens by itself right after the first start', @{
+    expect(
+      until(@() {
+        return shown().issuer.contains('authority.test')
+      }),
+    ).to_be_true()
+
+    var seen = authority.seen()
+
+    expect(seen.contacts)
+        .to_equal([
+          ['mailto:admin@example.test'],
+        ])
+    expect(seen.orders).to_be(1)
+    expect(seen.proofs).to_be(1)
+    expect(gitango.log()).to_contain('got a certificate for ${_HOST}')
+  })
+
+  it('cleans up the proof', @{
+    expect(
+      os
+          .read_dir(os.join_paths(given.data, 'certificates', 'challenges'))
+          .filter(@(name) => !name.starts_with('.')),
+    )
+        .to_be_empty()
+  })
+
+  it('still sends everybody else to https', @{
+    for path in ['/explore', '/.well-known/acme-challenge/nothing'] {
+      var answer = http.client().get('http://127.0.0.1:${plain_port}${path}', {
+        follow_redirects: false,
+      })
+
+      expect(answer.status).to_be(301)
+      expect(answer.headers.get('location', ''))
+          .to_be('https://${_HOST}${path}')
+    }
+  })
+
+  it('is not repeated while the certificate is fine', @{
+    var answer = ask_now()
+
+    expect(answer.code).to_be(0)
+    expect(answer.said).to_contain("isn't time to renew it yet")
+    expect(authority.seen().orders).to_be(1)
+  })
+
+  it('happens again when the time comes', @{
+    var path = os.join_paths(given.data, 'certificates', '${_HOST}.json')
+    var before = shown().der
+    var target = file(path, 'w')
+
+    target.write(json.encode({ server: 'https://another.test/directory' }))
+    target.close()
+    look_again()
+
+    expect(
+      until(@() {
+        return shown().der != before
+      }),
+    ).to_be_true()
+    expect(authority.seen().orders).to_be(2)
+
+    # It's still the same account, and its key is kept private.
+    expect(authority.seen().contacts.length()).to_be(1)
+    expect(
+      file(os.join_paths(given.data, 'certificates', 'account.pem'))
+              .stats()
+              .mode &
+          0c077,
+    )
+        .to_be(0)
+  })
+
+  it('keeps what it has when the server says no', @{
+    var path = os.join_paths(given.data, 'certificates', '${_HOST}.json')
+    var before = shown().der
+
+    authority.plan({ refuse: true })
+    file(path).delete()
+
+    var answer = ask_now()
+
+    expect(answer.code).to_be(1)
+    expect(answer.complained).to_contain('that name is on our list')
+
+    look_again()
+    expect(
+      until(@() {
+        return gitango.log().contains('that name is on our list')
+      }),
+    ).to_be_true()
+    expect(shown().der).to_equal(before)
+
+    authority.plan({ refuse: false })
+    answer = ask_now()
+
+    expect(answer.code).to_be(0)
+    expect(answer.said).to_contain("Done. It's good until")
+    expect(
+      until(@() {
+        return shown().der != before
+      }),
+    ).to_be_true()
+  })
+})

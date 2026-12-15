@@ -1,0 +1,228 @@
+/**
+ * @module app.certificates
+ *
+ * The certificate Gitango gets and renews by itself, with
+ * `web.auto_certificate` on. Everything is in the `certificates` folder,
+ * under the host name it's for:
+ *
+ * - `<host>.pem`: the certificate and its key, from the ACME server. They
+ *   share one file, so that a new one replaces the old in a single step.
+ * - `<host>.json`: which server it came from
+ * - `<host>.standby.pem`: one Gitango made itself, for HTTPS to work before
+ *   the real one arrives
+ * - `account.pem`: the key the ACME server knows this install by
+ * - `challenges/`: what the server wants to see at the plain HTTP address
+ *   while it's deciding
+ */
+
+import json
+import os
+
+import .outgoing
+
+# How long one of our own lasts, in days.
+var _STANDBY_DAYS = 365
+
+# Where an ACME server looks for proof that a name is ours.
+var _CHALLENGE_PATH = '/.well-known/acme-challenge/'
+
+def _path(config, name: string) {
+  return config.path('certificates', name)
+}
+
+def _issued(config) {
+  return _path(config, '${config.host()}.pem')
+}
+
+def _standby(config) {
+  return _path(config, '${config.host()}.standby.pem')
+}
+
+/**
+ * The files to serve HTTPS with.
+ *
+ * @param Config config
+ * @returns ?dict: `cert` and `key`, two paths, or `nil` when Gitango
+ *    doesn't serve HTTPS
+ */
+def files(config) {
+  if config.get('web.tls_cert') != nil {
+    return { cert: config.get('web.tls_cert'), key: config.get('web.tls_key') }
+  }
+
+  if !config.get('web.auto_certificate') {
+    return nil
+  }
+
+  var path = is_issued(config) ? _issued(config) : _standby(config)
+
+  return { cert: path, key: path }
+}
+
+/**
+ * Whether there's a certificate from the ACME server that hasn't run out.
+ *
+ * @param Config config
+ * @returns bool
+ */
+def is_issued(config) {
+  var period = _period(_issued(config))
+
+  return period != nil and time() < period.not_after
+}
+
+/**
+ * Makes sure there's something to serve HTTPS with from the start.
+ *
+ * @param Config config
+ */
+def prepare(config) {
+  if !config.get('web.auto_certificate') or is_issued(config) {
+    return
+  }
+
+  if _is_worn(_period(_standby(config))) {
+    import acme
+
+    var made = acme.self_signed([config.host()], { days: _STANDBY_DAYS })
+
+    _write(_standby(config), made.certificate + made.key)
+  }
+}
+
+/**
+ * Whether it's time to ask the ACME server for a certificate: there is
+ * none, it came from another server, or two thirds of its life are over.
+ *
+ * @param Config config
+ * @returns bool
+ */
+def is_due(config) {
+  var record = file(_path(config, '${config.host()}.json'))
+
+  return !record.exists() or
+      json.decode(record.read()).server != config.get('web.acme_server') or
+      _is_worn(_period(_issued(config)))
+}
+
+/**
+ * Asks the ACME server for a certificate. It proves that the name is ours
+ * by fetching a file over plain HTTP, so Gitango has to be running and
+ * reachable on port 80 under that name.
+ *
+ * @param Config config
+ * @returns number: when the certificate runs out, as `time()` counts
+ * @throws Error with the server's reason when it refuses
+ */
+def obtain(config) {
+  import acme
+
+  var server = config.get('web.acme_server')
+  var client = acme.AcmeClient(server, _account(config), {
+    http: outgoing.client(),
+  })
+  var issued = client.certificate(
+    [config.host()],
+    {
+      email: config.get('web.acme_email'),
+      answer: @(token, content) {
+        _write(_challenge(config, token), content)
+      },
+      forget: @(token) {
+        catch {
+          file(_challenge(config, token)).delete()
+        }
+      },
+    },
+  )
+
+  _write(_issued(config), issued.certificate.trim() + '\n' + issued.key)
+  _write(_path(config, '${config.host()}.json'), json.encode({ server }))
+
+  return acme.validity(issued.certificate).not_after
+}
+
+/**
+ * What the ACME server should find at an address, if it's one it would
+ * ask for.
+ *
+ * @param Config config
+ * @param string path: the address, without the host
+ * @returns ?string
+ */
+def challenge_at(config, path: string) {
+  if !config.get('web.auto_certificate') or !path.starts_with(_CHALLENGE_PATH) {
+    return nil
+  }
+
+  var token = path[_CHALLENGE_PATH.length(),]
+
+  if !token.match('/^[A-Za-z0-9_-]+$/') {
+    return nil
+  }
+
+  var found = file(_challenge(config, token))
+
+  return found.exists() ? found.read() : nil
+}
+
+def _challenge(config, token: string) {
+  return config.path('certificates', 'challenges', token)
+}
+
+# When the certificate in a file starts and ends, or `nil` when there's
+# none to read.
+def _period(path: string) {
+  if !file(path).exists() {
+    return nil
+  }
+
+  import acme
+
+  catch {
+    return acme.validity(file(path).read())
+  } as _unreadable {
+    return nil
+  }
+}
+
+def _is_worn(period: ?dict) {
+  return period == nil or
+      time() >=
+          period.not_before + (period.not_after - period.not_before) * 2 / 3
+}
+
+def _account(config) {
+  import acme
+
+  var path = _path(config, 'account.pem')
+
+  if !file(path).exists() {
+    var made = acme.new_key()
+
+    _write(path, made.private_pem + made.public_pem)
+  }
+
+  var keys = {}
+
+  for block in acme.blocks(file(path).read()) {
+    keys[block.label == 'PUBLIC KEY' ? 'public_pem' : 'private_pem'] = acme
+        .to_pem(block.label, block.der)
+  }
+
+  return keys
+}
+
+# Only the user Gitango runs as may read these, since most hold a key.
+def _write(path: string, text: string) {
+  os.create_dir(os.dir_name(path), 0c700, true)
+
+  var unfinished = '${path}.${rand(1000000000).floor()}.new'
+  var target = file(unfinished, 'w')
+
+  target.write('')
+  os.chmod(unfinished, 0c600)
+  target.write(text)
+  target.close()
+  os.rename(unfinished, path)
+}

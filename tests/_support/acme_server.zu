@@ -1,0 +1,365 @@
+/**
+ * A small certificate authority that speaks ACME over HTTPS, standing in
+ * for Let's Encrypt. It looks for the proof the way a real one does, at the
+ * plain HTTP address, and signs what it's asked to sign. The `acme`
+ * package has its own tests for the signatures on the requests, so those
+ * aren't checked here.
+ *
+ * A test starts one with `AcmeServer`, in a process of its own.
+ */
+
+import acme
+import acme.app.der
+import acme.app.jws
+import base64
+import crypto
+import http
+import json
+import os
+
+import .gitango { certificate, free_port }
+
+var _DAY = 86400
+
+def _decode(text) {
+  var padded = text.replace('-', '+', false).replace('_', '/', false)
+
+  while padded.length() % 4 != 0 {
+    padded += '='
+  }
+
+  return base64.decode(padded)
+}
+
+class Authority {
+  var base
+  var site_port
+
+  # How long ago the certificates it gives out started and how long they
+  # still have, in days, and whether it turns every order down.
+  var plan = { age: 0, left: 90, refuse: false }
+
+  var seen = { contacts: [], orders: 0, proofs: 0 }
+
+  var _key = acme.new_key()
+  var _root = acme.self_signed(['authority.test'])
+  var _accounts = {}
+  var _orders = {}
+  var _last = 0
+
+  @new(base: string, site_port: number) {
+    self.base = base
+    self.site_port = site_port
+  }
+
+  next() {
+    self._last++
+
+    return '${self._last}'
+  }
+
+  # The payload of a signed request, and the key of whoever sent it.
+  open(request) {
+    var body = request.json_body()
+    var head = json.decode(_decode(body.protected).to_string())
+
+    return {
+      payload: body.payload == ''
+          ? nil
+          : json.decode(_decode(body.payload).to_string()),
+      key: head.contains('jwk') ? head.jwk : self._accounts[head.kid],
+    }
+  }
+
+  # A key it already knows gets the account it had before.
+  register(sent) {
+    for address, key in self._accounts {
+      if jws.thumbprint(key) == jws.thumbprint(sent.key) {
+        return address
+      }
+    }
+
+    var address = '${self.base}/account/${self.next()}'
+
+    self._accounts[address] = sent.key
+    self.seen.contacts.append(sent.payload.get('contact', nil))
+
+    return address
+  }
+
+  place(sent) {
+    var id = self.next()
+
+    self.seen.orders++
+    self._orders[id] = {
+      name: sent.payload.identifiers[0].value,
+      token: 'token_${id}',
+      state: 'pending',
+      reason: nil,
+      key: sent.key,
+      chain: nil,
+    }
+
+    return id
+  }
+
+  order(id) {
+    var found = self._orders[id]
+
+    return {
+      status: found.chain == nil ? 'pending' : 'valid',
+      authorizations: ['${self.base}/authz/${id}'],
+      finalize: '${self.base}/finalize/${id}',
+      certificate: '${self.base}/certificate/${id}',
+    }
+  }
+
+  authorization(id) {
+    var found = self._orders[id]
+
+    return {
+      status: found.state,
+      identifier: { type: 'dns', value: found.name },
+      challenges: [
+        {
+          type: 'http-01',
+          url: '${self.base}/challenge/${id}',
+          token: found.token,
+          status: found.state,
+          error: found.reason == nil ? nil : { detail: found.reason },
+        },
+      ],
+    }
+  }
+
+  # Looks for the proof at the address the name would lead to.
+  look(id) {
+    var found = self._orders[id]
+    var answer = http.client().get(
+      'http://127.0.0.1:${self.site_port}/.well-known/acme-challenge/${found.token}',
+      { follow_redirects: false },
+    )
+    var wanted = '${found.token}.${jws.thumbprint(found.key)}'
+
+    self.seen.proofs++
+
+    if answer.status == 200 and answer.as_text() == wanted {
+      found.state = 'valid'
+    } else {
+      found.state = 'invalid'
+      found.reason = 'got ${answer.status} instead of the proof'
+    }
+  }
+
+  sign(id, request) {
+    var info = der.parse(request).children()[0].children()
+    var extensions = info[3].children()[0].children()[1].children()[0]
+    var algorithm = der.sequence([der.oid('1.2.840.10045.4.3.2')])
+    var now = time()
+    var body = der.sequence([
+      der.explicit(0, der.integer(2)),
+      der.integer(crypto.random_bytes(15)),
+      algorithm,
+      self._issuer(),
+      der.sequence([
+        der.time(now - self.plan.age * _DAY - 60),
+        der.time(now + self.plan.left * _DAY),
+      ]),
+      info[1].encoded,
+      info[2].encoded,
+      der.explicit(3, extensions.encoded),
+    ])
+    var leaf = der.sequence([
+      body,
+      algorithm,
+      der.bit_string(crypto.ecdsa.sign(self._key.private_pem, body)),
+    ])
+
+    self._orders[id].chain = acme.to_pem('CERTIFICATE', leaf) +
+        self._root.certificate
+  }
+
+  _issuer() {
+    return der.sequence([
+      der.set([
+        der.sequence([der.oid('2.5.4.3'), der.utf8('authority.test')]),
+      ]),
+    ])
+  }
+
+  chain(id) {
+    return self._orders[id].chain
+  }
+}
+
+/**
+ * The authority as a test sees it.
+ */
+class AcmeServer {
+  /** The address for `web.acme_server`. */
+  var url
+
+  /** The file to trust it by, as `SSL_CERT_FILE`. */
+  var root
+
+  var _base
+  var _process
+  var _http
+
+  /**
+   * @param string folder: where its own certificate goes
+   * @param number site_port: where the site it checks answers plain HTTP
+   */
+  @new(folder: string, site_port: number) {
+    var port = free_port()
+
+    folder = os.join_paths(folder, 'authority')
+    os.create_dir(folder, 0c700, true)
+
+    var made = certificate(folder)
+
+    self.root = made['web.tls_cert']
+    self._base = 'https://localhost:${port}'
+    self.url = self._base + '/directory'
+    self._http = http.client(nil, { verify: false })
+    self._process = os.spawn(
+      os.exe_path,
+      [
+        'run',
+        __file__,
+        '${port}',
+        '${site_port}',
+        made['web.tls_cert'],
+        made['web.tls_key'],
+      ],
+      { stdin: 'null', stdout: 'null' },
+    )
+
+    self._wait_until_ready()
+  }
+
+  _wait_until_ready() {
+    var give_up_at = time() + 20
+
+    while time() < give_up_at and self._process.try_wait() == nil {
+      catch {
+        self._http.get(self.url)
+
+        return
+      } as _starting
+
+      os.sleep(0.02)
+    }
+
+    raise Error('the certificate authority did not start')
+  }
+
+  /**
+   * Changes how it behaves from now on.
+   *
+   * @param dict changes: any of `age`, `left` and `refuse`, as in
+   *    `Authority.plan`
+   */
+  plan(changes: dict) {
+    self._http.put(self._base + '/plan', changes).raise_for_status()
+  }
+
+  /**
+   * @returns dict: the `contacts` it was given, and how many `orders` and
+   *    `proofs` there have been
+   */
+  seen() {
+    return self._http.get(self._base + '/seen').as_dict()
+  }
+
+  stop() {
+    if self._process.try_wait() == nil {
+      self._process.kill(15)
+    }
+
+    self._process.wait()
+  }
+}
+
+if __root__ == __file__ {
+  var port = os.args[2].to_number()
+  var server = http.server(port, '127.0.0.1')
+  var authority = Authority('https://localhost:${port}', os.args[3].to_number())
+
+  server.load_certs(os.args[4], os.args[5])
+
+  # Every answer carries the nonce for the next request.
+  server.use(@(request, response, next) {
+    response.header('Replay-Nonce', 'nonce-${authority.next()}')
+    next()
+  })
+
+  server.get('/directory', @(request, response) {
+    response.json({
+      newNonce: '${authority.base}/nonce',
+      newAccount: '${authority.base}/account',
+      newOrder: '${authority.base}/order',
+    })
+  })
+
+  server.head('/nonce', @(request, response) {
+    response.text('')
+  })
+
+  server.post('/account', @(request, response) {
+    response.header('Location', authority.register(authority.open(request)))
+    response.json({ status: 'valid' }, 201)
+  })
+
+  server.post('/order', @(request, response) {
+    if authority.plan.refuse {
+      response.json({
+        type: 'urn:ietf:params:acme:error:rejectedIdentifier',
+        detail: 'that name is on our list',
+      }, 400)
+
+      return
+    }
+
+    var id = authority.place(authority.open(request))
+
+    response.header('Location', '${authority.base}/orders/${id}')
+    response.json(authority.order(id), 201)
+  })
+
+  server.post('/orders/:id', @(request, response) {
+    response.json(authority.order(request.param('id')))
+  })
+
+  server.post('/authz/:id', @(request, response) {
+    response.json(authority.authorization(request.param('id')))
+  })
+
+  server.post('/challenge/:id', @(request, response) {
+    authority.look(request.param('id'))
+    response.json({})
+  })
+
+  server.post('/finalize/:id', @(request, response) {
+    var id = request.param('id')
+
+    authority.sign(id, _decode(authority.open(request).payload.csr))
+    response.json(authority.order(id))
+  })
+
+  server.post('/certificate/:id', @(request, response) {
+    response.text(authority.chain(request.param('id')))
+    response.content_type('application/pem-certificate-chain')
+  })
+
+  server.put('/plan', @(request, response) {
+    authority.plan.extend(request.json_body())
+    response.json(authority.plan)
+  })
+
+  server.get('/seen', @(request, response) {
+    response.json(authority.seen)
+  })
+
+  server.listen()
+}

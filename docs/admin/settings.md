@@ -44,9 +44,12 @@ If a name is misspelled, Gitango says so and doesn't start.
 | `web.workers` | Half your processor cores, between 2 and 8 | How many copies of the website share the work. |
 | `web.transfers` | `24` | How many large uploads and downloads run at once. As many again can wait in line. |
 | `web.max_form_size` | `10485760` | The largest form or API request, in bytes. Pushes and file uploads aren't affected. |
-| `web.tls_cert` | Not set | A certificate in PEM format, to serve [HTTPS](https.md). |
+| `web.auto_certificate` | `false` | Gets a certificate for [HTTPS](https.md) from Let's Encrypt and keeps it renewed. |
+| `web.acme_email` | Not set | Where Let's Encrypt can write to you. |
+| `web.acme_server` | `https://acme-v02.api.letsencrypt.org/directory` | Where certificates come from, if it isn't Let's Encrypt. |
+| `web.tls_cert` | Not set | A certificate of your own in PEM format, if you'd rather bring one. |
 | `web.tls_key` | Not set | The key that belongs to it. |
-| `web.redirect_port` | Not set | A port that sends people from `http://` to `https://`, usually 80. |
+| `web.redirect_port` | Not set, or 80 with `web.auto_certificate` | A port that sends people from `http://` to `https://`. |
 | `web.trusted_proxies` | None | The addresses of [load balancers](https.md#behind-a-load-balancer) in front of Gitango, one by one or as ranges. |
 
 ## Database
