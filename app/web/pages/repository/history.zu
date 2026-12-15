@@ -1,0 +1,578 @@
+/**
+ * @module app.web.pages.repository.history
+ *
+ * The history: lists of commits, single commits and comparisons.
+ */
+
+import wire
+
+import .. .. ..domain.access
+import .. .. ..domain.code
+import .. .. ..domain.commit_comments
+import .. .. ..domain.repositories
+import .. .. ..errors { NotFound }
+import .. .. ..git.commits
+import .. .. ..git.refs
+import .. .. ..git.store
+import .. .. ..git.trees
+import .. .. ..render.messages
+import .. .. ..words
+import .. ..client
+import .. ..images
+import .. ..visit { MISSING, Redirect }
+import .changes
+import .common
+import .files
+
+# Commits per page.
+var _PER_PAGE = 35
+
+# How many commits a comparison lists.
+var _MOST_COMPARED = 250
+
+# How many branches and tags the page of a commit lists.
+var _MOST_REFS = 20
+
+/**
+ * @param HttpServer server
+ * @param Site site
+ */
+def register(server, site) {
+  server.get('/:owner/:repo/commits', site.page(listed))
+  server.get('/:owner/:repo/commits/*rest', site.page(listed))
+  server.get('/:owner/:repo/commit/:id', site.page(show))
+  server.get('/:owner/:repo/commit/:id/refs', site.page(show_refs))
+  server.post('/:owner/:repo/commit/:id/comments', site.page(comment))
+  server.post('/:owner/:repo/comments/:id', site.page(edit_comment))
+  server.post('/:owner/:repo/comments/:id/delete', site.page(delete_comment))
+  server.post('/:owner/:repo/preview', site.page(preview_text))
+  server.get('/:owner/:repo/compare', site.page(compare))
+  server.get('/:owner/:repo/compare/*rest', site.page(compare))
+}
+
+# Splits described commits into days, with the latest day first.
+def _by_day(described) {
+  var groups = []
+
+  for each in described {
+    var day = words.day(each.commit.committer.at)
+
+    if groups.is_empty() or groups.last().day != day {
+      groups.append({ day, commits: [] })
+    }
+
+    groups.last().commits.append(each)
+  }
+
+  return groups
+}
+
+# Commits with everything that a list shows.
+def _rows_for(visit, repository, found) {
+  var counts = commit_comments.counts(
+    visit.context(),
+    repository,
+    found.map(@(commit) => commit.id),
+  )
+  var described = code.described(visit.context(), found)
+
+  for each in described {
+    each['comments'] = counts.get(each.commit.id, 0)
+    each['body'] = each.commit.body.is_empty()
+        ? nil
+        : wire.safe(messages.linked(each.commit.body))
+  }
+
+  return described
+}
+
+# A date from a filter, or `nil`.
+def _date_in(visit, name) {
+  var value = visit.query(name)
+
+  return value.match('/^\\d{4}-\\d{2}-\\d{2}$/') ? value : nil
+}
+
+/**
+ * Lists the commits of a branch, or the ones that changed a file or folder.
+ */
+def listed(visit) {
+  var rest = visit.param('rest')
+  var given = rest == nil ? '' : rest
+  var repository = common.repository_of(
+    visit,
+    '/commits' + (given.is_empty() ? '' : '/' + client.encoded_path(given)),
+  )
+
+  if repository.state != 'ready' or repository.is_empty() {
+    raise Redirect('/${repository.path()}')
+  }
+
+  var place = files.place_of(visit, repository, given)
+  var values = files.values_for(visit, repository, place, 'commits')
+  var page = visit.page()
+  var filters = {
+    words: visit.query('q').trim(),
+    author: visit.query('author').trim(),
+    since: _date_in(visit, 'since'),
+    until: _date_in(visit, 'until'),
+  }
+  var options = {
+    skip: (page - 1) * _PER_PAGE,
+    limit: _PER_PAGE,
+    since: filters.since,
+    until: filters.until == nil ? nil : filters.until + ' 23:59:59',
+  }
+
+  for name in ['words', 'author'] {
+    if !filters[name].is_empty() {
+      options[name] = filters[name]
+    }
+  }
+
+  if !place.path.is_empty() {
+    var entry = trees.find(place.folder, place.ref.commit, place.path)
+
+    options['path'] = place.path
+
+    # Git can only follow the earlier names of a single file.
+    options['follow'] = entry != nil and !entry.is_folder()
+    values['is_file'] = options.follow
+  }
+
+  var found = commits.log(place.folder, [place.ref.commit], options)
+
+  for each in found.commits {
+    var path = found.paths.get(each.id, nil)
+
+    if path != nil and path != place.path {
+      values['has_old_names'] = true
+    }
+  }
+
+  values.extend({
+    at: 'commits',
+    groups: _by_day(_rows_for(visit, repository, found.commits)),
+    paths: found.paths,
+    filters,
+    has_filters: filters.values().some(
+      @(value) => value != nil and !value.is_empty(),
+    ),
+    page_number: page,
+    has_more: found.has_more,
+    extra: _query_of(filters),
+  })
+  common.show(visit, repository, 'commits.html', values)
+}
+
+# The filters as the start of a query, for the links to other pages.
+def _query_of(filters) {
+  var out = ''
+
+  for name, value in {
+    q: filters.words,
+    author: filters.author,
+    since: filters.since,
+    until: filters.until,
+  } {
+    if value != nil and !value.is_empty() {
+      out += '${name}=${client.encoded(value)}&'
+    }
+  }
+
+  return out
+}
+
+# Finds the commit in the address. Short hashes redirect to the full one.
+def _commit_in(visit, repository) {
+  var given = visit.param('id')
+  var folder = store.path_of(visit.site.config, repository.id)
+  var ending = given.match('/^([0-9a-f]{7,40})\\.(diff|patch)$/i')
+
+  if repository.state != 'ready' {
+    raise Redirect('/${repository.path()}')
+  }
+
+  var found = refs.find(folder, ending ? ending[1] : given)
+
+  if found == nil {
+    raise NotFound(MISSING)
+  }
+
+  if ending {
+    raise Redirect('/${repository.path()}/patch/${found.commit}.${ending[2]}')
+  }
+
+  if given != found.commit and visit.request.is_safe() {
+    raise Redirect('/${repository.path()}/commit/${found.commit}')
+  }
+
+  return commits.one(folder, found.commit)
+}
+
+# The comments on a commit, ready to show.
+def _comments_on(visit, repository, commit) {
+  var context = visit.context()
+
+  return commit_comments.of(context, repository, commit.id).map(@(comment) {
+    return {
+      comment,
+      html: wire.safe(comment_html(visit, comment.body)),
+      can_change: commit_comments.can_change(context, repository, comment),
+    }
+  })
+}
+
+/**
+ * Renders the text of a comment.
+ *
+ * @param Visit visit
+ * @param string body
+ * @returns string
+ */
+def comment_html(visit, body: string) {
+  import .. .. ..render.documents
+
+  return documents.render(body, {
+    breaks: true,
+    proxy: @(address) => images.address_for(visit.site.config, address),
+  })
+}
+
+/**
+ * Shows a commit with its changes and comments.
+ */
+def show(visit) {
+  var repository = common.repository_of(
+    visit,
+    '/commit/${client.encoded_path(visit.param("id"))}',
+  )
+  var commit = _commit_in(visit, repository)
+  var folder = store.path_of(visit.site.config, repository.id)
+  var comments = _comments_on(visit, repository, commit)
+  var on_lines = {}
+  var home = '/${repository.path()}'
+
+  for each in comments {
+    if each.comment.path != nil {
+      var key = '${each.comment.side}:${each.comment.line}:${each.comment.path}'
+
+      if !on_lines.contains(key) {
+        on_lines[key] = []
+      }
+
+      on_lines[key].append(each)
+    }
+  }
+
+  var values = changes.values_for(
+    visit,
+    folder,
+    commit.parents.is_empty() ? nil : commit.parents[0],
+    commit.id,
+    {
+      below: on_lines.is_empty()
+          ? nil
+          : @(path, side, line, is_split) {
+              var here = on_lines.get('${side}:${line}:${path}', nil)
+
+              if here == nil {
+                return ''
+              }
+
+              # Wire drops table rows outside of a table.
+              return '<tr class="notes"><td colspan="${is_split ? 4 : 3}">' +
+                  visit.site.render('parts/line-comments.html', {
+                    comments: here,
+                    home,
+                    viewer: visit.viewer,
+                  }) +
+                  '</td></tr>'
+            },
+    },
+  )
+  var described = _rows_for(visit, repository, [commit])[0]
+
+  values.extend({
+    at: 'commits',
+    under: commit.short(),
+    described,
+    commit,
+    comments: comments.filter(@(each) => each.comment.path == nil),
+    comment_count: comments.length(),
+    can_comment: visit.viewer != nil and !repository.is_archived(),
+  })
+  common.show(visit, repository, 'commit.html', values)
+}
+
+/**
+ * Sends the branches and tags that contain a commit. This can take a while in a
+ * large repository, so the page loads it separately.
+ */
+def show_refs(visit) {
+  var repository = common.repository_of(visit)
+  var commit = _commit_in(visit, repository)
+  var found = refs.containing(
+    store.path_of(visit.site.config, repository.id),
+    commit.id,
+    _MOST_REFS + 1,
+  )
+
+  visit.response.html(
+    visit.site.render('parts/commit-refs.html', {
+      home: '/${repository.path()}',
+      branches: found.branches.take(_MOST_REFS),
+      tags: found.tags.take(_MOST_REFS),
+      has_more:
+          found.branches.length() > _MOST_REFS or
+          found.tags.length() > _MOST_REFS,
+    }),
+  )
+}
+
+/**
+ * Adds a comment to a commit.
+ */
+def comment(visit) {
+  visit.person()
+
+  var repository = common.repository_of(visit)
+  var commit = _commit_in(visit, repository)
+  var form = visit.form()
+  var added = commit_comments.add(visit.context(), repository, commit.id, {
+    body: form.get('body', ''),
+    path: form.get('path', '').is_empty() ? nil : form.path,
+    side: form.get('side', nil),
+    line: form.contains('line') ? words.read_number(form.line, 0) : nil,
+  })
+
+  visit.go('/${repository.path()}/commit/${commit.id}#comment-${added.id}')
+}
+
+/**
+ * Changes a comment.
+ */
+def edit_comment(visit) {
+  visit.person()
+
+  var repository = common.repository_of(visit)
+  var changed = commit_comments.edit(
+    visit.context(),
+    repository,
+    visit.id('id'),
+    { body: visit.form().get('body', '') },
+  )
+
+  visit.go(
+    '/${repository.path()}/commit/${changed.commit_id}#comment-${changed.id}',
+  )
+}
+
+/**
+ * Deletes a comment.
+ */
+def delete_comment(visit) {
+  visit.person()
+
+  var repository = common.repository_of(visit)
+  var found = commit_comments.find(visit.context(), repository, visit.id('id'))
+
+  commit_comments.delete(visit.context(), repository, found.id)
+  visit.go(
+    '/${repository.path()}/commit/${found.commit_id}',
+    'Comment deleted.',
+  )
+}
+
+/**
+ * Renders the text of an editor, for its preview.
+ */
+def preview_text(visit) {
+  visit.person()
+
+  var repository = common.repository_of(visit)
+  var sent = visit.sent({ text: 'text', path: 'text', ref: 'text' })
+  var text = sent.text == nil ? '' : sent.text
+
+  # With a path, it's a file in the repository and not a comment.
+  if sent.path != nil {
+    import .. .. ..render.documents
+
+    var place = files.place_of(
+      visit,
+      repository,
+      sent.ref == nil ? '' : sent.ref,
+    )
+
+    visit.json({
+      html: documents.render(
+        text,
+        files.document_options(visit.site.config, repository, place, sent.path),
+      ),
+    })
+
+    return
+  }
+
+  visit.json({ html: comment_html(visit, text) })
+}
+
+# Finds the repository for one side of a comparison. It has to be the same one,
+# the one it was forked from, or another fork.
+def _related(context, repository, owner) {
+  if owner.lower() == repository.owner.name.lower() {
+    return repository
+  }
+
+  for each in repositories.relatives(context, repository) {
+    if each.owner.name.lower() == owner.lower() {
+      return each
+    }
+  }
+
+  return nil
+}
+
+# Reads one side of a comparison: a branch, tag or commit, with the owner of a
+# fork in front of it, such as `ada:main`.
+def _side(visit, repository, text) {
+  var found = text.match('/^([A-Za-z0-9-]+):(.+)$/')
+  var owner = found
+      ? _related(visit.context(), repository, found[1])
+      : repository
+  var name = found ? found[2] : text
+
+  if owner == nil or owner.state != 'ready' {
+    return nil
+  }
+
+  var ref = refs.find(store.path_of(visit.site.config, owner.id), name)
+
+  return ref == nil
+      ? nil
+      : {
+          repository: owner,
+          ref,
+          text: owner.id == repository.id
+              ? ref.name
+              : '${owner.owner.name}:${ref.name}',
+        }
+}
+
+# One side of a comparison in the form.
+def _side_in(visit, repository, name) {
+  var owner = visit.query('${name}_owner').trim()
+  var ref = visit.query(name).trim()
+
+  if ref.is_empty() {
+    ref = repository.default_branch
+  }
+
+  return owner.is_empty() ? ref : '${owner}:${ref}'
+}
+
+/**
+ * Compares two branches, tags or commits.
+ */
+def compare(visit) {
+  var rest = visit.param('rest')
+  var given = rest == nil ? '' : rest
+  var repository = common.repository_of(
+    visit,
+    '/compare' + (given.is_empty() ? '' : '/' + client.encoded_path(given)),
+  )
+
+  if repository.state != 'ready' or repository.is_empty() {
+    raise Redirect('/${repository.path()}')
+  }
+
+  # The form sends each side on its own.
+  if !visit.query('base').is_empty() or !visit.query('head').is_empty() {
+    raise Redirect(
+      '/${repository.path()}/compare/${client.encoded_path(_side_in(visit, repository, "base"))}...${client.encoded_path(_side_in(visit, repository, "head"))}',
+    )
+  }
+
+  var ending = given.match('/^(.+)\\.(diff|patch)$/')
+  var spec = ending ? ending[1] : given
+  var is_direct = !spec.contains('...')
+  var parts = spec.split(is_direct ? '..' : '/\\.{3}/')
+  var base_text = parts.length() == 2 and !parts[0].is_empty()
+      ? parts[0]
+      : repository.default_branch
+  var head_text = parts.length() == 2
+      ? parts[1].is_empty() ? repository.default_branch : parts[1]
+      : spec.is_empty()
+      ? repository.default_branch
+      : spec
+  var base = _side(visit, repository, base_text)
+  var head = _side(visit, repository, head_text)
+  var values = {
+    at: 'compare',
+    base_text,
+    head_text,
+    base,
+    head,
+    is_direct: is_direct and parts.length() == 2,
+    relatives: repositories.relatives(visit.context(), repository),
+    problem: nil,
+    files: [],
+    groups: [],
+    count: 0,
+  }
+
+  if base == nil or head == nil {
+    values.problem = "${base == nil ? base_text : head_text} doesn't exist. Choose another branch, tag or commit."
+    common.show(visit, repository, 'compare.html', values)
+
+    return
+  }
+
+  # Git runs in the repository of the base and also reads the other one.
+  var folder = store.path_of(visit.site.config, base.repository.id)
+  var other = head.repository.id == base.repository.id ? nil : head.repository
+  var env = other == nil
+      ? nil
+      : changes.with_objects_of(visit.site.config, other)
+  var start = values.is_direct
+      ? base.ref.commit
+      : commits.merge_base(folder, base.ref.commit, head.ref.commit, env)
+
+  if start == nil {
+    values.problem = '${base_text} and ${head_text} have no commits in common.'
+    common.show(visit, repository, 'compare.html', values)
+
+    return
+  }
+
+  if ending {
+    raise Redirect(
+      '/${base.repository.path()}/patch/${start}..${head.ref.commit}.${ending[2]}' +
+          (other == nil ? '' : '?with=${other.path()}'),
+    )
+  }
+
+  var found = commits.log(
+    folder,
+    [head.ref.commit],
+    {
+      not: [base.ref.commit],
+      limit: _MOST_COMPARED,
+    },
+    env,
+  )
+
+  values.extend(
+    changes.values_for(visit, folder, start, head.ref.commit, { env, other }),
+  )
+  values.extend({
+    groups: _by_day(_rows_for(visit, repository, found.commits)),
+    count: found.commits.length(),
+    has_more: found.has_more,
+
+    # The commits of the other repository are read through the one of the base.
+    files_home: '/${base.repository.path()}',
+    commits_home: '/${head.repository.path()}',
+  })
+  common.show(visit, repository, 'compare.html', values)
+}

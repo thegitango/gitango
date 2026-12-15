@@ -1,0 +1,452 @@
+/**
+ * @module app.web.pages.repository.releases
+ *
+ * Releases and their files.
+ */
+
+import hash
+import wire
+
+import .. .. ..domain.access
+import .. .. ..domain.code
+import .. .. ..domain.releases
+import .. .. ..errors { Invalid, NotFound }
+import .. .. ..git.commits
+import .. .. ..git.refs
+import .. .. ..git.store
+import .. .. ..storage
+import .. ..client
+import .. ..images
+import .. ..visit { MISSING, Redirect }
+import .common
+
+# How many tags the form suggests.
+var _MOST_TAGS = 500
+
+/**
+ * @param HttpServer server
+ * @param Site site
+ */
+def register(server, site) {
+  server.get('/:owner/:repo/releases', site.page(show))
+  server.get('/:owner/:repo/releases/latest', site.page(show_latest))
+  server.get('/:owner/:repo/releases/tag/*tag', site.page(show_one))
+  server.get('/:owner/:repo/releases/new', site.page(open_new))
+  server.post('/:owner/:repo/releases/new', site.page(create))
+  server.post('/:owner/:repo/releases/notes', site.page(write_notes))
+  server.get('/:owner/:repo/releases/edit/:id', site.page(open))
+  server.post('/:owner/:repo/releases/edit/:id', site.page(edit))
+  server.post('/:owner/:repo/releases/edit/:id/delete', site.page(delete))
+  server.post(
+    '/:owner/:repo/releases/edit/:id/files/:file/delete',
+    site.page(remove_file),
+  )
+  server.transfer(
+    'POST',
+    '/:owner/:repo/releases/edit/:id/files',
+    site.upload(add_file),
+  )
+  server.transfer(
+    'GET',
+    '/:owner/:repo/releases/download/*rest',
+    site.transfer(download),
+  )
+}
+
+def _ready(visit, rest) {
+  var repository = common.repository_of(visit, rest)
+
+  if repository.state != 'ready' {
+    raise Redirect('/${repository.path()}')
+  }
+
+  return repository
+}
+
+# Releases with everything that a page shows.
+def _described(visit, repository, found) {
+  import .. .. ..render.documents
+
+  var folder = store.path_of(visit.site.config, repository.id)
+  var latest = releases.latest(visit.context(), repository)
+  var name = client.encoded_path(repository.default_branch)
+
+  return found.map(@(release) {
+    var tag = refs.tag(folder, release.tag)
+
+    return {
+      release,
+      is_latest: latest != nil and latest.id == release.id,
+      commit: tag == nil ? nil : tag.commit,
+      html: wire.safe(
+        documents.render(release.notes, {
+          breaks: true,
+          files: '/${repository.path()}/blob/${name}',
+          raw: '/${repository.path()}/raw/${name}',
+          proxy: @(address) => images.address_for(visit.site.config, address),
+        }),
+      ),
+      files: release.files.sort(
+        @(a, b) => a.name.lower() < b.name.lower() ? -1 : 1,
+      ),
+    }
+  })
+}
+
+def _can_publish(visit, repository) {
+  return !repository.is_archived() and
+      !repository.is_empty() and
+      access.can(visit.context(), repository, 'write')
+}
+
+/**
+ * Lists the releases.
+ */
+def show(visit) {
+  var repository = _ready(visit, '/releases')
+  var list = releases.listed(visit.context(), repository, visit.page())
+
+  common.show(visit, repository, 'releases.html', {
+    at: 'releases',
+    list,
+    found: _described(visit, repository, list.records),
+    can_publish: _can_publish(visit, repository),
+  })
+}
+
+/**
+ * Redirects to the latest release.
+ */
+def show_latest(visit) {
+  var repository = _ready(visit, '/releases/latest')
+  var latest = releases.latest(visit.context(), repository)
+
+  raise Redirect(
+    latest == nil
+        ? '/${repository.path()}/releases'
+        : '/${repository.path()}/releases/tag/${client.encoded_path(latest.tag)}',
+  )
+}
+
+/**
+ * Shows a single release.
+ */
+def show_one(visit) {
+  var tag = visit.param('tag')
+  var repository = _ready(visit, '/releases/tag/' + client.encoded_path(tag))
+  var release = nil
+
+  catch {
+    release = releases.tagged(visit.context(), repository, tag)
+  } as _missing
+
+  if release == nil {
+    # A tag without a release is still worth showing.
+    if refs.tag(store.path_of(visit.site.config, repository.id), tag) != nil {
+      raise Redirect('/${repository.path()}/tree/${client.encoded_path(tag)}')
+    }
+
+    raise NotFound(MISSING)
+  }
+
+  common.show(visit, repository, 'release.html', {
+    at: 'releases',
+    under: release.tag,
+    each: _described(visit, repository, [release])[0],
+    can_publish: _can_publish(visit, repository),
+  })
+}
+
+# The repository, if the user can publish releases in it.
+def _for_publishing(visit, rest) {
+  visit.person()
+
+  var repository = _ready(visit, rest)
+
+  if !_can_publish(visit, repository) {
+    raise NotFound(MISSING)
+  }
+
+  return repository
+}
+
+def _show_form(visit, repository, release, given, wrong) {
+  var folder = store.path_of(visit.site.config, repository.id)
+  var shown = release == nil
+      ? {
+          tag: '',
+          target: repository.default_branch,
+          title: '',
+          notes: '',
+          is_prerelease: false,
+          is_latest: true,
+        }
+      : {
+          tag: release.tag,
+          target: release.target,
+          title: release.title,
+          notes: release.notes,
+          is_prerelease: release.is_prerelease,
+          is_latest: release.is_latest,
+        }
+
+  shown.extend(given)
+  common.show(visit, repository, 'edit-release.html', {
+    at: 'releases',
+    under: release == nil ? 'New release' : 'Edit ${release.tag}',
+    release,
+    files: release == nil ? [] : release.files,
+    given: shown,
+    wrong,
+    tags: refs.names(folder, 'tag').take(_MOST_TAGS),
+    branches: refs.names(folder, 'branch').take(_MOST_TAGS),
+  })
+}
+
+/**
+ * Shows the form for a new release.
+ */
+def open_new(visit) {
+  var repository = _for_publishing(visit, '/releases/new')
+
+  _show_form(visit, repository, nil, { tag: visit.query('tag') }, {})
+}
+
+# The values of the form.
+def _read(visit) {
+  var form = visit.form()
+
+  return {
+    tag: form.get('tag', ''),
+    target: form.get('target', ''),
+    title: form.get('title', ''),
+    notes: form.get('notes', '').replace('\r\n', '\n'),
+    is_prerelease: form.contains('is_prerelease'),
+    is_latest: form.contains('is_latest'),
+    is_draft: form.get('action', '') == 'draft',
+  }
+}
+
+# Continues with the page of a release, or with its form if it's a draft.
+def _go(visit, repository, release, done) {
+  visit.go(
+    release.is_draft
+        ? '/${repository.path()}/releases/edit/${release.id}'
+        : '/${repository.path()}/releases/tag/${client.encoded_path(release.tag)}',
+    done,
+  )
+}
+
+/**
+ * Creates a release.
+ */
+def create(visit) {
+  var repository = _for_publishing(visit, '/releases/new')
+  var given = _read(visit)
+
+  visit.attempt(
+    @{
+      var release = releases.create(visit.context(), repository, given)
+
+      _go(
+        visit,
+        repository,
+        release,
+        release.is_draft ? 'Draft saved.' : 'Release ${release.tag} published.',
+      )
+    },
+    @(wrong) {
+      _show_form(visit, repository, nil, given, wrong)
+    },
+  )
+}
+
+# The release in the address.
+def _find(visit) {
+  var repository = _for_publishing(visit, '/releases/edit/${visit.id("id")}')
+
+  catch {
+    return {
+      repository,
+      release: releases.find(visit.context(), repository, visit.id('id')),
+    }
+  } as problem {
+    raise instance_of(problem, NotFound) ? NotFound(MISSING) : problem
+  }
+}
+
+/**
+ * Shows the form for a release.
+ */
+def open(visit) {
+  var found = _find(visit)
+
+  _show_form(visit, found.repository, found.release, {}, {})
+}
+
+/**
+ * Changes a release, or publishes a draft.
+ */
+def edit(visit) {
+  var found = _find(visit)
+  var given = _read(visit)
+  var was_draft = found.release.is_draft
+
+  visit.attempt(
+    @{
+      releases.edit(visit.context(), found.repository, found.release, given)
+      _go(
+        visit,
+        found.repository,
+        found.release,
+        found.release.is_draft
+            ? 'Draft saved.'
+            : was_draft
+            ? 'Release ${found.release.tag} published.'
+            : 'Changes saved.',
+      )
+    },
+    @(wrong) {
+      _show_form(visit, found.repository, found.release, given, wrong)
+    },
+  )
+}
+
+/**
+ * Deletes a release.
+ */
+def delete(visit) {
+  var found = _find(visit)
+
+  releases.delete(visit.context(), found.repository, found.release)
+  visit.go(
+    '/${found.repository.path()}/releases',
+    'Release ${found.release.tag} deleted.',
+  )
+}
+
+/**
+ * Writes notes for the form from the commits since the last release.
+ */
+def write_notes(visit) {
+  var repository = _for_publishing(visit, '/releases/new')
+  var sent = visit.sent({ tag: 'text', target: 'text' })
+
+  visit.json({
+    notes: releases.notes_for(visit.context(), repository, {
+      tag: sent.tag == nil ? '' : sent.tag.trim(),
+      target: sent.target == nil ? '' : sent.target.trim(),
+    }),
+  })
+}
+
+/**
+ * Receives a file for a release. A script on the page sends the content as the
+ * body, so it can be as large as the disk allows.
+ */
+def add_file(transfer) {
+  var name = transfer.request.query_param('name', '')
+  var type = transfer.request.header('content-type', '')
+
+  transfer.visited(@(visit) {
+    var found = _find(visit)
+
+    releases.check_file(visit.context(), found.repository, found.release, name)
+  })
+
+  var files = storage.open(transfer.site.config)
+  var path = files.scratch_path()
+  var digest = hash.Hasher('sha256')
+  var size = transfer.save(path, nil, @(piece) {
+    digest.update(piece)
+  })
+
+  transfer.visited(@(visit) {
+    var found = _find(visit)
+    var added = releases.add_file(
+      visit.context(),
+      found.repository,
+      found.release,
+      {
+        name,
+        type: type.match('/^[\\w.+-]+\\/[\\w.+-]+$/')
+            ? type[0, 120.min(type.length())]
+            : 'application/octet-stream',
+        path,
+        size,
+        sha256: digest.digest(),
+      },
+    )
+
+    visit.json({ id: added.id, name: added.name, size: added.size }, 201)
+  })
+}
+
+/**
+ * Deletes a file of a release.
+ */
+def remove_file(visit) {
+  var found = _find(visit)
+
+  releases.remove_file(
+    visit.context(),
+    found.repository,
+    found.release,
+    visit.id('file'),
+  )
+  visit.go(
+    '/${found.repository.path()}/releases/edit/${found.release.id}',
+    'File deleted.',
+  )
+}
+
+/**
+ * Sends a file of a release: `<tag>/<name>`.
+ */
+def download(transfer) {
+  var found = transfer.visited(@(visit) {
+    var rest = visit.param('rest')
+    var slash = rest.last_index_of('/')
+    var repository = common.repository_of(
+      visit,
+      '/releases/download/' + client.encoded_path(rest),
+    )
+
+    if slash < 1 {
+      raise NotFound(MISSING)
+    }
+
+    catch {
+      var context = visit.context()
+      var release = rest[0, slash] == 'latest'
+          ? releases.latest(context, repository)
+          : releases.tagged(context, repository, rest[0, slash])
+
+      if release == nil {
+        raise NotFound()
+      }
+
+      var wanted = releases.file_of(context, release, rest[slash + 1,])
+
+      if transfer.request.method == 'GET' {
+        releases.count_download(context, wanted)
+      }
+
+      return wanted
+    } as problem {
+      raise instance_of(problem, NotFound) ? NotFound(MISSING) : problem
+    }
+  })
+  var headers = transfer.response.headers
+
+  # Uploaded files are never shown as a page of this site.
+  headers.set('Content-Type', 'application/octet-stream')
+  headers.set(
+    'Content-Disposition',
+    'attachment; filename*=UTF-8\'\'${client.encoded(found.name)}',
+  )
+  headers.set('ETag', '"${found.sha256}"')
+  transfer.send_file(
+    storage.open(transfer.site.config).path_of(found.storage_key),
+  )
+}

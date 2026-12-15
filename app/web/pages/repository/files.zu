@@ -1,0 +1,701 @@
+/**
+ * @module app.web.pages.repository.files
+ *
+ * The files of a repository: folders, single files, blame and downloads.
+ */
+
+import highlight
+import wire
+
+import .. .. ..domain.access
+import .. .. ..domain.code
+import .. .. ..domain.languages
+import .. .. ..domain.lfs
+import .. .. ..domain.licenses
+import .. .. ..domain.releases
+import .. .. ..errors { NotFound }
+import .. .. ..git
+import .. .. ..git.blame
+import .. .. ..git.commits
+import .. .. ..git.refs
+import .. .. ..git.trees
+import .. .. ..render.code as tables
+import .. .. ..render.preview
+import .. .. ..storage
+import .. ..client
+import .. ..images
+import .. ..visit { MISSING, Redirect }
+import .common
+
+# Larger files are only available as a download, in bytes.
+var _LARGEST = 5242880
+
+# The largest README that's shown, in bytes.
+var _LARGEST_README = 1048576
+
+# How many branches and tags the menu lists before someone searches.
+var _MOST_NAMES = 1000
+
+# How many paths the file finder loads.
+var _MOST_PATHS = 100000
+
+# How much output Git can produce before it has to wait for the client.
+var _BUFFER = 1048576
+
+/**
+ * @param HttpServer server
+ * @param Site site
+ */
+def register(server, site) {
+  server.get('/:owner/:repo/tree/*rest', site.page(folder))
+  server.get('/:owner/:repo/blob/*rest', site.page(show))
+  server.get('/:owner/:repo/blame/*rest', site.page(show_blame))
+  server.get('/:owner/:repo/find/*rest', site.page(paths))
+  server.get('/:owner/:repo/names/:kind', site.page(names))
+  server.transfer('GET', '/:owner/:repo/raw/*rest', site.transfer(raw))
+  server.transfer('GET', '/:owner/:repo/archive/*rest', site.transfer(archive))
+}
+
+/**
+ * Finds the branch and the path in the address of a page.
+ *
+ * @param Visit visit
+ * @param Repository repository
+ * @param string rest
+ * @returns Place
+ * @throws NotFound
+ */
+def place_of(visit, repository, rest: string) {
+  if repository.state != 'ready' {
+    raise Redirect('/${repository.path()}')
+  }
+
+  catch {
+    return code.find(visit.context(), repository, rest)
+  } as problem {
+    raise instance_of(problem, NotFound) ? NotFound(MISSING) : problem
+  }
+}
+
+/**
+ * The links to each part of a path.
+ *
+ * @param string home: the address of the repository
+ * @param Place place
+ * @returns list: `{ title, url }`. The last one is the path itself.
+ */
+def crumbs(home: string, place) {
+  var found = []
+  var parts = place.path.is_empty() ? [] : place.path.split('/')
+  var start = '${home}/tree/${client.encoded_path(place.ref.name)}'
+
+  for count in 1..(parts.length() + 1) {
+    found.append({
+      title: parts[count - 1],
+      url: '${start}/${client.encoded_path("/".join(parts.take(count)))}',
+    })
+  }
+
+  return found
+}
+
+/**
+ * The values that pages about a branch, tag or commit have in common.
+ *
+ * @param Visit visit
+ * @param Repository repository
+ * @param Place place
+ * @param string page: the part of the address before the branch, such as
+ *    `tree`
+ * @returns dict
+ */
+def values_for(visit, repository, place, page: string) {
+  var home = '/${repository.path()}'
+  var context = visit.context()
+
+  return {
+    at: 'code',
+    ref: place.ref,
+    path: place.path,
+    crumbs: crumbs(home, place),
+    page,
+    can_push:
+        !repository.is_archived() and access.can(context, repository, 'write'),
+  }
+}
+
+# The README below the list of files.
+def _readme(visit, repository, place, entries) {
+  var entry = code.readme_in(entries)
+
+  if entry == nil {
+    return nil
+  }
+
+  # A link to the README in another folder.
+  if entry.kind == 'link' {
+    var target = preview.joined(
+      place.path,
+      trees.content(place.folder, entry.id).to_string(),
+    )
+
+    entry = target == nil
+        ? nil
+        : trees.find(place.folder, place.ref.commit, target)
+  }
+
+  if entry == nil or entry.kind != 'file' or entry.size > _LARGEST_README {
+    return nil
+  }
+
+  var data = trees.content(place.folder, entry.id)
+
+  if !code.is_text(data) {
+    return nil
+  }
+
+  return {
+    entry,
+    html: wire.safe(
+      preview.document(
+        data.to_string(),
+        entry.path,
+        document_options(visit.site.config, repository, place, entry.path),
+      ),
+    ),
+  }
+}
+
+/**
+ * The options for rendering a document in a repository.
+ *
+ * @param Config config
+ * @param Repository repository
+ * @param Place place
+ * @param string path: the document
+ * @returns dict: for `documents.render()`
+ */
+def document_options(config, repository, place, path: string) {
+  var end = path.last_index_of('/')
+  var name = client.encoded_path(place.ref.name)
+
+  return {
+    files: '/${repository.path()}/blob/${name}',
+    raw: '/${repository.path()}/raw/${name}',
+    folder: end < 0 ? '' : path[0, end],
+    proxy: @(address) => images.address_for(config, address),
+  }
+}
+
+# The address of the folder around a folder.
+def _above(repository, place) {
+  var parts = place.path.split('/')
+
+  return '/${repository.path()}/tree/${client.encoded_path(place.ref.name)}/${client.encoded_path("/".join(parts.take(parts.length() - 1)))}'
+      .replace('/\\/$/', '')
+}
+
+# The links to the repositories of the submodules in a folder, by path.
+def _modules_in(visit, repository, place, entries) {
+  var found = {}
+  var modules = entries.filter(@(entry) => entry.kind == 'submodule')
+
+  if modules.is_empty() {
+    return found
+  }
+
+  var known = trees.submodules(place.folder, place.ref.commit)
+  var here = visit.site.config.host()
+
+  for entry in modules {
+    var given = known.get(entry.path, '')
+    var target = nil
+
+    # An address such as `../docs.git` starts at this repository.
+    if given.match('/^\\.\\.?\\//') {
+      var path = preview.joined(repository.path(), given)
+
+      target = path == nil ? nil : '/' + path
+    } else {
+      var parts = given.match(
+        '/^(?:(?:https?|ssh|git):\\/\\/)?(?:[^@\\/]+@)?([\\w.-]+)(?::\\d+(?=\\/))?[:\\/]+(.+)$/',
+      )
+
+      if parts {
+        target = parts[1].lower() == here.lower()
+            ? '/' + parts[2]
+            : 'https://${parts[1]}/${parts[2]}'
+      }
+    }
+
+    if target != nil {
+      target = target.replace('/(?:\\.git)?\\/*$/', '', true)
+
+      # GitHub has the same addresses for commits.
+      if target.starts_with('/') or target.starts_with('https://github.com/') {
+        target += '/tree/' + entry.id
+      }
+
+      found[entry.path] = target
+    }
+  }
+
+  return found
+}
+
+/**
+ * The content of a folder, with the last commit of each entry.
+ *
+ * @param Visit visit
+ * @param Repository repository
+ * @param Place place
+ * @returns dict: the values for `parts/files.html`
+ * @throws NotFound
+ */
+def contents(visit, repository, place) {
+  var entry = trees.find(place.folder, place.ref.commit, place.path)
+
+  if entry == nil {
+    raise NotFound(MISSING)
+  }
+
+  if !entry.is_folder() {
+    raise Redirect(
+      '/${repository.path()}/blob/${client.encoded_path(place.ref.name)}/${client.encoded_path(place.path)}',
+    )
+  }
+
+  var entries = trees.entries(place.folder, entry)
+
+  trees.add_last_commits(place.folder, place.ref.commit, place.path, entries)
+
+  var latest = commits
+      .log(place.folder, [place.ref.commit], { path: place.path, limit: 1 })
+      .commits
+
+  return {
+    entries,
+    latest: latest.is_empty()
+        ? nil
+        : code.described(visit.context(), latest)[0],
+    commit_count: place.path.is_empty()
+        ? commits.count(place.folder, [place.ref.commit])
+        : nil,
+    readme: _readme(visit, repository, place, entries),
+    modules: _modules_in(visit, repository, place, entries),
+    above: _above(repository, place),
+    counts: refs.counts(place.folder),
+  }
+}
+
+/**
+ * Shows a folder.
+ */
+def folder(visit) {
+  var rest = visit.param('rest')
+  var repository = common.repository_of(
+    visit,
+    '/tree/' + client.encoded_path(rest),
+  )
+  var place = place_of(visit, repository, rest)
+
+  if place.path.is_empty() and
+      place.ref.is_branch() and
+      place.ref.name == repository.default_branch {
+    raise Redirect('/${repository.path()}')
+  }
+
+  var values = values_for(visit, repository, place, 'tree')
+
+  values.extend(contents(visit, repository, place))
+  common.show(visit, repository, 'folder.html', values)
+}
+
+# Finds the file in the address, or redirects to the folder.
+def _file_at(visit, page) {
+  var rest = visit.param('rest')
+  var repository = common.repository_of(
+    visit,
+    '/${page}/' + client.encoded_path(rest),
+  )
+  var place = place_of(visit, repository, rest)
+  var entry = trees.find(place.folder, place.ref.commit, place.path)
+
+  if entry == nil {
+    raise NotFound(MISSING)
+  }
+
+  if entry.is_folder() {
+    raise Redirect(
+      '/${repository.path()}/tree/${client.encoded_path(place.ref.name)}/${client.encoded_path(place.path)}',
+    )
+  }
+
+  if entry.kind == 'submodule' {
+    raise NotFound(
+      "${entry.name} is a submodule. Its files are in another repository.",
+    )
+  }
+
+  return { repository, place, entry }
+}
+
+# The values that the pages of a single file have in common.
+def _values_for_file(visit, found, page) {
+  var place = found.place
+  var values = values_for(visit, found.repository, place, page)
+  var latest = commits
+      .log(place.folder, [place.ref.commit], { path: place.path, limit: 1 })
+      .commits
+
+  values.extend({
+    entry: found.entry,
+    latest: latest.is_empty()
+        ? nil
+        : code.described(visit.context(), latest)[0],
+    address: '/${found.repository.path()}/PAGE/${client.encoded_path(place.ref.name)}/${client.encoded_path(place.path)}',
+  })
+
+  return values
+}
+
+/**
+ * Shows a file.
+ */
+def show(visit) {
+  var found = _file_at(visit, 'blob')
+  var place = found.place
+  var entry = found.entry
+  var values = _values_for_file(visit, found, 'blob')
+  var kind = preview.kind_of(entry.path)
+  var data = entry.size <= _LARGEST
+      ? trees.content(place.folder, entry.id)
+      : nil
+  var pointer = data == nil ? nil : code.pointer_in(data)
+  var is_text = data != nil and pointer == nil and code.is_text(data)
+  var shows_source = !visit.query('plain').is_empty()
+
+  values.extend({
+    kind,
+    pointer,
+    size: pointer == nil ? entry.size : pointer.size,
+    is_text,
+    is_too_large: data == nil,
+    has_preview: false,
+    shows_source: true,
+    lines: 0,
+  })
+
+  if kind != nil and preview.is_media(kind) {
+    values.has_preview = true
+    values.shows_source = is_text and shows_source
+  } else if kind != nil and is_text {
+    var html = preview.render(
+      kind,
+      data.to_string(),
+      entry.path,
+      document_options(visit.site.config, found.repository, place, entry.path),
+    )
+
+    if html != nil {
+      values.has_preview = true
+      values.shows_source = shows_source
+      values['html'] = wire.safe(html)
+    }
+  }
+
+  if is_text {
+    var text = data.to_string()
+    var language = highlight.detect(entry.path, text)
+
+    values['language'] = language == nil ? nil : language.name
+    values['symbols'] = []
+
+    if values.shows_source {
+      var lines = tables.lines(text, language)
+
+      values.lines = lines.length()
+      values['rows'] = wire.safe(tables.rows(lines))
+      values['is_cut'] = lines.length() == tables.MOST_LINES
+      values['symbols'] = highlight.symbols(text, language)
+    }
+  }
+
+  common.show(visit, found.repository, 'file.html', values)
+}
+
+/**
+ * Shows who last changed each line of a file.
+ */
+def show_blame(visit) {
+  var found = _file_at(visit, 'blame')
+  var place = found.place
+  var entry = found.entry
+  var values = _values_for_file(visit, found, 'blame')
+  var data = entry.size <= _LARGEST
+      ? trees.content(place.folder, entry.id)
+      : nil
+
+  if data == nil or !code.is_text(data) {
+    raise Redirect(values.address.replace('PAGE', 'blob', false))
+  }
+
+  var text = data.to_string()
+  var language = highlight.detect(entry.path, text)
+  var lines = tables.lines(text, language)
+  var ranges = blame.ranges(place.folder, place.ref.commit, place.path)
+  var people = {}
+
+  for each in code.described(
+    visit.context(),
+    ranges.map(@(range) => range.commit),
+  ) {
+    people[each.commit.id] = each.author
+  }
+
+  values.extend({
+    lines: lines.length(),
+    language: language == nil ? nil : language.name,
+    is_text: true,
+    has_preview: preview.kind_of(entry.path) != nil,
+    pointer: nil,
+    size: entry.size,
+    ages: _ages_of(ranges),
+    parts: ranges.map(@(range) {
+      return {
+        range,
+        author: people[range.commit.id],
+        rows: wire.safe(
+          tables.rows(
+            lines[(range.first - 1).min(lines.length()), (range.first -
+                1 +
+                range.count)
+                .min(lines.length())],
+            range.first,
+          ),
+        ),
+      }
+    }),
+  })
+  common.show(visit, found.repository, 'blame.html', values)
+}
+
+# How recent each commit is, from 1 for the oldest to 8 for the newest, to show
+# it as a color.
+def _ages_of(ranges) {
+  var times = ranges.map(@(range) => range.commit.author.at)
+  var oldest = nil
+  var newest = nil
+
+  for moment in times {
+    oldest = oldest == nil ? moment : oldest.min(moment)
+    newest = newest == nil ? moment : newest.max(moment)
+  }
+
+  var ages = {}
+
+  for range in ranges {
+    ages[range.commit.id] = newest == oldest
+        ? 8
+        : 1 +
+              ((range.commit.author.at - oldest) / (newest - oldest) * 7)
+                  .round()
+  }
+
+  return ages
+}
+
+/**
+ * The paths of all files, for the file finder.
+ */
+def paths(visit) {
+  var repository = common.repository_of(visit)
+  var place = place_of(visit, repository, visit.param('rest'))
+  var found = trees.paths(place.folder, place.ref.commit)
+
+  visit.json({
+    paths: found.take(_MOST_PATHS),
+    is_cut: found.length() > _MOST_PATHS,
+  })
+}
+
+/**
+ * The names of branches or tags, for the menu. Only the first ones are sent, so
+ * the server also searches them.
+ */
+def names(visit) {
+  var repository = common.repository_of(visit)
+  var kind = visit.param('kind')
+
+  if !['branches', 'tags'].contains(kind) or repository.state != 'ready' {
+    raise NotFound(MISSING)
+  }
+
+  var found = refs.names(
+    place_of(visit, repository, '').folder,
+    kind == 'tags' ? 'tag' : 'branch',
+  )
+  var words = visit.query('q').trim().lower()
+
+  if !words.is_empty() {
+    found = found.filter(@(name) => name.lower().contains(words))
+  }
+
+  visit.json({
+    names: found.take(_MOST_NAMES),
+    is_cut: found.length() > _MOST_NAMES,
+  })
+}
+
+# Finds the repository for a download.
+def _repository_for(transfer) {
+  return transfer.visited(@(visit) {
+    var repository = common.repository_of(
+      visit,
+      visit
+          .request
+          .path['/${visit.param("owner")}/${visit.param("repo")}'.length(),],
+    )
+
+    if repository.state != 'ready' or repository.is_empty() {
+      raise NotFound(MISSING)
+    }
+
+    return { repository, context: visit.context() }
+  })
+}
+
+/**
+ * Sends a file as it is.
+ *
+ * Files come from users, so browsers never treat them as a page of this site:
+ * scripts don't run, and unknown types are downloaded.
+ */
+def raw(transfer) {
+  var found = transfer.visited(@(visit) {
+    var repository = common.repository_of(visit)
+    var place = place_of(visit, repository, visit.param('rest'))
+    var entry = trees.find(place.folder, place.ref.commit, place.path)
+
+    if entry == nil or !['file', 'link'].contains(entry.kind) {
+      raise NotFound(MISSING)
+    }
+
+    var object = entry.size <= 1024
+        ? code.pointer_in(trees.content(place.folder, entry.id))
+        : nil
+
+    if object != nil and
+        lfs.find(visit.context(), repository, object.oid) == nil {
+      object = nil
+    }
+
+    return {
+      place,
+      entry,
+      object,
+      is_public: repository.visibility == 'public',
+    }
+  })
+  var headers = transfer.response.headers
+  var type = preview.type_of(found.entry.path)
+  var wants_file = transfer.request.query_param('download', nil) != nil
+
+  headers.set('Content-Type', type)
+  headers.set(
+    'Cache-Control',
+    found.place.ref.kind == 'commit'
+        ? '${found.is_public ? "public" : "private"}, max-age=86400'
+        : 'private, no-cache',
+  )
+  headers.set('Content-Security-Policy', preview.policy_for(type))
+  headers.set('Cross-Origin-Resource-Policy', 'same-origin')
+  headers.set(
+    'Content-Disposition',
+    '${wants_file or type == "application/octet-stream" ? "attachment" : "inline"}; filename*=UTF-8\'\'${client.encoded(found.entry.name)}',
+  )
+
+  if found.object != nil {
+    transfer.send_file(
+      storage.open(transfer.site.config).path_of(lfs.key_of(found.object.oid)),
+    )
+
+    return
+  }
+
+  # Names of text files don't always say what they are.
+  if type == 'application/octet-stream' and found.entry.size <= _LARGEST {
+    var data = trees.content(found.place.folder, found.entry.id)
+
+    if code.is_text(data) {
+      headers.set('Content-Type', 'text/plain; charset=utf-8')
+
+      if !wants_file {
+        headers.set(
+          'Content-Disposition',
+          'inline; filename*=UTF-8\'\'${client.encoded(found.entry.name)}',
+        )
+      }
+    }
+
+    transfer.response.body = data
+
+    return
+  }
+
+  headers.set('Content-Length', '${found.entry.size}')
+  transfer.send_output(
+    git.start(
+      ['cat-file', 'blob', found.entry.id],
+      { folder: found.place.folder, max_buffer: _BUFFER },
+    ),
+  )
+}
+
+/**
+ * Sends all files of a branch, tag or commit as a `.zip` or `.tar.gz` file.
+ */
+def archive(transfer) {
+  var found = transfer.visited(@(visit) {
+    var repository = common.repository_of(visit)
+    var ending = visit.param('rest').match('/^(.+)\\.(zip|tar\\.gz|tgz)$/')
+
+    if !ending {
+      raise NotFound(MISSING)
+    }
+
+    var place = place_of(visit, repository, ending[1])
+
+    if !place.path.is_empty() {
+      raise NotFound(MISSING)
+    }
+
+    return {
+      place,
+      format: ending[2],
+      name: '${repository.name}-${place.ref.title().replace("/", "-")}'.replace(
+        '/^(.*-)v(?=\\d)/',
+        '$1',
+      ),
+    }
+  })
+  var headers = transfer.response.headers
+  var is_zip = found.format == 'zip'
+
+  headers.set('Content-Type', is_zip ? 'application/zip' : 'application/gzip')
+  headers.set(
+    'Content-Disposition',
+    'attachment; filename*=UTF-8\'\'${client.encoded("${found.name}.${found.format}")}',
+  )
+  transfer.send_output(
+    git.start(
+      [
+        'archive',
+        '--format=${is_zip ? "zip" : "tar.gz"}',
+        '--prefix=${found.name}/',
+        found.place.ref.commit,
+      ],
+      { folder: found.place.folder, max_buffer: _BUFFER },
+    ),
+  )
+}

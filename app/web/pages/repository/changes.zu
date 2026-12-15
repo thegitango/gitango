@@ -1,0 +1,361 @@
+/**
+ * @module app.web.pages.repository.changes
+ *
+ * The changed files of a commit or a comparison.
+ */
+
+import highlight
+import wire
+
+import .. .. ..domain.access
+import .. .. ..domain.code
+import .. .. ..domain.repositories
+import .. .. ..errors { NotFound }
+import .. .. ..git
+import .. .. ..git.diffs
+import .. .. ..git.store
+import .. .. ..git.trees
+import .. .. ..render.code as tables
+import .. .. ..render.diff
+import .. .. ..render.preview
+import .. .. ..words { read_number }
+import .. ..icons
+import .. ..visit { MISSING }
+import .common
+
+# How many files a page lists.
+var _MOST_FILES = 1000
+
+# A file with more changed lines is only loaded on demand.
+var _LARGE_FILE = 800
+
+# How many changed lines are shown before the other files are loaded on demand.
+var _MOST_LINES = 3000
+
+# The most changed lines a single file can have to be shown at all.
+var _LARGEST_FILE = 20000
+
+# The most lines that are loaded at once between two sections.
+var _MOST_CONTEXT = 1000
+
+# What the first commit is compared with, in addresses.
+var _START = 'start'
+
+var _HASH = '/^(?:[0-9a-f]{40}|start)$/'
+
+# How much output Git can produce before it has to wait for the client.
+var _BUFFER = 1048576
+
+/**
+ * @param HttpServer server
+ * @param Site site
+ */
+def register(server, site) {
+  server.get('/:owner/:repo/diff/:range', site.page(load))
+  server.get('/:owner/:repo/lines/:commit/*path', site.page(context_lines))
+  server.transfer('GET', '/:owner/:repo/patch/:name', site.transfer(patch))
+}
+
+/**
+ * The environment for Git to also read the commits of another repository, such
+ * as a fork.
+ *
+ * @param Config config
+ * @param Repository other
+ * @returns dict
+ */
+def with_objects_of(config, other) {
+  return {
+    GIT_ALTERNATE_OBJECT_DIRECTORIES:
+        store.path_of(config, other.id) + '/objects',
+  }
+}
+
+# How the user wants to see changes. The choice is remembered in a cookie.
+def _is_split(visit) {
+  var chosen = visit.query('view')
+
+  if chosen == 'split' or chosen == 'unified' {
+    visit.response.set_cookie('diff', chosen, {
+      path: '/',
+      max_age: 31536000,
+      same_site: 'Lax',
+      secure: visit.site.config.is_https(),
+    })
+
+    return chosen == 'split'
+  }
+
+  return visit.request.cookie('diff', 'unified') == 'split'
+}
+
+# The table of a file.
+def _table(change, is_split, below) {
+  return wire.safe(
+    diff.rows(change, {
+      is_split,
+      below,
+      can_expand: change.id != nil and change.old_id != nil,
+      expand_icon: icons.draw('unfold'),
+    }),
+  )
+}
+
+/**
+ * The changed files between two commits.
+ *
+ * @param Visit visit
+ * @param string folder: the repository
+ * @param ?string from: a commit, or `nil` for the first commit
+ * @param string to
+ * @param dict options: `env`, as from `with_objects_of()`, `other`, that
+ *    repository, and `below`, a function that receives a path, a side, a line
+ *    number and whether the table has two sides, and returns rows for below
+ *    that line
+ * @returns dict: the values for `parts/changes.html`
+ */
+def values_for(
+  visit,
+  folder: string,
+  from: ?string,
+  to: string,
+  options: dict,
+) {
+  var env = options.get('env', nil)
+  var other = options.get('other', nil)
+  var below = options.get('below', nil)
+  var settings = { ignore_space: visit.query('space') == 'ignore' }
+  var is_split = _is_split(visit)
+  var changes = diffs.changes(folder, from, to, settings, env)
+  var totals = diffs.totals(changes)
+  var shown = []
+  var lines = 0
+  var number = 0
+  var range = '${from == nil ? _START : from}..${to}'
+  var files = changes.take(_MOST_FILES).map(@(change) {
+    number++
+
+    var reason = nil
+
+    if change.is_submodule() {
+      reason = 'submodule'
+    } else if change.is_binary() {
+      var kind = preview.kind_of(change.path)
+
+      reason = kind == 'image' ? 'image' : 'binary'
+    } else if change.total() == 0 {
+      reason = change.status == 'renamed'
+          ? 'renamed'
+          : change.has_new_mode()
+          ? 'mode'
+          : 'empty'
+    } else if change.total() > _LARGEST_FILE {
+      reason = 'too-large'
+    } else if highlight.is_generated(change.path) {
+      reason = 'generated'
+    } else if change.total() > _LARGE_FILE or lines > _MOST_LINES {
+      reason = 'large'
+    } else {
+      lines += change.total()
+      shown.append(change)
+    }
+
+    return { change, reason, number, rows: nil }
+  })
+
+  diffs.read(folder, from, to, shown, settings, env)
+  diff.highlight_all(folder, shown, env)
+
+  for each in files {
+    if each.reason == nil {
+      var path = each.change.path
+
+      each.rows = _table(
+        each.change,
+        is_split,
+        below == nil ? nil : @(side, line) => below(path, side, line, is_split),
+      )
+    }
+  }
+
+  return {
+    files,
+    totals,
+    range,
+    from: from == nil ? _START : from,
+    to,
+    other: other == nil ? nil : other.path(),
+    is_split,
+    ignores_space: settings.ignore_space,
+    is_cut: changes.length() > _MOST_FILES,
+  }
+}
+
+# The repository in the address, and the environment to read the commits of the
+# one in `with`.
+def _sources(visit) {
+  var repository = common.repository_of(visit)
+  var name = visit.query('with')
+  var other = nil
+
+  if repository.state != 'ready' {
+    raise NotFound(MISSING)
+  }
+
+  if !name.is_empty() {
+    var parts = name.split('/')
+
+    if parts.length() != 2 {
+      raise NotFound(MISSING)
+    }
+
+    other = repositories.named(visit.context(), parts[0], parts[1])
+  }
+
+  return {
+    repository,
+    folder: store.path_of(visit.site.config, repository.id),
+    env: other == nil ? nil : with_objects_of(visit.site.config, other),
+  }
+}
+
+# Reads a range such as `start..1f2e3d`.
+def _range_in(text) {
+  var parts = text.split('..')
+
+  if parts.length() != 2 or
+      !parts[0].match(_HASH) or
+      !parts[1].match(_HASH) or
+      parts[1] == _START {
+    raise NotFound(MISSING)
+  }
+
+  return [parts[0] == _START ? nil : parts[0], parts[1]]
+}
+
+/**
+ * Sends the table of a single file, for files that aren't shown at first.
+ */
+def load(visit) {
+  var sources = _sources(visit)
+  var range = _range_in(visit.param('range'))
+  var settings = { ignore_space: visit.query('space') == 'ignore' }
+  var found = diffs
+      .changes(sources.folder, range[0], range[1], settings, sources.env)
+      .filter(@(change) => change.path == visit.query('path'))
+
+  if found.is_empty() or found[0].is_binary() {
+    raise NotFound(MISSING)
+  }
+
+  diffs.read(sources.folder, range[0], range[1], found, settings, sources.env)
+  diff.highlight_all(sources.folder, found, sources.env)
+  visit.response.html(
+    _table(found[0], visit.query('view') == 'split', nil).to_string(),
+  )
+}
+
+/**
+ * Sends lines without changes, for the buttons between two sections.
+ */
+def context_lines(visit) {
+  var sources = _sources(visit)
+  var commit = visit.param('commit')
+
+  if !commit.match(_HASH) or commit == _START {
+    raise NotFound(MISSING)
+  }
+
+  var objects = git.objects(sources.folder, [
+    '${commit}:${visit.param("path").replace("\n", "")}',
+  ], sources.env)
+
+  if objects[0] == nil or
+      objects[0].type != 'blob' or
+      !code.is_text(objects[0].data) {
+    raise NotFound(MISSING)
+  }
+
+  var text = objects[0].data.to_string()
+  var lines = tables.lines(text, highlight.detect(visit.param('path'), text))
+  var from = read_number(visit.query('from'), 1)
+  var to = read_number(
+    visit.query('to'),
+    lines.length(),
+  ).min(from + _MOST_CONTEXT).min(lines.length())
+  var shift = visit.query('shift').match('/^-?\\d{1,9}$/')
+      ? visit.query('shift').to_number()
+      : 0
+
+  visit.response.headers.set('X-Lines', '${lines.length()}')
+  visit.response.html(
+    diff.context_rows(lines, from, to, shift, visit.query('view') == 'split'),
+  )
+}
+
+/**
+ * Sends changes as text: `<commit>.patch`, `<commit>.diff`, or the same with a
+ * range of two commits.
+ */
+def patch(transfer) {
+  var found = transfer.visited(@(visit) {
+    var sources = _sources(visit)
+    var name = visit.param('name').match('/^(.+)\\.(patch|diff)$/')
+
+    if !name {
+      raise NotFound(MISSING)
+    }
+
+    var is_range = name[1].contains('..')
+    var range = is_range ? _range_in(name[1]) : nil
+
+    if !is_range and (!name[1].match(_HASH) or name[1] == _START) {
+      raise NotFound(MISSING)
+    }
+
+    return { sources, range, commit: name[1], is_patch: name[2] == 'patch' }
+  })
+  var words = nil
+
+  if found.range == nil {
+    words = found.is_patch
+        ? [
+            'format-patch',
+            '--stdout',
+            '-1',
+            '--binary',
+            '--full-index',
+            found.commit,
+          ]
+        : [
+            'diff-tree',
+            '--root',
+            '--no-commit-id',
+            '--patch',
+            '--binary',
+            '--full-index',
+            '-M',
+            '--diff-merges=first-parent',
+            found.commit,
+          ]
+  } else {
+    words = found.is_patch and found.range[0] != nil
+        ? [
+            'format-patch',
+            '--stdout',
+            '--binary',
+            '--full-index',
+            '${found.range[0]}..${found.range[1]}',
+          ]
+        : diffs.patch_arguments(found.range[0], found.range[1])
+  }
+
+  transfer.response.headers.set('Content-Type', 'text/plain; charset=utf-8')
+  transfer.send_output(
+    git.start(words, {
+      folder: found.sources.folder,
+      env: found.sources.env,
+      max_buffer: _BUFFER,
+    }),
+  )
+}

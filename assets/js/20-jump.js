@@ -1,26 +1,11 @@
-// Pressing / moves the focus to the search box, except inside a form field.
+// Pressing / moves the focus to the search box.
 (() => {
   const box = document.querySelector('[data-jump]');
 
-  if (!box) {
-    return;
-  }
-
-  document.addEventListener('keydown', (event) => {
-    const typing = event.target.closest?.(
-      'input, textarea, select, [contenteditable]',
-    );
-
-    if (
-      event.key === '/' &&
-      !typing &&
-      !event.ctrlKey &&
-      !event.metaKey &&
-      !event.altKey
-    ) {
-      event.preventDefault();
+  if (box) {
+    site.shortcut('/', 'Search', () => {
       box.focus();
       box.select();
-    }
-  });
+    });
+  }
 })();
