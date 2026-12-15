@@ -1,0 +1,167 @@
+/**
+ * @module app.domain.recovery
+ *
+ * Getting back in without the password.
+ */
+
+import ..db
+import ..errors { Invalid, TooMany }
+import ..jobs.queue
+import ..mail
+import ..mail.letters
+import .accounts
+import .context { Context }
+import .emails
+import .limits
+import .links
+import .passwords
+import .sessions
+import .sign_in
+
+/**
+ * Asks for a link to choose a new password.
+ *
+ * Whether there's an account is only looked into later, by a job. That way
+ * neither the answer nor how long it takes tells a stranger who has one.
+ *
+ * @param Context context
+ * @param string login: a username or an address
+ */
+def ask(context, login: string) {
+  if login.trim().is_empty() {
+    raise Invalid('Type your username or your email address.', 'login')
+  }
+
+  limits.take(context, 'resets from ${limits.place(context.address)}', 20, 3600)
+  queue.enqueue(
+    context.db,
+    'mail.reset',
+    { login: login.trim(), address: context.address },
+    { priority: 2 },
+  )
+}
+
+/**
+ * The job that sends the link, when there's somebody to send it to.
+ */
+def send_link(work, payload) {
+  var context = Context(work.db, work.config, nil, payload.address)
+  var login = payload.login
+  var account = sign_in.account_for(context, login)
+
+  if account == nil or account.is_suspended() {
+    return
+  }
+
+  var main = emails.primary(context, account)
+  var typed = login.trim().lower()
+
+  # Their other confirmed addresses are as good as the main one, which may
+  # be the one they've lost.
+  var target = emails
+      .of(context, account)
+      .find(@(email) => email.lower_address == typed and email.is_confirmed())
+
+  target = target == nil ? main : target
+
+  # One that belongs to somebody else gets no link into this account.
+  var owner = emails.owner_of(context, target.address)
+
+  if owner != nil and owner.id != account.id {
+    return
+  }
+
+  catch {
+    limits.take(context, 'resets of ${account.id}', 5, 3600)
+  } as problem {
+    if instance_of(problem, TooMany) {
+      return
+    }
+
+    raise problem
+  }
+
+  db.write(context.db, @(conn) {
+    mail.post(
+      context,
+      target.address,
+      letters.reset_password(
+        context.config,
+        account,
+        _link(context, account, target.lower_address),
+        context.address,
+      ),
+    )
+  })
+}
+
+def _link(context, account, address) {
+  return links.make(context, 'reset', {
+    account_id: account.id,
+    address,
+    sent_by: context.actor == nil ? nil : context.actor.id,
+  })
+}
+
+/**
+ * Makes such a link for an admin to hand over, for when there's no mail.
+ *
+ * @param Context context
+ * @param Account account
+ * @returns string: the address
+ */
+def link_for(context, account) {
+  return context.config.url('/reset-password/${_link(context, account, nil)}')
+}
+
+/**
+ * Whose link it is.
+ *
+ * @param Context context
+ * @param string token
+ * @returns Account
+ * @throws NotFound
+ */
+def look(context, token: string) {
+  return accounts.find(context, links.look(context, 'reset', token).account_id)
+}
+
+/**
+ * Gives the account a new password and signs it out everywhere.
+ *
+ * @param Context context
+ * @param string token
+ * @param string password
+ * @returns Account
+ * @throws Invalid when the password won't do
+ */
+def use(context, token: string, password: string) {
+  var account = look(context, token)
+  var main = emails.primary(context, account)
+
+  passwords.check(password, [account.name, main == nil ? nil : main.address])
+
+  db.write(context.db, @(conn) {
+    var link = links.use(context, 'reset', token)
+    var mine = context.acting(account)
+
+    passwords.set(mine, account, password, 'password.reset')
+    sessions.end_all(context, account)
+    limits.clear(context, 'sign in to ${account.id}')
+
+    if link.address == nil {
+      return
+    }
+
+    # The letter reached them, so the address is theirs.
+    var email = emails
+        .of(context, account)
+        .find(@(each) => each.lower_address == link.address)
+
+    if email != nil and emails.owner_of(context, email.address) == nil {
+      emails.confirm(mine, account, email)
+    }
+  })
+
+  return account
+}

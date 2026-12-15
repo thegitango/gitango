@@ -1,0 +1,231 @@
+/**
+ * @module app.mail
+ *
+ * Sending letters. They wait in the database, saved along with whatever
+ * they're about, and a background job hands them to the mail server.
+ */
+
+import url
+import wire
+
+import ..db
+import ..jobs.queue
+import ..paths
+
+# How many times a letter is tried, which comes to about half a day.
+var _TRIES = 12
+
+# How long the mail server may take over each step, in seconds.
+var _TIMEOUT = 30
+
+var _templates
+
+/**
+ * Whether there's a mail server to send with.
+ *
+ * @param Config config
+ * @returns bool
+ */
+def is_set_up(config) {
+  return config.get('mail.url') != nil
+}
+
+/**
+ * Who letters are from.
+ *
+ * @param Config config
+ * @returns string
+ */
+def sender(config) {
+  var given = config.get('mail.from')
+
+  return given == nil ? 'gitango@${config.host()}' : given
+}
+
+# The letter as people without HTML see it.
+def _plain(letter, config) {
+  var parts = letter.lines.clone()
+
+  if letter.get('button', nil) != nil {
+    parts.append('${letter.button.label}:\n${letter.button.url}')
+  }
+
+  parts.extend(letter.get('after', []))
+  parts.append('${config.get("name")}\n${config.url()}')
+
+  return '\n\n'.join(parts) + '\n'
+}
+
+def _rich(letter, config) {
+  if _templates == nil {
+    _templates = wire({
+      root: paths.templates(),
+      auto_reload: config.get('dev'),
+    })
+  }
+
+  return _templates.render('mail/letter.html', {
+    letter,
+    site_name: config.get('name'),
+    url: config.url(),
+  })
+}
+
+/**
+ * Puts a letter in the queue. Call it inside the `db.write()` that does
+ * what the letter is about.
+ *
+ * @param Context context
+ * @param string address
+ * @param dict letter: from `app.mail.letters`
+ * @returns bool: `false` when there's no mail server, and nothing happens
+ */
+def post(context, address: string, letter: dict) {
+  if !is_set_up(context.config) {
+    return false
+  }
+
+  var id = context.db.insert('mails', {
+    kind: letter.kind,
+    recipient: address,
+    subject: letter.subject,
+    body_text: _plain(letter, context.config),
+    body_html: _rich(letter, context.config),
+    state: 'waiting',
+    created_at: db.now_ms(),
+  })
+
+  queue.enqueue(
+    context.db,
+    'mail.send',
+    { id },
+    { max_attempts: _TRIES, priority: 2 },
+  )
+
+  return true
+}
+
+# Hands a finished letter to the mail server.
+def _hand_over(config, address, subject, text, html) {
+  # Only the isolates that send anything have to hold all of it.
+  import mail
+
+  var where = url.parse(config.get('mail.url'))
+  var note = mail.message()
+
+  note.set_from(sender(config))
+  note.add_to(address)
+  note.set_subject(subject)
+  note.set_text(text)
+  note.set_html(html)
+
+  # Out of office replies and the like have nobody to go to.
+  note.set_header('Auto-Submitted', 'auto-generated')
+
+  var options = { tls: config.get('mail.tls'), timeout: _TIMEOUT }
+
+  if where.username != nil and !where.username.is_empty() {
+    options['username'] = url.decode(where.username)
+    options['password'] = url.decode(where.password)
+  }
+
+  mail.send(config.get('mail.url').replace('/\/\/.*@/', '//'), note, options)
+}
+
+/**
+ * Sends a letter right now and raises when that doesn't work, for trying
+ * out the settings.
+ *
+ * @param Config config
+ * @param string address
+ * @param dict letter
+ */
+def send_now(config, address: string, letter: dict) {
+  _hand_over(
+    config,
+    address,
+    letter.subject,
+    _plain(letter, config),
+    _rich(letter, config),
+  )
+}
+
+/**
+ * The job that sends one letter.
+ */
+def send(context, payload) {
+  var letter = context.db.find_one('mails', { id: payload.id })
+
+  # It may have gone out just before the worker was cut off.
+  if letter == nil or !is_set_up(context.config) {
+    return
+  }
+
+  catch {
+    _hand_over(
+      context.config,
+      letter.recipient,
+      letter.subject,
+      letter.body_text,
+      letter.body_html,
+    )
+  } as problem
+
+  if problem == nil {
+    context.db.delete('mails', { id: letter.id })
+
+    return
+  }
+
+  import mail
+
+  var is_final = instance_of(problem, mail.SmtpPermanentError) or
+      context.is_last_try()
+
+  context.db.update(
+    'mails',
+    { state: is_final ? 'failed' : 'waiting', problem: problem.message },
+    { id: letter.id },
+  )
+
+  # An address that doesn't exist won't start to later.
+  if !instance_of(problem, mail.SmtpPermanentError) {
+    raise problem
+  }
+
+  context.log.warn("a letter wasn't accepted: ${problem.message}")
+}
+
+/**
+ * Tries a letter that failed once more.
+ *
+ * @param Context context
+ * @param number id
+ * @returns bool
+ */
+def retry(context, id: number) {
+  return db.write(context.db, @(conn) {
+    var mine = conn.update(
+      'mails',
+      { state: 'waiting', problem: nil },
+      { id, state: 'failed' },
+    )
+
+    if mine == 1 {
+      queue.enqueue(conn, 'mail.send', { id }, { max_attempts: _TRIES })
+    }
+
+    return mine == 1
+  })
+}
+
+/**
+ * Forgets letters that failed a month ago.
+ *
+ * @param Connection conn
+ */
+def sweep(conn) {
+  conn.exec("delete from mails where state = 'failed' and created_at < ?", [
+    db.now_ms() - 30 * 86400000,
+  ])
+}

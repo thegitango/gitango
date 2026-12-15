@@ -1,0 +1,252 @@
+/**
+ * @module app.domain.two_factor
+ *
+ * The code an authenticator app shows, asked for after the password, and
+ * the recovery codes for when the phone is gone.
+ */
+
+import crypto
+import hash
+
+import ..db
+import ..errors { Conflict, Invalid }
+import .audit
+import .totp
+
+# How many recovery codes somebody gets, and the bytes in each.
+var _CODES = 10
+var _CODE_BYTES = 10
+
+/**
+ * Whether an account asks for a code.
+ *
+ * @param Context context
+ * @param Account account
+ * @returns bool
+ */
+def is_on(context, account) {
+  return context.db.count('totp_secrets', { account_id: account.id }) > 0
+}
+
+/**
+ * What an authenticator app scans.
+ *
+ * @param Context context
+ * @param Account account
+ * @param string secret: from `totp.new_secret()`
+ * @returns string
+ */
+def uri(context, account, secret: string) {
+  return totp.uri(secret, account.name, context.config.get('name'))
+}
+
+/**
+ * Turns it on, once a code shows that the app has the secret.
+ *
+ * @param Context context
+ * @param Account account
+ * @param string secret
+ * @param string code
+ * @returns list: the recovery codes, which can't be shown again
+ * @throws Invalid when the code is wrong
+ */
+def turn_on(context, account, secret: string, code: string) {
+  if is_on(context, account) {
+    raise Conflict('This is on already.')
+  }
+
+  var step = totp.verify(secret, code, time(), 0)
+
+  if step == nil {
+    raise Invalid(
+      "That isn't the code it should show right now. If it keeps saying this, " +
+          'check that the clock on your phone is right.',
+      'code',
+    )
+  }
+
+  var sealed = context.secrets().seal(secret)
+
+  return db.write(context.db, @(conn) {
+    conn.insert_many('totp_secrets', [
+      {
+        account_id: account.id,
+        secret: sealed,
+        last_step: step,
+        created_at: db.now_ms(),
+      },
+    ])
+    audit.record(context, 'two_factor.on', account)
+
+    return _replace_codes(conn, account)
+  })
+}
+
+/**
+ * Turns it off.
+ *
+ * @param Context context
+ * @param Account account
+ * @param string action: `two_factor.off`, or `two_factor.reset` when an
+ *    admin does it
+ */
+def turn_off(context, account, action: string) {
+  db.write(context.db, @(conn) {
+    conn.delete('recovery_codes', { account_id: account.id })
+
+    if conn.delete('totp_secrets', { account_id: account.id }) > 0 {
+      audit.record(context, action, account)
+    }
+  })
+}
+
+/**
+ * Makes new recovery codes, and the old ones stop working.
+ *
+ * @param Context context
+ * @param Account account
+ * @returns list
+ */
+def renew_codes(context, account) {
+  if !is_on(context, account) {
+    raise Conflict('Set up an authenticator app first.')
+  }
+
+  return db.write(context.db, @(conn) {
+    audit.record(context, 'recovery.renew', account)
+
+    return _replace_codes(conn, account)
+  })
+}
+
+def _replace_codes(conn, account) {
+  var codes = []
+
+  conn.delete('recovery_codes', { account_id: account.id })
+
+  for _ in 0.._CODES {
+    var letters = totp.encode_base32(crypto.random_bytes(_CODE_BYTES)).lower()
+
+    codes.append(
+      '-'.join([letters[0, 4], letters[4, 8], letters[8, 12], letters[12, 16]]),
+    )
+  }
+
+  conn.insert_many(
+    'recovery_codes',
+    codes.map(@(code) {
+      return { account_id: account.id, code_hash: _hashed(code), used_at: nil }
+    }),
+  )
+
+  return codes
+}
+
+# However somebody types a code, it's the same one. Nothing in base32 looks
+# like a 0 or a 1, so those can only be slips.
+def _hashed(code) {
+  return hash.sha256(
+    code
+        .lower()
+        .replace('/[\\s-]+/', '')
+        .replace('0', 'o', false)
+        .replace('1', 'l', false),
+  )
+}
+
+/**
+ * How many recovery codes haven't been used.
+ *
+ * @param Context context
+ * @param Account account
+ * @returns number
+ */
+def codes_left(context, account) {
+  return context.db.count('recovery_codes', {
+    account_id: account.id,
+    used_at: nil,
+  })
+}
+
+/**
+ * Checks what somebody typed, which can be a code from the app or a
+ * recovery code. Either works once.
+ *
+ * @param Context context
+ * @param Account account
+ * @param string code
+ * @returns ?string: `app` or `recovery`, and `nil` when it's wrong
+ */
+def check(context, account, code: string) {
+  var typed = code.replace('/[\\s-]+/', '')
+  var row = context.db.find_one('totp_secrets', { account_id: account.id })
+
+  if row == nil or typed.is_empty() or typed.length() > 40 {
+    return nil
+  }
+
+  if typed.match('/^[0-9]{6}$/') {
+    var step = totp.verify(
+      context.secrets().open(row.secret),
+      typed,
+      time(),
+      row.last_step,
+    )
+
+    # Somebody reading over a shoulder could send the same code at the same
+    # time, and only one of the two gets in.
+    if step == nil or
+        context.db.update(
+              'totp_secrets',
+              { last_step: step },
+              { account_id: account.id, last_step: row.last_step },
+            ) !=
+            1 {
+      return nil
+    }
+
+    return 'app'
+  }
+
+  return db.write(context.db, @(conn) {
+    var mine = conn.update(
+      'recovery_codes',
+      { used_at: db.now_ms() },
+      { account_id: account.id, code_hash: _hashed(typed), used_at: nil },
+    )
+
+    if mine != 1 {
+      return nil
+    }
+
+    audit.record(context.acting(account), 'recovery.use', account)
+
+    return 'recovery'
+  })
+}
+
+/**
+ * Encrypts every secret again after the install's key has changed.
+ *
+ * @param Context context
+ * @returns number: how many
+ */
+def reseal(context) {
+  var count = 0
+
+  for row in context.db.fetch_all(
+    'select account_id, secret from totp_secrets',
+  ) {
+    if context.secrets().is_current(row.secret) {
+      continue
+    }
+
+    count += context.db.update(
+      'totp_secrets',
+      { secret: context.secrets().seal(context.secrets().open(row.secret)) },
+      { account_id: row.account_id, secret: row.secret },
+    )
+  }
+
+  return count
+}

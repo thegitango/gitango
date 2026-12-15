@@ -1,0 +1,436 @@
+import hash
+import os
+import ssh.keys
+import test { * }
+
+import ..app.db
+import ..app.domain.access_tokens
+import ..app.domain.accounts
+import ..app.domain.avatars
+import ..app.domain.devices
+import ..app.domain.exports
+import ..app.domain.follows
+import ..app.domain.gpg_keys
+import ..app.domain.invitations
+import ..app.domain.people
+import ..app.domain.ssh_keys
+import ..app.errors { Conflict, Invalid, NotFound }
+import ..app.jobs.care
+import ..app.jobs.queue
+import ..app.mail
+import ..app.paths
+import ..app.storage
+import ._support.databases { TestDatabase, label, servers }
+import ._support.people { letters, make, problems_of, stranger, with_mail }
+
+def sample(name) {
+  return file(
+    os.join_paths(
+      paths.root(),
+      'packages',
+      'openpgp',
+      'tests',
+      'samples',
+      name,
+    ),
+  )
+      .read()
+}
+
+for each in servers() {
+  var server = each
+
+  describe('What belongs to somebody on ${label(server)}', @{
+
+    var database = nil
+    var conn = nil
+    var context = nil
+    var ada = nil
+    var ben = nil
+
+    before_all(@{
+      database = TestDatabase(server)
+      conn = database.open()
+    })
+
+    after_all(@{
+      if conn != nil {
+        conn.close()
+      }
+
+      database.remove()
+    })
+
+    before_each(@{
+      for table in [
+        'mails',
+        'jobs',
+        'settings',
+        'rate_limits',
+        'mail_links',
+        'held_names',
+        'audit_log',
+        'accounts',
+      ] {
+        conn.delete(table)
+      }
+
+      context = stranger(conn, with_mail(database))
+      ada = make(context, 'ada')
+      ben = make(context, 'ben')
+    })
+
+    # Runs every waiting job of one kind.
+    def run_jobs(kind, run) {
+      for job in conn.model(queue.Job).where({ kind, state: 'ready' }).all() {
+        run(context, job.payload)
+        conn.delete('jobs', { id: job.id })
+      }
+    }
+
+    describe('SSH keys', @{
+      var line = nil
+
+      before_each(@{
+        line = keys.generate('ed25519', nil, 'ada@laptop').public().to_openssh()
+      })
+
+      it('are named after their comment', @{
+        var key = ssh_keys.add(context, ada, { content: '  ${line}\n' })
+
+        expect(key.title).to_be('ada@laptop')
+        expect(key.fingerprint).to_start_with('SHA256:')
+        expect(key.content).to_be(' '.join(line.split(' ').take(2)))
+        expect(ssh_keys.of(context, ada, 'access').length()).to_be(1)
+        expect(ssh_keys.of(context, ada, 'signing').length()).to_be(0)
+        expect(letters(conn, 'notice')[0].subject)
+            .to_be('An SSH key called ada@laptop was added to your account')
+      })
+
+      it('belong to one person, and can be for both uses', @{
+        ssh_keys.add(context, ada, { content: line })
+        ssh_keys.add(context, ada, { content: line, purpose: 'signing' })
+
+        expect(
+          problems_of(@{
+            ssh_keys.add(context, ben, { content: line })
+          }).content,
+        ).to_contain('in use here already')
+      })
+
+      it('are refused with a reason that helps', @{
+        def reason(content) {
+          return problems_of(@{
+            ssh_keys.add(context, ada, { content })
+          }).content
+        }
+
+        expect(reason('')).to_be('Paste your key.')
+        expect(reason('hello')).to_contain("isn't a public SSH key")
+        expect(reason(keys.generate('ed25519').to_openssh()))
+            .to_contain('private half')
+
+        # Nothing makes these any more, but old ones are still around.
+        var n = bytes(128)
+
+        n[0] = 193
+
+        var old = keys.PublicKey('ssh-rsa', {
+          n,
+          e: bytes([1, 0, 1]),
+        }, 'old')
+
+        expect(reason(old.to_openssh())).to_contain('has 1024 bits')
+        expect(
+          reason(
+            'ssh-dss AAAAB3NzaC1kc3MAAACBAP1/U4EddRIpUt9KnC7s5Of2EbdSPO9E',
+          ),
+        )
+            .to_contain('too weak')
+      })
+
+      it('are only removed by their owner', @{
+        var key = ssh_keys.add(context, ada, { content: line })
+
+        expect(@{
+          ssh_keys.remove(context, ben, key.id)
+        }).to_raise_instance_of(NotFound)
+        ssh_keys.remove(context, ada, key.id)
+        expect(ssh_keys.of(context, ada)).to_be([])
+      })
+    })
+
+    describe('GPG keys', @{
+      it('can be found by any of their parts', @{
+        var key = gpg_keys.add(context, ada, { content: sample('ada.asc') })
+
+        expect(key.emails.length() > 0).to_be(true)
+        expect(key.title).to_be(key.emails[0])
+        expect(conn.count('gpg_key_parts', { gpg_key_id: key.id }))
+            .to_be(conn.count('gpg_key_parts'))
+        expect(conn.count('gpg_key_parts') >= 1).to_be(true)
+        expect(gpg_keys.of(context, ada)[0].emails).to_be(key.emails)
+        gpg_keys.remove(context, ada, key.id)
+        expect(conn.count('gpg_key_parts')).to_be(0)
+      })
+
+      it('are refused when they can not be trusted', @{
+        for name in ['dsa.asc', 'ada.sig', 'message.txt'] {
+          expect(
+            problems_of(@{
+              gpg_keys.add(context, ada, { content: sample(name) })
+            }).keys(),
+          ).to_be(['content'])
+        }
+
+        gpg_keys.add(context, ada, { content: sample('ada.asc') })
+        expect(
+          problems_of(@{
+            gpg_keys.add(context, ben, { content: sample('ada.asc') })
+          }).content,
+        ).to_contain('in use here already')
+      })
+    })
+
+    describe('tokens', @{
+      it('stand for whoever made them, until they run out', @{
+        var made = access_tokens.make(context, ada, {
+          name: 'Backups',
+          scopes: ['account:read'],
+          days: 7,
+        })
+
+        expect(made.token).to_match('/^gtp_[0-9A-Za-z]{42}$/')
+
+        var found = access_tokens.find(context, made.token)
+
+        expect(found.account.name).to_be('ada')
+        expect(found.token.allows('account:read')).to_be(true)
+        expect(found.token.allows('account:write')).to_be(false)
+        expect(access_tokens.of(context, ada)[0].used_from).to_be('10.0.0.9')
+
+        conn.update('access_tokens', { expires_at: db.now_ms() - 1 })
+        expect(access_tokens.find(context, made.token)).to_be(nil)
+      })
+
+      it('are not kept as they are', @{
+        var made = access_tokens.make(context, ada, {
+          name: 'Backups',
+          scopes: ['account:write'],
+          days: 0,
+        })
+        var row = conn.fetch_one('select * from access_tokens')
+
+        expect(row.token_hash).to_be(hash.sha256(made.token))
+        expect(row.expires_at).to_be(nil)
+        expect(made.record.to_dict().contains('token_hash')).to_be(false)
+        expect(made.record.allows('account:read')).to_be(true)
+      })
+
+      it('are refused without looking when they are mistyped', @{
+        var token = access_tokens.make(context, ada, {
+          name: 'x',
+          scopes: ['account:read'],
+        }).token
+        var last = token.ends_with('A') ? 'B' : 'A'
+
+        expect(access_tokens.looks_right(token)).to_be(true)
+
+        for wrong in [
+          token[0, 45] + last,
+          token + 'a',
+          'gtp_',
+          '',
+          'ghp_' + token[4,],
+        ] {
+          expect(access_tokens.looks_right(wrong)).to_be(false)
+          expect(access_tokens.find(context, wrong)).to_be(nil)
+        }
+      })
+
+      it('stop with the person', @{
+        var token = access_tokens.make(context, ben, {
+          name: 'x',
+          scopes: ['account:read'],
+        })
+
+        people.suspend(context, ben)
+        expect(access_tokens.find(context, token.token)).to_be(nil)
+        people.restore(context, ben)
+        expect(access_tokens.find(context, token.token) == nil).to_be(false)
+        access_tokens.remove(context, ben, token.record.id)
+        expect(access_tokens.find(context, token.token)).to_be(nil)
+      })
+
+      it('say what is missing', @{
+        expect(
+          problems_of(@{
+            access_tokens.make(context, ada, {
+              days: 3,
+              scopes: ['root'],
+            })
+          }).keys(),
+        ).to_be(['name', 'scopes', 'days'])
+      })
+    })
+
+    describe('following', @{
+      it('works one way at a time', @{
+        follows.follow(context, ada, ben)
+        follows.follow(context, ada, ben)
+
+        expect(follows.is_following(context, ada, ben)).to_be(true)
+        expect(follows.is_following(context, ben, ada)).to_be(false)
+        expect(follows.counts(context, ben))
+            .to_be({ followers: 1, following: 0 })
+        expect(follows.followers(context, ben, 1).records[0].name).to_be('ada')
+        expect(follows.following(context, ada, 1).records[0].name).to_be('ben')
+        follows.unfollow(context, ada, ben)
+        expect(follows.counts(context, ben).followers).to_be(0)
+        expect(@{
+          follows.follow(context, ada, ada)
+        }).to_raise_instance_of(Invalid)
+      })
+    })
+
+    describe('pictures', @{
+      var png = nil
+
+      before_each(@{
+        import imagine
+
+        png = imagine.create(600, 300, '#336699').to_png()
+      })
+
+      it('are drawn again as squares', @{
+        import imagine
+
+        avatars.set(context, ada, png)
+
+        var path = avatars.path_of(context.config, '${ada.avatar}-400')
+        var about = imagine.probe(file(path, 'rb').read())
+
+        expect(about.format).to_be('webp')
+        expect([about.width, about.height]).to_be([400, 400])
+        expect(avatars.url(ada, 20)).to_be('/avatars/${ada.avatar}-96')
+      })
+
+      it('leave nothing behind', @{
+        avatars.set(context, ada, png)
+
+        var path = avatars.path_of(context.config, '${ada.avatar}-96')
+
+        avatars.remove(context, ada)
+        run_jobs('care.delete_files', care.delete_files)
+        expect(ada.avatar).to_be(nil)
+        expect(file(path).exists()).to_be(false)
+        expect(avatars.url(ada, 20)).to_be(nil)
+      })
+
+      it('have to be pictures', @{
+        expect(
+          problems_of(@{
+            avatars.set(context, ada, '<svg onload="alert(1)"/>'.to_bytes())
+          }).keys(),
+        ).to_be(['avatar'])
+        expect(
+          problems_of(@{
+            avatars.set(context, ada, png[0, 60])
+          }).keys(),
+        ).to_be(['avatar'])
+
+        for name in ['../../secret', 'abc-400', '${"a" * 40}-401'] {
+          expect(@{
+            avatars.path_of(context.config, name)
+          }).to_raise_instance_of(NotFound)
+        }
+      })
+    })
+
+    describe('a copy of their data', @{
+      it('has everything in it and goes away again', @{
+        import compress.zip
+        import json
+
+        people.edit(context, ada, { bio: 'Numbers, mostly.' })
+        follows.follow(context, ada, ben)
+        exports.request(context, ada)
+        expect(@{
+          exports.request(context, ada)
+        }).to_raise_instance_of(Conflict)
+        expect(@{
+          exports.download(context, ada)
+        }).to_raise_instance_of(NotFound)
+        run_jobs('account.export', exports.build)
+
+        var row = exports.download(context, ada)
+        var files = storage.open(context.config)
+        var archive = zip.ZipArchive(files.path_of(row.storage_key)).read()
+        var names = archive.files.map(@(item) => item.name)
+
+        expect(names)
+            .to_be(['account.json', 'security.json', 'people.json', 'log.json'])
+
+        var main = json.decode(archive.files[0].data.to_string())
+
+        expect(main.bio).to_be('Numbers, mostly.')
+        expect(main.addresses[0].address).to_be('ada@example.com')
+        expect(letters(conn, 'export').length()).to_be(1)
+
+        conn.update('exports', { expires_at: db.now_ms() - 1 })
+        exports.sweep(conn)
+        run_jobs('care.delete_files', care.delete_files)
+        expect(files.exists(row.storage_key)).to_be(false)
+        expect(exports.latest(context, ada)).to_be(nil)
+      })
+    })
+
+    describe('invitations', @{
+      it('are sent, listed and taken back', @{
+        var mine = context.acting(ada)
+        var sent = invitations.send(mine, 'cat@example.com')
+
+        expect(sent.was_sent).to_be(true)
+        expect(letters(conn, 'invitation')[0].body_text).to_contain(sent.url)
+        invitations.send(mine, 'Cat@example.com')
+
+        var waiting = invitations.waiting(mine)
+
+        expect(waiting.length()).to_be(1)
+        expect(waiting[0].sent_by).to_be('ada')
+        invitations.cancel(mine, waiting[0].id)
+        expect(invitations.waiting(mine)).to_be([])
+        expect(
+          problems_of(@{
+            invitations.send(mine, 'ben@example.com')
+          }).email,
+        ).to_contain('ben already has an account')
+      })
+    })
+
+    it('clears out what has run its course', @{
+      care.outdated(context, nil)
+      mail.sweep(conn)
+      expect(conn.count('accounts')).to_be(2)
+    })
+  })
+}
+
+describe('Devices', @{
+  it('get a name people know', @{
+    expect(
+      devices.describe(
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36 Edg/140.0.0.0',
+      ),
+    )
+        .to_be('Edge on Windows')
+    expect(
+      devices.describe(
+        'Mozilla/5.0 (iPhone; CPU iPhone OS 19_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/19.0 Mobile/15E148 Safari/604.1',
+      ),
+    )
+        .to_be('Safari on iPhone')
+    expect(devices.describe('curl/8.1')).to_be('curl')
+    expect(devices.describe(nil)).to_be('An unknown device')
+  })
+})

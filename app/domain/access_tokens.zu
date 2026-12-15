@@ -1,0 +1,250 @@
+/**
+ * @module app.domain.access_tokens
+ *
+ * Tokens that let a program act for somebody. Each can do only what it was
+ * made for.
+ */
+
+import crypto
+import hash
+import sql.model { Definition, Model }
+
+import ..db
+import ..errors { NotFound }
+import .accounts
+import .audit
+import .checks { Checks }
+
+/**
+ * One token of an account. What the token itself says is never kept.
+ */
+class AccessToken < Model {
+  var id
+  var account_id
+  var name
+  var token_hash
+  var ending
+  var scopes
+  var expires_at
+  var created_at
+  var used_at
+  var used_from
+
+  static define(model: Definition) {
+    model.cast('scopes', 'json')
+    model.hidden(['token_hash'])
+  }
+
+  /**
+   * @returns bool
+   */
+  has_expired() {
+    return self.expires_at != nil and self.expires_at <= db.now_ms()
+  }
+
+  /**
+   * Whether it may do something. A token that may change something may
+   * look at it too.
+   *
+   * @param string scope: such as `account:read`
+   * @returns bool
+   */
+  allows(scope: string) {
+    return self.scopes.contains(scope) or
+        (scope.ends_with(':read') and
+            self.scopes.contains(scope.replace('/:read$/', ':write')))
+  }
+}
+
+/**
+ * What a token can be allowed to do, and how to say it.
+ *
+ * @type dict
+ */
+var SCOPES = {
+  'account:read': 'See your profile, addresses and keys',
+  'account:write': 'Change your profile, addresses and keys',
+}
+
+/**
+ * How long a token can last, in days. `0` is for good.
+ *
+ * @type list
+ */
+var LIFETIMES = [7, 30, 90, 365, 0]
+
+# What every token starts with, so that one left in a file can be spotted.
+var _PREFIX = 'gtp_'
+var _DIGITS = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz'
+var _LENGTH = 36
+var _CHECK = 6
+
+# How often the last use of a token is written down, in milliseconds.
+var _NOTE_EVERY = 60000
+
+# Six characters that follow from the rest. A typo, or something that only
+# looks like a token, is caught without asking the database.
+def _check_of(body) {
+  var number = hash.sha256(body)[0, 10].to_number(16)
+  var out = ''
+
+  for _ in 0.._CHECK {
+    out += _DIGITS[number % 62]
+    number = number // 62
+  }
+
+  return out
+}
+
+def _new_token() {
+  var body = ''
+
+  # Bytes over 247 would make the first few characters more likely.
+  while body.length() < _LENGTH {
+    for byte in crypto.random_bytes(_LENGTH) {
+      if byte < 248 and body.length() < _LENGTH {
+        body += _DIGITS[byte % 62]
+      }
+    }
+  }
+
+  return _PREFIX + body + _check_of(body)
+}
+
+/**
+ * Whether a text has the shape of a token.
+ *
+ * @param string text
+ * @returns bool
+ */
+def looks_right(text: string) {
+  if text.length() != _PREFIX.length() + _LENGTH + _CHECK or
+      !text.match('/^gtp_[0-9A-Za-z]+$/') {
+    return false
+  }
+
+  var body = text[_PREFIX.length(), _PREFIX.length() + _LENGTH]
+
+  return text.ends_with(_check_of(body))
+}
+
+/**
+ * @param Context context
+ * @param Account account
+ * @returns list: the newest first
+ */
+def of(context, account) {
+  return context.db
+      .model(AccessToken)
+      .where({ account_id: account.id })
+      .order('id desc')
+      .all()
+}
+
+/**
+ * Makes a token.
+ *
+ * @param Context context
+ * @param Account account
+ * @param dict given: `name`, `scopes` and `days`
+ * @returns dict: the `token` to show once, and the `record`
+ * @throws Invalid
+ */
+def make(context, account, given: dict) {
+  var checks = Checks(given)
+  var name = checks.line('name', 'The name', 100, 'Say what the token is for.')
+  var scopes = given.get('scopes', [])
+  var days = given.get('days', 30)
+
+  if !is_list(scopes) or scopes.is_empty() {
+    checks.add('scopes', 'Choose at least one thing it can do.')
+  } else if !scopes.every(@(scope) => SCOPES.contains(scope)) {
+    checks.add('scopes', 'Choose from the list.')
+  }
+
+  if !is_number(days) or !LIFETIMES.contains(days) {
+    checks.add('days', 'Choose how long it should work.')
+  }
+
+  checks.done()
+
+  var token = _new_token()
+  var now = db.now_ms()
+
+  return db.write(context.db, @(conn) {
+    var record = conn.model(AccessToken).create({
+      account_id: account.id,
+      name,
+      token_hash: hash.sha256(token),
+      ending: token[-4,],
+      scopes: scopes.unique(),
+      expires_at: days == 0 ? nil : now + days * 86400000,
+      created_at: now,
+      used_at: nil,
+      used_from: nil,
+    })
+
+    audit.record(context, 'token.add', account, { name, scopes })
+
+    return { token, record }
+  })
+}
+
+/**
+ * Who a token stands for.
+ *
+ * @param Context context
+ * @param string text
+ * @returns ?dict: the `account` and the `token`, or `nil` when it doesn't
+ *    work
+ */
+def find(context, text: string) {
+  if !looks_right(text) {
+    return nil
+  }
+
+  var token = context.db.model(AccessToken).find_by({
+    token_hash: hash.sha256(text),
+  })
+
+  if token == nil or token.has_expired() {
+    return nil
+  }
+
+  var account = accounts.find(context, token.account_id)
+
+  if account.is_suspended() {
+    return nil
+  }
+
+  var now = db.now_ms()
+
+  if token.used_at == nil or token.used_at < now - _NOTE_EVERY {
+    db.change(context.db, token, { used_at: now, used_from: context.address })
+  }
+
+  return { account, token }
+}
+
+/**
+ * Takes a token back.
+ *
+ * @param Context context
+ * @param Account account
+ * @param number id
+ */
+def remove(context, account, id: number) {
+  var token = context.db.model(AccessToken).find_by({
+    id,
+    account_id: account.id,
+  })
+
+  if token == nil {
+    raise NotFound("That token isn't on this account.")
+  }
+
+  db.write(context.db, @(conn) {
+    audit.record(context, 'token.remove', account, { name: token.name })
+    token.delete(conn)
+  })
+}

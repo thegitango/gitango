@@ -1,0 +1,185 @@
+/**
+ * @module app.domain.gpg_keys
+ *
+ * GPG keys, which show that somebody really made a commit or a tag.
+ */
+
+import sql { UniqueViolation }
+import sql.model { Definition, Model }
+
+import ..db
+import ..errors { Invalid, NotFound }
+import .audit
+import .checks { Checks }
+
+/**
+ * One GPG key of an account.
+ */
+class GpgKey < Model {
+  var id
+  var account_id
+  var title
+  var kind
+  var fingerprint
+  var content
+  var emails
+  var expires_at
+  var created_at
+
+  static define(model: Definition) {
+    model.cast('emails', 'json')
+  }
+
+  /**
+   * The short name people know it by.
+   *
+   * @returns string
+   */
+  key_id() {
+    return self.fingerprint[-16,].upper()
+  }
+
+  /**
+   * @returns bool
+   */
+  has_expired() {
+    return self.expires_at != nil and self.expires_at <= db.now_ms()
+  }
+}
+
+/**
+ * @param Context context
+ * @param Account account
+ * @returns list
+ */
+def of(context, account) {
+  return context.db
+      .model(GpgKey)
+      .where({ account_id: account.id })
+      .order('id')
+      .all()
+}
+
+def _read(text) {
+  import openpgp
+
+  var keys = nil
+
+  catch {
+    keys = openpgp.read_keys(text)
+  } as problem {
+    if !instance_of(problem, openpgp.OpenPgpError) {
+      raise problem
+    }
+
+    raise Invalid(problem.message, 'content')
+  }
+
+  if keys.length() > 1 {
+    raise Invalid(
+      'There are ${keys.length()} keys in there. Add them one at a time.',
+      'content',
+    )
+  }
+
+  var key = keys[0]
+
+  if key.revoked_at != nil {
+    raise Invalid(
+      'That key has been revoked, so it can\'t be used any more.',
+      'content',
+    )
+  }
+
+  return key
+}
+
+/**
+ * Adds a key.
+ *
+ * @param Context context
+ * @param Account account
+ * @param dict given: `title` and `content`
+ * @returns GpgKey
+ * @throws Invalid
+ */
+def add(context, account, given: dict) {
+  var checks = Checks(given)
+  var title = checks.line('title', 'The title', 100)
+  var content = checks.text('content', 'The key', 200000, 'Paste your key.')
+
+  checks.done()
+
+  var key = _read(content)
+  var addresses = key.emails()
+  var name = title
+
+  if name == nil {
+    name = addresses.is_empty() ? key.key_id.upper() : addresses[0]
+  }
+
+  catch {
+    return db.write(context.db, @(conn) {
+      var added = conn.model(GpgKey).create({
+        account_id: account.id,
+        title: name,
+        kind: key.kind,
+        fingerprint: key.fingerprint,
+        content,
+        emails: addresses,
+        expires_at: key.expires_at == nil ? nil : key.expires_at * 1000,
+        created_at: db.now_ms(),
+      })
+      var parts = [key] + key.subkeys
+
+      conn.insert_many(
+        'gpg_key_parts',
+        parts.map(@(part) {
+          return {
+            gpg_key_id: added.id,
+            fingerprint: part.fingerprint,
+            key_id: part.key_id,
+          }
+        }),
+      )
+      audit.record(context, 'gpg_key.add', account, {
+        title: name,
+        fingerprint: key.fingerprint,
+      })
+
+      return added
+    })
+  } as problem {
+    if instance_of(problem, UniqueViolation) {
+      raise Invalid(
+        'This key is in use here already, on your account or somebody else\'s.',
+        'content',
+      )
+    }
+
+    raise problem
+  }
+}
+
+/**
+ * Removes one. Commits signed with it no longer show as verified.
+ *
+ * @param Context context
+ * @param Account account
+ * @param number id
+ */
+def remove(context, account, id: number) {
+  var key = context.db.model(GpgKey).find_by({ id, account_id: account.id })
+
+  if key == nil {
+    raise NotFound("That key isn't on this account.")
+  }
+
+  db.write(context.db, @(conn) {
+    audit.record(context, 'gpg_key.remove', account, {
+      title: key.title,
+      fingerprint: key.fingerprint,
+    })
+    key.delete(conn)
+  })
+}

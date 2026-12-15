@@ -59,6 +59,14 @@ If a name is misspelled, Gitango says so and doesn't start.
 | `database.url` | SQLite, in the data folder | Which [database](databases.md) to use. |
 | `database.pool` | `2` | How many connections each part of Gitango may open. |
 
+## Mail
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `mail.url` | Not set | The [mail server](mail.md) that sends letters, such as `smtp://name:password@mail.example.com:587`. Without one, Gitango sends nothing. |
+| `mail.from` | `gitango` at the host in `url` | The address letters come from. `Acme Git <git@example.com>` works too. |
+| `mail.tls` | `require` | Whether letters have to be encrypted on the way to the mail server. `prefer` encrypts when it can, and `disable` never does. |
+
 ## Background work
 
 | Setting | Default | What it does |

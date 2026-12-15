@@ -1,0 +1,612 @@
+import test { * }
+
+import ..app.db
+import ..app.domain.accounts
+import ..app.domain.audit
+import ..app.domain.emails
+import ..app.domain.links
+import ..app.domain.names
+import ..app.domain.passwords
+import ..app.domain.people
+import ..app.domain.settings
+import ..app.errors { Conflict, Forbidden, Invalid, NotFound, TooMany }
+import ._support.databases { TestDatabase, label, servers }
+import ._support.people {
+  PASSWORD,
+  letters,
+  make,
+  problems_of,
+  stranger,
+  token_in,
+  with_mail,
+}
+
+for each in servers() {
+  var server = each
+
+  describe('People on ${label(server)}', @{
+
+    var database = nil
+    var conn = nil
+    var context = nil
+
+    before_all(@{
+      database = TestDatabase(server)
+      conn = database.open()
+    })
+
+    after_all(@{
+      if conn != nil {
+        conn.close()
+      }
+
+      database.remove()
+    })
+
+    before_each(@{
+      for table in [
+        'mails',
+        'jobs',
+        'settings',
+        'rate_limits',
+        'mail_links',
+        'held_names',
+        'audit_log',
+        'accounts',
+      ] {
+        conn.delete(table)
+      }
+
+      context = stranger(conn, with_mail(database))
+    })
+
+    def join(name, more) {
+      var given = {
+        name,
+        email: '${name.lower()}@example.com',
+        password: PASSWORD,
+      }
+
+      if more != nil {
+        given.extend(more)
+      }
+
+      return people.sign_up(context, given)
+    }
+
+    describe('joining', @{
+      it('makes the first person an admin, with nothing to confirm', @{
+        var ada = join('ada')
+
+        expect(ada.is_admin).to_be(true)
+        expect(emails.primary(context, ada).is_confirmed()).to_be(true)
+        expect(letters(conn, 'confirm').length()).to_be(0)
+      })
+
+      it('asks everybody after that to confirm their address', @{
+        join('ada')
+
+        var ben = join('Ben')
+
+        expect(ben.is_admin).to_be(false)
+        expect(ben.name).to_be('Ben')
+        expect(emails.primary(context, ben).is_confirmed()).to_be(false)
+
+        var letter = letters(conn, 'confirm')[0]
+
+        expect(letter.recipient).to_be('ben@example.com')
+        expect(letter.body_text)
+            .to_contain('http://localhost:3000/confirm-email/')
+        expect(letter.body_html).to_contain('Yes, this is mine')
+      })
+
+      it('says everything that is wrong at once', @{
+        join('ada')
+
+        expect(
+          problems_of(@{
+            people.sign_up(context, {
+              name: '-x-',
+              email: 'nope',
+              password: 'short',
+            })
+          }),
+        ).to_be({ name: "Usernames can't start or end with a hyphen, or have two in a row.", email: "That doesn't look like an email address.", password: 'Use at least 8 characters.' })
+        expect(
+          problems_of(@{
+            people.sign_up(context, {})
+          }).keys(),
+        ).to_be(['name', 'email', 'password'])
+      })
+
+      it('refuses names that are taken, however they are spelled', @{
+        join('ada')
+
+        expect(
+          problems_of(@{
+            join('ADA')
+          }).name,
+        ).to_be('ADA is taken. Try another.')
+        expect(
+          problems_of(@{
+            join('settings')
+          }).name,
+        ).to_be('settings is taken. Try another.')
+      })
+
+      it('only lets in people with an invitation when the admin says so', @{
+        var ada = join('ada')
+
+        settings.change(context.acting(ada), { 'signup.mode': 'invite' })
+        expect(@{
+          join('ben')
+        }).to_raise_instance_of(Forbidden)
+
+        var token = links.make(context, 'invite', {
+          address: 'ben@example.com',
+          sent_by: ada.id,
+        })
+        var ben = join('ben', { invitation: token })
+
+        expect(emails.primary(context, ben).is_confirmed()).to_be(true)
+        expect(@{
+          join('cat', { invitation: token })
+        }).to_raise_instance_of(NotFound)
+      })
+
+      it('has people from another address confirm it, invited or not', @{
+        var ada = join('ada')
+        var token = links.make(context, 'invite', {
+          address: 'ben@example.com',
+          sent_by: ada.id,
+        })
+        var ben = join('ben', { invitation: token, email: 'b@example.org' })
+
+        expect(emails.primary(context, ben).is_confirmed()).to_be(false)
+      })
+
+      it('lets nobody in when it is closed', @{
+        var ada = join('ada')
+
+        settings.change(context.acting(ada), { 'signup.mode': 'closed' })
+        expect(@{
+          join('ben')
+        }).to_raise_with_message("can't be made here")
+      })
+
+      it('only takes addresses at the domains an admin named', @{
+        var ada = join('ada')
+
+        settings.change(context.acting(ada), {
+          'signup.domains': ['@Corp.example'],
+        })
+
+        expect(
+          problems_of(@{
+            join('ben')
+          }).email,
+        ).to_be('Use an address at corp.example to join.')
+        expect(join('ben', { email: 'ben@corp.example' }).name).to_be('ben')
+      })
+
+      it('takes addresses on trust when nothing has to be confirmed', @{
+        var ada = join('ada')
+
+        settings.change(context.acting(ada), { 'signup.confirm': false })
+
+        var ben = join('ben')
+
+        expect(emails.primary(context, ben).is_confirmed()).to_be(true)
+        expect(
+          problems_of(@{
+            join('cat', { email: 'BEN@example.com' })
+          }).email,
+        ).to_be('An account already uses this address.')
+      })
+
+      it('does not tell a stranger that an address is in use', @{
+        join('ada')
+
+        var copy = join('ada2', { email: 'Ada@Example.com' })
+        var letter = letters(conn, 'in_use')[0]
+
+        expect(emails.primary(context, copy).is_confirmed()).to_be(false)
+        expect(letters(conn, 'confirm').length()).to_be(0)
+        expect(letter.recipient).to_be('Ada@Example.com')
+        expect(letter.body_text).to_contain('already belongs to ada')
+      })
+    })
+
+    describe('passwords', @{
+      it('only match when they are right', @{
+        var ada = join('ada')
+
+        expect(passwords.matches(context, ada, PASSWORD)).to_be(true)
+        expect(passwords.matches(context, ada, PASSWORD + '!')).to_be(false)
+        expect(passwords.matches(context, nil, PASSWORD)).to_be(false)
+        expect(passwords.matches(context, ada, 'x' * 100000)).to_be(false)
+      })
+
+      it('are not kept as they are', @{
+        join('ada')
+
+        var row = conn.fetch_one('select * from credentials')
+
+        expect(row.password_hash.starts_with('$argon2id$')).to_be(true)
+        expect(row.password_hash.contains('walking')).to_be(false)
+      })
+
+      it('can not be one that everybody tries', @{
+        for password in [
+          'password1',
+          'PASSWORD',
+          'aaaaaaaaaa',
+          'ababababab',
+          'qwertyuiop',
+          'Adalovelace',
+        ] {
+          expect(
+            passwords.problem_with(password, ['adalovelace', 'a@b.co']),
+          ).not.to_be(nil)
+        }
+
+        expect(passwords.problem_with(PASSWORD, ['ada', nil])).to_be(nil)
+      })
+
+      it('stay when they are the only way in', @{
+        var ada = join('ada')
+
+        expect(@{
+          passwords.remove(context, ada)
+        }).to_raise_instance_of(Conflict)
+      })
+    })
+
+    describe('addresses', @{
+      it('count once their owner opens the link', @{
+        join('ada')
+
+        var ben = join('ben')
+        var token = token_in(letters(conn, 'confirm')[0])
+
+        expect(emails.owner_of(context, 'ben@example.com')).to_be(nil)
+        expect(emails.look_at_link(context, token).account.name).to_be('ben')
+        emails.use_link(context, token)
+        expect(emails.owner_of(context, 'BEN@example.com').id).to_be(ben.id)
+        expect(@{
+          emails.use_link(context, token)
+        }).to_raise_instance_of(NotFound)
+      })
+
+      it('belong to whoever confirms them first', @{
+        join('ada')
+        join('ben')
+        join('cat', { email: 'ben@example.com' })
+
+        var both = letters(conn, 'confirm')
+
+        emails.use_link(context, token_in(both[1]))
+        expect(@{
+          emails.use_link(context, token_in(both[0]))
+        }).to_raise_instance_of(Conflict)
+        expect(emails.owner_of(context, 'ben@example.com').name).to_be('cat')
+      })
+
+      it('can be added, made the main one and taken off again', @{
+        var ada = join('ada')
+        var work = emails.add(context, ada, 'ada@work.example')
+
+        expect(@{
+          emails.make_primary(context, ada, work.id)
+        }).to_raise_instance_of(Conflict)
+
+        emails.use_link(context, token_in(letters(conn, 'confirm')[0]))
+        emails.make_primary(context, ada, work.id)
+        expect(emails.primary(context, ada).address).to_be('ada@work.example')
+        expect(@{
+          emails.remove(context, ada, work.id)
+        }).to_raise_instance_of(Conflict)
+
+        var old = emails.of(context, ada)[1]
+
+        emails.remove(context, ada, old.id)
+        expect(emails.of(context, ada).map(@(email) => email.address))
+            .to_be(['ada@work.example'])
+      })
+
+      it('tell the old main address about the new one', @{
+        var ada = join('ada')
+        var work = emails.add(context, ada, 'ada@work.example')
+
+        emails.confirm(context, ada, work)
+        emails.make_primary(context, ada, work.id)
+
+        expect(
+          letters(conn, 'notice').map(@(letter) {
+            return [letter.recipient, letter.subject]
+          }),
+        ).to_be([
+          ['ada@example.com', 'ada@work.example was added to your account'],
+          [
+            'ada@example.com',
+            'ada@work.example is now the main address of your account',
+          ],
+        ])
+      })
+
+      it('can not be read or changed by somebody else', @{
+        var ada = join('ada')
+        var ben = join('ben')
+        var id = emails.primary(context, ada).id
+
+        expect(@{
+          emails.remove(context, ben, id)
+        }).to_raise_instance_of(NotFound)
+        expect(@{
+          emails.show_on_profile(context, ben, id)
+        }).to_raise_instance_of(NotFound)
+      })
+
+      it('look the way addresses do', @{
+        for address in [
+          'a@b.co',
+          "o'neil+git@mail.example.com",
+          'x_y.z@a-b.example',
+        ] {
+          expect(emails.problem_with(address)).to_be(nil)
+        }
+
+        for address in [
+          'a',
+          'a@b',
+          '@b.co',
+          'a@',
+          'a b@c.co',
+          'a..b@c.co',
+          '.a@c.co',
+          'a@-c.co',
+          'a@c..co',
+          'a@c.co\nBcc: x@y.co',
+          'a@b@c.co',
+          ('a' * 65) + '@c.co',
+        ] {
+          expect(emails.problem_with(address)).not.to_be(nil)
+        }
+      })
+
+      it('are only written to so many times', @{
+        join('ada')
+
+        var ben = join('ben')
+        var id = emails.primary(context, ben).id
+
+        for _ in 0..5 {
+          emails.ask_again(context, ben, id)
+        }
+
+        expect(@{
+          emails.ask_again(context, ben, id)
+        }).to_raise_instance_of(TooMany)
+      })
+    })
+
+    describe('profiles', @{
+      it('keep what was typed', @{
+        var ada = join('ada')
+
+        people.edit(context, ada, {
+          display_name: '  Ada   Lovelace ',
+          bio: 'One\r\n\r\nTwo',
+          website: 'ada.example/notes',
+          location: '',
+        })
+
+        var read = accounts.by_name(context, 'ada')
+
+        expect(read.display_name).to_be('Ada   Lovelace')
+        expect(read.title()).to_be('Ada   Lovelace')
+        expect(read.bio).to_be('One\n\nTwo')
+        expect(read.website).to_be('https://ada.example/notes')
+        expect(read.location).to_be(nil)
+      })
+
+      it('leave alone what was not sent', @{
+        var ada = join('ada')
+
+        people.edit(context, ada, { location: 'London' })
+        people.edit(context, ada, { bio: 'Hello' })
+        expect(accounts.by_name(context, 'ada').location).to_be('London')
+      })
+
+      it('refuse what does not fit', @{
+        var ada = join('ada')
+
+        expect(
+          problems_of(@{
+            people.edit(context, ada, {
+              display_name: 'x' * 101,
+              website: 'javascript:alert(1)',
+            })
+          }).keys(),
+        ).to_be(['display_name', 'website'])
+      })
+    })
+
+    describe('usernames', @{
+      it('lead to the same person after a change', @{
+        var ada = join('ada')
+
+        people.rename(context, ada, 'countess')
+        expect(accounts.by_name(context, 'ada')).to_be(nil)
+        expect(accounts.named(context, 'Ada').name).to_be('countess')
+        expect(
+          problems_of(@{
+            join('ada')
+          }).name,
+        ).to_be('ada is taken. Try another.')
+      })
+
+      it('can go back to an old one', @{
+        var ada = join('ada')
+
+        people.rename(context, ada, 'countess')
+        people.rename(context, ada, 'Ada')
+        expect(accounts.named(context, 'ada').name).to_be('Ada')
+        expect(accounts.named(context, 'countess').name).to_be('Ada')
+        expect(conn.count('held_names')).to_be(1)
+      })
+
+      it('can change how they are written', @{
+        var ada = join('ada')
+
+        people.rename(context, ada, 'ADA')
+        expect(accounts.by_name(context, 'ada').name).to_be('ADA')
+        expect(conn.count('held_names')).to_be(0)
+      })
+
+      it('only change so often', @{
+        var ada = join('ada')
+
+        for name in ['b1', 'b2', 'b3', 'b4', 'b5'] {
+          people.rename(context, ada, name)
+        }
+
+        expect(@{
+          people.rename(context, ada, 'b6')
+        }).to_raise_instance_of(TooMany)
+      })
+
+      it('follow the rules', @{
+        for name in ['a', 'A1-b', 'x' * 39] {
+          expect(names.problem_with(name)).to_be(nil)
+        }
+
+        for name in [
+          '',
+          'a b',
+          'a--b',
+          '-a',
+          'a-',
+          'a.b',
+          'a_b',
+          'é',
+          'x' * 40,
+          'API',
+        ] {
+          expect(names.problem_with(name)).not.to_be(nil)
+        }
+      })
+    })
+
+    describe('admins', @{
+      it('always have at least one left', @{
+        var ada = join('ada')
+
+        for action in [
+          @{
+            people.set_admin(context, ada, false)
+          },
+          @{
+            people.suspend(context, ada)
+          },
+          @{
+            people.delete(context, ada)
+          },
+        ] {
+          expect(action).to_raise_instance_of(Conflict)
+        }
+
+        var ben = make(context, 'ben')
+
+        people.set_admin(context, ben, true)
+        people.suspend(context, ada)
+        expect(accounts.by_name(context, 'ada').is_suspended()).to_be(true)
+        expect(@{
+          people.set_admin(context, ben, false)
+        }).to_raise()
+        people.restore(context, ada)
+        people.set_admin(context, ben, false)
+      })
+
+      it('find people by name and address', @{
+        var ada = join('ada')
+
+        join('ben')
+        people.edit(context, ada, { display_name: 'Countess 100%' })
+
+        def found(words) {
+          return accounts
+              .search(context, words, 1)
+              .records
+              .map(@(account) => account.name)
+        }
+
+        expect(found('')).to_contain('ada')
+        expect(found('countess')).to_be(['ada'])
+        expect(found('100%')).to_be(['ada'])
+        expect(found('_')).to_be([])
+        expect(found('BEN@exam')).to_be(['ben'])
+      })
+    })
+
+    describe('leaving', @{
+      it('takes everything along except the log', @{
+        join('ada')
+
+        var ben = join('ben')
+
+        people.rename(context, ben, 'benny')
+        people.delete(context.acting(ben), ben)
+
+        expect(accounts.by_name(context, 'benny')).to_be(nil)
+        expect(conn.count('emails')).to_be(1)
+        expect(conn.count('credentials')).to_be(1)
+
+        var last = audit.everything(context, 1, 'benny').records[0]
+
+        expect(audit.sentence(last)).to_be('Account deleted')
+        expect(last.account_id).to_be(nil)
+        expect(last.address).to_be('10.0.0.9')
+      })
+
+      it('keeps the names out of reach for a while', @{
+        join('ada')
+
+        var ben = join('ben')
+
+        people.rename(context, ben, 'benny')
+        people.delete(context, ben)
+
+        for name in ['ben', 'benny'] {
+          expect(names.is_free(conn, name)).to_be(false)
+          expect(@{
+            accounts.named(context, name)
+          }).to_raise_instance_of(NotFound)
+        }
+
+        conn.update('held_names', { free_at: db.now_ms() - 1 })
+        expect(names.is_free(conn, 'ben')).to_be(true)
+        expect(join('ben').name).to_be('ben')
+        names.sweep(conn)
+        expect(conn.count('held_names')).to_be(0)
+      })
+    })
+
+    it('writes down who changed what', @{
+      var ada = join('ada')
+      var ben = make(context.acting(ada), 'ben')
+
+      people.suspend(context.acting(ada), ben)
+
+      var entry = audit.about(context, ben, 1).records[0]
+
+      expect(entry.action).to_be('account.suspend')
+      expect(entry.actor_name).to_be('ada')
+      expect(entry.account_name).to_be('ben')
+      expect(settings.get(context, 'signup.mode')).to_be('open')
+      expect(@{
+        settings.change(context, { 'signup.mode': 'maybe' })
+      }).to_raise_instance_of(Invalid)
+    })
+  })
+}

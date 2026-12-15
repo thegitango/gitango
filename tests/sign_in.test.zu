@@ -1,0 +1,490 @@
+import test { * }
+
+import ..app.db
+import ..app.domain.accounts
+import ..app.domain.emails
+import ..app.domain.limits
+import ..app.domain.passkeys
+import ..app.domain.passwords
+import ..app.domain.people
+import ..app.domain.recovery
+import ..app.domain.sessions
+import ..app.domain.sign_in
+import ..app.domain.totp
+import ..app.domain.two_factor
+import ..app.errors { Conflict, Forbidden, Invalid, NotFound, TooMany }
+import ..app.jobs.queue
+import ..app.secrets
+import ._support.authenticator { Authenticator }
+import ._support.databases { TestDatabase, label, servers }
+import ._support.people {
+  PASSWORD,
+  letters,
+  make,
+  problems_of,
+  stranger,
+  token_in,
+  with_mail,
+}
+
+for each in servers() {
+  var server = each
+
+  describe('Signing in on ${label(server)}', @{
+
+    var database = nil
+    var conn = nil
+    var context = nil
+    var ada = nil
+
+    before_all(@{
+      database = TestDatabase(server)
+      conn = database.open()
+    })
+
+    after_all(@{
+      if conn != nil {
+        conn.close()
+      }
+
+      database.remove()
+    })
+
+    before_each(@{
+      for table in [
+        'mails',
+        'jobs',
+        'settings',
+        'rate_limits',
+        'mail_links',
+        'held_names',
+        'audit_log',
+        'accounts',
+      ] {
+        conn.delete(table)
+      }
+
+      context = stranger(conn, with_mail(database))
+      ada = make(context, 'ada')
+    })
+
+    def add_session(id, address) {
+      conn.insert_many('sessions', [
+        {
+          id,
+          account_id: ada.id,
+          payload: '{}',
+          address,
+          agent: 'Mozilla/5.0 (Macintosh) Gecko/20100101 Firefox/140.0',
+          created_at: db.now_ms(),
+          seen_at: db.now_ms(),
+          expires_at: db.now_ms() + 60000,
+        },
+      ])
+    }
+
+    describe('with a password', @{
+      it('works with a username or an address', @{
+        for login in ['ada', ' ADA ', 'ada@example.com', 'Ada@Example.com'] {
+          expect(sign_in.with_password(context, login, PASSWORD).id)
+              .to_be(ada.id)
+        }
+      })
+
+      it('does not say which part was wrong', @{
+        for login in ['ada', 'nobody', 'nobody@example.com', 'x' * 5000] {
+          expect(@{
+            sign_in.with_password(context, login, 'wrong password')
+          }).to_raise_with_message("don't go together")
+        }
+      })
+
+      it('gets slower with every wrong one', @{
+        for _ in 0..5 {
+          expect(@{
+            sign_in.with_password(context, 'ada', 'wrong')
+          }).to_raise_instance_of(Invalid)
+        }
+
+        # Even the right one has to wait now.
+        expect(@{
+          sign_in.with_password(context, 'ada', PASSWORD)
+        }).to_raise_instance_of(TooMany)
+
+        # Somebody else, somewhere else, doesn't notice.
+        var home = stranger(conn, context.config, '192.168.4.4')
+
+        expect(sign_in.with_password(home, 'ada', PASSWORD).id).to_be(ada.id)
+      })
+
+      it('starts over after the right one', @{
+        for _ in 0..4 {
+          catch {
+            sign_in.with_password(context, 'ada', 'wrong')
+          } as _expected
+        }
+
+        sign_in.with_password(context, 'ada', PASSWORD)
+        expect(
+          conn.count('rate_limits', {
+            name: 'sign in to ${ada.id} from 10.0.0.9',
+          }),
+        )
+            .to_be(0)
+      })
+
+      it('only lets known places try once many have guessed', @{
+        add_session('known', '192.168.4.4')
+
+        conn.insert_many('rate_limits', [
+          {
+            name: 'sign in to ${ada.id}',
+            hits: 101,
+            resets_at: db.now_ms() + 60000,
+            wait_until: nil,
+          },
+        ])
+
+        expect(@{
+          sign_in.with_password(context, 'ada', PASSWORD)
+        }).to_raise_instance_of(TooMany)
+
+        var home = stranger(conn, context.config, '192.168.4.4')
+
+        expect(sign_in.with_password(home, 'ada', PASSWORD).id).to_be(ada.id)
+      })
+
+      it('tells a suspended person why, once they have shown who they are', @{
+        people.set_admin(context, make(context, 'ben'), true)
+        people.suspend(context, ada)
+
+        expect(@{
+          sign_in.with_password(context, 'ada', 'wrong')
+        }).to_raise_instance_of(Invalid)
+        expect(@{
+          sign_in.with_password(context, 'ada', PASSWORD)
+        }).to_raise_instance_of(Forbidden)
+      })
+    })
+
+    describe('with an authenticator app', @{
+      var secret = nil
+      var codes = nil
+
+      # The code for a moment that many half minutes from now.
+      def code(steps) {
+        return totp.code_at(secret, totp.step_at(time()) + steps)
+      }
+
+      before_each(@{
+        secret = totp.new_secret()
+        codes = two_factor.turn_on(context, ada, secret, code(-1))
+      })
+
+      it('needs a right code to be set up', @{
+        var ben = make(context, 'ben')
+
+        expect(
+          problems_of(@{
+            two_factor.turn_on(context, ben, totp.new_secret(), '000000')
+          }).keys(),
+        ).to_be(['code'])
+        expect(two_factor.is_on(context, ben)).to_be(false)
+        expect(two_factor.is_on(context, ada)).to_be(true)
+      })
+
+      it('takes each code once', @{
+        var now = code(0)
+
+        expect(sign_in.with_code(context, ada, now)).to_be('app')
+        expect(@{
+          sign_in.with_code(context, ada, now)
+        }).to_raise_instance_of(Invalid)
+      })
+
+      it('takes a recovery code once, however it is typed', @{
+        expect(codes.length()).to_be(10)
+        expect(codes[0].match('/^([a-z2-7]{4}-){3}[a-z2-7]{4}$/') != false)
+            .to_be(true)
+
+        var typed = codes[3].upper().replace('-', ' ', false)
+
+        expect(sign_in.with_code(context, ada, typed)).to_be('recovery')
+        expect(two_factor.codes_left(context, ada)).to_be(9)
+        expect(@{
+          sign_in.with_code(context, ada, codes[3])
+        }).to_raise_instance_of(Invalid)
+        expect(letters(conn, 'notice').last().subject)
+            .to_be('Somebody signed in with one of your recovery codes')
+      })
+
+      it('gets slower with every wrong code', @{
+        for _ in 0..5 {
+          expect(@{
+            sign_in.with_code(context, ada, 'aaaa-aaaa')
+          }).to_raise_instance_of(Invalid)
+        }
+
+        expect(@{
+          sign_in.with_code(context, ada, code(0))
+        }).to_raise_instance_of(TooMany)
+      })
+
+      it('replaces recovery codes, and forgets them when it is turned off', @{
+        var fresh = two_factor.renew_codes(context, ada)
+
+        expect(two_factor.check(context, ada, codes[0])).to_be(nil)
+        expect(two_factor.check(context, ada, fresh[0])).to_be('recovery')
+
+        two_factor.turn_off(context, ada, 'two_factor.off')
+        expect(two_factor.is_on(context, ada)).to_be(false)
+        expect(conn.count('recovery_codes')).to_be(0)
+      })
+
+      it('survives a new key for the install', @{
+        var sealed = conn.fetch_one('select secret from totp_secrets').secret
+
+        expect(sealed.contains(secret)).to_be(false)
+        secrets.add_key(context.config)
+
+        var later = stranger(conn, context.config)
+
+        expect(two_factor.reseal(later)).to_be(1)
+        expect(two_factor.reseal(later)).to_be(0)
+        secrets.drop_old_keys(context.config)
+
+        var last = stranger(conn, context.config)
+
+        expect(two_factor.check(last, ada, code(0))).to_be('app')
+      })
+    })
+
+    describe('with a passkey', @{
+      var device = nil
+
+      before_each(@{
+        device = Authenticator()
+
+        var asked = passkeys.challenge()
+
+        passkeys.add(context, ada, 'My phone', device.create(asked), asked)
+      })
+
+      it('finds out whose it is', @{
+        var asked = passkeys.challenge()
+
+        expect(sign_in.with_passkey(context, device.sign(asked), asked).name)
+            .to_be('ada')
+        expect(passkeys.of(context, ada)[0].used_at == nil).to_be(false)
+      })
+
+      it('only takes an answer to the question that was asked', @{
+        var asked = passkeys.challenge()
+
+        expect(@{
+          sign_in.with_passkey(
+            context,
+            device.sign(asked),
+            passkeys.challenge(),
+          )
+        }).to_raise_instance_of(Invalid)
+        expect(@{
+          sign_in.with_passkey(context, device.sign(asked), nil)
+        }).to_raise_instance_of(Invalid)
+        expect(@{
+          sign_in.with_passkey(context, {}, asked)
+        }).to_raise_instance_of(Invalid)
+      })
+
+      it('only takes the right person\'s when that is known', @{
+        var ben = make(context, 'ben')
+        var asked = passkeys.challenge()
+
+        expect(@{
+          sign_in.with_passkey(context, device.sign(asked), asked, ben)
+        }).to_raise_instance_of(Invalid)
+        expect(sign_in.with_passkey(context, device.sign(asked), asked, ada).id)
+            .to_be(ada.id)
+      })
+
+      it('notices a copied one', @{
+        device.count = 5
+
+        var asked = passkeys.challenge()
+
+        sign_in.with_passkey(context, device.sign(asked), asked)
+        device.count = 4
+        expect(@{
+          sign_in.with_passkey(context, device.sign(asked), asked)
+        }).to_raise_instance_of(Invalid)
+        expect(letters(conn, 'notice').last().subject).to_be(
+          'The passkey My phone was refused because somebody may have copied it',
+        )
+      })
+
+      it('can not be added twice', @{
+        var asked = passkeys.challenge()
+
+        expect(@{
+          passkeys.add(context, ada, 'Again', device.create(asked), asked)
+        }).to_raise_instance_of(Conflict)
+      })
+
+      it('can be all somebody has, and then has to stay', @{
+        passwords.remove(context, ada)
+        expect(passwords.has_one(context, ada)).to_be(false)
+        expect(@{
+          sign_in.with_password(context, 'ada', PASSWORD)
+        }).to_raise_instance_of(Invalid)
+
+        var id = passkeys.of(context, ada)[0].id
+
+        expect(@{
+          passkeys.remove(context, ada, id)
+        }).to_raise_instance_of(Conflict)
+        passwords.set(context, ada, PASSWORD, 'password.change')
+        passkeys.remove(context, ada, id)
+        expect(passkeys.of(context, ada)).to_be([])
+      })
+    })
+
+    describe('after forgetting the password', @{
+
+      # Asks for a link and does the job that sends it.
+      def ask(login) {
+        recovery.ask(context, login)
+
+        var job = conn
+            .model(queue.Job)
+            .where({ kind: 'mail.reset' })
+            .order('id desc')
+            .first()
+
+        recovery.send_link(context, job.payload)
+      }
+
+      it('sends a link that sets a new one, once', @{
+        add_session('one', '10.0.0.9')
+        ask('ada@example.com')
+
+        var token = token_in(letters(conn, 'reset')[0])
+
+        expect(recovery.look(context, token).name).to_be('ada')
+        expect(
+          problems_of(@{
+            recovery.use(context, token, 'ada@example.com')
+          }).keys(),
+        ).to_be(['password'])
+
+        recovery.use(context, token, 'a brand new password')
+        expect(sign_in.with_password(context, 'ada', 'a brand new password').id)
+            .to_be(ada.id)
+        expect(sessions.of(context, ada)).to_be([])
+        expect(@{
+          recovery.use(context, token, 'another new password')
+        }).to_raise_instance_of(NotFound)
+      })
+
+      it('says nothing about people it does not know', @{
+        ask('nobody')
+        expect(letters(conn, 'reset')).to_be([])
+      })
+
+      it('does not send one to an address that is somebody else\'s', @{
+        # Cat claims an address that turns out to be Ben's.
+        var cat = people.sign_up(context, {
+          name: 'cat',
+          email: 'ben@example.com',
+          password: PASSWORD,
+        })
+
+        make(context, 'ben')
+        ask('cat')
+        expect(letters(conn, 'reset')).to_be([])
+        ask('ben@example.com')
+        expect(letters(conn, 'reset')[0].body_text)
+            .to_contain('a new password for ben')
+      })
+
+      it('shows that the address is theirs', @{
+        people.sign_up(context, {
+          name: 'cat',
+          email: 'cat@example.com',
+          password: PASSWORD,
+        })
+        ask('cat')
+        recovery.use(
+          context,
+          token_in(letters(conn, 'reset')[0]),
+          'a brand new password',
+        )
+        expect(emails.owner_of(context, 'cat@example.com').name).to_be('cat')
+      })
+
+      it('only writes so many letters', @{
+        for _ in 0..8 {
+          ask('ada')
+        }
+
+        expect(letters(conn, 'reset').length()).to_be(5)
+      })
+
+      it('lets an admin hand over a link instead', @{
+        var url = recovery.link_for(context, ada)
+
+        expect(recovery.look(context, url.split('/').last()).id).to_be(ada.id)
+      })
+    })
+
+    describe('on several devices', @{
+      it('shows them and signs them out', @{
+        add_session('one', '10.0.0.1')
+        add_session('two', '10.0.0.2')
+        add_session('three', '10.0.0.3')
+
+        expect(sessions.of(context, ada).length()).to_be(3)
+        expect(sessions.of(context, ada)[0].device).to_be('Firefox on Mac')
+        sessions.end(context, ada, 'one')
+        expect(@{
+          sessions.end(context, ada, 'one')
+        }).to_raise_instance_of(NotFound)
+        expect(@{
+          sessions.end(context, make(context, 'ben'), 'two')
+        }).to_raise_instance_of(NotFound)
+        expect(sessions.end_all(context, ada, 'three')).to_be(1)
+        expect(sessions.of(context, ada).map(@(session) => session.id))
+            .to_be(['three'])
+      })
+    })
+
+    describe('limits', @{
+      it('refuse after enough tries and say how long to wait', @{
+        for _ in 0..3 {
+          limits.take(context, 'a thing', 3, 60)
+        }
+
+        catch {
+          limits.take(context, 'a thing', 3, 60)
+        } as problem
+
+        expect(instance_of(problem, TooMany)).to_be(true)
+        expect(problem.retry_after > 0 and problem.retry_after <= 60)
+            .to_be(true)
+        limits.take(context, 'another thing', 3, 60)
+      })
+
+      it('start again when the time is up', @{
+        limits.take(context, 'a thing', 1, 60)
+        conn.update('rate_limits', { resets_at: db.now_ms() - 1 })
+        limits.take(context, 'a thing', 1, 60)
+        expect(conn.count('rate_limits')).to_be(1)
+      })
+
+      it('count a whole IPv6 connection as one', @{
+        expect(limits.place('2001:db8:1:2:3:4:5:6'))
+            .to_be(limits.place('2001:db8:1:2::99'))
+        expect(limits.place('10.0.0.1')).to_be('10.0.0.1')
+      })
+    })
+  })
+}

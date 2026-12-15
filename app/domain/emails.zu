@@ -1,0 +1,449 @@
+/**
+ * @module app.domain.emails
+ *
+ * The addresses people use. They sign in with them, get letters at them,
+ * and their commits are recognized by them, so an address only counts once
+ * its owner has shown that it reaches them.
+ */
+
+import sql { UniqueViolation }
+import sql.model { Definition, Model }
+
+import ..db
+import ..errors { Conflict, Invalid, NotFound }
+import ..mail
+import ..mail.letters
+import .accounts
+import .audit
+import .limits
+import .links
+import .settings
+
+/**
+ * One address of an account.
+ */
+class Email < Model {
+  var id
+  var account_id
+  var address
+  var lower_address
+  var confirmed_address
+  var is_primary = false
+  var is_public = false
+  var created_at
+
+  static define(model: Definition) {
+    model.cast('is_primary', 'bool')
+    model.cast('is_public', 'bool')
+  }
+
+  /**
+   * Whether its owner has shown that it's theirs.
+   *
+   * @returns bool
+   */
+  is_confirmed() {
+    return self.confirmed_address != nil
+  }
+}
+
+# More addresses than anybody needs.
+var _MOST = 20
+
+var _LETTERS = "A-Za-z0-9!#$%&'*+/=?^_`{|}~-"
+var _LABEL = '[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?'
+var _SHAPE = '#^[' +
+    _LETTERS.replace('#', '\\#', false) +
+    ']+(\\.[' +
+    _LETTERS.replace('#', '\\#', false) +
+    ']+)*@(${_LABEL}\\.)+${_LABEL}$#'
+
+/**
+ * What's wrong with an address.
+ *
+ * @param string address
+ * @returns ?string: `nil` when it could work
+ */
+def problem_with(address: string) {
+  if address.length() > 254 or
+      address.index_of('@') > 64 or
+      !address.match(_SHAPE) {
+    return "That doesn't look like an email address."
+  }
+
+  return nil
+}
+
+/**
+ * Whether people with this address may have an account here.
+ *
+ * @param Context context
+ * @param string address
+ * @returns bool
+ */
+def is_welcome(context, address: string) {
+  var domains = settings.get(context, 'signup.domains')
+
+  return domains.is_empty() or domains.contains(address.lower().split('@')[1])
+}
+
+/**
+ * @param Context context
+ * @param Account account
+ * @returns list: the main one first
+ */
+def of(context, account) {
+  return context.db.model(Email).where({ account_id: account.id }).order([
+    'is_primary desc',
+    'id',
+  ]).all()
+}
+
+/**
+ * The main address, which letters go to.
+ *
+ * @param Context context
+ * @param Account account
+ * @returns ?Email
+ */
+def primary(context, account) {
+  return context.db.model(Email).find_by({
+    account_id: account.id,
+    is_primary: true,
+  })
+}
+
+/**
+ * Whose address it is, out of those who have shown that it's theirs.
+ *
+ * @param Context context
+ * @param string address
+ * @returns ?Account
+ */
+def owner_of(context, address: string) {
+  var email = context.db.model(Email).find_by({
+    confirmed_address: address.lower(),
+  })
+
+  return email == nil ? nil : accounts.find(context, email.account_id)
+}
+
+def _own(context, account, id) {
+  var email = context.db.model(Email).find_by({ id, account_id: account.id })
+
+  if email == nil {
+    raise NotFound("That address isn't on this account.")
+  }
+
+  return email
+}
+
+/**
+ * Puts an address on an account without asking anybody anything.
+ *
+ * @param Context context
+ * @param Account account
+ * @param string address
+ * @param dict state: `is_primary` and `is_confirmed`
+ * @returns Email
+ * @throws Invalid when somebody else has shown that it's theirs
+ */
+def attach(context, account, address: string, state: dict) {
+  catch {
+    return context.db.model(Email).create({
+      account_id: account.id,
+      address,
+      lower_address: address.lower(),
+      confirmed_address: state.is_confirmed ? address.lower() : nil,
+      is_primary: state.is_primary,
+      is_public: false,
+      created_at: db.now_ms(),
+    })
+  } as problem {
+    if !instance_of(problem, UniqueViolation) {
+      raise problem
+    }
+
+    raise Invalid('An account already uses this address.', 'email')
+  }
+}
+
+/**
+ * Adds another address, and writes to it to see if it's really theirs.
+ *
+ * @param Context context
+ * @param Account account
+ * @param string address
+ * @returns Email
+ * @throws Invalid
+ */
+def add(context, account, address: string) {
+  var wanted = address.trim()
+  var problem = wanted.is_empty()
+      ? 'Type the address you want to add.'
+      : problem_with(wanted)
+
+  if problem != nil {
+    raise Invalid(problem, 'email')
+  }
+
+  var others = of(context, account)
+
+  if others.some(@(email) => email.lower_address == wanted.lower()) {
+    raise Invalid('You have already added this address.', 'email')
+  }
+
+  if others.length() >= _MOST {
+    raise Invalid(
+      'You have ${_MOST} addresses, and that is as many as an account can have.',
+      'email',
+    )
+  }
+
+  limits.take(context, 'addresses of ${account.id}', 20, 86400)
+
+  var must_confirm = settings.must_confirm(context)
+
+  return db.write(context.db, @(conn) {
+    var email = attach(context, account, wanted, {
+      is_primary: false,
+      is_confirmed: !must_confirm,
+    })
+
+    audit.record(context, 'email.add', account, { address: wanted })
+
+    if must_confirm {
+      ask_to_confirm(context, account, email)
+    }
+
+    return email
+  })
+}
+
+/**
+ * Sends the letter with the link that confirms an address.
+ *
+ * Somebody else may have shown that it's theirs. The letter then tells
+ * them so, and whoever added it isn't told, since they could be finding
+ * out who has an account.
+ *
+ * @param Context context
+ * @param Account account
+ * @param Email email
+ */
+def ask_to_confirm(context, account, email) {
+  var owner = owner_of(context, email.address)
+
+  if owner != nil {
+    mail.post(
+      context,
+      email.address,
+      letters.address_in_use(context.config, owner),
+    )
+
+    return
+  }
+
+  var token = links.make(context, 'confirm', {
+    account_id: account.id,
+    address: email.lower_address,
+  })
+
+  mail.post(
+    context,
+    email.address,
+    letters.confirm_address(context.config, account, email.address, token),
+  )
+}
+
+/**
+ * Sends that letter once more.
+ *
+ * @param Context context
+ * @param Account account
+ * @param number id
+ * @returns Email
+ */
+def ask_again(context, account, id: number) {
+  var email = _own(context, account, id)
+
+  if email.is_confirmed() {
+    raise Conflict('${email.address} is confirmed already.')
+  }
+
+  limits.take(context, 'confirm ${email.lower_address}', 5, 3600)
+  limits.take(context, 'confirm for ${account.id}', 20, 86400)
+
+  db.write(context.db, @(conn) {
+    ask_to_confirm(context, account, email)
+  })
+
+  return email
+}
+
+/**
+ * What a confirmation link is about.
+ *
+ * @param Context context
+ * @param string token
+ * @returns dict: the `account` and the `email`
+ * @throws NotFound
+ */
+def look_at_link(context, token: string) {
+  return _confirming(context, links.look(context, 'confirm', token))
+}
+
+def _confirming(context, link) {
+  var email = context.db.model(Email).find_by({
+    account_id: link.account_id,
+    lower_address: link.address,
+  })
+
+  if email == nil {
+    raise NotFound("That address isn't on the account any more.")
+  }
+
+  return { account: accounts.find(context, email.account_id), email }
+}
+
+/**
+ * Confirms the address a link was sent to.
+ *
+ * @param Context context
+ * @param string token
+ * @returns dict: the `account` and the `email`
+ * @throws NotFound
+ */
+def use_link(context, token: string) {
+  return db.write(context.db, @(conn) {
+    var found = _confirming(context, links.use(context, 'confirm', token))
+
+    confirm(context.acting(found.account), found.account, found.email)
+
+    return found
+  })
+}
+
+/**
+ * Marks an address as theirs.
+ *
+ * @param Context context
+ * @param Account account
+ * @param Email email
+ * @throws Conflict when somebody else was first
+ */
+def confirm(context, account, email) {
+  if email.is_confirmed() {
+    return
+  }
+
+  db.write(context.db, @(conn) {
+    catch {
+      db.change(conn, email, { confirmed_address: email.lower_address })
+    } as problem {
+      if !instance_of(problem, UniqueViolation) {
+        raise problem
+      }
+
+      raise Conflict('Another account already has ${email.address}.')
+    }
+
+    audit.record(context, 'email.confirm', account, { address: email.address })
+  })
+}
+
+/**
+ * Makes one the main address.
+ *
+ * @param Context context
+ * @param Account account
+ * @param number id
+ * @returns Email
+ */
+def make_primary(context, account, id: number) {
+  var email = _own(context, account, id)
+
+  if !email.is_confirmed() {
+    raise Conflict(
+      'Confirm ${email.address} first. Letters go to your main address, so it has to reach you.',
+    )
+  }
+
+  if email.is_primary {
+    return email
+  }
+
+  db.write(context.db, @(conn) {
+    audit.record(context, 'email.primary', account, { address: email.address })
+    conn.update('emails', { is_primary: false }, { account_id: account.id })
+    conn.update('emails', { is_primary: true }, { id: email.id })
+  })
+
+  return _own(context, account, id)
+}
+
+/**
+ * Chooses the address on somebody's profile.
+ *
+ * @param Context context
+ * @param Account account
+ * @param ?number id: or `nil` to show none
+ */
+def show_on_profile(context, account, id: ?number) {
+  if id != nil and !_own(context, account, id).is_confirmed() {
+    raise Conflict('Confirm that address before you show it to others.')
+  }
+
+  db.write(context.db, @(conn) {
+    conn.update('emails', { is_public: false }, { account_id: account.id })
+
+    if id != nil {
+      conn.update('emails', { is_public: true }, { id, account_id: account.id })
+    }
+  })
+}
+
+/**
+ * The address on somebody's profile.
+ *
+ * @param Context context
+ * @param Account account
+ * @returns ?string
+ */
+def shown(context, account) {
+  var email = context.db.model(Email).find_by({
+    account_id: account.id,
+    is_public: true,
+  })
+
+  return email == nil ? nil : email.address
+}
+
+/**
+ * Takes an address off an account.
+ *
+ * @param Context context
+ * @param Account account
+ * @param number id
+ * @returns Email: the one that's gone
+ */
+def remove(context, account, id: number) {
+  var email = _own(context, account, id)
+
+  if email.is_primary {
+    raise Conflict(
+      'This is your main address. Make another one your main address first.',
+    )
+  }
+
+  db.write(context.db, @(conn) {
+    audit.record(context, 'email.remove', account, { address: email.address })
+    conn.delete('mail_links', {
+      account_id: account.id,
+      address: email.lower_address,
+    })
+    conn.delete('emails', { id: email.id })
+  })
+
+  return email
+}

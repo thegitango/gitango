@@ -1,0 +1,471 @@
+/**
+ * @module app.domain.people
+ *
+ * Joining, changing who you are here, and leaving.
+ */
+
+import sql { UniqueViolation }
+
+import ..db
+import ..errors { Conflict, Forbidden, Invalid }
+import ..jobs.queue
+import ..mail
+import ..mail.letters
+import .accounts { Account }
+import .audit
+import .avatars
+import .checks { Checks }
+import .emails
+import .limits
+import .links
+import .names
+import .passwords
+import .settings
+
+# How often somebody can change their username, and in how many seconds.
+var _RENAMES = 5
+var _RENAMES_IN = 2592000
+
+/**
+ * Whether nobody has an account yet. Whoever comes first looks after the
+ * install.
+ *
+ * @param Context context
+ * @returns bool
+ */
+def is_empty(context) {
+  return context.db.model(Account).where({ kind: 'person' }).count() == 0
+}
+
+/**
+ * What to tell somebody who wants to join and can't, or `nil` when they
+ * can.
+ *
+ * @param Context context
+ * @param ?dict invitation: the link they came with
+ * @returns ?string
+ */
+def closed_because(context, invitation: ?dict) {
+  if invitation != nil or is_empty(context) {
+    return nil
+  }
+
+  using settings.get(context, 'signup.mode') {
+    when 'invite' {
+      return 'You need an invitation to join. Ask somebody who runs this server for one.'
+    }
+    when 'closed' {
+      return "New accounts can't be made here right now."
+    }
+  }
+
+  return nil
+}
+
+# Checks what every new account needs.
+def _check(context, given) {
+  var checks = Checks(given)
+  var name = checks.line('name', 'Your username', 1000, 'Pick a username.')
+  var email = checks.line(
+    'email',
+    'Your address',
+    1000,
+    'Type your email address.',
+  )
+
+  if name != nil {
+    var problem = names.problem_with(name)
+
+    if problem == nil and !names.is_free(context.db, name) {
+      problem = '${name} is taken. Try another.'
+    }
+
+    if problem != nil {
+      checks.add('name', problem)
+    }
+  }
+
+  if email != nil and emails.problem_with(email) != nil {
+    checks.add('email', emails.problem_with(email))
+  }
+
+  var password = given.get('password', nil)
+
+  if password == nil or password.is_empty() {
+    checks.add('password', 'Choose a password.')
+  } else {
+    var problem = passwords.problem_with(password, [name, email])
+
+    if problem != nil {
+      checks.add('password', problem)
+    }
+  }
+
+  return { checks, name, email, password }
+}
+
+/**
+ * Makes an account for somebody who came to the website.
+ *
+ * @param Context context
+ * @param dict given: `name`, `email`, `password`, and `invitation` when
+ *    they came with one
+ * @returns Account
+ * @throws Invalid
+ * @throws Forbidden when they can't join
+ */
+def sign_up(context, given: dict) {
+  var token = given.get('invitation', nil)
+  var invitation = token == nil or token.is_empty()
+      ? nil
+      : links.look(context, 'invite', token)
+  var reason = closed_because(context, invitation)
+
+  if reason != nil {
+    raise Forbidden(reason)
+  }
+
+  var found = _check(context, given)
+
+  if invitation == nil and
+      found.email != nil and
+      found.checks.is_fine('email') and
+      !is_empty(context) and
+      !emails.is_welcome(context, found.email) {
+    found.checks.add(
+      'email',
+      'Use an address at ${" or ".join(settings.get(context, "signup.domains"))} to join.',
+    )
+  }
+
+  found.checks.done()
+  limits.take(
+    context,
+    'sign up from ${limits.place(context.address)}',
+    30,
+    3600,
+  )
+
+  return _add(context, found, @(is_first) {
+    # An invitation that was sent to this address shows that it's theirs,
+    # and the first person here has nobody to ask.
+    return is_first or
+        (invitation != nil and invitation.address == found.email.lower()) or
+        !settings.must_confirm(context)
+  }, token)
+}
+
+/**
+ * Makes an account for somebody else, from the command line or the admin
+ * pages.
+ *
+ * @param Context context
+ * @param dict given: `name`, `email`, `password` and `is_admin`
+ * @returns Account
+ * @throws Invalid
+ */
+def create(context, given: dict) {
+  var found = _check(context, given)
+
+  found.checks.done()
+
+  var account = _add(context, found, @(is_first) => true)
+
+  if given.get('is_admin', false) and !account.is_admin {
+    set_admin(context, account, true)
+  }
+
+  return account
+}
+
+def _add(context, found, is_confirmed, token) {
+  var now = db.now_ms()
+
+  # Working out the hash takes a moment, and nobody else could write to
+  # SQLite meanwhile.
+  var keep = passwords.prepare(found.password)
+
+  catch {
+    return db.write(context.db, @(conn) {
+      var account = conn.model(Account).create({
+        kind: 'person',
+        name: found.name,
+        lower_name: found.name.lower(),
+        is_admin: false,
+        created_at: now,
+        updated_at: now,
+      })
+
+      names.release(conn, found.name)
+
+      # Only one can ever be first, even when two people try at once.
+      var is_first = conn.count('accounts', { kind: 'person' }) == 1 and
+          db.add_if_missing(conn, 'settings', {
+            name: 'first.account',
+            value: '${account.id}',
+            updated_at: now,
+          })
+
+      if is_first {
+        db.change(conn, account, { is_admin: true })
+      }
+
+      keep(context, account)
+
+      var confirmed = is_confirmed(is_first)
+      var email = emails.attach(context, account, found.email, {
+        is_primary: true,
+        is_confirmed: confirmed,
+      })
+
+      if token != nil and !token.is_empty() {
+        links.use(context, 'invite', token)
+      }
+
+      audit.record(
+        context.actor == nil ? context.acting(account) : context,
+        'account.create',
+        account,
+      )
+
+      if !confirmed {
+        emails.ask_to_confirm(context, account, email)
+      }
+
+      return account
+    })
+  } as problem {
+    if instance_of(problem, UniqueViolation) {
+      raise Invalid('${found.name} is taken. Try another.', 'name')
+    }
+
+    raise problem
+  }
+}
+
+/**
+ * Changes what's on somebody's profile.
+ *
+ * @param Context context
+ * @param Account account
+ * @param dict given: any of `display_name`, `bio`, `pronouns`, `location`
+ *    and `website`. What isn't there stays as it is.
+ * @throws Invalid
+ */
+def edit(context, account, given: dict) {
+  var checks = Checks(given)
+  var changes = {}
+
+  for field, rule in {
+    display_name: ['Your name', 100],
+    pronouns: ['Your pronouns', 40],
+    location: ['Where you are', 100],
+    website: ['Your website', 255],
+  } {
+    if given.contains(field) {
+      changes[field] = checks.line(field, rule[0], rule[1])
+    }
+  }
+
+  if given.contains('bio') {
+    changes['bio'] = checks.text('bio', 'Your introduction', 400)
+  }
+
+  var site = changes.get('website', nil)
+
+  if site != nil {
+    if !site.match('/^https?:\\/\\//i') {
+      site = 'https://${site}'
+    }
+
+    if !site.match(
+      '/^https?:\\/\\/[^\\s\\/?#@]+\\.[^\\s\\/?#@]+([\\/?#]\\S*)?$/i',
+    ) {
+      checks.add('website', "That doesn't look like the address of a website.")
+    }
+
+    changes['website'] = site
+  }
+
+  checks.done()
+
+  if !changes.is_empty() {
+    changes['updated_at'] = db.now_ms()
+    db.change(context.db, account, changes)
+  }
+}
+
+/**
+ * Gives somebody another username. The old one keeps leading to them.
+ *
+ * @param Context context
+ * @param Account account
+ * @param string name
+ * @throws Invalid
+ */
+def rename(context, account, name: string) {
+  var wanted = name.trim()
+  var before = account.name
+
+  if wanted == before {
+    return
+  }
+
+  var problem = wanted.is_empty()
+      ? 'Pick a username.'
+      : names.problem_with(wanted)
+
+  if problem == nil and !names.is_free(context.db, wanted, account.id) {
+    problem = '${wanted} is taken. Try another.'
+  }
+
+  if problem != nil {
+    raise Invalid(problem, 'name')
+  }
+
+  limits.take(context, 'renames of ${account.id}', _RENAMES, _RENAMES_IN)
+
+  catch {
+    db.write(context.db, @(conn) {
+      audit.record(context, 'account.rename', account, {
+        before,
+        after: wanted,
+      })
+      names.release(conn, wanted)
+      db.change(conn, account, {
+        name: wanted,
+        lower_name: wanted.lower(),
+        updated_at: db.now_ms(),
+      })
+
+      if wanted.lower() != before.lower() {
+        names.hold(conn, before, account.id)
+      }
+    })
+  } as problem {
+    if instance_of(problem, UniqueViolation) {
+      raise Invalid('${wanted} is taken. Try another.', 'name')
+    }
+
+    raise problem
+  }
+}
+
+def _check_not_last_admin(conn, account) {
+  if !account.is_admin or account.is_suspended() {
+    return
+  }
+
+  var others = conn
+      .model(Account)
+      .where({ is_admin: true, suspended_at: nil })
+      .where('id <> ?', [account.id])
+      .count()
+
+  if others == 0 {
+    raise Conflict(
+      '${account.name} is the only admin. Make somebody else an admin first.',
+    )
+  }
+}
+
+/**
+ * Makes somebody an admin, or stops them being one.
+ *
+ * @param Context context
+ * @param Account account
+ * @param bool is_admin
+ * @throws Conflict when nobody would be left to look after the install
+ */
+def set_admin(context, account, is_admin: bool) {
+  if account.is_admin == is_admin {
+    return
+  }
+
+  db.write(context.db, @(conn) {
+    if !is_admin {
+      _check_not_last_admin(conn, account)
+    }
+
+    db.change(conn, account, { is_admin, updated_at: db.now_ms() })
+    audit.record(
+      context,
+      is_admin ? 'account.admin' : 'account.not_admin',
+      account,
+    )
+  })
+}
+
+/**
+ * Keeps somebody out without deleting anything.
+ *
+ * @param Context context
+ * @param Account account
+ * @throws Conflict when nobody would be left to look after the install
+ */
+def suspend(context, account) {
+  if account.is_suspended() {
+    return
+  }
+
+  db.write(context.db, @(conn) {
+    _check_not_last_admin(conn, account)
+    db.change(conn, account, {
+      suspended_at: db.now_ms(),
+      updated_at: db.now_ms(),
+    })
+    conn.delete('sessions', { account_id: account.id })
+    audit.record(context, 'account.suspend', account)
+  })
+}
+
+/**
+ * Lets them back in.
+ *
+ * @param Context context
+ * @param Account account
+ */
+def restore(context, account) {
+  if !account.is_suspended() {
+    return
+  }
+
+  db.write(context.db, @(conn) {
+    db.change(conn, account, { suspended_at: nil, updated_at: db.now_ms() })
+    audit.record(context, 'account.restore', account)
+  })
+}
+
+/**
+ * Deletes an account and everything in it. There's no way back.
+ *
+ * @param Context context
+ * @param Account account
+ * @throws Conflict when nobody would be left to look after the install
+ */
+def delete(context, account) {
+  db.write(context.db, @(conn) {
+    _check_not_last_admin(conn, account)
+
+    var main = emails.primary(context, account)
+    var files = avatars.files_of(account.avatar)
+
+    for row in conn.find('exports', { account_id: account.id }) {
+      files.append(row.storage_key)
+    }
+
+    files = files.compact()
+
+    if !files.is_empty() {
+      queue.enqueue(conn, 'care.delete_files', { files })
+    }
+
+    audit.record(context, 'account.delete', account)
+    names.retire(conn, account)
+    account.delete(conn)
+
+    if main != nil and main.is_confirmed() {
+      mail.post(context, main.address, letters.goodbye(context.config, account))
+    }
+  })
+}

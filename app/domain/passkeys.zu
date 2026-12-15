@@ -1,0 +1,308 @@
+/**
+ * @module app.domain.passkeys
+ *
+ * Passkeys: signing in with a fingerprint, a face, a PIN or a security key
+ * in place of a password.
+ */
+
+import base64
+import hash
+import sql { UniqueViolation }
+import sql.model { Definition, Model }
+import webauthn
+
+import ..db
+import ..errors { Conflict, Invalid, NotFound }
+import .accounts
+import .audit
+
+/**
+ * One passkey of an account.
+ */
+class Passkey < Model {
+  var id
+  var account_id
+  var name
+  var credential_id
+  var credential_hash
+  var public_key
+  var algorithm
+  var sign_count = 0
+  var transports
+  var is_backed_up = false
+  var created_at
+  var used_at
+
+  static define(model: Definition) {
+    model.cast('is_backed_up', 'bool')
+    model.cast('transports', 'json')
+  }
+}
+
+var _MOST = 25
+
+# How long the browser waits for somebody to touch their key, in
+# milliseconds.
+var _PATIENCE = 300000
+
+/**
+ * Whether passkeys can work here. Browsers only allow them over HTTPS, or
+ * on the machine itself.
+ *
+ * @param Config config
+ * @returns bool
+ */
+def is_possible(config) {
+  var host = config.host()
+
+  return host == 'localhost' or
+      host.ends_with('.localhost') or
+      (config.is_https() and host.contains('.') and !host.match('/^[0-9.]+$/'))
+}
+
+/**
+ * Something for the next passkey to sign. It's good for one answer.
+ *
+ * @returns string
+ */
+def challenge() {
+  return webauthn.challenge()
+}
+
+/**
+ * @param Context context
+ * @param Account account
+ * @returns list
+ */
+def of(context, account) {
+  return context.db
+      .model(Passkey)
+      .where({ account_id: account.id })
+      .order('id')
+      .all()
+}
+
+def _described(passkeys) {
+  return passkeys.map(@(passkey) {
+    return {
+      type: 'public-key',
+      id: passkey.credential_id,
+      transports: passkey.transports,
+    }
+  })
+}
+
+/**
+ * What the browser needs to make a passkey, in the shape
+ * `PublicKeyCredential.parseCreationOptionsFromJSON()` reads.
+ *
+ * @param Context context
+ * @param Account account
+ * @param string asked: the challenge
+ * @returns dict
+ */
+def new_options(context, account, asked: string) {
+  return {
+    challenge: asked,
+    rp: { id: context.config.host(), name: context.config.get('name') },
+    user: {
+      id: base64
+          .encode('account ${account.id}'.to_bytes())
+          .replace('=', '', false),
+      name: account.name,
+      displayName: account.title(),
+    },
+    pubKeyCredParams: webauthn.ALGORITHMS.map(@(algorithm) {
+      return { type: 'public-key', alg: algorithm }
+    }),
+    excludeCredentials: _described(of(context, account)),
+    authenticatorSelection: {
+      residentKey: 'preferred',
+      userVerification: 'preferred',
+    },
+    attestation: 'none',
+    timeout: _PATIENCE,
+  }
+}
+
+/**
+ * What the browser needs to ask for a passkey.
+ *
+ * @param Context context
+ * @param string asked: the challenge
+ * @param ?Account account: whose, when that's known already
+ * @returns dict
+ */
+def sign_in_options(context, asked: string, account) {
+  return {
+    challenge: asked,
+    rpId: context.config.host(),
+    allowCredentials: account == nil ? [] : _described(of(context, account)),
+    userVerification: account == nil ? 'required' : 'preferred',
+    timeout: _PATIENCE,
+  }
+}
+
+def _expected(context, asked, verify_user) {
+  return {
+    challenge: asked,
+    origins: [context.config.url()],
+    site: context.config.host(),
+    verify_user,
+  }
+}
+
+/**
+ * Saves a passkey the browser has made.
+ *
+ * @param Context context
+ * @param Account account
+ * @param string name: what its owner calls it
+ * @param dict response: what the browser sent
+ * @param ?string asked: the challenge it was given
+ * @returns Passkey
+ * @throws Invalid when it isn't right
+ */
+def add(context, account, name: string, response: dict, asked: ?string) {
+  var made = nil
+  var title = name.replace('/[\\x00-\\x1f\\x7f]+/', ' ').trim()
+
+  if title.is_empty() or title.length() > 100 {
+    raise Invalid('Give it a name of up to 100 characters.', 'name')
+  }
+
+  if context.db.count('passkeys', { account_id: account.id }) >= _MOST {
+    raise Conflict('You have ${_MOST} passkeys. Remove one you no longer use.')
+  }
+
+  catch {
+    if asked == nil {
+      raise webauthn.WebAuthnError('no challenge was waiting', 'challenge')
+    }
+
+    made = webauthn.register(response, _expected(context, asked, false))
+  } as problem {
+    if !instance_of(problem, webauthn.WebAuthnError) {
+      raise problem
+    }
+
+    raise Invalid("That passkey didn't work. Try to add it again.", 'passkey')
+  }
+
+  catch {
+    return db.write(context.db, @(conn) {
+      var passkey = conn.model(Passkey).create({
+        account_id: account.id,
+        name: title,
+        credential_id: made.id,
+        credential_hash: hash.sha256(made.id),
+        public_key: made.public_key,
+        algorithm: made.algorithm,
+        sign_count: made.sign_count,
+        transports: made.transports,
+        is_backed_up: made.is_backed_up,
+        created_at: db.now_ms(),
+        used_at: nil,
+      })
+
+      audit.record(context, 'passkey.add', account, { name: title })
+
+      return passkey
+    })
+  } as problem {
+    if instance_of(problem, UniqueViolation) {
+      raise Conflict('That passkey is in use here already.')
+    }
+
+    raise problem
+  }
+}
+
+/**
+ * Checks what a passkey signed.
+ *
+ * @param Context context
+ * @param dict response: what the browser sent
+ * @param ?string asked: the challenge it was given
+ * @param ?Account account: whose passkey it has to be, or `nil` for
+ *    anybody's. It then has to have checked who's holding it.
+ * @returns ?Account: whose it is, and `nil` when it isn't right
+ */
+def check(context, response: dict, asked: ?string, account) {
+  var id = response.get('id', nil)
+
+  if asked == nil or !is_string(id) {
+    return nil
+  }
+
+  var passkey = context.db.model(Passkey).find_by({
+    credential_hash: hash.sha256(id),
+  })
+
+  if passkey == nil or (account != nil and passkey.account_id != account.id) {
+    return nil
+  }
+
+  var owner = accounts.find(context, passkey.account_id)
+  var expected = _expected(context, asked, account == nil)
+  var seen = nil
+
+  expected.extend({
+    public_key: passkey.public_key,
+    algorithm: passkey.algorithm,
+    sign_count: passkey.sign_count,
+  })
+
+  catch {
+    seen = webauthn.authenticate(response, expected)
+  } as problem {
+    if !instance_of(problem, webauthn.WebAuthnError) {
+      raise problem
+    }
+
+    if problem.reason == 'copied' {
+      audit.record(context, 'passkey.copied', owner, { name: passkey.name })
+    }
+
+    return nil
+  }
+
+  db.change(context.db, passkey, {
+    sign_count: seen.sign_count,
+    is_backed_up: seen.is_backed_up,
+    used_at: db.now_ms(),
+  })
+
+  return owner
+}
+
+/**
+ * Removes one.
+ *
+ * @param Context context
+ * @param Account account
+ * @param number id
+ * @throws Conflict when it's the only way in
+ */
+def remove(context, account, id: number) {
+  var passkey = context.db.model(Passkey).find_by({
+    id,
+    account_id: account.id,
+  })
+
+  if passkey == nil {
+    raise NotFound("That passkey isn't on this account.")
+  }
+
+  db.write(context.db, @(conn) {
+    if conn.count('passkeys', { account_id: account.id }) == 1 and
+        conn.count('credentials', { account_id: account.id }) == 0 {
+      raise Conflict(
+        "Set a password first. Without one or a passkey you couldn't sign in.",
+      )
+    }
+
+    audit.record(context, 'passkey.remove', account, { name: passkey.name })
+    passkey.delete(conn)
+  })
+}

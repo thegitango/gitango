@@ -1,0 +1,192 @@
+/**
+ * @module app.domain.ssh_keys
+ *
+ * SSH keys. One can let somebody push and pull, show that they signed a
+ * commit, or be added twice to do both.
+ */
+
+import sql { UniqueViolation }
+import sql.model { Model }
+
+import ..db
+import ..errors { Invalid, NotFound }
+import .audit
+import .checks { Checks }
+
+/**
+ * One SSH key of an account.
+ */
+class SshKey < Model {
+  var id
+  var account_id
+  var title
+  var purpose = 'access'
+  var type
+  var content
+  var fingerprint
+  var created_at
+  var used_at
+}
+
+/**
+ * What a key can be for.
+ *
+ * @type list
+ */
+var PURPOSES = ['access', 'signing']
+
+# The shortest RSA key that still keeps anybody out, in bits.
+var _SHORTEST_RSA = 2048
+
+var _HELP = "Copy the whole line from the file that ends in .pub, such as ~/.ssh/id_ed25519.pub."
+
+/**
+ * @param Context context
+ * @param Account account
+ * @param ?string purpose: or both when it's left out
+ * @returns list
+ */
+def of(context, account, purpose: ?string) {
+  var found = context.db.model(SshKey).where({ account_id: account.id })
+
+  if purpose != nil {
+    found = found.where({ purpose })
+  }
+
+  return found.order('id').all()
+}
+
+# Reads a key, or says what's wrong in words that help.
+def _read(text) {
+  import ssh.keys
+
+  if text.contains('PRIVATE KEY') {
+    raise Invalid(
+      "That's the private half of your key, which nobody else should ever see. " +
+          _HELP,
+      'content',
+    )
+  }
+
+  var key = nil
+
+  catch {
+    key = keys.parse_public(text.trim())
+  } as _unreadable
+
+  if key == nil and text.trim().starts_with('ssh-dss') {
+    raise Invalid(
+      'DSA keys are too weak to trust. Make a new one with: ssh-keygen -t ed25519',
+      'content',
+    )
+  }
+
+  if key == nil {
+    raise Invalid("That isn't a public SSH key. ${_HELP}", 'content')
+  }
+
+  if key.certificate != nil {
+    raise Invalid(
+      "That's a certificate. Add the key it was made for instead.",
+      'content',
+    )
+  }
+
+  if key.type == 'ssh-rsa' and key.bits() < _SHORTEST_RSA {
+    raise Invalid(
+      'That RSA key has ${key.bits()} bits, and it takes at least ${_SHORTEST_RSA} ' +
+          'to be safe. Make a new one with: ssh-keygen -t ed25519',
+      'content',
+    )
+  }
+
+  return key
+}
+
+/**
+ * Adds a key.
+ *
+ * @param Context context
+ * @param Account account
+ * @param dict given: `title`, `content` and `purpose`
+ * @returns SshKey
+ * @throws Invalid
+ */
+def add(context, account, given: dict) {
+  var checks = Checks(given)
+  var title = checks.line('title', 'The title', 100)
+  var content = checks.text('content', 'The key', 20000, 'Paste your key.')
+  var purpose = given.get('purpose', nil)
+
+  purpose = purpose == nil ? 'access' : purpose
+
+  if !PURPOSES.contains(purpose) {
+    checks.add('purpose', 'Choose what the key is for.')
+  }
+
+  checks.done()
+
+  var key = _read(content)
+  var name = title
+
+  if name == nil {
+    var comment = key.comment == nil ? '' : key.comment.trim()
+
+    name = comment.is_empty() ? key.type : comment[0, comment.length().min(100)]
+  }
+
+  catch {
+    return db.write(context.db, @(conn) {
+      var added = conn.model(SshKey).create({
+        account_id: account.id,
+        title: name,
+        purpose,
+        type: key.type,
+        content: ' '.join(key.to_openssh().split(' ').take(2)).trim(),
+        fingerprint: key.fingerprint(),
+        created_at: db.now_ms(),
+        used_at: nil,
+      })
+
+      audit.record(context, 'ssh_key.add', account, {
+        title: name,
+        fingerprint: added.fingerprint,
+        purpose,
+      })
+
+      return added
+    })
+  } as problem {
+    if instance_of(problem, UniqueViolation) {
+      raise Invalid(
+        'This key is in use here already, on your account or somebody else\'s.',
+        'content',
+      )
+    }
+
+    raise problem
+  }
+}
+
+/**
+ * Removes one.
+ *
+ * @param Context context
+ * @param Account account
+ * @param number id
+ */
+def remove(context, account, id: number) {
+  var key = context.db.model(SshKey).find_by({ id, account_id: account.id })
+
+  if key == nil {
+    raise NotFound("That key isn't on this account.")
+  }
+
+  db.write(context.db, @(conn) {
+    audit.record(context, 'ssh_key.remove', account, {
+      title: key.title,
+      fingerprint: key.fingerprint,
+    })
+    key.delete(conn)
+  })
+}

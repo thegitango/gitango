@@ -1,0 +1,198 @@
+/**
+ * @module app.domain.limits
+ *
+ * Keeps anybody from doing something too often. The counts are in the
+ * database, since isolates share no memory and there may be several
+ * servers.
+ */
+
+import hash
+
+import ..db
+import ..errors { TooMany }
+import ..networks
+import ..words { duration }
+
+# Wrong answers that cost nothing. After that each one doubles the wait.
+var _FREE_MISTAKES = 4
+var _FIRST_WAIT = 5
+var _LONGEST_WAIT = 900
+
+# How long wrong answers are remembered, in seconds.
+var _MEMORY = 86400
+
+# The longest name that fits in the table.
+var _NAME = 190
+
+# An address can be longer than the column, and then its hash does.
+def _named(name: string) {
+  return name.length() > _NAME ? hash.sha256(name) : name
+}
+
+/**
+ * Where to count somebody under. A home connection has a whole block of
+ * IPv6 addresses to itself, so those count as one.
+ *
+ * @param ?string address
+ * @returns string
+ */
+def place(address: ?string) {
+  return address == nil ? 'nowhere' : networks.block_of(address)
+}
+
+/**
+ * Counts one try, and refuses when there have been too many.
+ *
+ * Each call saves by itself. Use it outside `db.write()`, or a refusal
+ * later on would take the count back.
+ *
+ * @param Context context
+ * @param string name: what's limited and for whom, such as
+ *    `sign up from 10.0.0.1`
+ * @param number most: how many are fine
+ * @param number seconds: in how long
+ * @throws TooMany
+ */
+def take(context, name: string, most: number, seconds: number) {
+  var row = _count(context.db, _named(name), seconds)
+
+  if row.hits > most {
+    var left = ((row.resets_at - db.now_ms()) / 1000).ceil().max(1)
+
+    raise TooMany(
+      "That's been tried a lot. Wait ${duration(left)} and try again.",
+      left,
+    )
+  }
+}
+
+# Adds one and returns the row.
+def _count(conn, name, seconds) {
+  while true {
+    var now = db.now_ms()
+    var row = conn.find_one('rate_limits', { name })
+
+    if row == nil {
+      var fresh = {
+        name,
+        hits: 1,
+        resets_at: now + seconds * 1000,
+        wait_until: nil,
+      }
+
+      if db.add_if_missing(conn, 'rate_limits', fresh) {
+        return fresh
+      }
+
+      continue
+    }
+
+    var is_over = row.resets_at <= now
+    var hits = is_over ? 1 : row.hits + 1
+    var resets_at = is_over ? now + seconds * 1000 : row.resets_at
+
+    # Somebody else may have counted in the meantime, and both count.
+    if conn.update(
+          'rate_limits',
+          { hits, resets_at },
+          { name, hits: row.hits, resets_at: row.resets_at },
+        ) ==
+        1 {
+      row['hits'] = hits
+      row['resets_at'] = resets_at
+
+      return row
+    }
+  }
+}
+
+/**
+ * Refuses when there have been wrong answers and it's too early for
+ * another.
+ *
+ * @param Context context
+ * @param string name
+ * @throws TooMany
+ */
+def check_mistakes(context, name: string) {
+  var row = context.db.find_one('rate_limits', { name: _named(name) })
+  var now = db.now_ms()
+
+  if row == nil or row.wait_until == nil or row.wait_until <= now {
+    return
+  }
+
+  var left = ((row.wait_until - now) / 1000).ceil()
+
+  raise TooMany(
+    'There were too many wrong tries. Wait ${duration(left)} and try again.',
+    left,
+  )
+}
+
+/**
+ * Remembers a wrong answer. The wait before the next try grows with each.
+ *
+ * @param Context context
+ * @param string name
+ * @param ?number free: how many cost nothing, 4 when left out
+ */
+def add_mistake(context, name: string, free: ?number) {
+  var row = _count(context.db, _named(name), _MEMORY)
+  var over = row.hits - (free == nil ? _FREE_MISTAKES : free)
+
+  if over <= 0 {
+    return
+  }
+
+  var wait = (_FIRST_WAIT * 2 ** (over - 1).min(20)).min(_LONGEST_WAIT)
+
+  context.db.update(
+    'rate_limits',
+    { wait_until: db.now_ms() + wait * 1000 },
+    { name: row.name },
+  )
+}
+
+/**
+ * Counts something without ever refusing it.
+ *
+ * @param Context context
+ * @param string name
+ * @param number seconds: how long the count lasts
+ */
+def note(context, name: string, seconds: number) {
+  _count(context.db, _named(name), seconds)
+}
+
+/**
+ * How often something has been counted in the time it lasts.
+ *
+ * @param Context context
+ * @param string name
+ * @returns number
+ */
+def count(context, name: string) {
+  var row = context.db.find_one('rate_limits', { name: _named(name) })
+
+  return row == nil or row.resets_at <= db.now_ms() ? 0 : row.hits
+}
+
+/**
+ * Forgets what was counted under a name.
+ *
+ * @param Context context
+ * @param string name
+ */
+def clear(context, name: string) {
+  context.db.delete('rate_limits', { name: _named(name) })
+}
+
+/**
+ * Removes counts that no longer matter.
+ *
+ * @param Connection conn
+ */
+def sweep(conn) {
+  conn.exec('delete from rate_limits where resets_at < ?', [db.now_ms()])
+}
