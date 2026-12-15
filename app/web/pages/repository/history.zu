@@ -6,9 +6,9 @@
 
 import wire
 
-import .. .. ..domain.access
 import .. .. ..domain.code
 import .. .. ..domain.commit_comments
+import .. .. ..domain.comparison
 import .. .. ..domain.repositories
 import .. .. ..errors { NotFound }
 import .. .. ..git.commits
@@ -69,15 +69,9 @@ def _by_day(described) {
 
 # Commits with everything that a list shows.
 def _rows_for(visit, repository, found) {
-  var counts = commit_comments.counts(
-    visit.context(),
-    repository,
-    found.map(@(commit) => commit.id),
-  )
-  var described = code.described(visit.context(), found)
+  var described = code.with_comments(visit.context(), repository, found)
 
   for each in described {
-    each['comments'] = counts.get(each.commit.id, 0)
     each['body'] = each.commit.body.is_empty()
         ? nil
         : wire.safe(messages.linked(each.commit.body))
@@ -120,14 +114,16 @@ def listed(visit) {
   var options = {
     skip: (page - 1) * _PER_PAGE,
     limit: _PER_PAGE,
-    since: filters.since,
-    until: filters.until == nil ? nil : filters.until + ' 23:59:59',
+    since: filters.since == nil ? nil : filters.since + 'T00:00:00Z',
+    until: filters.until == nil ? nil : filters.until + 'T23:59:59Z',
   }
 
-  for name in ['words', 'author'] {
-    if !filters[name].is_empty() {
-      options[name] = filters[name]
-    }
+  if !filters.words.is_empty() {
+    options['words'] = filters.words
+  }
+
+  if !filters.author.is_empty() {
+    options['author'] = code.authors_for(visit.context(), filters.author)
   }
 
   if !place.path.is_empty() {
@@ -417,48 +413,6 @@ def preview_text(visit) {
   visit.json({ html: comment_html(visit, text) })
 }
 
-# Finds the repository for one side of a comparison. It has to be the same one,
-# the one it was forked from, or another fork.
-def _related(context, repository, owner) {
-  if owner.lower() == repository.owner.name.lower() {
-    return repository
-  }
-
-  for each in repositories.relatives(context, repository) {
-    if each.owner.name.lower() == owner.lower() {
-      return each
-    }
-  }
-
-  return nil
-}
-
-# Reads one side of a comparison: a branch, tag or commit, with the owner of a
-# fork in front of it, such as `ada:main`.
-def _side(visit, repository, text) {
-  var found = text.match('/^([A-Za-z0-9-]+):(.+)$/')
-  var owner = found
-      ? _related(visit.context(), repository, found[1])
-      : repository
-  var name = found ? found[2] : text
-
-  if owner == nil or owner.state != 'ready' {
-    return nil
-  }
-
-  var ref = refs.find(store.path_of(visit.site.config, owner.id), name)
-
-  return ref == nil
-      ? nil
-      : {
-          repository: owner,
-          ref,
-          text: owner.id == repository.id
-              ? ref.name
-              : '${owner.owner.name}:${ref.name}',
-        }
-}
-
 # One side of a comparison in the form.
 def _side_in(visit, repository, name) {
   var owner = visit.query('${name}_owner').trim()
@@ -494,52 +448,26 @@ def compare(visit) {
   }
 
   var ending = given.match('/^(.+)\\.(diff|patch)$/')
-  var spec = ending ? ending[1] : given
-  var is_direct = !spec.contains('...')
-  var parts = spec.split(is_direct ? '..' : '/\\.{3}/')
-  var base_text = parts.length() == 2 and !parts[0].is_empty()
-      ? parts[0]
-      : repository.default_branch
-  var head_text = parts.length() == 2
-      ? parts[1].is_empty() ? repository.default_branch : parts[1]
-      : spec.is_empty()
-      ? repository.default_branch
-      : spec
-  var base = _side(visit, repository, base_text)
-  var head = _side(visit, repository, head_text)
+  var found = comparison.open(
+    visit.context(),
+    repository,
+    ending ? ending[1] : given,
+  )
   var values = {
     at: 'compare',
-    base_text,
-    head_text,
-    base,
-    head,
-    is_direct: is_direct and parts.length() == 2,
+    base_text: found.base_text,
+    head_text: found.head_text,
+    base: found.base,
+    head: found.head,
+    is_direct: found.is_direct,
     relatives: repositories.relatives(visit.context(), repository),
-    problem: nil,
+    problem: found.problem,
     files: [],
     groups: [],
     count: 0,
   }
 
-  if base == nil or head == nil {
-    values.problem = "${base == nil ? base_text : head_text} doesn't exist. Choose another branch, tag or commit."
-    common.show(visit, repository, 'compare.html', values)
-
-    return
-  }
-
-  # Git runs in the repository of the base and also reads the other one.
-  var folder = store.path_of(visit.site.config, base.repository.id)
-  var other = head.repository.id == base.repository.id ? nil : head.repository
-  var env = other == nil
-      ? nil
-      : changes.with_objects_of(visit.site.config, other)
-  var start = values.is_direct
-      ? base.ref.commit
-      : commits.merge_base(folder, base.ref.commit, head.ref.commit, env)
-
-  if start == nil {
-    values.problem = '${base_text} and ${head_text} have no commits in common.'
+  if found.problem != nil {
     common.show(visit, repository, 'compare.html', values)
 
     return
@@ -547,32 +475,30 @@ def compare(visit) {
 
   if ending {
     raise Redirect(
-      '/${base.repository.path()}/patch/${start}..${head.ref.commit}.${ending[2]}' +
-          (other == nil ? '' : '?with=${other.path()}'),
+      '/${found.base.repository.path()}/patch/${found.start}..${found.head.ref.commit}.${ending[2]}' +
+          (found.other == nil ? '' : '?with=${found.other.path()}'),
     )
   }
 
-  var found = commits.log(
-    folder,
-    [head.ref.commit],
-    {
-      not: [base.ref.commit],
-      limit: _MOST_COMPARED,
-    },
-    env,
-  )
+  var added = found.commits(0, _MOST_COMPARED)
 
   values.extend(
-    changes.values_for(visit, folder, start, head.ref.commit, { env, other }),
+    changes.values_for(
+      visit,
+      found.folder,
+      found.start,
+      found.head.ref.commit,
+      { env: found.env, other: found.other },
+    ),
   )
   values.extend({
-    groups: _by_day(_rows_for(visit, repository, found.commits)),
-    count: found.commits.length(),
-    has_more: found.has_more,
+    groups: _by_day(_rows_for(visit, repository, added.commits)),
+    count: added.commits.length(),
+    has_more: added.has_more,
 
     # The commits of the other repository are read through the one of the base.
-    files_home: '/${base.repository.path()}',
-    commits_home: '/${head.repository.path()}',
+    files_home: '/${found.base.repository.path()}',
+    commits_home: '/${found.head.repository.path()}',
   })
   common.show(visit, repository, 'compare.html', values)
 }

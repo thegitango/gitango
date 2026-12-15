@@ -46,7 +46,7 @@ class Release < Model {
   var author
 
   /**
-   * The uploaded files, sorted by name.
+   * The uploaded files. Use `sorted_files()` to show them.
    * @type list
    */
   var files
@@ -68,6 +68,15 @@ class Release < Model {
   moment() {
     return self.published_at == nil ? self.created_at : self.published_at
   }
+
+  /**
+   * The uploaded files by name.
+   *
+   * @returns list
+   */
+  sorted_files() {
+    return self.files.sort(@(a, b) => a.name.lower().compare(b.name.lower()))
+  }
 }
 
 /**
@@ -85,8 +94,15 @@ class ReleaseFile < Model {
   var account_id
   var created_at
 
+  /**
+   * Who uploaded it. `nil` if the account was deleted.
+   * @type ?Account
+   */
+  var account
+
   static define(model: Definition) {
     model.table('release_files')
+    model.belongs_to('account', Account)
   }
 }
 
@@ -128,12 +144,13 @@ def _visible(context, repository) {
  * @param Context context
  * @param Repository repository
  * @param number page
+ * @param ?number size: the page size
  * @returns dict: `records`, `page`, `pages` and `total`
  */
-def listed(context, repository, page: number) {
+def listed(context, repository, page: number, size: ?number) {
   return _visible(context, repository)
       .order(['is_draft desc', 'published_at desc', 'id desc'])
-      .page(page, PER_PAGE)
+      .page(page, size == nil ? PER_PAGE : size)
 }
 
 /**
@@ -268,7 +285,7 @@ def _read(context, repository, given) {
     title: title == nil ? tag : title,
     notes: notes == nil ? '' : notes,
     is_prerelease,
-    is_latest: given.get('is_latest', false) and !is_prerelease,
+    is_latest: given.get('is_latest', true) and !is_prerelease,
   }
 }
 
@@ -313,6 +330,18 @@ def _record(context, action, repository, release) {
   })
 }
 
+# Keeps the latest release when a newer one is published that shouldn't be it.
+def _keep_latest(context, conn, repository) {
+  var current = latest(context, repository)
+
+  if current != nil and !current.is_latest {
+    conn.exec('update releases set is_latest = ? where id = ?', [
+      true,
+      current.id,
+    ])
+  }
+}
+
 # Only one release can be the latest.
 def _clear_latest(conn, repository, release) {
   conn.exec(
@@ -327,7 +356,8 @@ def _clear_latest(conn, repository, release) {
  * @param Context context
  * @param Repository repository
  * @param dict given: `tag`, `target`, the branch or commit for a new tag,
- *    `title`, `notes`, `is_draft`, `is_prerelease` and `is_latest`
+ *    `title`, `notes`, `is_draft`, `is_prerelease` and `is_latest`, which is
+ *    `true` if it's missing
  * @returns Release
  * @throws Invalid
  */
@@ -367,9 +397,13 @@ def create(context, repository, given: dict) {
   })
 
   return _save(context, values.tag, @(conn) {
+    if !is_draft and !values.is_latest {
+      _keep_latest(context, conn, repository)
+    }
+
     var release = conn.model(Release).create(values)
 
-    if release.is_latest {
+    if release.is_latest and !release.is_draft {
       _clear_latest(conn, repository, release)
     }
 
@@ -423,9 +457,13 @@ def edit(context, repository, release, given: dict) {
   values['updated_at'] = db.now_ms()
 
   _save(context, values.tag, @(conn) {
+    if publishes and !values.is_latest {
+      _keep_latest(context, conn, repository)
+    }
+
     db.change(conn, release, values)
 
-    if release.is_latest {
+    if release.is_latest and !release.is_draft {
       _clear_latest(conn, repository, release)
     }
 
@@ -523,15 +561,15 @@ def check_file(context, repository, release, name: string) {
     raise Conflict('A release can have up to ${_MOST_FILES} files.')
   }
 
-  if context.db.count('release_files', {
-        release_id: release.id,
-        name: wanted,
-      }) >
-      0 {
-    raise Invalid('This release already has a file named ${wanted}.', 'file')
-  }
+  _check_name(context, release, wanted)
 
   return wanted
+}
+
+def _check_name(context, release, name) {
+  if context.db.count('release_files', { release_id: release.id, name }) > 0 {
+    raise Invalid('This release already has a file named ${name}.', 'file')
+  }
 }
 
 /**
@@ -554,7 +592,7 @@ def add_file(context, repository, release, given: dict) {
   catch {
     var name = check_file(context, repository, release, given.name)
 
-    return db.write(context.db, @(conn) {
+    var added = db.write(context.db, @(conn) {
       return conn.model(ReleaseFile).create({
         release_id: release.id,
         name,
@@ -567,6 +605,10 @@ def add_file(context, repository, release, given: dict) {
         created_at: db.now_ms(),
       })
     })
+
+    added.account = context.actor
+
+    return added
   } as problem {
     files.delete(key)
 
@@ -604,6 +646,69 @@ def file_of(context, release, name: string) {
 }
 
 /**
+ * Finds a file by its id, in any release that the current user can see.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param number id
+ * @returns dict: the `release` and the `file`
+ * @throws NotFound
+ */
+def find_file(context, repository, id: number) {
+  var found = context.db.model(ReleaseFile).include('account').where({
+    id,
+  }).first()
+  var release = found == nil
+      ? nil
+      : _visible(context, repository).where({ id: found.release_id }).first()
+
+  if release == nil {
+    raise NotFound('File not found.')
+  }
+
+  return { release, file: found }
+}
+
+# A file of a release that's about to be changed.
+def _own_file(context, release, id) {
+  var found = context.db.model(ReleaseFile).include('account').where({
+    id,
+    release_id: release.id,
+  }).first()
+
+  if found == nil {
+    raise NotFound('File not found.')
+  }
+
+  return found
+}
+
+/**
+ * Changes the name of a file.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param Release release
+ * @param number id
+ * @param string name
+ * @returns ReleaseFile
+ * @throws Invalid
+ */
+def rename_file(context, repository, release, id: number, name: string) {
+  edits.check(context, repository)
+
+  var found = _own_file(context, release, id)
+  var wanted = file_name(name)
+
+  if wanted != found.name {
+    _check_name(context, release, wanted)
+    db.change(context.db, found, { name: wanted })
+  }
+
+  return found
+}
+
+/**
  * Deletes a file of a release.
  *
  * @param Context context
@@ -614,14 +719,7 @@ def file_of(context, release, name: string) {
 def remove_file(context, repository, release, id: number) {
   edits.check(context, repository)
 
-  var found = context.db.model(ReleaseFile).find_by({
-    id,
-    release_id: release.id,
-  })
-
-  if found == nil {
-    raise NotFound('File not found.')
-  }
+  var found = _own_file(context, release, id)
 
   db.write(context.db, @(conn) {
     _forget_files(conn, [found])
