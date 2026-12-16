@@ -129,6 +129,52 @@ These apply to all branches of the repository:
 | Restrict file size | Files larger than 10 MB |
 | Restrict path length | Paths longer than 200 characters |
 
+## Rules for files
+
+The file `.gitattributes` in your repository can set rules for some of its files. They
+apply without a ruleset:
+
+```gitattributes
+migrations/**       tango-approvals=2
+*.md                tango-label=docs
+web/**              tango-label=web,needs%20design
+*.psd               tango-max-size=50m
+```
+
+| Attribute | Use |
+| --- | --- |
+| `tango-approvals` | How many approvals a pull request needs to change the files, between 1 and 10 |
+| `tango-label` | Labels for pull requests that change the files. Separate them with commas, and write a space as `%20`. |
+| `tango-max-size` | How large a file can be, such as `500k`, `50m` or `1g` |
+
+The last matching line counts. If a line has a mistake, people with write access see it
+when they open the file.
+
+The rules always come from the branch that changes, as it was before. A pull request
+that edits `.gitattributes` still has to follow the old rules.
+
+### Approvals
+
+Only approvals from people with write access count. If the files of a pull request need
+different numbers, the highest one counts.
+
+Nobody can bypass this rule. It only applies to pull requests, so also create a ruleset
+that [requires them](#reviews) for the branch.
+
+### Labels
+
+A pull request gets the labels when it's opened, and when new commits change more files.
+You can remove them, and they aren't added again for the same files. Labels that don't
+exist are left out.
+
+### Sizes
+
+A push is rejected if it adds a file that is larger than allowed, and a pull request with
+such a file can't be merged. Files that are already in the branch can stay.
+
+A new branch has the rules of the default branch. Files in [Git LFS](large-files.md) and
+tags aren't checked.
+
 ## Bypass rules
 
 Add people, teams or access levels to the bypass list of a ruleset. For each entry,

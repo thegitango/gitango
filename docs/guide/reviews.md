@@ -92,6 +92,9 @@ Code owners aren't asked while a pull request is a draft. To make their approval
 requirement, turn on **Require review from code owners** in a
 [rule](rules.md).
 
+To require a number of approvals for some files, see
+[Rules for files](rules.md#rules-for-files).
+
 ## Dismiss a review
 
 People with write access can dismiss an approval or requested changes, for example

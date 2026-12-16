@@ -41,6 +41,18 @@ git push --force-with-lease --all
 
 This rewrites the history, so everyone needs to clone the repository again.
 
+## Limit the size of files
+
+To keep large files out of your repository, set the attribute `tango-max-size` in
+`.gitattributes`:
+
+```gitattributes
+*.psd    tango-max-size=10m
+```
+
+Larger files are rejected when someone pushes them, unless they're in Git LFS. See
+[Rules for files](rules.md#rules-for-files).
+
 ## Lock files
 
 Changes to images, videos and similar files can't be merged. Lock a file to

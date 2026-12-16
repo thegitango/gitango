@@ -1,0 +1,396 @@
+import test { * }
+
+import ..app.domain.collaborators
+import ..app.domain.edits
+import ..app.domain.file_rules
+import ..app.domain.labels
+import ..app.domain.merge_queue
+import ..app.domain.merging
+import ..app.domain.pushes
+import ..app.domain.repositories
+import ..app.domain.reviews
+import ..app.domain.rulesets
+import ..app.domain.timeline
+import ..app.domain.triage
+import ._support.actions { Workbench }
+import ._support.databases { label, servers }
+
+for each in servers() {
+  var server = each
+
+  describe('File rules on ${label(server)}', @{
+    var bench = nil
+    var by = nil
+    var engine = nil
+
+    before_all(@{
+      bench = Workbench(server)
+    })
+
+    after_all(@{
+      bench.close()
+    })
+
+    before_each(@{
+      bench.reset()
+      by = bench.by
+      engine = bench.engine
+    })
+
+    # What stops a pull request from being merged.
+    def stopping(pull, method) {
+      return merging
+          .state_of(by.ada, bench.pull(pull.issue.number), method)
+          .problems
+          .map(@(problem) => problem.text)
+    }
+
+    def approve(name, pull) {
+      reviews.submit(by[name], bench.pull(pull.issue.number), {
+        state: 'approved',
+        body: '',
+      })
+      bench.work()
+    }
+
+    def merge(name, pull, given) {
+      merging.merge(
+        by[name],
+        bench.pull(pull.issue.number),
+        given == nil ? {} : given,
+      )
+      bench.work()
+
+      return bench.pull(pull.issue.number)
+    }
+
+    def fork_of(name) {
+      var fork = repositories.fork(by[name], engine, {})
+
+      bench.work()
+
+      return repositories.by_id(by[name], fork.id)
+    }
+
+    def labels_on(pull) {
+      return labels
+          .on(by.ada, [pull.issue])[pull.issue.id]
+          .map(@(each) => each.name)
+          .sort()
+    }
+
+    # What a push is refused with.
+    def refusal(action) {
+      catch {
+        action()
+      } as problem
+
+      if problem == nil {
+        return nil
+      }
+
+      if !instance_of(problem, pushes.Rejected) {
+        raise problem
+      }
+
+      return problem.message
+    }
+
+    describe('for approvals', @{
+      before_each(@{
+        bench.commit('ada', 'main', {
+          '.gitattributes': 'migrations/** tango-approvals=2\n*.sql tango-approvals=1\n',
+          'migrations/1.txt': 'one\n',
+          'schema.sql': 'one\n',
+          'a.txt': 'one\n',
+        })
+      })
+
+      it('are needed to change the files', @{
+        bench.commit('ada', 'fix', {
+          'migrations/1.txt': 'two\n',
+          'schema.sql': 'two\n',
+        })
+
+        var pull = bench.open('ada', 'fix')
+
+        expect(stopping(pull)).to_equal([
+          'migrations/1.txt can only be changed with 2 approvals from people with write access, and there are 0.',
+        ])
+        expect(@() => merge('ada', pull)).to_raise_instance_of(merging.Blocked)
+
+        # Nobody can bypass them, not even the owner.
+        expect(@() => merge('ada', pull, { bypasses: true }))
+            .to_raise_instance_of(merging.Blocked)
+
+        # Only the approvals of people with write access count.
+        approve('ben', pull)
+        approve('cy', pull)
+        expect(stopping(pull)[0]).to_end_with('and there is 1.')
+        collaborators.put(by.ada, engine, by.cy.actor, 'write', by.ada.actor)
+        expect(stopping(pull)).to_be_empty()
+        expect(merge('ada', pull).is_merged()).to_be_true()
+      })
+
+      it("aren't needed for other files", @{
+        bench.commit('ada', 'fix', { 'a.txt': 'two\n' })
+
+        var pull = bench.open('ada', 'fix')
+
+        expect(stopping(pull)).to_be_empty()
+        expect(merge('ada', pull).is_merged()).to_be_true()
+      })
+
+      it('are needed to rename and delete files', @{
+        bench.commit('ada', 'fix', { 'schema.sql': nil, 'schema.txt': 'one\n' })
+
+        expect(stopping(bench.open('ada', 'fix'))).to_equal([
+          'schema.sql can only be changed with an approval from someone with write access.',
+        ])
+      })
+
+      it('come from the branch that changes', @{
+        # The pull request turns off the rule, which counts after the merge.
+        bench.commit('ada', 'fix', {
+          '.gitattributes': '* text\n',
+          'schema.sql': 'two\n',
+        })
+
+        var pull = bench.open('ada', 'fix')
+
+        expect(stopping(pull)).to_have_length(1)
+        approve('ben', pull)
+        expect(merge('ada', pull).is_merged()).to_be_true()
+        bench.commit('ada', 'fix-2', { 'schema.sql': 'three\n' })
+        expect(stopping(bench.open('ada', 'fix-2'))).to_be_empty()
+      })
+
+      it('are checked again with the latest rules', @{
+        bench.commit('ada', 'fix', { 'a.txt': 'two\n' })
+
+        var pull = bench.open('ada', 'fix')
+
+        expect(stopping(pull)).to_be_empty()
+        bench.commit('ada', 'main', {
+          '.gitattributes': 'a.txt tango-approvals=1\n',
+        })
+        expect(stopping(pull)).to_have_length(1)
+        expect(@() => merge('ada', pull)).to_raise_instance_of(merging.Blocked)
+      })
+
+      it('are only listed once with the rules of the branch', @{
+        bench.commit('ada', 'fix', { 'schema.sql': 'two\n' })
+        bench.commit('ada', 'fix-2', { 'migrations/1.txt': 'two\n' })
+        rulesets.create(by.ada, engine, {
+          name: 'Reviews',
+          include: [rulesets.DEFAULT],
+          rules: {
+            pull_request: { approvals: 1 },
+          },
+        })
+
+        expect(
+          stopping(bench.open('ada', 'fix')),
+        ).to_equal(['An approval from someone with write access is required.'])
+        expect(stopping(bench.open('ada', 'fix-2'))).to_have_length(2)
+      })
+
+      it('are needed for the merge queue', @{
+        rulesets.create(by.ada, engine, {
+          name: 'Queue',
+          include: [rulesets.DEFAULT],
+          rules: { merge_queue: {} },
+        })
+        bench.commit('ada', 'fix', { 'schema.sql': 'two\n' })
+
+        var pull = bench.open('ada', 'fix')
+
+        expect(
+          @() => merge_queue.add(by.ada, bench.pull(pull.issue.number), false),
+        ).to_raise_instance_of(merging.Blocked)
+        approve('ben', pull)
+        merge_queue.add(by.ada, bench.pull(pull.issue.number), false)
+        bench.work()
+        expect(bench.pull(pull.issue.number).is_merged()).to_be_true()
+      })
+
+      it('ignore wrong values and the names of GitHub', @{
+        bench.commit('ada', 'main', {
+          '.gitattributes': '*.sql tango-approvals=many\na.txt linguist-approvals=1\n*.md tango-approvals\n',
+        })
+        bench.commit('ada', 'fix', {
+          'a.txt': 'two\n',
+          'schema.sql': 'two\n',
+          'README.md': 'two\n',
+        })
+
+        expect(stopping(bench.open('ada', 'fix'))).to_be_empty()
+      })
+    })
+
+    describe('for labels', @{
+      before_each(@{
+        for name in ['Docs', 'needs design', 'web'] {
+          labels.create(by.ada, engine, { name, color: '#d33111' })
+        }
+
+        bench.commit('ada', 'main', {
+          '.gitattributes': '*.md tango-label=docs\nweb/** tango-label=web,needs%20design\n*.c tango-label=missing linguist-label=web\n',
+        })
+      })
+
+      it('are added to a new pull request', @{
+        bench.commit('ada', 'fix', { 'README.md': 'two\n', 'a.c': 'one\n' })
+
+        var pull = bench.open('ada', 'fix', {
+          labels: ['web'],
+        })
+
+        expect(labels_on(pull)).to_equal(['Docs', 'web'])
+
+        var events = timeline
+            .read(by.ada, pull.issue.id, 0, 50)
+            .filter(@(entry) => entry.kind == 'labeled')
+            .map(
+              @(entry) => [
+                entry.details.name,
+                entry.details.get('by_files', false),
+              ],
+            )
+
+        expect(events)
+            .to_equal([
+              ['web', false],
+              ['Docs', true],
+            ])
+      })
+
+      it('are added to the pull requests of people who only read', @{
+        var fork = fork_of('dee')
+
+        bench.commit('dee', 'fix', { 'web/a.css': 'one\n' }, { 'in': fork })
+        expect(labels_on(bench.open('dee', 'dee:fix')))
+            .to_equal(['needs design', 'web'])
+      })
+
+      it('are added for new files, but not again after someone removed them', @{
+        bench.commit('ada', 'fix', { 'README.md': 'two\n' })
+
+        var pull = bench.open('ada', 'fix')
+
+        triage.set_labels(by.cy, bench.pull(pull.issue.number).issue, [])
+        bench.commit('ada', 'fix', { 'README.md': 'three\n' })
+        expect(labels_on(pull)).to_be_empty()
+        bench.commit('ada', 'fix', { 'web/a.css': 'one\n' })
+        expect(labels_on(pull)).to_equal(['needs design', 'web'])
+      })
+    })
+
+    describe('for sizes', @{
+      var large = 'x' * 3000
+
+      before_each(@{
+        bench.commit('ada', 'main', {
+          '.gitattributes': '*.bin tango-max-size=2k\n*.txt linguist-max-size=1\n',
+          'old.txt': 'y' * 3000,
+        })
+      })
+
+      it('are checked when a branch changes', @{
+        expect(refusal(@() => bench.commit('ada', 'main', { 'a.bin': large })))
+            .to_be(
+              '.gitattributes limits the size of these files:\n  a.bin (2.9 KB, the limit is 2 KB)\nRemove them from your commits, or store them with Git LFS: https://git-lfs.com',
+            )
+        expect(refusal(@() => bench.commit('ada', 'fix', { 'a.bin': large })))
+            .to_contain('a.bin')
+        bench.commit('ada', 'fix', { 'a.bin': 'x' * 2048, 'a.txt': 'y' * 3000 })
+        expect(refusal(@() => bench.commit('ada', 'fix', { 'b.bin': large })))
+            .to_contain('b.bin')
+      })
+
+      it("don't change for a push that removes the limit", @{
+        expect(
+          refusal(
+            @() => bench.commit('ada', 'main', {
+              '.gitattributes': '',
+              'a.bin': large,
+            }),
+          ),
+        )
+            .to_contain('a.bin')
+        bench.commit('ada', 'main', { '.gitattributes': '' })
+        bench.commit('ada', 'main', { 'a.bin': large })
+      })
+
+      it('accept files that are in the branch already', @{
+        bench.commit('ada', 'main', { '.gitattributes': '' })
+        bench.commit('ada', 'main', { 'a.bin': large })
+        bench.commit('ada', 'main', {
+          '.gitattributes': '*.bin tango-max-size=2k\n',
+        })
+        bench.commit('ada', 'main', { 'a.txt': 'one\n' })
+        edits.create_branch(by.ada, engine, { name: 'other' })
+        bench.commit('ada', 'other', { 'a.txt': 'two\n' })
+        expect(stopping(bench.open('ada', 'other'))).to_be_empty()
+      })
+
+      it('are checked before a merge', @{
+        # A fork has the rules of its own branches.
+        var fork = fork_of('dee')
+
+        bench.commit('dee', 'main', { '.gitattributes': '' }, { 'in': fork })
+        bench.commit('dee', 'fix', { 'a.bin': large }, { 'in': fork })
+
+        var pull = bench.open('dee', 'dee:fix')
+
+        expect(stopping(pull)).to_equal([
+          'These files are too large: a.bin (2.9 KB, the limit is 2 KB).',
+        ])
+
+        for method in ['merge', 'squash', 'rebase'] {
+          expect(@() => merge('ada', pull, { method })).to_raise()
+        }
+
+        # A squash merge leaves out what a later commit has deleted.
+        bench.commit(
+          'dee',
+          'fix',
+          { 'a.bin': nil, 'a.txt': 'one\n' },
+          { 'in': fork },
+        )
+        expect(stopping(pull, 'merge')).to_have_length(1)
+        expect(@() => merge('ada', pull, { method: 'merge' })).to_raise()
+        expect(stopping(pull, 'squash')).to_be_empty()
+        expect(merge('ada', pull, { method: 'squash' }).is_merged())
+            .to_be_true()
+      })
+    })
+
+    it('have their mistakes shown', @{
+      labels.create(by.ada, engine, { name: 'docs', color: '#d33111' })
+      expect(
+        file_rules
+            .problems(
+              by.ada,
+              engine,
+              '*.md tango-label=Docs tango-approvals=3\n' +
+                  '*.c tango-approvals=11 tango-max-size=5x\n' +
+                  '# tango-approvals=no\n' +
+                  '*.h tango-label=a,b -tango-approvals tango-max-size=1.5m\r\n' +
+                  '*.o tango-label tango-max-size=500KB\n' +
+                  '*.p tango-label=a tango-generated tango-approvals\n',
+            )
+            .map(@(problem) => '${problem.line} ${problem.message}'),
+      )
+          .to_equal([
+            '2 tango-approvals must be a number between 1 and 10.',
+            '2 tango-max-size must be a size such as 500k, 50m or 1g.',
+            "4 These labels don't exist: a, b.",
+            '4 tango-max-size must be a size such as 500k, 50m or 1g.',
+            '5 tango-label must have the name of a label.',
+            "6 The label a doesn't exist.",
+            '6 tango-approvals must be a number between 1 and 10.',
+          ])
+    })
+  })
+}

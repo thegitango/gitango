@@ -53,11 +53,13 @@ secrets to anyone, so they can't be copied.
 Both names work in every workflow and action. Actions such as `actions/setup-node@v4` are
 downloaded from github.com, unless your administrator has turned this off.
 
-Two things are different:
+Some things are different:
 
 * Runners support Linux and macOS, so `runs-on: windows-latest` doesn't find one.
 * Actions that only talk to github.com, such as the ones that publish to GitHub Packages,
   don't work here.
+* The command `gh` isn't installed in the images of the runner. Use the
+  [API](api.md), or install it in a step.
 
 ## Push your repository
 
@@ -83,8 +85,13 @@ git lfs push --all https://git.example.com/ada/engine.git
 
 ## Switch to Gitango's names
 
-We recommend this once you work on Gitango. New features may only support
-`.tango` and `tango-`.
+We recommend this once you work on Gitango. These features only work with its own names:
+
+| Feature | Name |
+| --- | --- |
+| [Require approvals for some files](rules.md#approvals) | `tango-approvals` |
+| [Label pull requests by their files](rules.md#labels) | `tango-label` |
+| [Limit the size of files](rules.md#sizes) | `tango-max-size` |
 
 ```sh
 git mv .github .tango

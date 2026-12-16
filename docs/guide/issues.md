@@ -62,6 +62,9 @@ Labels**. You need write access.
 Owners of an organization can choose the labels of its new repositories in
 **Settings > Labels**.
 
+Pull requests can get labels automatically, [based on the files they
+change](rules.md#labels).
+
 ### Milestones
 
 1. Go to **Issues > Milestones** and select **New milestone**.

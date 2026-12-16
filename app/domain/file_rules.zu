@@ -1,0 +1,506 @@
+/**
+ * @module app.domain.file_rules
+ *
+ * The rules that `.gitattributes` sets for files:
+ *
+ * - `tango-approvals=2`, how many approvals a pull request needs to change them
+ * - `tango-label=docs,web`, the labels that a pull request gets if it changes them
+ * - `tango-max-size=50m`, how large they can be
+ *
+ * They're always read from the branch that changes, as it was before. Otherwise a
+ * pull request or a push could change its own rules.
+ */
+
+import ..git
+import ..git.attributes
+import ..git.diffs
+import ..git.store
+import ..words { counted, file_size }
+
+/**
+ * The most approvals that a file can need.
+ *
+ * @type number
+ */
+var MOST_APPROVALS = 10
+
+# The bytes of each unit of a size.
+var _UNITS = { '': 1, k: 1024, m: 1048576, g: 1073741824 }
+
+# How many files a message lists.
+var _SHOWN = 3
+
+# How many commits are searched at once.
+var _AT_ONCE = 500
+
+# The commits whose `.gitattributes` files have an attribute.
+def _used_in(folder, commits, name, env) {
+  var found = {}
+  var at = 0
+
+  while at < commits.length() {
+    var lines = git
+        .run(
+          ['grep', '--files-with-matches', '-z', '--fixed-strings', name] +
+              commits[at, (at + _AT_ONCE).min(commits.length())] +
+              ['--', ':(glob)**/.gitattributes'],
+          {
+            folder,
+            env,
+            allow: [1],
+          },
+        )
+        .output
+        .to_string()
+        .split('\x00')
+
+    for line in lines {
+      if line.length() > 40 {
+        found.set(line[0, 40], true)
+      }
+    }
+
+    at += _AT_ONCE
+  }
+
+  return found
+}
+
+# The values of an attribute by path, without the files that don't have one.
+def _values(folder, commit, paths, name, env) {
+  var found = {}
+
+  if paths.is_empty() {
+    return found
+  }
+
+  for path, values in attributes.read(folder, commit, paths, [name], env) {
+    if !['set', 'unset'].contains(values[name]) {
+      found[path] = values[name]
+    }
+  }
+
+  return found
+}
+
+# The number of approvals in a value, or `nil` if it isn't one.
+def _approvals_in(value) {
+  var count = value.match('/^\\d{1,2}$/') ? value.to_number() : 0
+
+  return count >= 1 and count <= MOST_APPROVALS ? count : nil
+}
+
+# The bytes of a size such as `50m`, or `nil` if it isn't one.
+def _size_in(value) {
+  var parts = value.lower().match('/^(\\d{1,12})([kmg]?)b?$/')
+
+  return parts ? parts[1].to_number() * _UNITS[parts[2]] : nil
+}
+
+# The names of labels in a value. A space in a name is written as `%20`, because the
+# values of attributes can't contain any.
+def _labels_in(value) {
+  return value
+      .split(',')
+      .map(@(name) => name.replace('%20', ' ', false).trim())
+      .filter(@(name) => !name.is_empty())
+}
+
+# The first few paths of a list as text, and how many more there are.
+def _some(paths) {
+  var rest = paths.length() - _SHOWN
+
+  return ', '.join(paths.take(_SHOWN)) +
+      (rest > 0 ? ' and ${counted(rest, "more file")}' : '')
+}
+
+/**
+ * The files that differ between two commits, with the old paths of renamed ones.
+ *
+ * @param string folder: the repository
+ * @param string start
+ * @param string head
+ * @returns list: the paths
+ */
+def changed(folder: string, start: string, head: string) {
+  var found = {}
+
+  for change in diffs.changes(folder, start, head) {
+    found[change.path] = true
+    found[change.old_path] = true
+  }
+
+  return found.keys()
+}
+
+/**
+ * How many approvals the files of a pull request need.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @param string rules: the commit whose `.gitattributes` counts
+ * @returns ?dict: `needed`, the highest number, and `paths`, the files that need it.
+ *    `nil` if no file has a number.
+ */
+def approvals_for(context, pull, rules: string) {
+  var folder = store.path_of(context.config, pull.issue.repository_id)
+
+  if _used_in(folder, [rules], 'tango-approvals', nil).is_empty() {
+    return nil
+  }
+
+  var needed = 0
+  var paths = []
+
+  for path, value in _values(
+    folder,
+    rules,
+    changed(folder, pull.start_commit, pull.head_commit),
+    'tango-approvals',
+    nil,
+  ) {
+    var count = _approvals_in(value)
+
+    if count == nil or count < needed {
+      continue
+    }
+
+    if count > needed {
+      needed = count
+      paths = []
+    }
+
+    paths.append(path)
+  }
+
+  return needed == 0 ? nil : { needed, paths: paths.sort() }
+}
+
+/**
+ * The labels for a pull request.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @param ?dict before: `start_commit` and `head_commit` before new commits were
+ *    pushed. The labels of the files that it changed then are left out, because
+ *    someone may have removed them.
+ * @returns list: the names
+ */
+def labels_for(context, pull, before: ?dict) {
+  var folder = store.path_of(context.config, pull.issue.repository_id)
+
+  if _used_in(folder, [pull.base_commit], 'tango-label', nil).is_empty() {
+    return []
+  }
+
+  var names_for = @(start, head) {
+    var found = []
+
+    for value in _values(
+      folder,
+      pull.base_commit,
+      changed(folder, start, head),
+      'tango-label',
+      nil,
+    ).values() {
+      found.extend(_labels_in(value))
+    }
+
+    return found.unique()
+  }
+  var known = before == nil
+      ? []
+      : names_for(before.start_commit, before.head_commit)
+
+  return names_for(
+    pull.start_commit,
+    pull.head_commit,
+  ).filter(@(name) => !known.contains(name))
+}
+
+/**
+ * The text for the approvals that files need.
+ *
+ * @param dict found: from `approvals_for()`
+ * @param number count: how many there are
+ * @returns string
+ */
+def approvals_text(found: dict, count: number) {
+  return found.needed == 1
+      ? '${_some(found.paths)} can only be changed with an approval from someone with write access.'
+      : '${_some(found.paths)} can only be changed with ${found.needed} approvals from people with write access, and there ${count == 1 ? "is" : "are"} ${count}.'
+}
+
+# The new files in commits: the paths by the hash of the content. The ones in `known`
+# aren't new.
+def _added_by(folder, commit, known, env) {
+  var found = {}
+
+  for line in git.lines(
+    ['rev-list', '--objects', commit, '--not'] + known + ['--'],
+    { folder, env },
+  ) {
+    if line.length() > 41 {
+      found.set(line[0, 40], line[41,])
+    }
+  }
+
+  return found
+}
+
+# The same for what differs between two commits.
+def _added_between(folder, start, head) {
+  var found = {}
+
+  for change in diffs.changes(folder, start, head) {
+    if change.id != nil and change.id != change.old_id {
+      found.set(change.id, change.path)
+    }
+  }
+
+  return found
+}
+
+# The sizes of files, as `{ path, size }`.
+def _sizes(folder, files, env) {
+  if files.is_empty() {
+    return []
+  }
+
+  var found = []
+
+  for line in git
+      .run(
+        ['cat-file', '--batch-check=%(objecttype) %(objectsize) %(objectname)'],
+        { folder, env, input: '\n'.join(files.keys()) + '\n' },
+      )
+      .output
+      .to_string()
+      .split('\n') {
+    # The list of files also has folders.
+    if line.starts_with('blob ') {
+      var parts = line.split(' ')
+
+      found.append({ path: files[parts[2]], size: parts[1].to_number() })
+    }
+  }
+
+  return found
+}
+
+# The files that are larger than they can be.
+def _too_large(folder, rules, added, env) {
+  var files = _sizes(folder, added, env)
+  var limits = _values(
+    folder,
+    rules,
+    files.map(@(each) => each.path).unique(),
+    'tango-max-size',
+    env,
+  )
+  var found = []
+
+  for each in files {
+    var limit = limits.contains(each.path) ? _size_in(limits[each.path]) : nil
+
+    if limit != nil and each.size > limit {
+      found.append({ path: each.path, size: each.size, limit })
+    }
+  }
+
+  return found
+}
+
+/**
+ * The new files of a push or merge that are larger than they can be.
+ *
+ * @param string folder: the repository
+ * @param list changes: of branches, as `{ ref, before, after }`
+ * @param dict given: `home`, the latest commit of the default branch, `env`, the
+ *    environment for Git to read new objects, and `is_merge`, whether a pull request
+ *    is merged
+ * @returns list: a list of `{ path, size, limit }`
+ */
+def in_push(folder: string, changes: list, given: dict) {
+  var rules_for = @(change) => change.before == store.NOTHING
+      ? given.home
+      : change.before
+  var used = _used_in(
+    folder,
+    changes.map(rules_for).unique(),
+    'tango-max-size',
+    given.env,
+  )
+  var found = []
+
+  for change in changes {
+    var rules = rules_for(change)
+
+    if !used.contains(rules) {
+      continue
+    }
+
+    # The files of a pull request are in the repository already. The ones of other
+    # branches were checked when they were pushed.
+    var known = [rules]
+
+    if change.before == store.NOTHING {
+      known = ['--branches', '--tags']
+    } else if !given.is_merge {
+      known.append(given.home)
+    }
+
+    found.extend(
+      _too_large(
+        folder,
+        rules,
+        _added_by(folder, change.after, known, given.env),
+        given.env,
+      ),
+    )
+  }
+
+  return found
+}
+
+/**
+ * The files of a pull request that are larger than they can be.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @param string method: how it's merged
+ * @returns list: a list of `{ path, size, limit }`
+ */
+def in_pull(context, pull, method: string) {
+  var folder = store.path_of(context.config, pull.issue.repository_id)
+
+  if _used_in(folder, [pull.base_commit], 'tango-max-size', nil).is_empty() {
+    return []
+  }
+
+  # A squash merge leaves out files that a later commit has deleted.
+  return _too_large(
+    folder,
+    pull.base_commit,
+    method == 'squash'
+        ? _added_between(folder, pull.start_commit, pull.head_commit)
+        : _added_by(folder, pull.head_commit, [pull.base_commit], nil),
+    nil,
+  )
+}
+
+/**
+ * Describes a file that is too large.
+ *
+ * @param dict found: from `in_push()` or `in_pull()`
+ * @returns string
+ */
+def size_text(found: dict) {
+  var size = file_size(found.size)
+  var limit = file_size(found.limit)
+
+  if size == limit {
+    size = counted(found.size, 'byte')
+    limit = counted(found.limit, 'byte')
+  }
+
+  return '${found.path} (${size}, the limit is ${limit})'
+}
+
+/**
+ * What stops a pull request from being merged.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @param dict given: `rules`, the commit whose `.gitattributes` counts, `count`, a
+ *    function that returns how many approvals there are, and `method`, how it's merged,
+ *    or `nil` if the sizes of files are checked later
+ * @returns list: a list of `{ kind, text }`, as in `requirements.of_rules()`
+ */
+def missing(context, pull, given: dict) {
+  var found = []
+  var approvals = approvals_for(context, pull, given.rules)
+
+  if approvals != nil {
+    var count_of = given.count
+    var count = count_of()
+
+    if count < approvals.needed {
+      found.append({
+        kind: 'approvals',
+        needed: approvals.needed,
+        count,
+        text: approvals_text(approvals, count),
+      })
+    }
+  }
+
+  var large = given.method == nil ? [] : in_pull(context, pull, given.method)
+
+  if !large.is_empty() {
+    var rest = large.length() - _SHOWN
+
+    found.append({
+      kind: 'file_size',
+      text: 'These files are too large: ${", ".join(large.take(_SHOWN).map(size_text))}${rest > 0 ? " and ${counted(rest, 'more file')}" : ""}.',
+    })
+  }
+
+  return found
+}
+
+/**
+ * The mistakes in a `.gitattributes` file, to show next to it.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string text
+ * @returns list: a list of `{ line, message }`
+ */
+def problems(context, repository, text: string) {
+  import .labels
+
+  var found = []
+  var known = labels.of(context, repository).map(@(label) => label.lower_name)
+
+  for position, line in text.replace('\r\n', '\n', false).split('\n') {
+    if line.trim().starts_with('#') {
+      continue
+    }
+
+    var words = line.matches('/(?<=\\s)(tango-[a-z-]+)(?:=(\\S*))?(?=\\s|$)/')
+
+    if !words {
+      continue
+    }
+
+    for index, name in words[1] {
+      var value = words[2][index]
+      var given = value == nil ? '' : value
+      var message = nil
+
+      if name == 'tango-approvals' and _approvals_in(given) == nil {
+        message = 'tango-approvals must be a number between 1 and ${MOST_APPROVALS}.'
+      } else if name == 'tango-max-size' and _size_in(given) == nil {
+        message = 'tango-max-size must be a size such as 500k, 50m or 1g.'
+      } else if name == 'tango-label' {
+        var missing = _labels_in(given)
+            .filter(@(label) => !known.contains(label.lower()))
+
+        if _labels_in(given).is_empty() {
+          message = 'tango-label must have the name of a label.'
+        } else if !missing.is_empty() {
+          message = missing.length() == 1
+              ? "The label ${missing[0]} doesn't exist."
+              : "These labels don't exist: ${', '.join(missing)}."
+        }
+      }
+
+      if message != nil {
+        found.append({ line: position + 1, message })
+      }
+    }
+  }
+
+  return found
+}

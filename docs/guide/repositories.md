@@ -97,8 +97,9 @@ branches:
 To share templates between all your repositories, add them to the folder `.tango`
 of a repository that is also named `.tango`.
 
-Attributes such as `tango-language` in `.gitattributes` change how
-[files are counted and highlighted](code.md#languages).
+The attributes in `.gitattributes` change how files
+[are counted and highlighted](code.md#languages), and set
+[rules for them](rules.md#rules-for-files).
 
 > [!TIP]
 > Moving from GitHub? Your repository works as it is. See
