@@ -41,6 +41,7 @@ Gitango. Set their API URL to `https://git.example.com/api/v3`.
 | `GET /user/ssh_signing_keys` | List your SSH signing keys |
 | `GET /user/gpg_keys` | List your GPG keys |
 | `GET /user/followers`, `GET /user/following` | List your followers and the people you follow |
+| `GET /user/audit-log` | List the events in your security log, such as sign ins and new keys |
 | `GET /users` | List users |
 | `GET /users/:name` | Get a user or organization |
 | `GET /users/:name/keys` | List a user's public SSH keys |
@@ -121,6 +122,15 @@ Roles have the same names as in the GitHub API: `admin` for owners, and `member`
 | `GET /user/repository_transfers` | List the repositories that others want to transfer to you |
 | `PATCH /user/repository_transfers/:id`, `DELETE /user/repository_transfers/:id` | Accept or decline a repository |
 | `GET /repos/:owner/:repo/keys` | List deploy keys |
+
+Deleted repositories can be restored for 30 days. For an organization, replace `/user`
+with `/orgs/:org`.
+
+| Endpoint | Description |
+| --- | --- |
+| `GET /user/deleted-repositories` | List your deleted repositories |
+| `POST /user/deleted-repositories/:id/restore` | Restore a repository |
+| `DELETE /user/deleted-repositories/:id` | Permanently delete a repository |
 
 ### Files
 
@@ -469,6 +479,7 @@ client secret with Basic authentication, and the token as `access_token` in the 
 | `GET /user/subscriptions` | List the repositories you watch |
 | `GET /repos/:owner/:repo/subscribers` | List the people who watch a repository |
 | `PUT /repos/:owner/:repo/subscription`, `DELETE /repos/:owner/:repo/subscription` | Watch, ignore or stop watching a repository |
+| `GET /user/notification-settings`, `PATCH /user/notification-settings` | Get or change which emails you get |
 | `GET /user/blocks`, `PUT /user/blocks/:name`, `DELETE /user/blocks/:name` | List, block or unblock users. For an organization, use `/orgs/:org/blocks`. |
 
 ### Server
@@ -478,6 +489,39 @@ client secret with Basic authentication, and the token as `access_token` in the 
 | `GET /gitignore/templates`, `GET /licenses` | List `.gitignore` templates and licenses |
 | `GET /rate_limit` | Get your rate limit |
 | `GET /meta` | Get the server name, version and SSH fingerprints |
+
+### Administration
+
+Only administrators can use these endpoints, with a token that has the `server:admin`
+permission.
+
+| Endpoint | Description |
+| --- | --- |
+| `GET /admin/users` | List users. Add `?q=` to search by name, username or email address. |
+| `POST /admin/users` | Create a user. Without a password, the response has a link to choose one. |
+| `GET /admin/users/:name`, `DELETE /admin/users/:name` | Get or delete a user |
+| `PUT /admin/users/:name/password` | Change the password of a user |
+| `POST /admin/users/:name/password-link` | Create a link to choose a new password |
+| `DELETE /admin/users/:name/sessions` | Sign a user out of all devices |
+| `DELETE /admin/users/:name/two-factor` | Turn off two factor authentication for a user |
+| `PUT /users/:name/site_admin`, `DELETE /users/:name/site_admin` | Make a user an administrator, or remove the role |
+| `PUT /users/:name/suspended`, `DELETE /users/:name/suspended` | Suspend or unsuspend a user |
+| `GET /admin/invitations`, `POST /admin/invitations` | List the invitations to sign up, or invite someone |
+| `DELETE /admin/invitations/:id` | Revoke an invitation |
+| `GET /admin/organizations` | List organizations with their owners |
+| `PUT /admin/organizations/:org/membership` | Become an owner of an organization |
+| `DELETE /admin/organizations/:org` | Delete an organization |
+| `GET /admin/repositories` | List the repositories of everyone |
+| `DELETE /admin/repositories/:id` | Delete a repository |
+| `GET /admin/deleted-repositories` | List deleted repositories. Restore and delete them the same way as your own. |
+| `GET /admin/settings`, `PATCH /admin/settings` | Get or change who can sign up, create organizations and create OAuth apps |
+| `GET /admin/audit-log` | List the events of all users and organizations. Add `?name=` for one of them. |
+| `GET /admin/stats` | Get the number of users, repositories and jobs |
+| `GET /admin/email` | Get the email settings, without passwords |
+| `POST /admin/email/tests` | Send a test email |
+| `POST /admin/email/inbox-tests` | Check the connection to the mailbox for replies |
+| `GET /admin/email/failed` | List the emails that couldn't be delivered |
+| `POST /admin/email/failed/:id/attempts` | Send a failed email again |
 
 ## Examples
 
@@ -658,6 +702,17 @@ curl https://git.example.com/api/v1/repos/ada/engine/hooks \
   }'
 ```
 
+### Create a user
+
+Administrators can create accounts. Without `password`, the response contains
+`password_url`, a link where the user can choose one:
+
+```sh
+curl https://git.example.com/api/v1/admin/users \
+  --header "Authorization: Bearer gtp_..." \
+  --json '{"login": "brook", "email": "brook@example.com"}'
+```
+
 ### Upload a file to a release
 
 Send the file as the request body:
@@ -673,7 +728,7 @@ curl "https://git.example.com/api/v1/repos/ada/engine/releases/12/assets?name=en
 
 | Permission | Access |
 | --- | --- |
-| `account:read` | Read your profile, email addresses and keys |
+| `account:read` | Read your profile, email addresses, keys and security log |
 | `account:write` | Read and update your profile, email addresses and keys |
 | `org:read` | View your organizations, their members and teams |
 | `org:write` | Invite people, and manage members and teams |
@@ -681,7 +736,7 @@ curl "https://git.example.com/api/v1/repos/ada/engine/releases/12/assets?name=en
 | `repo:read` | View and clone your private repositories and internal ones, read issues, watch repositories and manage your notifications |
 | `repo:write` | Push to repositories, change files, branches, issues and releases, open, review and merge pull requests, report status checks, write comments, and create new repositories |
 | `repo:admin` | Full access, including settings, rules, webhooks, collaborators, deploy keys and deletion |
-| `server:admin` | Manage the server, its webhooks and OAuth apps. Only administrators can use it. |
+| `server:admin` | Manage the server, including users, settings, webhooks and OAuth apps. Only administrators can use it. |
 
 A token never has more access than you do. All tokens can read public
 repositories.

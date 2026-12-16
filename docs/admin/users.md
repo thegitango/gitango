@@ -1,6 +1,7 @@
 # Managing users
 
-You can manage users in **Administration > Users** or from the command line.
+You can manage users in **Administration > Users**, from the command line or with the
+[API](../guide/api.md#administration).
 
 ## Who can sign up
 

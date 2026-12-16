@@ -1,0 +1,678 @@
+import test { * }
+
+import ..app.db
+import ..app.domain.access_tokens
+import ..app.domain.accounts
+import ..app.domain.members
+import ..app.domain.organizations
+import ..app.domain.people
+import ..app.domain.repositories
+import ..app.domain.totp
+import ..app.domain.two_factor
+import ._support.api { Api }
+import ._support.browser { Browser }
+import ._support.databases { TestDatabase, label, servers }
+import ._support.gitango { Gitango }
+import ._support.people { PASSWORD, make, visitor, with_mail }
+
+for each in servers() {
+  var server = each
+
+  describe('The API for administrators on ${label(server)}', @{
+    var database = nil
+    var gitango = nil
+    var api = nil
+    var conn = nil
+    var settings = nil
+    var by = {}
+
+    before_all(@{
+      database = TestDatabase(server)
+      gitango = Gitango(database.settings({ 'api.limit': '0' }))
+      api = Api(gitango)
+      conn = db.open(database.config())
+      settings = with_mail(database, { url: gitango.url })
+    })
+
+    after_all(@{
+      if api != nil {
+        api.close()
+      }
+
+      if conn != nil {
+        conn.close()
+      }
+
+      if gitango != nil {
+        gitango.stop()
+      }
+
+      database.remove()
+    })
+
+    def token_for(name, scopes) {
+      return access_tokens.make(by[name], by[name].actor, {
+        name: 'Test',
+        scopes,
+        days: 7,
+      }).token
+    }
+
+    # Ada is the administrator.
+    before_each(@{
+      for table in [
+        'jobs',
+        'mails',
+        'mail_links',
+        'settings',
+        'rate_limits',
+        'held_names',
+        'audit_log',
+        'repositories',
+        'accounts',
+      ] {
+        conn.delete(table)
+      }
+
+      by = {}
+
+      var context = visitor(conn, settings)
+
+      for name in ['ada', 'ben', 'cleo'] {
+        by[name] = context.acting(make(context, name))
+      }
+
+      api.tokens['ada'] = token_for('ada', ['server:admin', 'account:write'])
+
+      for name in ['ben', 'cleo'] {
+        api.tokens[name] = token_for(name, ['repo:admin', 'account:write'])
+      }
+    })
+
+    def can_sign_in(name, password) {
+      var browser = Browser(gitango.url)
+
+      browser.open('/sign-in')
+      browser.send('/sign-in', { login: name, password })
+
+      var is_in = browser.path == '/'
+
+      browser.close()
+
+      return is_in
+    }
+
+    def account(name) {
+      return accounts.by_name(by.ada, name)
+    }
+
+    def sessions_of(name) {
+      return conn.count('sessions', { account_id: account(name).id })
+    }
+
+    # The latest entry in the audit log, as `[actor, action, account]`.
+    def last_entry() {
+      var entry = api.got('ada', 'GET', '/admin/audit-log?per_page=1')[0]
+
+      return [entry.actor, entry.action, entry.account]
+    }
+
+    describe('requires', @{
+      it('the server:admin permission', @{
+        for path in [
+          '/admin/stats',
+          '/admin/settings',
+          '/admin/audit-log',
+          '/admin/users',
+          '/admin/users/ben',
+          '/admin/invitations',
+          '/admin/organizations',
+          '/admin/repositories',
+          '/admin/deleted-repositories',
+          '/admin/email',
+          '/admin/email/failed',
+        ] {
+          api.got('ada', 'GET', path)
+          expect(api.refused(403, 'ben', 'GET', path))
+              .to_contain('server:admin')
+          api.refused(401, nil, 'GET', path)
+        }
+      })
+
+      it('an administrator, even if the token is older', @{
+        var path = '/admin/oauth-apps/all'
+
+        people.set_admin(by.ada, by.ben.actor, true)
+        by['ben'] = by.ben.acting(account('ben'))
+        api.tokens['ben'] = token_for('ben', ['server:admin'])
+        api.got('ben', 'GET', path)
+        api.got('ada', 'DELETE', '/users/ben/site_admin')
+
+        for each in [path, '/admin/users', '/admin/settings'] {
+          expect(api.refused(403, 'ben', 'GET', each))
+              .to_be('Only administrators can do this.')
+        }
+      })
+    })
+
+    describe('for users', @{
+      it('lists, searches and shows them', @{
+        expect(api.list('ada', '/admin/users', 'login'))
+            .to_equal(['cleo', 'ben', 'ada'])
+        expect(api.list('ada', '/admin/users?q=BEN%40example', 'login'))
+            .to_equal(['ben'])
+        expect(api.list('ada', '/admin/users?per_page=1&page=2', 'login'))
+            .to_equal(['ben'])
+
+        var ada = api.got('ada', 'GET', '/admin/users/ada')
+
+        expect([ada.login, ada.email, ada.site_admin, ada.suspended_at])
+            .to_equal(['ada', 'ada@example.com', true, nil])
+        expect(api.refused(404, 'ada', 'GET', '/admin/users/nobody'))
+            .to_be('User nobody not found.')
+      })
+
+      it('creates one with a password', @{
+        var made = api.got('ada', 'POST', '/admin/users', {
+          login: 'dara',
+          email: 'dara@example.com',
+          password: PASSWORD,
+          site_admin: true,
+        })
+
+        expect(made.site_admin).to_be_true()
+        expect(made.contains('password_url')).to_be_false()
+        expect(can_sign_in('dara', PASSWORD)).to_be_true()
+      })
+
+      it('creates one who chooses a password through a link', @{
+        var made = api.got('ada', 'POST', '/admin/users', {
+          login: 'dara',
+          email: 'dara@example.com',
+        })
+        var browser = Browser(gitango.url)
+        var path = made.password_url.replace(gitango.url, '', false)
+
+        browser.open(path)
+        browser.send(path, { password: 'another walk in the rain' })
+        browser.close()
+        expect(can_sign_in('dara', 'another walk in the rain')).to_be_true()
+      })
+
+      it('reports wrong fields', @{
+        def refuse(given) {
+          return api.refused(422, 'ada', 'POST', '/admin/users', given)
+        }
+
+        expect(refuse({ email: 'dara@example.com' })).to_start_with('login: ')
+        expect(refuse({ login: 'ben', email: 'dara@example.com' }))
+            .to_be('login: The username ben is already taken.')
+        expect(refuse({ login: 'dara', email: 'dara' }))
+            .to_start_with('email: ')
+        expect(
+          refuse({ login: 'dara', email: 'dara@example.com', password: 'abc' }),
+        ).to_start_with('password: ')
+      })
+
+      it('changes a password and signs the user out', @{
+        expect(can_sign_in('ben', PASSWORD)).to_be_true()
+        expect(sessions_of('ben')).to_be(1)
+        api.got('ada', 'PUT', '/admin/users/ben/password', {
+          password: 'another walk in the rain',
+        })
+        expect(sessions_of('ben')).to_be(0)
+        expect(can_sign_in('ben', PASSWORD)).to_be_false()
+        expect(can_sign_in('ben', 'another walk in the rain')).to_be_true()
+        expect(
+          api.refused(422, 'ada', 'PUT', '/admin/users/ben/password', {
+            password: 'short',
+          }),
+        )
+            .to_start_with('password: ')
+      })
+
+      it('creates a link for a new password', @{
+        var link = api.got('ada', 'POST', '/admin/users/ben/password-link').url
+        var browser = Browser(gitango.url)
+        var path = link.replace(gitango.url, '', false)
+
+        browser.open(path)
+        browser.send(path, { password: 'another walk in the rain' })
+        browser.close()
+        expect(can_sign_in('ben', 'another walk in the rain')).to_be_true()
+      })
+
+      it('signs one out of all devices', @{
+        can_sign_in('ben', PASSWORD)
+        expect(sessions_of('ben')).to_be(1)
+        api.got('ada', 'DELETE', '/admin/users/ben/sessions')
+        expect(sessions_of('ben')).to_be(0)
+        expect(last_entry()).to_equal(['ada', 'session.end_all', 'ben'])
+      })
+
+      it('turns off two factor authentication', @{
+        var secret = totp.new_secret()
+
+        two_factor.turn_on(
+          by.ben,
+          by.ben.actor,
+          secret,
+          totp.code_at(secret, totp.step_at(time())),
+        )
+        expect(
+          api.got('ada', 'GET', '/admin/users/ben').two_factor_authentication,
+        ).to_be_true()
+        api.got('ada', 'DELETE', '/admin/users/ben/two-factor')
+        expect(
+          api.got('ada', 'GET', '/admin/users/ben').two_factor_authentication,
+        ).to_be_false()
+      })
+
+      it('adds and removes administrators, but keeps the last one', @{
+        api.got('ada', 'PUT', '/users/ben/site_admin')
+        expect(account('ben').is_admin).to_be_true()
+        api.got('ada', 'DELETE', '/users/ben/site_admin')
+        expect(account('ben').is_admin).to_be_false()
+        expect(api.refused(409, 'ada', 'DELETE', '/users/ada/site_admin'))
+            .to_start_with('ada is the only administrator.')
+        api.refused(409, 'ada', 'PUT', '/users/ada/suspended')
+        api.refused(409, 'ada', 'DELETE', '/admin/users/ada')
+      })
+
+      it('suspends and unsuspends one', @{
+        api.got('ada', 'PUT', '/users/ben/suspended')
+        api.refused(401, 'ben', 'GET', '/user')
+        api.refused(404, 'ada', 'GET', '/users/ben')
+
+        var ben = api.got('ada', 'GET', '/admin/users/ben')
+
+        expect(ben.suspended_at).not.to_be(nil)
+        api.got('ada', 'DELETE', '/users/ben/suspended')
+        expect(api.got('ada', 'GET', '/admin/users/ben').suspended_at)
+            .to_be(nil)
+        expect(can_sign_in('ben', PASSWORD)).to_be_true()
+      })
+
+      it('deletes one', @{
+        repositories.create(by.ben, { name: 'kite', visibility: 'public' })
+        api.got('ada', 'DELETE', '/admin/users/ben')
+        expect(account('ben')).to_be(nil)
+        api.refused(404, nil, 'GET', '/repos/ben/kite')
+        expect(last_entry()).to_equal(['ada', 'account.delete', 'ben'])
+      })
+    })
+
+    it('invites people to sign up', @{
+      var path = '/admin/invitations'
+      var sent = api.got('ada', 'POST', path, { email: 'dara@example.com' })
+
+      expect([sent.email, sent.inviter]).to_equal(['dara@example.com', 'ada'])
+      expect(sent.url).to_contain('/sign-up?invitation=')
+      expect(api.list('ada', path, 'id')).to_equal([sent.id])
+      expect(
+        api.refused(422, 'ada', 'POST', path, { email: 'ben@example.com' }),
+      ).to_be('email: ben already has an account with this address.')
+      api.got('ada', 'DELETE', '${path}/${sent.id}')
+      expect(api.got('ada', 'GET', path)).to_equal([])
+      api.refused(404, 'ada', 'DELETE', '${path}/${sent.id}')
+    })
+
+    describe('for organizations', @{
+      before_each(@{
+        organizations.create(by.ben, by.ben.actor, { name: 'acme' })
+        organizations.create(by.cleo, by.cleo.actor, { name: 'lumen' })
+      })
+
+      it('lists and searches them', @{
+        expect(
+          api
+              .list('ada', '/admin/organizations', 'login')
+              .sort(@(a, b) => a.compare(b)),
+        )
+            .to_equal(['acme', 'lumen'])
+
+        var found = api.got('ada', 'GET', '/admin/organizations?q=ACME')
+
+        expect(
+          found.map(@(each) {
+            return [each.login, each.owners, each.members, each.repositories]
+          }),
+        ).to_equal([
+          [
+            'acme',
+            ['ben'],
+            1,
+            0,
+          ],
+        ])
+      })
+
+      it('makes the administrator an owner', @{
+        api.got('ada', 'PUT', '/admin/organizations/acme/membership')
+        expect(api.got('ada', 'GET', '/admin/organizations?q=acme')[0].owners)
+            .to_contain('ada')
+        api.refused(404, 'ada', 'PUT', '/admin/organizations/ben/membership')
+      })
+
+      it('deletes one', @{
+        api.got('ada', 'DELETE', '/admin/organizations/acme')
+        expect(account('acme')).to_be(nil)
+        api.refused(404, 'ada', 'DELETE', '/admin/organizations/ben')
+      })
+    })
+
+    it('lists and deletes the repositories of others', @{
+      var kite = repositories.create(by.ben, {
+        name: 'kite',
+        visibility: 'private',
+      })
+
+      repositories.create(by.cleo, { name: 'loom', visibility: 'public' })
+      expect(api.list('ada', '/admin/repositories?q=ben', 'full_name'))
+          .to_equal(['ben/kite'])
+      expect(api.list('ada', '/admin/repositories?per_page=1', 'full_name'))
+          .to_equal(['cleo/loom'])
+      api.got('ada', 'DELETE', '/admin/repositories/${kite.id}')
+      expect(api.list('ada', '/admin/repositories', 'name')).to_equal(['loom'])
+      api.refused(404, 'ada', 'DELETE', '/admin/repositories/${kite.id}')
+    })
+
+    it('counts users, repositories and jobs', @{
+      people.suspend(by.ada, by.cleo.actor)
+      repositories.create(by.ben, { name: 'kite', visibility: 'private' })
+
+      var stats = api.got('ada', 'GET', '/admin/stats')
+
+      expect(stats.users.total).to_be(3)
+      expect(stats.users.admins).to_be(1)
+      expect(stats.users.suspended).to_be(1)
+      expect(stats.repositories).to_be(1)
+    })
+
+    describe('for settings', @{
+      it('returns and changes them', @{
+        expect(api.got('ada', 'GET', '/admin/settings')).to_equal({
+          sign_up: 'open',
+          sign_up_domains: [],
+          email_confirmation: 'auto',
+          organization_creators: 'everyone',
+          oauth_app_creators: 'everyone',
+        })
+        api.got('ada', 'PATCH', '/admin/settings', {
+          sign_up: 'invite',
+          sign_up_domains: ['@Example.com'],
+        })
+        expect(
+          api.got('ada', 'PATCH', '/admin/settings', {
+            email_confirmation: 'never',
+            organization_creators: 'admins',
+            sign_up: nil,
+          }),
+        )
+            .to_equal({
+              sign_up: 'invite',
+              sign_up_domains: ['example.com'],
+              email_confirmation: 'never',
+              organization_creators: 'admins',
+              oauth_app_creators: 'everyone',
+            })
+        api.got('ada', 'PATCH', '/admin/settings', {
+          email_confirmation: 'auto',
+        })
+        expect(api.got('ada', 'GET', '/admin/settings').email_confirmation)
+            .to_be('auto')
+      })
+
+      it('reports wrong values', @{
+        for name, message in {
+          sign_up: 'sign_up must be open, invite or closed.',
+          email_confirmation: 'email_confirmation must be auto, always or never.',
+          organization_creators: 'organization_creators must be everyone or admins.',
+          oauth_app_creators: 'oauth_app_creators must be everyone or admins.',
+        } {
+          expect(
+            api.refused(422, 'ada', 'PATCH', '/admin/settings', {
+              '${name}': 'maybe',
+            }),
+          )
+              .to_be('${name}: ${message}')
+        }
+
+        expect(
+          api.refused(422, 'ada', 'PATCH', '/admin/settings', {
+            sign_up_domains: ['example'],
+          }),
+        ).to_be("sign_up_domains: example isn't a valid domain.")
+      })
+    })
+
+    describe('for email', @{
+      it('shows that it is not set up', @{
+        expect(api.got('ada', 'GET', '/admin/email').enabled).to_be_false()
+        expect(
+          api.refused(409, 'ada', 'POST', '/admin/email/tests', {
+            email: 'ada@example.com',
+          }),
+        )
+            .to_be('No mail server is configured. Set mail.url first.')
+        expect(api.refused(409, 'ada', 'POST', '/admin/email/inbox-tests'))
+            .to_be('No mailbox is configured. Set mail.inbox_url first.')
+      })
+
+      it('shows how it is set up without passwords', @{
+        var other = Gitango(
+          database.settings({
+            'mail.url': 'smtp://post:open%20sesame@127.0.0.1:1',
+            'mail.inbox_url': 'imap://replies:open%20sesame@127.0.0.1:1',
+            'mail.reply_address': 'replies@example.com',
+          }),
+        )
+        var there = Api(other)
+
+        there.tokens['ada'] = api.tokens.ada
+
+        var mail = there.got('ada', 'GET', '/admin/email')
+
+        expect([mail.server, mail.username])
+            .to_equal(['smtp://127.0.0.1:1', 'post'])
+        expect([mail.inbox, mail.inbox_username, mail.reply_address])
+            .to_equal(['imap://127.0.0.1:1', 'replies', 'replies@example.com'])
+        expect(
+          there.refused(422, 'ada', 'POST', '/admin/email/tests', {
+            email: 'ada',
+          }),
+        )
+            .to_start_with('email: ')
+        expect(
+          there.refused(409, 'ada', 'POST', '/admin/email/tests', {
+            email: 'ada@example.com',
+          }),
+        )
+            .to_start_with("We couldn't send the email: ")
+        there.close()
+        other.stop()
+      })
+
+      it('lists failed emails and sends them again', @{
+        api.got('ada', 'POST', '/admin/users', {
+          login: 'dara',
+          email: 'dara@example.com',
+        })
+        api.got('ada', 'PUT', '/admin/users/dara/password', {
+          password: PASSWORD,
+        })
+        conn.insert('mails', {
+          kind: 'test',
+          recipient: 'dara@example.com',
+          subject: 'Hello',
+          body_text: 'Hello',
+          body_html: 'Hello',
+          state: 'failed',
+          problem: 'The mail server closed the connection.',
+          created_at: db.now_ms(),
+        })
+
+        var failed = api.got('ada', 'GET', '/admin/email/failed')
+
+        expect(
+          failed.map(@(each) => [each.recipient, each.subject, each.error]),
+        )
+            .to_equal([
+              [
+                'dara@example.com',
+                'Hello',
+                'The mail server closed the connection.',
+              ],
+            ])
+
+        var path = '/admin/email/failed/${failed[0].id}/attempts'
+
+        expect(api.ask('ada', 'POST', path).status).to_be(202)
+        expect(api.got('ada', 'GET', '/admin/email/failed')).to_equal([])
+        expect(
+          api.refused(
+            404,
+            'ada',
+            'POST',
+            '/admin/email/failed/999999/attempts',
+          ),
+        )
+            .to_be('Email not found.')
+      })
+    })
+
+    describe('for deleted repositories', @{
+      var kite = nil
+      var loom = nil
+
+      before_each(@{
+        var acme = organizations.create(by.cleo, by.cleo.actor, {
+          name: 'acme',
+        })
+
+        kite = repositories.create(by.ben, {
+          name: 'kite',
+          visibility: 'private',
+        })
+        loom = repositories.create(by.cleo, {
+          name: 'loom',
+          owner: acme,
+          visibility: 'private',
+        })
+        repositories.delete(by.ben, kite)
+        repositories.delete(by.cleo, loom)
+      })
+
+      it('lists those of a user and restores them', @{
+        var path = '/user/deleted-repositories'
+
+        expect(api.list('ben', path, 'full_name')).to_equal(['ben/kite'])
+        expect(api.got('cleo', 'GET', path)).to_equal([])
+        api.refused(404, 'cleo', 'POST', '${path}/${kite.id}/restore')
+
+        # Cleo can restore it, but not as one of their own.
+        api.refused(404, 'cleo', 'POST', '${path}/${loom.id}/restore')
+        expect(api.got('ben', 'POST', '${path}/${kite.id}/restore').full_name)
+            .to_be('ben/kite')
+        api.got('ben', 'GET', '/repos/ben/kite')
+        api.refused(404, 'ben', 'POST', '${path}/${kite.id}/restore')
+      })
+
+      it('lists those of an organization for its owners', @{
+        var path = '/orgs/acme/deleted-repositories'
+
+        expect(api.list('cleo', path, 'full_name')).to_equal(['acme/loom'])
+        api.refused(404, 'ben', 'GET', path)
+        members.put(by.cleo, loom.owner, by.ben.actor, 'member')
+        api.refused(403, 'ben', 'GET', path)
+        api.refused(403, 'ben', 'POST', '${path}/${loom.id}/restore')
+        api.got('cleo', 'DELETE', '${path}/${loom.id}')
+        expect(api.got('cleo', 'GET', path)).to_equal([])
+        expect(conn.count('repositories', { id: loom.id })).to_be(0)
+      })
+
+      it('lists those of everyone for administrators', @{
+        var path = '/admin/deleted-repositories'
+
+        expect(api.list('ada', path, 'full_name').sort(@(a, b) => a.compare(b)))
+            .to_equal(['acme/loom', 'ben/kite'])
+        api.got('ada', 'POST', '${path}/${loom.id}/restore')
+        api.got('ada', 'DELETE', '${path}/${kite.id}')
+        expect(api.got('ada', 'GET', path)).to_equal([])
+        expect(api.list('ada', '/admin/repositories', 'full_name'))
+            .to_equal(['acme/loom'])
+      })
+
+      it('reports a name that is used again', @{
+        repositories.create(by.ben, { name: 'kite', visibility: 'private' })
+        expect(
+          api.refused(
+            409,
+            'ben',
+            'POST',
+            '/user/deleted-repositories/${kite.id}/restore',
+          ),
+        )
+            .to_be(
+              'There is another repository named ben/kite. Rename it first.',
+            )
+      })
+
+      it('respects tokens for certain repositories', @{
+        var path = '/user/deleted-repositories'
+        var wing = repositories.create(by.ben, {
+          name: 'wing',
+          visibility: 'private',
+        })
+
+        api.tokens['ben'] = access_tokens.make(by.ben, by.ben.actor, {
+          name: 'Only wing',
+          scopes: ['repo:admin'],
+          repositories: [wing],
+          days: 7,
+        }).token
+        expect(api.got('ben', 'GET', path)).to_equal([])
+        api.refused(404, 'ben', 'DELETE', '${path}/${kite.id}')
+      })
+    })
+
+    describe('for the own account', @{
+      it('returns the security log with IP addresses', @{
+        people.rename(by.ben, by.ben.actor, 'benno')
+
+        var entries = api.got('ben', 'GET', '/user/audit-log')
+
+        expect(entries[0].action).to_be('account.rename')
+        expect(entries[0].ip_address).to_be('10.0.0.9')
+        expect(
+          entries.every(@(entry) => ['ben', 'benno'].contains(entry.account)),
+        ).to_be_true()
+      })
+
+      it('returns and changes the notification settings', @{
+        var path = '/user/notification-settings'
+
+        expect(api.got('ben', 'GET', path)).to_equal({
+          email_participating: true,
+          email_watching: true,
+          email_own_activity: false,
+          watch_automatically: true,
+        })
+        api.got('ben', 'PATCH', path, {
+          email_watching: false,
+          email_own_activity: nil,
+        })
+        api.got('ben', 'PATCH', path, { watch_automatically: false })
+        expect(api.got('ben', 'GET', path)).to_equal({
+          email_participating: true,
+          email_watching: false,
+          email_own_activity: false,
+          watch_automatically: false,
+        })
+        expect(api.got('cleo', 'GET', path).email_watching).to_be_true()
+        expect(api.refused(422, 'ben', 'PATCH', path, { email_watching: 'no' }))
+            .to_start_with('email_watching: ')
+      })
+    })
+  })
+}
