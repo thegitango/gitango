@@ -1,0 +1,486 @@
+import test { * }
+
+import ..app.db
+import ..app.domain.action_settings
+import ..app.domain.check_results
+import ..app.domain.deployments
+import ..app.domain.environments
+import ..app.domain.repositories
+import ..app.domain.run_controls
+import ..app.domain.workflow_runs
+import ..app.domain.workflows
+import ..app.errors { Conflict, Forbidden }
+import ._support.actions { JOB, Workbench }
+import ._support.databases { label, servers }
+import ._support.people { problems_of }
+
+var DAY = 86400000
+
+def after_push(jobs) {
+  return 'name: Test\non: push\njobs:\n${jobs}'
+}
+
+for each in servers() {
+  var server = each
+
+  describe('Controlling runs on ${label(server)}', @{
+    var bench = nil
+    var by = nil
+
+    before_all(@{
+      bench = Workbench(server)
+    })
+
+    after_all(@{
+      bench.close()
+    })
+
+    before_each(@{
+      bench.reset()
+      by = bench.by
+    })
+
+    def cancel(name) {
+      run_controls.cancel(by[name], bench.engine, bench.run())
+      bench.work()
+    }
+
+    def repeat(name, given) {
+      run_controls.repeat(
+        by[name],
+        bench.engine,
+        bench.run(),
+        given == nil ? {} : given,
+      )
+      bench.work()
+    }
+
+    it('cancels the jobs that are waiting and tells runners to stop', @{
+      bench.workflow(
+        after_push(
+          '  build:\n${JOB}  lint:\n${JOB}  deploy:\n    needs: build\n${JOB}' +
+              '  clean:\n    needs: build\n    if: always()\n${JOB}',
+        ),
+      )
+      bench.start('build')
+      expect(@() => cancel('cy')).to_raise_instance_of(Forbidden)
+      cancel('ben')
+      expect(bench.states()).to_equal({
+        build: 'in_progress',
+        lint: 'cancelled',
+        deploy: 'pending',
+        clean: 'pending',
+      })
+      expect(bench.job('build').is_cancelled).to_be(true)
+      expect(bench.run().note).to_be('Cancelled by ben.')
+
+      # Cancelling again changes nothing.
+      cancel('ada')
+      expect(bench.run().note).to_be('Cancelled by ben.')
+      bench.finish('build', 'cancelled')
+      expect(bench.states().deploy).to_be('cancelled')
+      expect(bench.states().clean).to_be('queued')
+      bench.finish('clean')
+      expect(bench.state()).to_be('cancelled')
+      expect(@() => cancel('ben')).to_raise_instance_of(Conflict)
+    })
+
+    it('can end a run without waiting', @{
+      bench.workflow(
+        after_push('  build:\n${JOB}  clean:\n    if: always()\n${JOB}'),
+      )
+      bench.start('build')
+      run_controls.force_cancel(by.ben, bench.engine, bench.run())
+      bench.work()
+      expect(bench.states())
+          .to_equal({ build: 'cancelled', clean: 'cancelled' })
+      expect(bench.state()).to_be('cancelled')
+    })
+
+    it('cancels runs of workflows that use others', @{
+      bench.workflow(
+        'on: workflow_call\njobs:\n  a:\n${JOB}  b:\n    needs: a\n${JOB}',
+        'called.yml',
+      )
+      bench.clear()
+      bench.workflow(
+        after_push('  one:\n    uses: ./.tango/workflows/called.yml\n'),
+      )
+      bench.start('one / a')
+      cancel('ben')
+      bench.finish('one / a', 'cancelled')
+      expect(bench.states()).to_equal({
+        one: 'cancelled',
+        'one / a': 'cancelled',
+        'one / b': 'cancelled',
+      })
+      expect(bench.state()).to_be('cancelled')
+    })
+
+    it('repeats all jobs', @{
+      bench.workflow(
+        after_push('  build:\n${JOB}  test:\n    needs: build\n${JOB}'),
+      )
+      expect(@() => repeat('ben')).to_raise_instance_of(Conflict)
+      bench.finish('build')
+      bench.finish('test')
+      expect(@() => repeat('cy')).to_raise_instance_of(Forbidden)
+      repeat('ben', { is_debug: true })
+
+      var run = bench.run()
+
+      expect([run.attempt, run.state, run.conclusion, run.is_debug])
+          .to_equal([2, 'queued', nil, true])
+      expect([run.actor.name, run.starter.name]).to_equal(['ada', 'ben'])
+      expect(bench.states()).to_equal({ build: 'queued', test: 'pending' })
+      expect(
+        workflow_runs.jobs_of(by.ada, run, 1).map(@(job) => job.conclusion),
+      ).to_equal(['success', 'success'])
+
+      var before = workflow_runs.attempts_of(by.ada, run)
+
+      expect(
+        before.map(@(one) => [one.attempt, one.conclusion, one.starter.name]),
+      ).to_equal([
+        [1, 'success', 'ada'],
+      ])
+
+      # Checks of earlier attempts don't count.
+      var checks = check_results.of(by.ada, bench.engine.id, [run.head_commit])
+
+      expect(check_results.combined(checks[run.head_commit])).to_be('pending')
+    })
+
+    it('repeats the jobs that failed with the ones that need them', @{
+      bench.workflow(
+        after_push(
+          '  build:\n    outputs: { version: "1" }\n${JOB}' +
+              '  test:\n    needs: build\n    strategy:\n      fail-fast: false\n      matrix: { os: [a, b] }\n${JOB}' +
+              "  deploy:\n    needs: [build, test]\n    if: needs.build.outputs.version == '1'\n${JOB}",
+        ),
+      )
+      bench.finish('build', nil, nil, {
+        outputs: { version: '1' },
+      })
+      bench.finish('test (a)')
+      bench.finish('test (b)', 'failure')
+      expect(bench.state()).to_be('failure')
+      repeat('ben', { failed: true })
+      expect(bench.states()).to_equal({
+        build: 'success',
+        'test (a)': 'success',
+        'test (b)': 'queued',
+        deploy: 'pending',
+      })
+      expect(bench.job('build').attempt).to_be(1)
+      bench.finish('test (b)')
+      expect(bench.states().deploy).to_be('queued')
+      bench.finish('deploy')
+      expect(bench.state()).to_be('success')
+      expect(problems_message(@() => repeat('ben', { failed: true })))
+          .to_be('This run has no failed jobs.')
+    })
+
+    it('repeats a single job', @{
+      bench.workflow(
+        after_push(
+          '  build:\n${JOB}  test:\n    needs: build\n${JOB}  lint:\n${JOB}',
+        ),
+      )
+
+      for name in ['build', 'test', 'lint'] {
+        bench.finish(name)
+      }
+
+      var old = bench.job('build')
+
+      repeat('ben', { job: old })
+      expect(bench.states())
+          .to_equal({ build: 'queued', test: 'pending', lint: 'success' })
+      bench.finish('build')
+      bench.finish('test')
+      expect(problems_message(@() => repeat('ben', { job: old })))
+          .to_be('This job belongs to an earlier attempt.')
+    })
+
+    it('repeats the failed jobs of a workflow that another one uses', @{
+      bench.workflow(
+        'on: workflow_call\njobs:\n  a:\n${JOB}  b:\n${JOB}',
+        'called.yml',
+      )
+      bench.clear()
+      bench.workflow(
+        after_push(
+          '  one:\n    uses: ./.tango/workflows/called.yml\n' +
+              '  two:\n    needs: one\n${JOB}',
+        ),
+      )
+      bench.finish('one / a')
+      bench.finish('one / b', 'failure')
+      expect(bench.states().two).to_be('skipped')
+      repeat('ben', { failed: true })
+      expect(bench.states()).to_equal({
+        one: 'in_progress',
+        'one / a': 'success',
+        'one / b': 'queued',
+        two: 'pending',
+      })
+      bench.finish('one / b')
+      expect(bench.states().two).to_be('queued')
+      bench.finish('two')
+      expect(bench.state()).to_be('success')
+    })
+
+    it('only repeats runs that can start again', @{
+      bench.workflow(after_push('  test:\n${JOB}'))
+      bench.finish('test')
+
+      var message = @ => problems_message(@() => repeat('ben'))
+      var workflow = workflows.find(by.ada, bench.engine, 'test.yml')
+
+      workflows.set_active(by.ben, bench.engine, workflow, false)
+      expect(message()).to_be('This workflow is turned off.')
+      workflows.set_active(by.ben, bench.engine, workflow, true)
+      action_settings.change(by.ada, bench.engine, { enabled: 'none' })
+      expect(message()).to_contain('turned off for this repository')
+      action_settings.change(by.ada, bench.engine, { enabled: 'all' })
+      bench.conn.update('workflow_runs', { created_at: db.now_ms() - 31 * DAY })
+      expect(message()).to_be('A run can be repeated for 30 days.')
+      bench.conn.update('workflow_runs', {
+        created_at: db.now_ms(),
+        attempt: 50,
+      })
+      expect(message()).to_be('A run can be repeated up to 49 times.')
+      bench.clear()
+      bench.workflow('on: push\njobs: 1\n')
+      expect(message()).to_contain('its workflow file has mistakes')
+    })
+
+    it('starts a run of a fork after an approval', @{
+      bench.workflow('on: pull_request\njobs:\n  test:\n${JOB}')
+
+      var made = repositories.fork(by.dee, bench.engine, {})
+
+      bench.work()
+
+      var fork = repositories.by_id(by.dee, made.id)
+
+      bench.commit('dee', 'fix', { 'a.txt': 'one\n' }, { 'in': fork })
+      bench.open('dee', 'dee:fix')
+      expect(bench.run().needs_approval).to_be(true)
+
+      var approve = @(name) {
+        run_controls.approve(by[name], bench.engine, bench.run())
+        bench.work()
+      }
+
+      expect(@() => approve('dee')).to_raise_instance_of(Forbidden)
+      approve('ben')
+      expect([bench.state(), bench.states().test])
+          .to_equal(['queued', 'queued'])
+      expect(bench.job('test').details.permissions.contents).to_be('read')
+      expect(@() => approve('ben')).to_raise_instance_of(Conflict)
+      expect(bench.run().actor.name).to_be('dee')
+
+      # One that nobody approves can be cancelled.
+      bench.clear()
+      bench.commit('dee', 'fix', { 'a.txt': 'two\n' }, { 'in': fork })
+      cancel('ben')
+      expect([bench.state(), bench.states().test])
+          .to_equal(['cancelled', 'cancelled'])
+    })
+
+    describe('with an environment', @{
+      var place = nil
+
+      before_each(@{
+        place = environments.create(by.ada, bench.engine, 'production')
+        environments.edit(by.ada, bench.engine, place, {
+          reviewers: [
+            { account_id: by.dee.actor.id },
+            { account_id: by.ada.actor.id },
+          ],
+          prevents_self_review: true,
+          wait_minutes: 5,
+        })
+        bench.workflow(
+          after_push(
+            '  build:\n${JOB}  deploy:\n    needs: build\n    environment: production\n${JOB}',
+          ),
+        )
+        bench.conn.delete('mails')
+        bench.finish('build')
+      })
+
+      def review(name, is_approved, comment) {
+        run_controls.review(by[name], bench.engine, bench.run(), {
+          environments: [place.id],
+          is_approved,
+          comment,
+        })
+        bench.work()
+      }
+
+      it('asks the reviewers', @{
+        expect([bench.state(), bench.states().deploy])
+            .to_equal(['waiting', 'waiting'])
+
+        var all = run_controls.waiting(by.dee, bench.run())
+
+        expect(all.length()).to_be(1)
+        expect([all[0].environment.name, all[0].can_review])
+            .to_equal(['production', true])
+        expect(all[0].reviewers.length()).to_be(2)
+
+        # Ada pushed it.
+        expect(run_controls.waiting(by.ada, bench.run())[0].can_review)
+            .to_be(false)
+        expect(@() => review('ada', true)).to_raise_instance_of(Forbidden)
+        expect(@() => review('ben', true)).to_raise_instance_of(Forbidden)
+      })
+
+      it('starts after the approval and the wait time', @{
+        review('dee', true, ' Go ahead ')
+        expect(bench.states().deploy).to_be('waiting')
+        expect(bench.job('deploy').note)
+            .to_be('Waiting for the wait time of production.')
+        bench.conn.update('workflow_jobs', { ready_at: db.now_ms() })
+        bench.conn.update(
+          'jobs',
+          { run_at: db.now_ms() },
+          { kind: 'actions.advance' },
+        )
+        bench.work()
+        expect(bench.states().deploy).to_be('queued')
+
+        var found = run_controls.reviews_of(by.ada, bench.run())
+
+        expect(found.map(@(one) => [one.account.name, one.state, one.comment]))
+            .to_equal([
+              ['dee', 'approved', 'Go ahead'],
+            ])
+        expect(audited()).to_contain('deployment.approve')
+        bench.finish('deploy')
+        expect(bench.state()).to_be('success')
+      })
+
+      it('fails after a rejection', @{
+        review('dee', false)
+        expect(bench.states().deploy).to_be('failure')
+        expect(bench.job('deploy').note)
+            .to_be('dee rejected the deployment to production.')
+        expect(bench.state()).to_be('failure')
+        expect(
+          deployments
+              .listed(by.ada, bench.engine, { page: 1, size: 5 })
+              .records[0]
+              .state,
+        )
+            .to_be('failure')
+        expect(problems_of(@() => review('dee', true)).environments)
+            .to_contain('that the run waits for')
+      })
+
+      it('can be started by administrators', @{
+        var bypass = @(name) {
+          run_controls.bypass(by[name], bench.engine, bench.run(), {
+            environments: [place.id],
+            comment: 'Urgent',
+          })
+          bench.work()
+        }
+
+        expect(@() => bypass('ben')).to_raise_instance_of(Forbidden)
+        environments.edit(by.ada, bench.engine, place, { allows_bypass: false })
+        expect(@() => bypass('ada')).to_raise_instance_of(Forbidden)
+        environments.edit(by.ada, bench.engine, place, { allows_bypass: true })
+        bypass('ada')
+        expect(bench.states().deploy).to_be('queued')
+        expect(run_controls.reviews_of(by.ada, bench.run())[0].state)
+            .to_be('bypassed')
+        expect(audited()).to_contain('deployment.bypass')
+      })
+
+      it('waits for 30 days', @{
+        bench.conn.update(
+          'workflow_jobs',
+          { queued_at: db.now_ms() - 31 * DAY },
+          { job_key: 'deploy' },
+        )
+        bench.run_job('actions.watch')
+        expect(bench.states().deploy).to_be('failure')
+        expect(
+          bench.job('deploy').note,
+        ).to_be('Nobody approved the deployment to production within 30 days.')
+      })
+    })
+
+    # The actions in the audit log of Ada.
+    def audited() {
+      return bench.conn.fetch_column('select action from audit_log')
+    }
+
+    it('deletes runs with their files', @{
+      bench.workflow(after_push('  test:\n${JOB}'))
+
+      var remove = @(name) {
+        run_controls.remove(by[name], bench.engine, bench.run())
+        bench.work()
+      }
+
+      expect(@() => remove('ben')).to_raise_instance_of(Conflict)
+      bench.finish('test', 'failure')
+
+      var commit = bench.run().head_commit
+
+      expect(@() => remove('cy')).to_raise_instance_of(Forbidden)
+      remove('ben')
+      expect(bench.runs()).to_be_empty()
+      expect(bench.conn.count('workflow_jobs')).to_be(0)
+      expect(bench.conn.count('workflow_files')).to_be(0)
+      expect(audited()).to_contain('run.delete')
+      expect(check_results.of(by.ada, bench.engine.id, [commit])[commit])
+          .to_be_empty()
+    })
+
+    it('ends jobs that nothing else ends', @{
+      bench.workflow(after_push('  a:\n${JOB}  b:\n${JOB}  c:\n${JOB}'))
+
+      var set = @(name, values) => bench.conn.update('workflow_jobs', values, {
+        job_key: name,
+      })
+
+      bench.start('a')
+      bench.start('b')
+      bench.run_job('actions.watch')
+      expect(bench.states().values())
+          .to_equal(['in_progress', 'in_progress', 'queued'])
+      set('a', { lease_until: db.now_ms() - 1 })
+      set('b', { is_cancelled: true, cancelled_at: db.now_ms() - 4 * 60000 })
+      set('c', { queued_at: db.now_ms() - DAY - 1 })
+      bench.run_job('actions.watch')
+      expect(bench.states())
+          .to_equal({ a: 'failure', b: 'in_progress', c: 'failure' })
+      expect(bench.job('a').note).to_be('The runner mill stopped responding.')
+      expect(bench.job('c').note)
+          .to_be('No runner took this job within 24 hours.')
+      set('b', { cancelled_at: db.now_ms() - 6 * 60000 })
+      bench.run_job('actions.watch')
+      expect(bench.states().b).to_be('cancelled')
+      expect(bench.state()).to_be('failure')
+    })
+  })
+}
+
+# The message of the conflict that `action` raises.
+def problems_message(action) {
+  catch {
+    action()
+  } as problem
+
+  if !instance_of(problem, Conflict) {
+    raise Error(problem == nil ? 'nothing was wrong' : problem.message)
+  }
+
+  return problem.message
+}

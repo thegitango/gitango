@@ -1,0 +1,882 @@
+/**
+ * @module app.domain.check_runs
+ *
+ * The checks of commits. Each job of a workflow has one, and other services can
+ * create them with the API. They have more details than a status, such as notes
+ * about lines of files.
+ *
+ * The checks that belong together are in a suite, such as the jobs of a run.
+ */
+
+import sql.model { Definition, Model }
+
+import ..db
+import ..errors { Conflict, Invalid, NotFound }
+import ..git.commits
+import ..git.store
+import .access
+import .accounts { Account }
+import .checks { Checks }
+import .events
+
+/**
+ * Checks that belong together.
+ */
+class CheckSuite < Model {
+  var id
+  var repository_id
+  var commit_id
+  var branch
+
+  # The run of a workflow, or who created it with the API.
+  var run_id
+  var creator_id
+  var state = 'queued'
+  var conclusion
+  var created_at
+  var updated_at
+
+  /**
+   * @type ?Account
+   */
+  var creator
+
+  static define(model: Definition) {
+    model.belongs_to('creator', Account, { foreign_key: 'creator_id' })
+  }
+}
+
+/**
+ * A check.
+ */
+class CheckRun < Model {
+  var id
+  var suite_id
+  var repository_id
+
+  # The job of a workflow.
+  var job_id
+  var commit_id
+  var name
+
+  # As in `app.domain.workflow_runs`.
+  var state = 'queued'
+  var conclusion
+  var external_id
+  var url
+  var title
+  var summary
+  var details
+
+  # The buttons that the service wants to show.
+  var actions
+  var started_at
+  var finished_at
+  var created_at
+
+  /**
+   * @type CheckSuite
+   */
+  var suite
+
+  static define(model: Definition) {
+    model.cast('actions', 'json')
+    model.belongs_to('suite', CheckSuite, { foreign_key: 'suite_id' })
+  }
+
+  /**
+   * The path in the repository where its page is. Needs the `suite`.
+   *
+   * @returns string
+   */
+  path() {
+    return self.suite.run_id == nil
+        ? '/checks/${self.id}'
+        : '/actions/runs/${self.suite.run_id}' +
+              (self.job_id == nil ? '' : '/job/${self.job_id}')
+  }
+}
+
+/**
+ * What a check says about lines of a file.
+ */
+class CheckNote < Model {
+  var id
+  var check_run_id
+  var path
+  var start_line
+  var end_line
+  var start_column
+  var end_column
+
+  # One of `LEVELS`.
+  var level
+  var title
+  var message
+  var details
+
+  # The step of a job.
+  var step
+}
+
+/**
+ * How important a note is.
+ *
+ * @type dict
+ */
+var LEVELS = { notice: 'Notice', warning: 'Warning', failure: 'Error' }
+
+/**
+ * The states that services can set.
+ *
+ * @type list
+ */
+var STATES = ['queued', 'in_progress', 'completed']
+
+/**
+ * The results that services can set.
+ *
+ * @type list
+ */
+var CONCLUSIONS = [
+  'success',
+  'failure',
+  'neutral',
+  'cancelled',
+  'skipped',
+  'timed_out',
+  'action_required',
+]
+
+# How many notes are added at once, and how many a check can have.
+var _NOTES_AT_ONCE = 50
+var _MOST_NOTES = 5000
+
+# How many checks a commit can have.
+var _MOST = 1000
+
+# How many buttons a check can have.
+var _MOST_ACTIONS = 3
+
+/**
+ * The suite of a run.
+ *
+ * @param Connection conn
+ * @param WorkflowRun run
+ * @returns CheckSuite
+ */
+def suite_of(conn, run) {
+  var found = conn.model(CheckSuite).find_by({ run_id: run.id })
+
+  if found != nil {
+    return found
+  }
+
+  var now = db.now_ms()
+
+  return conn.model(CheckSuite).create({
+    repository_id: run.repository_id,
+    commit_id: run.head_commit,
+    branch: run.head_branch,
+    run_id: run.id,
+    creator_id: nil,
+    state: _known(run.state),
+    conclusion: run.conclusion,
+    created_at: now,
+    updated_at: now,
+  })
+}
+
+# Services only know three states.
+def _known(state) {
+  return state == 'in_progress' or state == 'completed' ? state : 'queued'
+}
+
+/**
+ * Gives the suite of a run its state.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param WorkflowRun run
+ */
+def follow_run(context, repository, run) {
+  var suite = suite_of(context.db, run)
+  var values = { state: _known(run.state), conclusion: run.conclusion }
+
+  if suite.state == values.state and suite.conclusion == values.conclusion {
+    return
+  }
+
+  values['updated_at'] = db.now_ms()
+  db.change(context.db, suite, values)
+
+  if suite.state == 'completed' {
+    _announce_suite(context, repository, suite, 'completed')
+  }
+}
+
+def _announce_suite(context, repository, suite, action) {
+  events.announce(context, 'check_suite', action, repository, {
+    suite: suite.id,
+    is_own: suite.run_id != nil,
+  })
+}
+
+/**
+ * Gives the check of a job its state. It's created the first time.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param WorkflowRun run
+ * @param WorkflowJob job
+ */
+def follow_job(context, repository, run, job) {
+  var conn = context.db
+  var found = conn.model(CheckRun).find_by({ job_id: job.id })
+  var values = {
+    name: job.name,
+    state: _known(job.state),
+    conclusion: job.conclusion,
+    started_at: job.started_at,
+    finished_at: job.finished_at,
+    summary: job.note,
+  }
+
+  if found == nil {
+    values.extend({
+      suite_id: suite_of(conn, run).id,
+      repository_id: run.repository_id,
+      job_id: job.id,
+      commit_id: run.head_commit,
+      created_at: db.now_ms(),
+    })
+    found = conn.model(CheckRun).create(values)
+    _announce(context, repository, found, 'created')
+  } else {
+    db.change(conn, found, values)
+  }
+
+  if found.state == 'completed' {
+    _announce(context, repository, found, 'completed')
+  }
+}
+
+/**
+ * Adds the check of a run that couldn't start, because it has no jobs.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param WorkflowRun run
+ */
+def add_failed_run(context, repository, run) {
+  var now = db.now_ms()
+
+  context.db.model(CheckRun).create({
+    suite_id: suite_of(context.db, run).id,
+    repository_id: run.repository_id,
+    commit_id: run.head_commit,
+    name: run.name,
+    state: 'completed',
+    conclusion: run.conclusion,
+    title: run.note,
+    started_at: now,
+    finished_at: now,
+    created_at: now,
+  })
+}
+
+def _announce(context, repository, check, action, details) {
+  var about = { check: check.id, is_own: check.job_id != nil }
+
+  if details != nil {
+    about.extend(details)
+  }
+
+  events.announce(context, 'check_run', action, repository, about)
+}
+
+def _all(context, repository) {
+  return context.db.model(CheckRun).include('suite.creator').where({
+    repository_id: repository.id,
+  })
+}
+
+/**
+ * @param Context context
+ * @param Repository repository
+ * @param number id
+ * @returns CheckRun
+ * @throws NotFound
+ */
+def find(context, repository, id: number) {
+  var found = _all(context, repository).where({ id }).first()
+
+  if found == nil {
+    raise NotFound('Check not found.')
+  }
+
+  return found
+}
+
+/**
+ * The check of a job.
+ *
+ * @param Context context
+ * @param number job_id
+ * @returns ?CheckRun
+ */
+def of_job(context, job_id: number) {
+  return context.db.model(CheckRun).include('suite.creator').find_by({ job_id })
+}
+
+/**
+ * The checks of a commit or a suite.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param dict given: `commit` or `suite`, the ID of one, `name`, `state`, `latest`,
+ *    whether only the latest one with each name is listed, `page` and `size`
+ * @returns dict: `records`, `page`, `pages` and `total`
+ */
+def listed(context, repository, given: dict) {
+  var found = _all(context, repository)
+  var where = given.contains('suite')
+      ? 'suite_id = ?'
+      : 'repository_id = ${repository.id} and commit_id = ?'
+  var value = given.contains('suite') ? given.suite : given.commit
+
+  found = found.where(where, [value])
+
+  if given.get('name', nil) != nil {
+    found = found.where({ name: given.name })
+  }
+
+  if given.get('state', nil) != nil {
+    found = found.where({ state: given.state })
+  }
+
+  if given.get('latest', false) {
+    found = found.where(
+      'id in (select max(id) from check_runs where ${where} ' +
+          'group by suite_id, name)',
+      [value],
+    )
+  }
+
+  return found.order('id desc').page(given.page, given.size)
+}
+
+/**
+ * The suites of a commit.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string commit_id
+ * @param number page
+ * @param number size
+ * @returns dict: `records`, `page`, `pages` and `total`
+ */
+def suites(context, repository, commit_id: string, page: number, size: number) {
+  return context.db
+      .model(CheckSuite)
+      .include('creator')
+      .where({ repository_id: repository.id, commit_id })
+      .order('id desc')
+      .page(page, size)
+}
+
+/**
+ * @param Context context
+ * @param Repository repository
+ * @param number id
+ * @returns CheckSuite
+ * @throws NotFound
+ */
+def find_suite(context, repository, id: number) {
+  var found = context.db.model(CheckSuite).include('creator').where({
+    id,
+    repository_id: repository.id,
+  }).first()
+
+  if found == nil {
+    raise NotFound('Check suite not found.')
+  }
+
+  return found
+}
+
+/**
+ * How many checks each suite has.
+ *
+ * @param Context context
+ * @param list suites
+ * @returns dict: the number for each ID
+ */
+def counts(context, suites: list) {
+  var found = {}
+
+  for suite in suites {
+    found[suite.id] = 0
+  }
+
+  if suites.is_empty() {
+    return found
+  }
+
+  for row in context.db.fetch_all(
+    'select suite_id, count(*) as total from check_runs where suite_id in ' +
+        '(${", ".join(["?"] * suites.length())}) group by suite_id',
+    found.keys(),
+  ) {
+    found[row.suite_id] = row.total
+  }
+
+  return found
+}
+
+# The values of a check from a request.
+def _read(given, before) {
+  var checks = Checks(given)
+  var values = {}
+
+  if given.contains('name') or before == nil {
+    values['name'] = checks.line(
+      'name',
+      'The name',
+      255,
+      'Enter a name for the check.',
+    )
+  }
+
+  for name, longest in { external_id: 255, url: 2000 } {
+    if given.contains(name) {
+      values[name] = checks.line(
+        name,
+        name == 'url' ? 'The URL' : 'The ID',
+        longest,
+      )
+    }
+  }
+
+  if values.get('url', nil) != nil and
+      !values.url.match('/^https?:\\/\\/[^\\s]+$/i') {
+    checks.add('url', 'Enter a URL that starts with http:// or https://.')
+  }
+
+  var state = given.get('state', nil)
+  var conclusion = given.get('conclusion', nil)
+
+  if state != nil and !STATES.contains(state) {
+    checks.add('state', 'Set a status: ${", ".join(STATES)}.')
+  }
+
+  if conclusion != nil and !CONCLUSIONS.contains(conclusion) {
+    checks.add('conclusion', 'Set a conclusion: ${", ".join(CONCLUSIONS)}.')
+  }
+
+  if conclusion != nil {
+    state = 'completed'
+  } else if state == 'completed' {
+    checks.add('conclusion', 'A completed check needs a conclusion.')
+  }
+
+  var output = given.get('output', nil)
+
+  if output != nil {
+    if output.get('title', nil) == nil or output.get('summary', nil) == nil {
+      if before == nil or before.title == nil {
+        checks.add('output', 'The output needs a title and a summary.')
+      }
+    }
+
+    for name, longest in { title: 255, summary: 65535, details: 65535 } {
+      var text = output.get(name, nil)
+
+      if text == nil {
+        continue
+      }
+
+      if text.length() > longest {
+        checks.add(
+          'output',
+          "The ${name} can't be longer than ${longest} characters.",
+        )
+      }
+
+      values[name] = text
+    }
+
+    _check_notes(checks, output.get('notes', []))
+  }
+
+  var buttons = given.get('actions', nil)
+
+  if buttons != nil {
+    if buttons.length() > _MOST_ACTIONS {
+      checks.add('actions', 'A check can have up to ${_MOST_ACTIONS} actions.')
+    }
+
+    for button in buttons {
+      if button.label.length() > 20 or
+          button.description.length() > 40 or
+          button.identifier.length() > 20 {
+        checks.add(
+          'actions',
+          'The label and the identifier of an action can have up to 20 characters, and the description up to 40.',
+        )
+      }
+    }
+
+    values['actions'] = buttons
+  }
+
+  checks.done()
+
+  for name in ['started_at', 'finished_at'] {
+    if given.get(name, nil) != nil {
+      values[name] = given[name]
+    }
+  }
+
+  var now = db.now_ms()
+
+  if state != nil {
+    values['state'] = state
+    values['conclusion'] = conclusion
+
+    if state == 'completed' and !values.contains('finished_at') {
+      values['finished_at'] = now
+    }
+
+    if state != 'queued' and
+        !values.contains('started_at') and
+        (before == nil or before.started_at == nil) {
+      values['started_at'] = now
+    }
+  }
+
+  return values
+}
+
+def _check_notes(checks, notes) {
+  if notes.length() > _NOTES_AT_ONCE {
+    checks.add(
+      'output',
+      'Send up to ${_NOTES_AT_ONCE} annotations at once. You can add more with other requests.',
+    )
+  }
+
+  for note in notes {
+    if !LEVELS.contains(note.level) {
+      checks.add(
+        'output',
+        'The level of an annotation is one of these: ${", ".join(LEVELS.keys())}',
+      )
+    }
+
+    if note.end_line < note.start_line {
+      checks.add('output', "An annotation can't end before it starts.")
+    }
+  }
+}
+
+def _check_write(context, repository) {
+  access.check(context, repository, 'write')
+
+  if repository.is_archived() {
+    raise Conflict('This repository is archived and read only.')
+  }
+}
+
+/**
+ * Creates a check for a commit.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string commit_id
+ * @param dict given: `name`, `external_id`, `url`, where the details are, `state`,
+ *    `conclusion`, `started_at`, `finished_at`, `output` with `title`, `summary`,
+ *    `details` and `notes`, and `actions`
+ * @returns CheckRun
+ * @throws Invalid
+ */
+def create(context, repository, commit_id: string, given: dict) {
+  _check_write(context, repository)
+
+  var values = _read(given, nil)
+
+  if commits.one(store.path_of(context.config, repository.id), commit_id) ==
+      nil {
+    raise NotFound("This commit doesn't exist.")
+  }
+
+  return db.write(context.db, @(conn) {
+    if conn.count('check_runs', { repository_id: repository.id, commit_id }) >=
+        _MOST {
+      raise Conflict('This commit has too many checks.')
+    }
+
+    var now = db.now_ms()
+    var suite = _own_suite(context, conn, repository, commit_id, now)
+
+    values['state'] = values.get('state', 'queued')
+    values.extend({
+      suite_id: suite.id,
+      repository_id: repository.id,
+      commit_id,
+      created_at: now,
+    })
+
+    var check = conn.model(CheckRun).create(values)
+
+    check.suite = suite
+    _add_notes(conn, check, given)
+    _announce(context, repository, check, 'created')
+    _changed(context, repository, check)
+
+    return check
+  })
+}
+
+# The suite for the checks that the current user creates.
+def _own_suite(context, conn, repository, commit_id, now) {
+  var creator = context.actor == nil ? nil : context.actor.id
+  var key = {
+    repository_id: repository.id,
+    commit_id,
+    run_id: nil,
+    creator_id: creator,
+  }
+  var found = conn.model(CheckSuite).where(key).order('id desc').first()
+
+  if found == nil {
+    key.extend({
+      branch: nil,
+      state: 'queued',
+      conclusion: nil,
+      created_at: now,
+      updated_at: now,
+    })
+    found = conn.model(CheckSuite).create(key)
+  }
+
+  found.creator = context.actor
+
+  return found
+}
+
+def _add_notes(conn, check, given) {
+  var output = given.get('output', nil)
+  var notes = output == nil ? [] : output.get('notes', [])
+
+  if notes.is_empty() {
+    return
+  }
+
+  if conn.count('check_notes', { check_run_id: check.id }) + notes.length() >
+      _MOST_NOTES {
+    raise Invalid(
+      'A check can have up to ${_MOST_NOTES} annotations.',
+      'output',
+    )
+  }
+
+  add_notes(conn, check, notes)
+}
+
+/**
+ * Adds notes to a check.
+ *
+ * @param Connection conn
+ * @param CheckRun check
+ * @param list notes: each with `path`, `start_line`, `end_line`, `start_column`,
+ *    `end_column`, `level`, `title`, `message`, `details` and `step`
+ */
+def add_notes(conn, check, notes: list) {
+  conn.insert_many(
+    'check_notes',
+    notes.map(
+      @(note) => ({
+        check_run_id: check.id,
+        path: note.get('path', nil),
+        start_line: note.get('start_line', nil),
+        end_line: note.get('end_line', nil),
+        start_column: note.get('start_column', nil),
+        end_column: note.get('end_column', nil),
+        level: note.level,
+        title: note.get('title', nil),
+        message: note.message,
+        details: note.get('details', nil),
+        step: note.get('step', nil),
+      }),
+    ),
+  )
+}
+
+# What follows after a check was changed with the API.
+def _changed(context, repository, check) {
+  var conn = context.db
+  var all = conn.fetch_all(
+    'select state, conclusion from check_runs where id in ' +
+        '(select max(id) from check_runs where suite_id = ? group by name)',
+    [check.suite_id],
+  )
+  var is_done = all.every(@(each) => each.state == 'completed')
+  var worst = nil
+
+  if is_done {
+    for conclusion in [
+      'failure',
+      'timed_out',
+      'action_required',
+      'cancelled',
+      'success',
+      'neutral',
+      'skipped',
+    ] {
+      if worst == nil and all.some(@(each) => each.conclusion == conclusion) {
+        worst = conclusion
+      }
+    }
+  }
+
+  conn.update(
+    'check_suites',
+    {
+      state: is_done
+          ? 'completed'
+          : all.every(@(each) => each.state == 'queued')
+          ? 'queued'
+          : 'in_progress',
+      conclusion: worst,
+      updated_at: db.now_ms(),
+    },
+    { id: check.suite_id },
+  )
+
+  if check.state == 'completed' {
+    _announce(context, repository, check, 'completed')
+  }
+
+  if is_done {
+    _announce_suite(
+      context,
+      repository,
+      conn.model(CheckSuite).find(check.suite_id),
+      'completed',
+    )
+  }
+
+  import .check_results
+
+  check_results.changed(context, repository.id, check.commit_id)
+}
+
+/**
+ * Changes a check.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param CheckRun check
+ * @param dict given: as in `create()`
+ * @throws Invalid
+ */
+def edit(context, repository, check, given: dict) {
+  _check_write(context, repository)
+  _check_own(check)
+
+  var values = _read(given, check)
+
+  db.write(context.db, @(conn) {
+    if !values.is_empty() {
+      db.change(conn, check, values)
+    }
+
+    _add_notes(conn, check, given)
+    _changed(context, repository, check)
+  })
+}
+
+def _check_own(check) {
+  if check.job_id != nil {
+    raise Conflict("The checks of workflows can't be changed.")
+  }
+}
+
+/**
+ * Asks the service to run a check again, or tells it that a button was used.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param CheckRun check
+ * @param ?string button: the identifier of the button
+ */
+def ask(context, repository, check, button: ?string) {
+  _check_write(context, repository)
+  _check_own(check)
+
+  if button != nil and
+      (check.actions == nil or
+          !check.actions.some(@(each) => each.identifier == button)) {
+    raise NotFound("This check doesn't have the action ${button}.")
+  }
+
+  db.write(context.db, @(_conn) {
+    _announce(
+      context,
+      repository,
+      check,
+      button == nil ? 'rerequested' : 'requested_action',
+      { button },
+    )
+  })
+}
+
+/**
+ * The notes of checks.
+ *
+ * @param Context context
+ * @param list ids: of the checks
+ * @param number page
+ * @param number size
+ * @returns dict: `records`, `page`, `pages` and `total`
+ */
+def notes(context, ids: list, page: number, size: number) {
+  return context.db
+      .model(CheckNote)
+      .where({
+        check_run_id: ids.is_empty() ? [0] : ids,
+      })
+      .order('id')
+      .page(page, size)
+}
+
+/**
+ * How many notes each check has.
+ *
+ * @param Context context
+ * @param list all: of `CheckRun`
+ * @returns dict: the number for each ID
+ */
+def note_counts(context, all: list) {
+  var found = {}
+
+  for check in all {
+    found[check.id] = 0
+  }
+
+  if all.is_empty() {
+    return found
+  }
+
+  for row in context.db.fetch_all(
+    'select check_run_id, count(*) as total from check_notes ' +
+        'where check_run_id in (${", ".join(["?"] * all.length())}) ' +
+        'group by check_run_id',
+    found.keys(),
+  ) {
+    found[row.check_run_id] = row.total
+  }
+
+  return found
+}

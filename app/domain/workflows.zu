@@ -1,0 +1,456 @@
+/**
+ * @module app.domain.workflows
+ *
+ * The workflows of repositories. Their files are in `.tango/workflows`, or in
+ * `.github/workflows` if that folder doesn't exist. Moving them from one to the
+ * other doesn't change anything, so a workflow is known by the name of its file.
+ */
+
+import sql.model { Definition, Model }
+
+import ..actions.cron { Schedule }
+import ..actions.workflow as workflow_file
+import ..db
+import ..errors { Conflict, NotFound }
+import ..git
+import ..git.refs
+import ..git.store
+import ..git.trees
+import .access
+import .audit
+import .repo_files
+
+/**
+ * A workflow.
+ */
+class Workflow < Model {
+  var id
+  var repository_id
+  var file_name
+
+  # In the default branch, or in the branch that it was first seen in.
+  var path
+  var name
+
+  # `active`, `disabled`, or `deleted` from the default branch.
+  var state = 'active'
+
+  # The events that start it, from the file in the default branch. `nil` if that
+  # branch doesn't have it.
+  var events
+  var runs = 0
+  var created_at
+  var updated_at
+
+  static define(model: Definition) {
+    model.cast('events', 'json')
+  }
+
+  /**
+   * Whether a file is the one of this workflow, also in another folder.
+   *
+   * @param string path
+   * @returns bool
+   */
+  is_in(path: string) {
+    return path.split('/').last() == self.file_name
+  }
+
+  /**
+   * Whether it can be started by hand.
+   *
+   * @returns bool
+   */
+  has_dispatch() {
+    return self.state == 'active' and
+        self.events != nil and
+        self.events.contains('workflow_dispatch')
+  }
+}
+
+/**
+ * A time at which a workflow runs again and again.
+ */
+class WorkflowSchedule < Model {
+  var id
+  var workflow_id
+  var cron
+  var timezone
+  var account_id
+  var next_run_at
+}
+
+/**
+ * The folders with workflows. Only the first one that exists is used.
+ *
+ * @type list
+ */
+var FOLDERS = repo_files.places('workflows')
+
+# The number of files that are read, and the size of the largest one.
+var _MOST = 200
+var _LARGEST = 524288
+var _LONGEST_NAME = 255
+
+# The files that were read last, by their hash and path. They don't change.
+var _read_files = {}
+var _MOST_READ = 100
+
+/**
+ * Reads a workflow file, or uses the result from before.
+ *
+ * @param string id: identifies the content, such as its hash
+ * @param string text
+ * @param string path
+ * @returns WorkflowFile: not to be changed
+ */
+def read(id: string, text: string, path: string) {
+  var key = '${id}:${path}'
+  var found = _read_files.get(key, nil)
+
+  if found == nil {
+    if _read_files.length() >= _MOST_READ {
+      _read_files.clear()
+    }
+
+    found = workflow_file.read(text, path)
+    _read_files[key] = found
+  }
+
+  return found
+}
+
+/**
+ * The workflow files of a commit.
+ *
+ * @param Config config
+ * @param number repository_id
+ * @param string commit
+ * @returns list: `{ path, content, file }` for each, with the `WorkflowFile` in
+ *    `file`
+ */
+def files_at(config, repository_id: number, commit: string) {
+  var folder = store.path_of(config, repository_id)
+  var found = trees.listed(folder, FOLDERS.map(@(path) => '${commit}:${path}'))
+
+  for position, entries in found {
+    if entries == nil {
+      continue
+    }
+
+    var all = entries
+        .filter(
+          @(entry) => entry.mode.starts_with('100') and
+              entry.name.length() <= _LONGEST_NAME and
+              entry.name.match('/\\.ya?ml$/i'),
+        )
+        .take(_MOST)
+    var contents = git.objects(folder, all.map(@(entry) => entry.id))
+
+    return all.map(@(entry, i) {
+      var path = '${FOLDERS[position]}/${entry.name}'
+      var data = contents[i].data
+
+      if data.length() > _LARGEST {
+        data = ''.to_bytes()
+      }
+
+      var content = data.to_string()
+
+      return { path, content, file: read(entry.id, content, path) }
+    })
+  }
+
+  return []
+}
+
+# The latest commit of the default branch, or `nil`.
+def _tip_of(config, repository) {
+  var branch = refs.branch(
+    store.path_of(config, repository.id),
+    repository.default_branch,
+  )
+
+  return branch == nil ? nil : branch.commit
+}
+
+/**
+ * Whether the default branch has workflow files.
+ *
+ * @param Config config
+ * @param Repository repository: with its files
+ * @returns bool
+ */
+def has_files(config, repository) {
+  var tip = _tip_of(config, repository)
+
+  return tip != nil and !files_at(config, repository.id, tip).is_empty()
+}
+
+# Adds the row of a workflow, or finds it.
+def _row_for(conn, repository_id, path, name) {
+  var key = { repository_id, file_name: path.split('/').last() }
+  var found = conn.model(Workflow).find_by(key)
+
+  if found != nil {
+    return found
+  }
+
+  var now = db.now_ms()
+  var row = key.clone()
+
+  row.extend({
+    path,
+    name: _short(name),
+    state: 'active',
+    events: nil,
+    runs: 0,
+    created_at: now,
+    updated_at: now,
+  })
+  db.add_if_missing(conn, 'workflows', row)
+
+  return conn.model(Workflow).find_by(key)
+}
+
+def _short(name) {
+  return name.length() > 255 ? name[0, 255] : name
+}
+
+/**
+ * The workflow of a file. It's added if it doesn't exist.
+ *
+ * @param Connection conn
+ * @param number repository_id
+ * @param string path
+ * @param string name
+ * @returns Workflow
+ */
+def of_file(conn, repository_id: number, path: string, name: string) {
+  return _row_for(conn, repository_id, path, name)
+}
+
+/**
+ * Compares the workflows with the files in the default branch.
+ *
+ * @param Context context: with who changed them
+ * @param Repository repository
+ */
+def sync(context, repository) {
+  var tip = repository.state != 'ready'
+      ? nil
+      : _tip_of(context.config, repository)
+  var files = tip == nil ? [] : files_at(context.config, repository.id, tip)
+
+  # Most repositories don't have any.
+  if files.is_empty() and
+      context.db.count('workflows', { repository_id: repository.id }) == 0 {
+    return
+  }
+
+  db.write(context.db, @(conn) {
+    var now = db.now_ms()
+    var ids = []
+
+    for each in files {
+      var record = _row_for(conn, repository.id, each.path, each.file.name)
+      var events = each.file.is_valid() ? each.file.events : {}
+      var values = {}
+
+      ids.append(record.id)
+
+      if record.path != each.path {
+        values['path'] = each.path
+      }
+
+      if record.name != _short(each.file.name) {
+        values['name'] = _short(each.file.name)
+      }
+
+      if record.events != events {
+        values['events'] = events
+      }
+
+      if record.state == 'deleted' {
+        values['state'] = 'active'
+      }
+
+      if !values.is_empty() {
+        values['updated_at'] = now
+        db.change(conn, record, values)
+      }
+
+      _set_schedules(
+        context,
+        conn,
+        record,
+        events.get('schedule', { schedules: [] }).schedules,
+        now,
+      )
+    }
+
+    for record in conn
+        .model(Workflow)
+        .where({ repository_id: repository.id })
+        .where('events is not null')
+        .all() {
+      if ids.contains(record.id) {
+        continue
+      }
+
+      db.change(conn, record, {
+        events: nil,
+        state: record.state == 'active' ? 'deleted' : record.state,
+        updated_at: now,
+      })
+      conn.delete('workflow_schedules', { workflow_id: record.id })
+    }
+  })
+}
+
+/**
+ * The job for `sync()`.
+ *
+ * @param JobContext context
+ * @param dict payload: the `repository` and `by`, the ID of who changed it
+ */
+def sync_later(context, payload: dict) {
+  import .accounts
+  import .repositories
+
+  var repository = repositories.by_id(context, payload.repository)
+
+  if repository != nil {
+    sync(context.acting(accounts.find(context, payload.by)), repository)
+  }
+}
+
+def _set_schedules(context, conn, record, wanted, now) {
+  var before = conn.model(WorkflowSchedule).where({
+    workflow_id: record.id,
+  }).all()
+  var is_same = @(one, other) => one.cron == other.cron and
+      one.timezone == other.timezone
+
+  for each in before {
+    if !wanted.some(@(entry) => is_same(entry, each)) {
+      conn.delete('workflow_schedules', { id: each.id })
+    }
+  }
+
+  for entry in wanted {
+    if before.some(@(each) => is_same(entry, each)) {
+      continue
+    }
+
+    conn.insert('workflow_schedules', {
+      workflow_id: record.id,
+      cron: entry.cron,
+      timezone: entry.timezone,
+      account_id: context.actor == nil ? nil : context.actor.id,
+      next_run_at: Schedule(entry.cron).next(now, entry.timezone),
+    })
+  }
+}
+
+/**
+ * The workflows of a repository. Deleted ones are left out, unless they're from
+ * another branch and have run.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns list
+ */
+def of(context, repository) {
+  return context.db
+      .model(Workflow)
+      .where({ repository_id: repository.id })
+      .where("events is not null or (state <> 'deleted' and runs > 0)")
+      .order(['name', 'id'])
+      .all()
+}
+
+/**
+ * @param Context context
+ * @param Repository repository
+ * @param number|string key: the ID, or the name or path of the file
+ * @returns Workflow
+ * @throws NotFound
+ */
+def find(context, repository, key: number|string) {
+  var all = context.db.model(Workflow).where({ repository_id: repository.id })
+  var found = nil
+
+  if is_number(key) or key.match('/^\\d{1,15}$/') {
+    found = all.where({ id: is_number(key) ? key : key.to_number() }).first()
+  } else {
+    found = all.where({ file_name: key.split('/').last() }).first()
+  }
+
+  if found == nil {
+    raise NotFound('Workflow ${key} not found.')
+  }
+
+  return found
+}
+
+/**
+ * Turns a workflow on or off. Nothing starts one that's turned off.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param Workflow workflow
+ * @param bool is_active
+ */
+def set_active(context, repository, workflow, is_active: bool) {
+  access.check(context, repository, 'write')
+
+  if workflow.state == 'deleted' {
+    raise Conflict(
+      "${workflow.path} isn't in the branch ${repository.default_branch}.",
+    )
+  }
+
+  var state = is_active ? 'active' : 'disabled'
+
+  if workflow.state == state {
+    return
+  }
+
+  db.write(context.db, @(conn) {
+    db.change(conn, workflow, { state, updated_at: db.now_ms() })
+    audit.record(
+      context,
+      is_active ? 'workflow.enable' : 'workflow.disable',
+      repository.owner,
+      { repository: repository.path(), workflow: workflow.path },
+    )
+  })
+}
+
+/**
+ * Whether an event could start something in a repository. Pushes and pull requests
+ * can bring their own workflows, and the ones of a push that just happened may not
+ * be known yet.
+ *
+ * @param Context context
+ * @param number repository_id
+ * @param string event
+ * @returns bool
+ */
+def may_start(context, repository_id: number, event: string) {
+  if event == 'push' or event.starts_with('pull_request') {
+    return true
+  }
+
+  return context.db.fetch_value(
+        'select count(*) from repositories r where id = ? and ' +
+            '(pushed_at > ? or exists ' +
+            '(select 1 from workflows w where w.repository_id = r.id))',
+        [repository_id, db.now_ms() - _JUST_NOW],
+      ) >
+      0
+}
+
+# How long a push counts as one that just happened, in milliseconds.
+var _JUST_NOW = 120000

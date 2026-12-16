@@ -1,0 +1,512 @@
+/**
+ * @module app.domain.action_settings
+ *
+ * The settings of Actions for the server, an organization and a repository. What
+ * a level doesn't set comes from the one above, and it can't allow more than
+ * that one.
+ */
+
+import sql.model { Definition, Model }
+
+import ..db
+import ..errors { Forbidden, Invalid }
+import .access
+import .accounts { Account }
+import .audit
+
+/**
+ * The settings of one level. The ones that are `nil` aren't set.
+ */
+class ActionSettings < Model {
+  var id
+  var owner_id
+  var repository_id
+
+  # `all`, `none`, or `selected` for an organization.
+  var enabled
+
+  # One of `ALLOWED`.
+  var allowed
+  var patterns
+  var allows_github
+  var needs_hash
+
+  # `read` or `write`.
+  var permissions
+  var can_approve
+
+  # One of `APPROVALS`.
+  var approval
+  var fork_runs
+  var fork_writes
+  var fork_secrets
+  var days
+
+  # `none` or `owner`.
+  var sharing
+  var updated_at
+
+  static define(model: Definition) {
+    model.table('action_settings')
+    model.cast('patterns', 'json')
+
+    for name in _SWITCHES + ['needs_hash', 'allows_github'] {
+      model.cast(name, 'bool')
+    }
+  }
+}
+
+/**
+ * Which actions and workflows of others can be used.
+ *
+ * @type dict
+ */
+var ALLOWED = {
+  all: 'Allow all actions and reusable workflows',
+  local: 'Allow only your own actions and reusable workflows',
+  selected: 'Allow your own and the ones you select',
+}
+
+/**
+ * Whose pull requests from forks have to be approved before their workflows run,
+ * from the least strict one to the strictest.
+ *
+ * @type dict
+ */
+var APPROVALS = {
+  'new': 'First time contributors who are new to this server',
+  first_time: 'First time contributors',
+  all: 'Everyone without write access',
+}
+
+/**
+ * The longest time that logs and artifacts can be kept, in days.
+ *
+ * @type number
+ */
+var MOST_DAYS = 400
+
+# What's off until someone turns it on. A level above can keep it off.
+var _SWITCHES = ['can_approve', 'fork_runs', 'fork_writes', 'fork_secrets']
+
+var _USUAL_DAYS = 90
+var _MOST_PATTERNS = 1000
+var _MOST_REPOSITORIES = 1000
+
+# The owners of the actions that GitHub makes.
+var _GITHUB = ['actions', 'github']
+
+var _NONE = { owner_id: nil, repository_id: nil }
+
+def _key_of(place) {
+  return place == nil
+      ? _NONE
+      : instance_of(place, Account)
+      ? { owner_id: place.id, repository_id: nil }
+      : { owner_id: nil, repository_id: place.id }
+}
+
+/**
+ * What a level sets itself.
+ *
+ * @param Context context
+ * @param ?Repository|Account place: `nil` for the server
+ * @returns ActionSettings
+ */
+def own(context, place) {
+  var found = context.db.model(ActionSettings).find_by(_key_of(place))
+
+  return found == nil ? ActionSettings() : found
+}
+
+# The settings that apply to a place, from the server down to the place itself.
+def _levels(context, place) {
+  var found = [own(context, nil)]
+
+  if place == nil {
+    return found
+  }
+
+  if !instance_of(place, Account) {
+    found.append(own(context, place.owner))
+  }
+
+  found.append(own(context, place))
+
+  return found
+}
+
+# The value of the lowest level that has one.
+def _lowest(levels, name, usual) {
+  var found = usual
+
+  for level in levels {
+    var value = getprop(level, name)
+
+    if value != nil {
+      found = value
+    }
+  }
+
+  return found
+}
+
+# The same, but a level that says no counts for the ones below it.
+def _switch(levels, name) {
+  return _lowest(levels, name, false) and
+      levels.every(@(level) => getprop(level, name) != false)
+}
+
+# Who is turned off: `server`, `owner` or `repository`.
+def _turned_off(context, levels, place) {
+  if levels[0].enabled == 'none' {
+    return 'server'
+  }
+
+  if place == nil {
+    return nil
+  }
+
+  var is_owner = instance_of(place, Account)
+  var owner = levels[1].enabled
+
+  if owner == 'none' or
+      (owner == 'selected' and
+          !is_owner and
+          context.db.count('action_setting_repositories', {
+                owner_id: place.owner_id,
+                repository_id: place.id,
+              }) ==
+              0) {
+    return 'owner'
+  }
+
+  return !is_owner and levels[2].enabled == 'none' ? 'repository' : nil
+}
+
+def _least(numbers, usual) {
+  var found = nil
+
+  for each in numbers {
+    if found == nil or each < found {
+      found = each
+    }
+  }
+
+  return found == nil ? usual : found
+}
+
+def _combined(context, levels, place) {
+  var names = APPROVALS.keys()
+  var days = levels.map(@(level) => level.days).compact()
+  var approvals = levels.map(@(level) => level.approval).compact()
+
+  return {
+    is_enabled: _turned_off(context, levels, place) == nil,
+    off_at: _turned_off(context, levels, place),
+    policies: levels.map(@(level, position) {
+      return {
+        is_server: position == 0,
+        allowed: level.allowed == nil ? 'all' : level.allowed,
+        patterns: level.patterns == nil ? [] : level.patterns,
+        allows_github: level.allows_github != false,
+        needs_hash: level.needs_hash == true,
+      }
+    }),
+    permissions: _lowest(levels, 'permissions', 'read') == 'write' and
+            levels.every(@(level) => level.permissions != 'read')
+        ? 'write'
+        : 'read',
+    can_approve: _switch(levels, 'can_approve'),
+    approval: approvals.is_empty()
+        ? 'first_time'
+        : names.filter(@(name) => approvals.contains(name)).last(),
+    fork_runs: _switch(levels, 'fork_runs'),
+    fork_writes: _switch(levels, 'fork_writes'),
+    fork_secrets: _switch(levels, 'fork_secrets'),
+    days: _least(days, _USUAL_DAYS),
+    sharing: levels.last().sharing == nil ? 'none' : levels.last().sharing,
+  }
+}
+
+/**
+ * The settings that apply to a place.
+ *
+ * @param Context context
+ * @param ?Repository|Account place: `nil` for the server
+ * @returns dict: `is_enabled`, `off_at`, which is `server`, `owner` or
+ *    `repository` if Actions are turned off there, `policies` for
+ *    `problem_with()`, `permissions`, `can_approve`, `approval`, `fork_runs`,
+ *    `fork_writes`, `fork_secrets`, `days` and `sharing`
+ */
+def of(context, place) {
+  return _combined(context, _levels(context, place), place)
+}
+
+/**
+ * The settings that apply without what the place itself sets. It can't allow more
+ * than these.
+ *
+ * @param Context context
+ * @param Repository|Account place
+ * @returns dict: as from `of()`
+ */
+def above(context, place) {
+  var levels = _levels(context, place)
+
+  levels[levels.length() - 1] = ActionSettings()
+
+  return _combined(context, levels, place)
+}
+
+/**
+ * Whether Actions can be used in a repository.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns bool
+ */
+def is_enabled(context, repository) {
+  return _turned_off(context, _levels(context, repository), repository) == nil
+}
+
+/**
+ * Why a workflow can't use an action or a workflow of another repository.
+ *
+ * @param list policies: from `of()`
+ * @param dict use: `name`, such as `actions/cache/restore`, `ref`, `is_own`,
+ *    whether the same account owns it, and `is_here`, whether it's on this server
+ * @returns ?string: `nil` if it can
+ */
+def problem_with(policies: list, use: dict) {
+  var text = '${use.name}@${use.ref}'
+
+  for policy in policies {
+    if policy.needs_hash and !use.ref.match('/^[0-9a-f]{40}$/i') {
+      return '${text} has to be used with the full hash of a commit.'
+    }
+
+    if policy.allowed == 'all' or
+        use.is_own or
+        (policy.is_server and use.is_here) {
+      continue
+    }
+
+    if policy.allowed == 'selected' and
+        ((policy.allows_github and
+                _GITHUB.contains(use.name.split('/')[0].lower())) or
+            _is_chosen(policy.patterns, use)) {
+      continue
+    }
+
+    return "The settings don't allow ${text}."
+  }
+
+  return nil
+}
+
+# How many levels are above a place.
+def _height(place) {
+  return place == nil ? 0 : instance_of(place, Account) ? 1 : 2
+}
+
+# Whether patterns such as `docker/*` or `!docker/old@v1` choose an action.
+def _is_chosen(patterns, use) {
+  var is_chosen = false
+
+  for pattern in patterns {
+    var is_negative = pattern.starts_with('!')
+    var parts = (is_negative ? pattern[1,] : pattern).split('@')
+
+    if _is_like(parts[0], use.name) and
+        (parts.length() == 1 or _is_like(parts[1], use.ref)) {
+      is_chosen = !is_negative
+    }
+  }
+
+  return is_chosen
+}
+
+def _is_like(pattern, name) {
+  var source = pattern
+      .replace('/[.+?()|^$@#{}\\[\\]\\/\\\\]/', '\\$0')
+      .replace('*', '.*', false)
+
+  # `docker/build` also means the actions in its folders.
+  return name.match('/^${source}(?:\\/.*)?$/i') ? true : false
+}
+
+# Raises an error unless the current user can change the settings.
+def _check(context, place) {
+  if place == nil {
+    if context.actor == nil or !context.actor.is_admin {
+      raise Forbidden('Only administrators can do this.')
+    }
+  } else if instance_of(place, Account) {
+    access.check_owner(context, place)
+  } else {
+    access.check(context, place, 'admin')
+  }
+}
+
+/**
+ * Changes the settings of a level.
+ *
+ * @param Context context
+ * @param ?Repository|Account place: `nil` for the server
+ * @param dict given: the columns to change. `nil` removes a value.
+ * @returns ActionSettings
+ * @throws Invalid
+ */
+def change(context, place, given: dict) {
+  _check(context, place)
+
+  var is_owner = place != nil and instance_of(place, Account)
+  var values = given.clone()
+  var choices = {
+    enabled: is_owner ? ['all', 'selected', 'none'] : ['all', 'none'],
+    allowed: ALLOWED.keys(),
+    permissions: ['read', 'write'],
+    approval: APPROVALS.keys(),
+    sharing: ['none', 'owner'],
+  }
+
+  for name, options in choices {
+    var value = values.get(name, nil)
+
+    if value != nil and !options.contains(value) {
+      raise Invalid('Select an option.', name)
+    }
+  }
+
+  if values.get('days', nil) != nil {
+    var most = _least(
+      _levels(context, place)
+          .filter(@(_level, position) => position < _height(place))
+          .map(@(level) => level.days)
+          .compact(),
+      MOST_DAYS,
+    )
+
+    if !is_int(values.days) or values.days < 1 or values.days > most {
+      raise Invalid('Enter a number of days from 1 to ${most}.', 'days')
+    }
+  }
+
+  if values.get('patterns', nil) != nil {
+    values['patterns'] = _patterns(values.patterns)
+  }
+
+  values['updated_at'] = db.now_ms()
+
+  return db.write(context.db, @(conn) {
+    var key = _key_of(place)
+    var found = conn.model(ActionSettings).find_by(key)
+
+    if found == nil {
+      var row = key.clone()
+
+      row.extend(values)
+      found = conn.model(ActionSettings).create(row)
+    } else {
+      db.change(conn, found, values)
+    }
+
+    audit.record(
+      context,
+      place == nil
+          ? 'actions.server_settings'
+          : is_owner
+          ? 'actions.org_settings'
+          : 'actions.settings',
+      place == nil or is_owner ? place : place.owner,
+      place == nil or is_owner ? nil : { repository: place.path() },
+    )
+
+    return found
+  })
+}
+
+def _patterns(given) {
+  var found = given
+      .map(@(each) => each.trim())
+      .filter(@(each) => !each.is_empty())
+      .unique()
+
+  if found.length() > _MOST_PATTERNS {
+    raise Invalid('Enter up to ${_MOST_PATTERNS} actions.', 'patterns')
+  }
+
+  for each in found {
+    if !each.match('/^!?[\\w.*-]+\\/[\\w.*\\/-]+(?:@[\\w.*\\/+-]+)?$/') {
+      raise Invalid(
+        "${each} isn't an action. Enter them like docker/build-push-action@v6 or docker/*.",
+        'patterns',
+      )
+    }
+  }
+
+  return found
+}
+
+/**
+ * The IDs of the repositories of an organization that can use Actions if it
+ * selects them.
+ *
+ * @param Context context
+ * @param Account organization
+ * @returns list
+ */
+def selected(context, organization) {
+  return context.db.fetch_column(
+    'select repository_id from action_setting_repositories where owner_id = ? ' +
+        'order by repository_id',
+    [organization.id],
+  )
+}
+
+/**
+ * Sets these repositories.
+ *
+ * @param Context context
+ * @param Account organization
+ * @param list ids
+ * @throws Invalid
+ */
+def selects(context, organization, ids: list) {
+  _check(context, organization)
+
+  var wanted = ids.unique()
+
+  if wanted.length() > _MOST_REPOSITORIES {
+    raise Invalid(
+      'Select up to ${_MOST_REPOSITORIES} repositories.',
+      'repositories',
+    )
+  }
+
+  if !wanted.is_empty() and
+      context.db.count('repositories', {
+            id: wanted,
+            owner_id: organization.id,
+          }) !=
+          wanted.length() {
+    raise Invalid(
+      'Select repositories of ${organization.name}.',
+      'repositories',
+    )
+  }
+
+  db.write(context.db, @(conn) {
+    conn.delete('action_setting_repositories', { owner_id: organization.id })
+
+    if !wanted.is_empty() {
+      conn.insert_many(
+        'action_setting_repositories',
+        wanted.map(@(id) => ({ owner_id: organization.id, repository_id: id })),
+      )
+    }
+
+    audit.record(context, 'actions.org_settings', organization, nil)
+  })
+}

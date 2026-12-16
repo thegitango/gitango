@@ -1,0 +1,414 @@
+/**
+ * @module app.domain.deployments
+ *
+ * What was deployed to an environment, and when. Jobs with an environment create
+ * deployments, and other services can do the same with the API.
+ */
+
+import sql.model { Definition, Model }
+
+import ..db
+import ..errors { Conflict, NotFound }
+import .access
+import .accounts { Account }
+import .checks { Checks }
+import .environments
+import .events
+
+/**
+ * A deployment.
+ */
+class Deployment < Model {
+  var id
+  var repository_id
+  var environment
+  var ref
+  var commit_id
+  var task
+  var description
+  var payload
+  var is_production = false
+  var is_temporary = false
+  var creator_id
+  var job_id
+
+  # From the latest status.
+  var state = 'pending'
+  var url
+  var created_at
+  var updated_at
+
+  /**
+   * @type ?Account
+   */
+  var creator
+
+  static define(model: Definition) {
+    model.cast('payload', 'json')
+    model.cast('is_production', 'bool')
+    model.cast('is_temporary', 'bool')
+    model.belongs_to('creator', Account, { foreign_key: 'creator_id' })
+  }
+}
+
+/**
+ * A change of the state of a deployment.
+ */
+class DeploymentStatus < Model {
+  var id
+  var deployment_id
+  var state
+  var description
+  var log_url
+  var url
+  var creator_id
+  var created_at
+
+  /**
+   * @type ?Account
+   */
+  var creator
+
+  static define(model: Definition) {
+    model.table('deployment_statuses')
+    model.belongs_to('creator', Account, { foreign_key: 'creator_id' })
+  }
+}
+
+/**
+ * The states, and how they're shown.
+ *
+ * @type dict
+ */
+var STATES = {
+  pending: 'Pending',
+  waiting: 'Waiting',
+  queued: 'Queued',
+  in_progress: 'In progress',
+  success: 'Active',
+  failure: 'Failed',
+  error: 'Error',
+  inactive: 'Inactive',
+}
+
+# What a deployment is called if it has no name for what it does.
+var _TASK = 'deploy'
+
+def _all(context, repository) {
+  return context.db.model(Deployment).include('creator').where({
+    repository_id: repository.id,
+  })
+}
+
+/**
+ * The deployments of a repository, with the latest first.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param dict given: `environment`, `ref`, `commit` and `task` filter them, and
+ *    `page` and `size`
+ * @returns dict: `records`, `page`, `pages` and `total`
+ */
+def listed(context, repository, given: dict) {
+  var found = _all(context, repository)
+  var columns = {
+    environment: 'environment',
+    ref: 'ref',
+    commit: 'commit_id',
+    task: 'task',
+  }
+
+  for name, column in columns {
+    if given.get(name, nil) != nil {
+      var key = {}
+
+      key[column] = given[name]
+      found = found.where(key)
+    }
+  }
+
+  return found.order('id desc').page(given.page, given.size)
+}
+
+/**
+ * @param Context context
+ * @param Repository repository
+ * @param number id
+ * @returns Deployment
+ * @throws NotFound
+ */
+def find(context, repository, id: number) {
+  var found = _all(context, repository).where({ id }).first()
+
+  if found == nil {
+    raise NotFound('Deployment not found.')
+  }
+
+  return found
+}
+
+/**
+ * The statuses of a deployment, with the latest first.
+ *
+ * @param Context context
+ * @param Deployment deployment
+ * @param number page
+ * @param number size
+ * @returns dict: `records`, `page`, `pages` and `total`
+ */
+def statuses(context, deployment, page: number, size: number) {
+  return context.db
+      .model(DeploymentStatus)
+      .include('creator')
+      .where({ deployment_id: deployment.id })
+      .order('id desc')
+      .page(page, size)
+}
+
+/**
+ * The latest deployment to each environment that was successful.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns list
+ */
+def active(context, repository) {
+  return _all(context, repository)
+      .where(
+        'id in (select max(id) from deployments where repository_id = ? ' +
+            "and state = 'success' group by environment)",
+        [repository.id],
+      )
+      .order('updated_at desc')
+      .all()
+}
+
+def _check_write(context, repository) {
+  access.check(context, repository, 'write')
+
+  if repository.is_archived() {
+    raise Conflict('This repository is archived and read only.')
+  }
+}
+
+/**
+ * Creates a deployment. Its environment is created if it doesn't exist.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param dict given: `environment`, `ref`, `commit_id`, `task`, `description`,
+ *    `payload`, `is_production` and `is_temporary`
+ * @returns Deployment
+ * @throws Invalid
+ */
+def create(context, repository, given: dict) {
+  _check_write(context, repository)
+
+  var checks = Checks(given)
+  var environment = checks.line(
+    'environment',
+    'The environment',
+    255,
+    'Enter an environment.',
+  )
+  var task = checks.line('task', 'The task', 100)
+  var description = checks.line('description', 'The description', 1000)
+
+  checks.done()
+
+  return _add(context, repository, {
+    environment: environments
+        .of_deployment(context, repository, environment)
+        .name,
+    ref: given.ref,
+    commit_id: given.commit_id,
+    task: task == nil ? _TASK : task,
+    description,
+    payload: given.get('payload', nil),
+    is_production: given.get('is_production', environment == 'production'),
+    is_temporary: given.get('is_temporary', false),
+  })
+}
+
+def _add(context, repository, values) {
+  return db.write(context.db, @(conn) {
+    var now = db.now_ms()
+
+    values.extend({
+      repository_id: repository.id,
+      creator_id: context.actor == nil ? nil : context.actor.id,
+      state: 'pending',
+      created_at: now,
+      updated_at: now,
+    })
+
+    var made = conn.model(Deployment).create(values)
+
+    made.creator = context.actor
+    events.announce(context, 'deployment', 'created', repository, {
+      deployment: made.id,
+      is_own: made.job_id != nil,
+    })
+
+    return made
+  })
+}
+
+/**
+ * Creates the deployment of a job.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param WorkflowRun run
+ * @param WorkflowJob job
+ * @param string environment
+ * @returns Deployment
+ */
+def for_job(context, repository, run, job, environment: string) {
+  return _add(context, repository, {
+    environment,
+    ref: run.ref.replace('/^refs\\/(?:heads|tags)\\//', ''),
+    commit_id: run.commit_id,
+    task: _TASK,
+    description: nil,
+    payload: {},
+    is_production: environment.lower() == 'production',
+    is_temporary: false,
+    job_id: job.id,
+  })
+}
+
+/**
+ * @param Context context
+ * @param WorkflowJob job
+ * @returns ?Deployment
+ */
+def of_job(context, job) {
+  return context.db.model(Deployment).find_by({ job_id: job.id })
+}
+
+/**
+ * Changes the state of a deployment.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param Deployment deployment
+ * @param dict given: `state`, one of `STATES`, `description`, `log_url`, `url`,
+ *    where it can be seen, and `replaces`, whether earlier deployments to the
+ *    environment become inactive
+ * @returns DeploymentStatus
+ * @throws Invalid
+ */
+def add_status(context, repository, deployment, given: dict) {
+  _check_write(context, repository)
+
+  var checks = Checks(given)
+  var state = given.get('state', nil)
+
+  if state == nil or !STATES.contains(state) {
+    checks.add('state', 'Set a state: ${", ".join(STATES.keys())}.')
+  }
+
+  var values = {
+    state,
+    replaces: given.get('replaces', true),
+    description: checks.line('description', 'The description', 1000),
+  }
+
+  for name in ['log_url', 'url'] {
+    var value = checks.line(name, 'The URL', 2000)
+
+    values[name] = value
+
+    if value != nil and !value.match('/^https?:\\/\\/[^\\s]+$/i') {
+      checks.add(name, 'Enter a URL that starts with http:// or https://.')
+    }
+  }
+
+  checks.done()
+
+  return set_state(context, repository, deployment, values)
+}
+
+/**
+ * The same without checks, for jobs.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param Deployment deployment
+ * @param dict given: as in `add_status()`
+ * @returns DeploymentStatus
+ */
+def set_state(context, repository, deployment, given: dict) {
+  return db.write(context.db, @(conn) {
+    var now = db.now_ms()
+    var status = conn.model(DeploymentStatus).create({
+      deployment_id: deployment.id,
+      state: given.state,
+      description: given.get('description', nil),
+      log_url: given.get('log_url', nil),
+      url: given.get('url', nil),
+      creator_id: context.actor == nil ? nil : context.actor.id,
+      created_at: now,
+    })
+    var values = { state: given.state, updated_at: now }
+
+    if status.url != nil {
+      values['url'] = status.url
+    }
+
+    db.change(conn, deployment, values)
+    status.creator = context.actor
+
+    # Deployments become inactive because of another one, which has its own event.
+    if given.state != 'inactive' {
+      events.announce(context, 'deployment_status', 'created', repository, {
+        deployment: deployment.id,
+        status: status.id,
+        is_own: deployment.job_id != nil,
+      })
+    }
+
+    if given.state == 'success' and given.get('replaces', true) {
+      _replace(context, repository, deployment)
+    }
+
+    return status
+  })
+}
+
+# Earlier deployments to the same environment aren't active anymore.
+def _replace(context, repository, deployment) {
+  for old in context.db
+      .model(Deployment)
+      .where({
+        repository_id: repository.id,
+        environment: deployment.environment,
+        state: 'success',
+      })
+      .where('id < ?', [deployment.id])
+      .all() {
+    set_state(context, repository, old, { state: 'inactive', replaces: false })
+  }
+}
+
+/**
+ * Deletes a deployment. An active one can only be deleted if it's the only one.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param Deployment deployment
+ * @throws Conflict
+ */
+def remove(context, repository, deployment) {
+  _check_write(context, repository)
+
+  if deployment.state == 'success' and
+      context.db.count('deployments', { repository_id: repository.id }) > 1 {
+    raise Conflict(
+      'This deployment is active. Set it to inactive before you delete it.',
+    )
+  }
+
+  context.db.delete('deployments', { id: deployment.id })
+}

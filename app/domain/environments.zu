@@ -1,0 +1,609 @@
+/**
+ * @module app.domain.environments
+ *
+ * The places that workflows deploy to, such as `production`. An environment can
+ * have its own secrets and variables, and people who have to approve a job
+ * before it starts.
+ */
+
+import sql.model { Definition, Model }
+
+import ..db
+import ..errors { Conflict, Invalid, NotFound }
+import .access
+import .accounts
+import .accounts { Account }
+import .audit
+import .globs
+import .rulesets
+import .teams
+import .teams { Team }
+
+/**
+ * An environment of a repository.
+ */
+class Environment < Model {
+  var id
+  var repository_id
+  var name
+  var lower_name
+
+  # How long jobs wait before they start.
+  var wait_minutes = 0
+
+  # Whether someone can't approve the runs that they started themselves.
+  var prevents_self_review = false
+
+  # Whether administrators can start a job without an approval.
+  var allows_bypass = true
+
+  # One of `REFS`.
+  var refs = 'all'
+  var created_at
+  var updated_at
+
+  static define(model: Definition) {
+    model.cast('prevents_self_review', 'bool')
+    model.cast('allows_bypass', 'bool')
+  }
+}
+
+/**
+ * A user or a team that can approve jobs.
+ */
+class EnvironmentReviewer < Model {
+  var id
+  var environment_id
+  var account_id
+  var team_id
+
+  /**
+   * @type ?Account
+   */
+  var account
+
+  /**
+   * @type ?Team
+   */
+  var team
+
+  static define(model: Definition) {
+    model.belongs_to('account', Account, { foreign_key: 'account_id' })
+    model.belongs_to('team', Team, { foreign_key: 'team_id' })
+  }
+}
+
+/**
+ * A pattern for the branches or tags that can be deployed.
+ */
+class EnvironmentRef < Model {
+  var id
+  var environment_id
+
+  # `branch` or `tag`.
+  var kind
+  var pattern
+  var created_at
+}
+
+/**
+ * The branches and tags that can be deployed.
+ *
+ * @type dict
+ */
+var REFS = {
+  all: 'All branches and tags',
+  'protected': 'Branches with rules',
+  selected: 'Selected branches and tags',
+}
+
+/**
+ * How many people and teams can review the jobs of an environment.
+ *
+ * @type number
+ */
+var MOST_REVIEWERS = 6
+
+# The longest time that a job can wait, in minutes.
+var _LONGEST_WAIT = 43200
+
+var _MOST = 100
+var _MOST_REFS = 100
+
+/**
+ * The environments of a repository.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns list
+ */
+def of(context, repository) {
+  return context.db
+      .model(Environment)
+      .where({ repository_id: repository.id })
+      .order('lower_name')
+      .all()
+}
+
+/**
+ * @param Context context
+ * @param number id
+ * @returns ?Environment
+ */
+def with_id(context, id: number) {
+  return context.db.model(Environment).find_by({ id })
+}
+
+/**
+ * @param Context context
+ * @param Repository repository
+ * @param string name
+ * @returns Environment
+ * @throws NotFound
+ */
+def named(context, repository, name: string) {
+  var found = _find(context.db, repository.id, name)
+
+  if found == nil {
+    raise NotFound('Environment ${name} not found.')
+  }
+
+  return found
+}
+
+def _find(conn, repository_id, name) {
+  return conn.model(Environment).find_by({
+    repository_id,
+    lower_name: name.lower(),
+  })
+}
+
+def _check_name(name) {
+  if name.is_empty() {
+    raise Invalid('Enter a name.', 'name')
+  }
+
+  if name.length() > 255 {
+    raise Invalid("The name can't be longer than 255 characters.", 'name')
+  }
+
+  if name.match('/[\\x00-\\x1f\\x7f]/') {
+    raise Invalid("The name can't contain control characters.", 'name')
+  }
+}
+
+def _add(conn, repository, name) {
+  var now = db.now_ms()
+
+  db.add_if_missing(conn, 'environments', {
+    repository_id: repository.id,
+    name,
+    lower_name: name.lower(),
+    wait_minutes: 0,
+    prevents_self_review: false,
+    allows_bypass: true,
+    refs: 'all',
+    created_at: now,
+    updated_at: now,
+  })
+
+  return _find(conn, repository.id, name)
+}
+
+/**
+ * The environment of a deployment. It's created if it doesn't exist.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string name
+ * @returns Environment
+ * @throws Invalid if the name isn't possible
+ */
+def of_deployment(context, repository, name: string) {
+  var found = _find(context.db, repository.id, name)
+
+  if found != nil {
+    return found
+  }
+
+  _check_name(name)
+
+  return _add(context.db, repository, name)
+}
+
+/**
+ * Creates an environment.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string name
+ * @returns Environment
+ * @throws Invalid
+ */
+def create(context, repository, name: string) {
+  access.check(context, repository, 'admin')
+
+  var wanted = name.trim()
+
+  _check_name(wanted)
+
+  return db.write(context.db, @(conn) {
+    if _find(conn, repository.id, wanted) != nil {
+      raise Invalid('An environment with this name already exists.', 'name')
+    }
+
+    if conn.count('environments', { repository_id: repository.id }) >= _MOST {
+      raise Conflict('A repository can have up to ${_MOST} environments.')
+    }
+
+    var made = _add(conn, repository, wanted)
+
+    _record(context, 'environment.create', repository, made)
+
+    return made
+  })
+}
+
+def _record(context, action, repository, environment) {
+  audit.record(context, action, repository.owner, {
+    repository: repository.path(),
+    environment: environment.name,
+  })
+}
+
+/**
+ * Who can approve jobs.
+ *
+ * @param Context context
+ * @param list environments
+ * @returns dict: a list of `EnvironmentReviewer` for the ID of each environment
+ */
+def reviewers(context, environments: list) {
+  var found = {}
+
+  for each in environments {
+    found[each.id] = []
+  }
+
+  if environments.is_empty() {
+    return found
+  }
+
+  for each in context.db
+      .model(EnvironmentReviewer)
+      .include(['account', 'team'])
+      .where({ environment_id: found.keys() })
+      .order('id')
+      .all() {
+    found[each.environment_id].append(each)
+  }
+
+  return found
+}
+
+/**
+ * The patterns of an environment.
+ *
+ * @param Context context
+ * @param Environment environment
+ * @returns list
+ */
+def patterns(context, environment) {
+  return context.db
+      .model(EnvironmentRef)
+      .where({ environment_id: environment.id })
+      .order('id')
+      .all()
+}
+
+/**
+ * Changes the protection of an environment.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param Environment environment
+ * @param dict given: `wait_minutes`, `prevents_self_review`, `allows_bypass`,
+ *    `refs`, and `reviewers`, a list of `{ account_id }` and `{ team_id }`.
+ *    Only these are changed.
+ * @throws Invalid
+ */
+def edit(context, repository, environment, given: dict) {
+  access.check(context, repository, 'admin')
+
+  var values = {}
+
+  if given.contains('wait_minutes') {
+    var minutes = given.wait_minutes
+
+    if !is_int(minutes) or minutes < 0 or minutes > _LONGEST_WAIT {
+      raise Invalid(
+        'Enter a number of minutes from 0 to ${_LONGEST_WAIT}.',
+        'wait_minutes',
+      )
+    }
+
+    values['wait_minutes'] = minutes
+  }
+
+  if given.contains('refs') {
+    if !REFS.contains(given.refs) {
+      raise Invalid('Select an option.', 'refs')
+    }
+
+    values['refs'] = given.refs
+  }
+
+  for name in ['prevents_self_review', 'allows_bypass'] {
+    if given.contains(name) {
+      values[name] = given[name]
+    }
+  }
+
+  var wanted = given.get('reviewers', nil)
+
+  if wanted != nil {
+    _check_reviewers(context, repository, wanted)
+  }
+
+  values['updated_at'] = db.now_ms()
+
+  db.write(context.db, @(conn) {
+    db.change(conn, environment, values)
+
+    if wanted != nil {
+      conn.delete('environment_reviewers', { environment_id: environment.id })
+
+      for each in wanted {
+        conn.insert('environment_reviewers', {
+          environment_id: environment.id,
+          account_id: each.get('account_id', nil),
+          team_id: each.get('team_id', nil),
+        })
+      }
+    }
+
+    if environment.refs != 'selected' {
+      conn.delete('environment_refs', { environment_id: environment.id })
+    }
+
+    _record(context, 'environment.edit', repository, environment)
+  })
+}
+
+# Reviewers need to see the repository.
+def _check_reviewers(context, repository, wanted) {
+  if wanted.length() > MOST_REVIEWERS {
+    raise Invalid(
+      'Select up to ${MOST_REVIEWERS} people or teams.',
+      'reviewers',
+    )
+  }
+
+  for each in wanted {
+    if each.get('team_id', nil) != nil {
+      var team = teams.with_id(context, repository.owner, each.team_id)
+
+      if team == nil or !teams.has_access(context, team, repository) {
+        raise Invalid(
+          "This team doesn't have access to the repository.",
+          'reviewers',
+        )
+      }
+
+      continue
+    }
+
+    var account = accounts.find(context, each.account_id)
+
+    if account == nil or
+        !account.is_person() or
+        !access.can(context.acting(account), repository, 'read') {
+      raise Invalid(
+        "${account == nil ? "This user" : account.name} doesn't have access to the repository.",
+        'reviewers',
+      )
+    }
+  }
+}
+
+/**
+ * Adds a pattern for the branches or tags that can be deployed.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param Environment environment
+ * @param string kind: `branch` or `tag`
+ * @param string pattern: such as `release-*`
+ * @returns EnvironmentRef
+ * @throws Invalid
+ */
+def add_pattern(
+  context,
+  repository,
+  environment,
+  kind: string,
+  pattern: string,
+) {
+  access.check(context, repository, 'admin')
+
+  var wanted = pattern.trim()
+
+  if environment.refs != 'selected' {
+    raise Conflict('This environment allows ${REFS[environment.refs].lower()}.')
+  }
+
+  _check_pattern(kind, wanted)
+
+  return db.write(context.db, @(conn) {
+    var key = { environment_id: environment.id, kind, pattern: wanted }
+
+    _check_is_new(conn, key)
+
+    if conn.count('environment_refs', { environment_id: environment.id }) >=
+        _MOST_REFS {
+      raise Conflict('An environment can have up to ${_MOST_REFS} patterns.')
+    }
+
+    key['created_at'] = db.now_ms()
+    _record(context, 'environment.edit', repository, environment)
+
+    return conn.model(EnvironmentRef).create(key)
+  })
+}
+
+def _check_is_new(conn, key) {
+  if conn.count('environment_refs', key) > 0 {
+    raise Invalid('This pattern already exists.', 'pattern')
+  }
+}
+
+def _check_pattern(kind, pattern) {
+  if kind != 'branch' and kind != 'tag' {
+    raise Invalid('Select branches or tags.', 'kind')
+  }
+
+  if pattern.is_empty() or
+      pattern.length() > 255 or
+      pattern.match('/[\\s~^:\\\\]/') {
+    raise Invalid(
+      'Enter the name of a branch or tag, or a pattern such as release/*.',
+      'pattern',
+    )
+  }
+}
+
+/**
+ * @param Context context
+ * @param Environment environment
+ * @param number id
+ * @returns EnvironmentRef
+ * @throws NotFound
+ */
+def find_pattern(context, environment, id: number) {
+  var found = context.db.model(EnvironmentRef).find_by({
+    id,
+    environment_id: environment.id,
+  })
+
+  if found == nil {
+    raise NotFound('Pattern not found.')
+  }
+
+  return found
+}
+
+/**
+ * Changes a pattern.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param Environment environment
+ * @param EnvironmentRef entry
+ * @param string pattern
+ * @throws Invalid
+ */
+def edit_pattern(context, repository, environment, entry, pattern: string) {
+  access.check(context, repository, 'admin')
+
+  var wanted = pattern.trim()
+
+  _check_pattern(entry.kind, wanted)
+
+  if wanted == entry.pattern {
+    return
+  }
+
+  db.write(context.db, @(conn) {
+    _check_is_new(conn, {
+      environment_id: environment.id,
+      kind: entry.kind,
+      pattern: wanted,
+    })
+    db.change(conn, entry, { pattern: wanted })
+    _record(context, 'environment.edit', repository, environment)
+  })
+}
+
+/**
+ * @param Context context
+ * @param Repository repository
+ * @param Environment environment
+ * @param EnvironmentRef entry
+ */
+def remove_pattern(context, repository, environment, entry) {
+  access.check(context, repository, 'admin')
+  db.write(context.db, @(conn) {
+    conn.delete('environment_refs', { id: entry.id })
+    _record(context, 'environment.edit', repository, environment)
+  })
+}
+
+/**
+ * Deletes an environment with its secrets and variables. Its deployments are
+ * kept.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param Environment environment
+ */
+def remove(context, repository, environment) {
+  access.check(context, repository, 'admin')
+  db.write(context.db, @(conn) {
+    conn.delete('environments', { id: environment.id })
+    _record(context, 'environment.delete', repository, environment)
+  })
+}
+
+/**
+ * Whether a branch or tag can be deployed.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param Environment environment
+ * @param string ref: such as `refs/heads/main`
+ * @returns bool
+ */
+def allows_ref(context, repository, environment, ref: string) {
+  if environment.refs == 'all' {
+    return true
+  }
+
+  var found = ref.match('/^refs\\/(heads|tags)\\/(.+)$/s')
+  var kind = found and found[1] == 'tags' ? 'tag' : 'branch'
+  var name = found ? found[2] : ref
+
+  if environment.refs == 'protected' {
+    return found and
+        kind == 'branch' and
+        !rulesets.with_rules(context, repository, [name]).is_empty()
+  }
+
+  return patterns(context, environment).some(
+    @(each) => each.kind == kind and
+        name.match('/^${globs.source(each.pattern)}$/s'),
+  )
+}
+
+/**
+ * The environments whose jobs the current user can approve.
+ *
+ * @param Context context
+ * @param list environments
+ * @returns list
+ */
+def reviewed_by(context, environments: list) {
+  if context.actor == nil or environments.is_empty() {
+    return []
+  }
+
+  var ids = context.db.fetch_column(
+    'select environment_id from environment_reviewers where environment_id in ' +
+        '(${", ".join(["?"] * environments.length())}) and (account_id = ? ' +
+        'or team_id in (select ancestor_id from team_ancestors ' +
+        'join team_members on team_members.team_id = team_ancestors.team_id ' +
+        'where team_members.account_id = ?))',
+    environments.map(@(each) => each.id) + [context.actor.id, context.actor.id],
+  )
+
+  return environments.filter(@(each) => ids.contains(each.id))
+}

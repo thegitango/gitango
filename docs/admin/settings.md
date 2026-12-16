@@ -83,10 +83,11 @@ See [Git over SSH](ssh.md).
 
 ## Outgoing connections
 
-Gitango loads images in a README from other servers and sends events to webhooks.
+Gitango loads images in a README from other servers, sends events to webhooks and downloads actions for workflows.
 
 | Setting | Default | Description |
 | --- | --- | --- |
+| `actions.github_url` | `https://github.com` | Server for actions and reusable workflows that aren't on this server. Set it to an empty text to turn this off. |
 | `outgoing.allowed_networks` | None | Private IP addresses or ranges that images and webhooks can use, for example `10.0.0.0/8`. Other private addresses are blocked. |
 
 ## API

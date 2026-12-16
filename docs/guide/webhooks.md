@@ -135,6 +135,14 @@ payload if the order matters.
 | `issue_dependencies` | `blocked_by_added`, `blocked_by_removed`, `blocking_added`, `blocking_removed` |
 | `commit_comment` | `created` |
 | `status` | None. Sent when a status check is reported. |
+| `check_run` | `created`, `completed`, `rerequested`, `requested_action` |
+| `check_suite` | `completed`. Sent when all checks of a workflow run or an app are completed. |
+| `workflow_run` | `requested`, `in_progress`, `completed` |
+| `workflow_job` | `queued`, `waiting`, `in_progress`, `completed` |
+| `workflow_dispatch` | None. Sent when someone starts a workflow by hand. |
+| `repository_dispatch` | The `event_type` that the other service chose |
+| `deployment` | `created` |
+| `deployment_status` | `created` |
 | `merge_group` | `checks_requested`, `destroyed` |
 | `release` | `created`, `edited`, `published`, `released`, `prereleased`, `deleted` |
 | `fork` | None |

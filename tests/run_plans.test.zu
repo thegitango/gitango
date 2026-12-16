@@ -1,0 +1,576 @@
+import test { * }
+
+import ..app.db
+import ..app.domain.action_settings
+import ..app.domain.action_values
+import ..app.domain.deployments
+import ..app.domain.environments
+import ..app.domain.run_contexts
+import ._support.actions { JOB, Workbench }
+import ._support.databases { label, servers }
+
+# A workflow with jobs that start after a push.
+def after_push(jobs) {
+  return 'name: Test\non: push\njobs:\n${jobs}'
+}
+
+# A workflow that others can use.
+def called(jobs, about) {
+  return 'name: Called\non:\n  workflow_call:\n${about == nil ? "" : about}jobs:\n${jobs}'
+}
+
+for each in servers() {
+  var server = each
+
+  describe('Planning jobs on ${label(server)}', @{
+    var bench = nil
+    var by = nil
+
+    before_all(@{
+      bench = Workbench(server)
+    })
+
+    after_all(@{
+      bench.close()
+    })
+
+    before_each(@{
+      bench.reset()
+      by = bench.by
+    })
+
+    it('starts a job after the ones it needs', @{
+      bench.workflow(
+        after_push(
+          '  build:\n${JOB}  test:\n    needs: build\n${JOB}' +
+              '  lint:\n${JOB}  deploy:\n    needs: [test, lint]\n${JOB}',
+        ),
+      )
+      expect(bench.states()).to_equal({
+        build: 'queued',
+        test: 'pending',
+        lint: 'queued',
+        deploy: 'pending',
+      })
+      bench.start('build')
+      expect(bench.state()).to_be('in_progress')
+      bench.finish('build')
+      expect(bench.states().test).to_be('queued')
+      expect(bench.state()).to_be('in_progress')
+      bench.finish('test')
+      expect(bench.states().deploy).to_be('pending')
+      bench.finish('lint')
+      expect(bench.states().deploy).to_be('queued')
+      bench.finish('deploy')
+      expect(bench.state()).to_be('success')
+      expect(bench.run().finished_at).not.to_be(nil)
+    })
+
+    it('skips the jobs after one that failed', @{
+      bench.workflow(
+        after_push(
+          '  build:\n${JOB}  test:\n    needs: build\n${JOB}' +
+              '  deploy:\n    needs: test\n${JOB}' +
+              '  report:\n    needs: test\n    if: always()\n${JOB}' +
+              '  tell:\n    needs: deploy\n    if: failure()\n${JOB}',
+        ),
+      )
+      bench.finish('build', 'failure')
+      expect(bench.states()).to_equal({
+        build: 'failure',
+        test: 'skipped',
+        deploy: 'skipped',
+        report: 'queued',
+        tell: 'queued',
+      })
+      expect(bench.state()).to_be('in_progress')
+      bench.finish('report')
+      bench.finish('tell')
+      expect(bench.state()).to_be('failure')
+    })
+
+    it('uses conditions and outputs', @{
+      bench.workflow(
+        after_push(
+          '  build:\n    outputs:\n      level: \${{ steps.a.outputs.level }}\n${JOB}' +
+              '  high:\n    needs: build\n    if: needs.build.outputs.level == 3\n${JOB}' +
+              '  low:\n    needs: build\n    if: \${{ needs.build.outputs.level < 3 }}\n${JOB}' +
+              "  other:\n    if: tango.ref_name == 'release'\n${JOB}",
+        ),
+      )
+      expect(bench.states().other).to_be('skipped')
+      bench.finish('build', nil, nil, {
+        outputs: { level: '3' },
+      })
+      expect(bench.states()).to_equal({
+        build: 'success',
+        high: 'queued',
+        low: 'skipped',
+        other: 'skipped',
+      })
+      bench.finish('high')
+      expect(bench.state()).to_be('success')
+    })
+
+    it('skips a run without wanted jobs', @{
+      bench.workflow(after_push('  test:\n    if: false\n${JOB}'))
+      expect(bench.state()).to_be('skipped')
+    })
+
+    it('creates a job for each part of a matrix', @{
+      bench.workflow(
+        after_push(
+          '  list:\n${JOB}  test:\n    needs: list\n    strategy:\n      matrix:\n' +
+              '        os: [linux, macos]\n        node: \${{ fromJSON(needs.list.outputs.nodes) }}\n' +
+              '        exclude:\n          - { os: macos, node: 22 }\n' +
+              '    runs-on: [\'\${{ matrix.os }}\', big]\n    steps: [{ run: make }]\n' +
+              '  named:\n    name: On \${{ matrix.os }}\n    strategy:\n      matrix:\n        os: [a, b]\n${JOB}',
+        ),
+      )
+      expect(bench.states().keys()).to_equal(['list', 'test', 'On a', 'On b'])
+      bench.finish('list', nil, nil, {
+        outputs: { nodes: '[22, 24]' },
+      })
+      expect(bench.states().keys()).to_equal([
+        'list',
+        'test (linux, 22)',
+        'test (linux, 24)',
+        'test (macos, 24)',
+        'On a',
+        'On b',
+      ])
+
+      var job = bench.job('test (macos, 24)')
+
+      expect(job.labels).to_equal(['macos', 'big'])
+      expect(job.details.matrix).to_equal({ os: 'macos', node: 24 })
+      expect([
+        job.part,
+        job.details.strategy['job-index'],
+        job.details.strategy['job-total'],
+      ])
+          .to_equal([2, 2, 3])
+    })
+
+    it('stops the other jobs of a matrix after a failure', @{
+      var jobs = @(more) => after_push(
+        '  test:\n    strategy:\n${more}      matrix:\n        part: [1, 2, 3]\n${JOB}',
+      )
+
+      bench.workflow(jobs(''))
+      bench.start('test (2)')
+      bench.finish('test (1)', 'failure')
+      expect(bench.states()).to_equal({
+        'test (1)': 'failure',
+        'test (2)': 'in_progress',
+        'test (3)': 'cancelled',
+      })
+
+      var job = bench.job('test (2)')
+
+      expect(
+        [job.is_cancelled, job.note],
+      ).to_equal([true, 'Cancelled because another job of the matrix failed.'])
+      bench.finish('test (2)', 'cancelled')
+      expect(bench.state()).to_be('failure')
+
+      bench.clear()
+      bench.workflow(jobs('      fail-fast: false\n'))
+      bench.finish('test (1)', 'failure')
+      expect(bench.states()['test (3)']).to_be('queued')
+    })
+
+    it('runs only some jobs of a matrix together', @{
+      bench.workflow(
+        after_push(
+          '  test:\n    strategy:\n      max-parallel: 2\n      matrix:\n        part: [1, 2, 3, 4]\n${JOB}',
+        ),
+      )
+      expect(bench.states().values())
+          .to_equal(['queued', 'queued', 'pending', 'pending'])
+      bench.finish('test (2)')
+      expect(bench.states().values())
+          .to_equal(['queued', 'success', 'queued', 'pending'])
+    })
+
+    it('can continue after the failure of a job', @{
+      bench.workflow(
+        after_push(
+          '  test:\n    strategy:\n      matrix:\n        include:\n' +
+              '          - { part: old }\n          - { part: new, may: true }\n' +
+              '    continue-on-error: \${{ matrix.may == true }}\n${JOB}' +
+              '  deploy:\n    needs: test\n${JOB}',
+        ),
+      )
+      bench.finish('test (new, true)', 'failure')
+      expect(bench.states()['test (old)']).to_be('queued')
+      bench.finish('test (old)')
+      expect(bench.states().deploy).to_be('queued')
+      bench.finish('deploy')
+      expect(bench.state()).to_be('success')
+    })
+
+    it('shows what is wrong with a job', @{
+      bench.workflow(
+        after_push(
+          '  a:\n    strategy:\n      matrix: \${{ fromJSON(tango.actor) }}\n${JOB}' +
+              "  b:\n    runs-on: \${{ tango.event.nothing }}\n    steps: [{ run: make }]\n",
+        ),
+      )
+      expect(bench.state()).to_be('failure')
+      expect(bench.states()).to_equal({ a: 'failure', b: 'failure' })
+      expect(bench.job('a').note).not.to_be_empty()
+      expect(bench.job('b').note).to_be('runs-on of the job b is empty.')
+    })
+
+    it('limits what the token of a job can do', @{
+      var permissions = @(name) => bench.job(name).details.permissions
+
+      bench.workflow(
+        'on: push\npermissions: { contents: read, issues: write }\njobs:\n' +
+            '  a:\n${JOB}  b:\n    permissions: { packages: write }\n${JOB}',
+      )
+      expect(permissions('a')).to_contain('issues')
+      expect([permissions('a').contents, permissions('a').issues])
+          .to_equal(['read', 'write'])
+      expect(permissions('b').get('contents', 'none')).to_be('none')
+      expect(permissions('b').packages).to_be('write')
+
+      bench.clear()
+      bench.workflow(after_push('  a:\n${JOB}'))
+      expect(permissions('a').contents).to_be('read')
+      action_settings.change(by.ada, bench.engine, { permissions: 'write' })
+      bench.clear()
+      bench.commit('ben', 'main', { 'a.txt': 'one' })
+      expect(permissions('a').contents).to_be('write')
+    })
+
+    # Starts a run for a push to a branch.
+    def push(branch, content) {
+      bench.commit('ben', branch, { 'a.txt': content })
+
+      return bench.runs().last()
+    }
+
+    it('runs one workflow of a concurrency group at a time', @{
+      bench.workflow(
+        'on: push\nconcurrency: site-\${{ tango.ref_name }}\njobs:\n  deploy:\n${JOB}',
+      )
+
+      var first = bench.run()
+      var second = push('main', 'one')
+      var other = push('fix', 'two')
+
+      bench.start('deploy', first)
+      expect([bench.state(second), bench.state(other)])
+          .to_equal(['pending', 'queued'])
+      expect(bench.states(second)).to_equal({ deploy: 'pending' })
+
+      # A newer one takes the place of the one that waits.
+      var third = push('main', 'three')
+
+      expect([bench.state(second), bench.state(third)])
+          .to_equal(['cancelled', 'pending'])
+      expect(bench.run(second).note).to_be(
+        'Cancelled because a newer run is waiting for the concurrency group site-main.',
+      )
+      expect(bench.states(second)).to_equal({ deploy: 'cancelled' })
+      bench.finish('deploy', nil, first)
+      expect([bench.state(first), bench.state(third)])
+          .to_equal(['success', 'queued'])
+    })
+
+    it('can stop the run that has the group', @{
+      bench.workflow(
+        'on: push\nconcurrency: { group: site, cancel-in-progress: true }\njobs:\n' +
+            '  build:\n${JOB}  clean:\n    needs: build\n    if: always()\n${JOB}',
+      )
+
+      var first = bench.run()
+
+      bench.start('build', first)
+
+      var second = push('main', 'one')
+
+      expect(bench.run(first).is_cancelled).to_be(true)
+      expect(bench.job('build', first).is_cancelled).to_be(true)
+      expect(bench.state(second)).to_be('pending')
+      bench.finish('build', 'cancelled', first)
+      expect(bench.states(first))
+          .to_equal({ build: 'cancelled', clean: 'queued' })
+      bench.finish('clean', nil, first)
+      expect([bench.state(first), bench.state(second)])
+          .to_equal(['cancelled', 'queued'])
+    })
+
+    it('can let several runs wait for a group', @{
+      bench.workflow(
+        'on: push\nconcurrency: { group: site, queue: max }\njobs:\n  deploy:\n${JOB}',
+      )
+
+      var first = bench.run()
+      var second = push('main', 'one')
+      var third = push('main', 'two')
+
+      expect([bench.state(second), bench.state(third)])
+          .to_equal(['pending', 'pending'])
+      bench.finish('deploy', nil, first)
+      expect([bench.state(second), bench.state(third)])
+          .to_equal(['queued', 'pending'])
+    })
+
+    it('runs one job of a concurrency group at a time', @{
+      bench.workflow(
+        after_push(
+          '  test:\n    concurrency: db\n${JOB}  deploy:\n    concurrency: db\n${JOB}',
+        ),
+      )
+      expect(bench.states()).to_equal({ test: 'queued', deploy: 'pending' })
+      expect(bench.job('deploy').note)
+          .to_be('Waiting for the concurrency group db.')
+      bench.finish('test')
+      expect(bench.states()).to_equal({ test: 'success', deploy: 'queued' })
+
+      var second = push('main', 'one')
+
+      expect(bench.states(second))
+          .to_equal({ test: 'cancelled', deploy: 'pending' })
+    })
+
+    it('adds environments and deployments', @{
+      bench.workflow(
+        after_push(
+          '  deploy:\n    environment:\n      name: production\n      url: https://example.com\n${JOB}' +
+              '  check:\n    environment:\n      name: production\n      deployment: false\n${JOB}',
+        ),
+      )
+
+      var found = deployments.listed(by.ada, bench.engine, {
+        page: 1,
+        size: 10,
+      })
+
+      expect(
+        found.records.map(@(each) => [each.environment, each.state, each.ref]),
+      ).to_equal([
+        ['production', 'queued', 'main'],
+      ])
+      expect(environments.of(by.ada, bench.engine).map(@(each) => each.name))
+          .to_equal(['production'])
+      bench.start('deploy')
+
+      var state = @() => deployments
+          .find(by.ada, bench.engine, found.records[0].id)
+          .state
+
+      expect(state()).to_be('in_progress')
+      bench.finish('deploy', nil, nil, { url: 'https://example.com/3' })
+      expect(state()).to_be('success')
+
+      var last = deployments
+          .statuses(by.ada, found.records[0], 1, 10)
+          .records[0]
+
+      expect([last.state, last.url])
+          .to_equal(['success', 'https://example.com/3'])
+      expect(last.log_url)
+          .to_contain('/ada/engine/actions/runs/${bench.run().id}/job/')
+
+      # The next deployment takes its place.
+      bench.clear()
+      bench.commit('ben', 'main', { 'a.txt': 'one' })
+      bench.finish('deploy')
+      expect(state()).to_be('inactive')
+    })
+
+    it('waits for the wait time and the branches of an environment', @{
+      var place = environments.create(by.ada, bench.engine, 'production')
+
+      environments.edit(by.ada, bench.engine, place, {
+        wait_minutes: 10,
+        refs: 'selected',
+      })
+      environments.add_pattern(by.ada, bench.engine, place, 'branch', 'main')
+      bench.workflow(
+        after_push('  deploy:\n    environment: Production\n${JOB}'),
+      )
+      expect([bench.state(), bench.states().deploy])
+          .to_equal(['waiting', 'waiting'])
+      expect(bench.job('deploy').note)
+          .to_be('Waiting for the wait time of production.')
+      expect(
+        bench.conn.fetch_value(
+              "select run_at from jobs where kind = 'actions.advance'",
+            ) >
+            db.now_ms() + 590000,
+      )
+          .to_be(true)
+      bench.conn.update('workflow_jobs', { ready_at: db.now_ms() })
+      bench.conn.update(
+        'jobs',
+        { run_at: db.now_ms() },
+        { kind: 'actions.advance' },
+      )
+      bench.work()
+      expect(bench.states()).to_equal({ deploy: 'queued' })
+
+      bench.clear()
+      bench.commit('ben', 'fix', { 'a.txt': 'one' })
+      expect(bench.state()).to_be('failure')
+      expect(bench.job('deploy').note).to_be(
+        "fix can't be deployed to production because of the settings of the environment.",
+      )
+    })
+
+    it('uses other workflows of the repository', @{
+      bench.workflow(
+        called(
+          "  build:\n    name: Build \${{ inputs.target }}\n${JOB}  test:\n    needs: build\n${JOB}",
+          '    inputs:\n      target: { type: string, default: all }\n' +
+              '    outputs:\n      version:\n        value: \${{ jobs.build.outputs.version }}-\${{ inputs.target }}\n',
+        ),
+        'called.yml',
+      )
+      bench.clear()
+      bench.workflow(
+        after_push(
+          '  one:\n    uses: ./.tango/workflows/called.yml\n    with:\n      target: \${{ tango.ref_name }}\n' +
+              "  two:\n    needs: one\n    if: needs.one.outputs.version == '3-main'\n${JOB}",
+        ),
+      )
+      expect(bench.states()).to_equal({
+        one: 'in_progress',
+        'one / Build main': 'queued',
+        'one / test': 'pending',
+        two: 'pending',
+      })
+      expect(bench.state()).to_be('queued')
+      bench.finish('one / Build main', nil, nil, {
+        outputs: { version: '3' },
+      })
+      bench.finish('one / test')
+      expect(bench.states().one).to_be('success')
+      expect(bench.states().two).to_be('queued')
+      bench.finish('two')
+      expect(bench.state()).to_be('success')
+    })
+
+    it('checks what a job gives to another workflow', @{
+      var note_with = @(about) {
+        bench.clear()
+        bench.workflow(after_push('  one:\n    uses: ${about}'))
+        expect(bench.state()).to_be('failure')
+
+        return bench.job('one').note
+      }
+
+      bench.workflow(
+        called(
+          '  build:\n${JOB}',
+          '    inputs:\n      count: { type: number, required: true }\n' +
+              '    secrets:\n      key: { required: true }\n',
+        ),
+        'called.yml',
+      )
+      bench.workflow('on: issues\njobs:\n  build:\n${JOB}', 'plain.yml')
+      expect(note_with('./.tango/workflows/called.yml\n')).to_be(
+        "The workflow ./.tango/workflows/called.yml can't start. " +
+            'It needs the secret key. The input count is required.',
+      )
+      expect(
+        note_with(
+          './.tango/workflows/called.yml\n    with: { count: many }\n    secrets: { key: a, other: b }\n',
+        ),
+      )
+          .to_be(
+            "The workflow ./.tango/workflows/called.yml can't start. " +
+                "It doesn't have the secret other. The input count must be a number.",
+          )
+      expect(note_with('./.tango/workflows/nothing.yml\n'))
+          .to_be("The workflow ./.tango/workflows/nothing.yml doesn't exist.")
+      expect(note_with('./.tango/workflows/plain.yml\n'))
+          .to_contain("can't be used by others")
+      expect(note_with('ada/nothing/.tango/workflows/a.yml@main\n'))
+          .to_be("The repository ada/nothing doesn't exist on this server.")
+    })
+
+    it('limits the levels of workflows', @{
+      bench.workflow(
+        called('  again:\n    uses: ./.tango/workflows/called.yml\n'),
+        'called.yml',
+      )
+      bench.workflow(
+        after_push('  one:\n    uses: ./.tango/workflows/called.yml\n'),
+      )
+      expect(bench.state()).to_be('failure')
+      expect(bench.jobs().length()).to_be(10)
+      expect(bench.jobs().last().note)
+          .to_be('Up to 10 levels of workflows can use each other.')
+    })
+
+    it('waits for the concurrency group of another workflow', @{
+      bench.workflow(
+        'on: workflow_call\nconcurrency: site\njobs:\n  deploy:\n${JOB}',
+        'called.yml',
+      )
+      bench.clear()
+      bench.workflow(
+        after_push(
+          '  one:\n    uses: ./.tango/workflows/called.yml\n' +
+              '  two:\n    uses: ./.tango/workflows/called.yml\n',
+        ),
+      )
+
+      # Either of them can be the first one.
+      var states = bench.states()
+      var names = ['one / deploy', 'two / deploy']
+
+      if states[names[0]] == 'pending' {
+        names = names.reverse()
+      }
+
+      expect(names.map(@(name) => states[name])).to_equal(['queued', 'pending'])
+      bench.finish(names[0])
+      expect(bench.states()[names[1]]).to_be('queued')
+
+      # It would wait for itself.
+      bench.clear()
+      bench.workflow(
+        'on: push\nconcurrency: site\njobs:\n  one:\n    uses: ./.tango/workflows/called.yml\n',
+      )
+      expect(bench.state()).to_be('cancelled')
+      expect(bench.job('one').note).to_contain('already used by the workflow')
+    })
+
+    it('gives jobs the variables and secrets of all levels', @{
+      var place = environments.create(by.ada, bench.engine, 'production')
+      var put = @(kind, level, name, value) => action_values.put(
+        by.ada,
+        kind,
+        level,
+        { name, value, visibility: 'all' },
+        level == place ? bench.engine : nil,
+      )
+
+      put('variable', bench.engine, 'LEVEL', 'low')
+      put('variable', place, 'LEVEL', 'high')
+      put('variable', bench.engine, 'os', 'linux')
+      put('secret', bench.engine, 'KEY', 'one')
+      put('secret', place, 'KEY', 'two')
+      expect(run_contexts.vars(by.ada, bench.engine))
+          .to_equal({ LEVEL: 'low', OS: 'linux' })
+      expect(run_contexts.vars(by.ada, bench.engine, place))
+          .to_equal({ LEVEL: 'high', OS: 'linux' })
+      expect(action_values.for_job(by.ada, 'secret', bench.engine, nil))
+          .to_equal({ KEY: 'one' })
+      expect(action_values.for_job(by.ada, 'secret', bench.engine, place))
+          .to_equal({ KEY: 'two' })
+      bench.workflow(
+        after_push(
+          '  test:\n    runs-on: \${{ vars.OS }}\n    steps: [{ run: make }]\n',
+        ),
+      )
+      expect(bench.job('test').labels).to_equal(['linux'])
+    })
+  })
+}

@@ -1,0 +1,674 @@
+/**
+ * @module app.domain.run_controls
+ *
+ * What people can do with the runs of workflows: cancel them, run them again,
+ * approve them and delete them.
+ */
+
+import sql.model { Definition, Model }
+
+import ..db
+import ..errors { Conflict, Forbidden, Invalid }
+import .access
+import .accounts { Account }
+import .action_files
+import .action_settings
+import .audit
+import .environments
+import .environments { Environment }
+import .run_contexts
+import .run_plans
+import .workflow_runs
+import .workflow_runs { RunFile, WorkflowJob }
+
+# How often a run can be repeated, and for how long, in milliseconds.
+var _MOST_ATTEMPTS = 50
+var _REPEATED_FOR = 30 * 86400000
+
+# The results of jobs that aren't repeated with the failed ones.
+var _FINE = ['success', 'neutral', 'skipped']
+
+var _LONGEST_COMMENT = 1000
+
+/**
+ * What someone decided about the deployments of a run.
+ */
+class DeploymentReview < Model {
+  var id
+  var run_id
+  var attempt
+  var environment_id
+  var account_id
+
+  # `approved`, `rejected` or `bypassed`.
+  var state
+  var comment
+  var created_at
+
+  /**
+   * @type ?Account
+   */
+  var account
+
+  /**
+   * @type Environment
+   */
+  var environment
+
+  static define(model: Definition) {
+    model.belongs_to('account', Account, { foreign_key: 'account_id' })
+    model.belongs_to('environment', Environment, {
+      foreign_key: 'environment_id',
+    })
+  }
+}
+
+def _check_write(context, repository) {
+  access.check(context, repository, 'write')
+
+  if repository.is_archived() {
+    raise Conflict('This repository is archived and read only.')
+  }
+}
+
+def _title(repository, run) {
+  return '${repository.path()} ${run.name} #${run.number}'
+}
+
+/**
+ * Cancels a run. Jobs that are running get some time to clean up.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param WorkflowRun run
+ * @throws Conflict if it's completed
+ */
+def cancel(context, repository, run) {
+  _check_write(context, repository)
+
+  run_plans.change(context, repository, @(changes) {
+    _check_running(context, run)
+
+    if !run.is_cancelled {
+      db.change(context.db, run, {
+        is_cancelled: true,
+        note: 'Cancelled by ${context.actor.name}.',
+        updated_at: db.now_ms(),
+      })
+      changes.look_at(run.id)
+    }
+  })
+}
+
+/**
+ * Ends a run without waiting for its jobs, also the ones that always run.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param WorkflowRun run
+ * @throws Conflict if it's completed
+ */
+def force_cancel(context, repository, run) {
+  _check_write(context, repository)
+
+  run_plans.change(context, repository, @(changes) {
+    _check_running(context, run)
+    db.change(context.db, run, {
+      is_cancelled: true,
+      note: 'Cancelled by ${context.actor.name}.',
+      updated_at: db.now_ms(),
+    })
+
+    for job in workflow_runs.jobs_of(context, run) {
+      if !job.is_done() {
+        run_plans.finish_job(changes, repository, run, job, {
+          conclusion: 'cancelled',
+          note: job.note,
+        })
+      }
+    }
+
+    changes.look_at(run.id)
+  })
+}
+
+# Reads a run again, because it may have ended in the meantime.
+def _check_running(context, run) {
+  run.reload(context.db)
+
+  if run.is_done() {
+    raise Conflict('This run is already completed.')
+  }
+}
+
+/**
+ * Runs the jobs of a run again, with the same commit and the rights of who
+ * started it first.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param WorkflowRun run
+ * @param dict given: `failed`, to only repeat the jobs that failed, or `job`, to
+ *    only repeat this `WorkflowJob`, each with the jobs that need them, and
+ *    `is_debug`, whether the logs have more details
+ * @throws Conflict
+ */
+def repeat(context, repository, run, given: dict) {
+  _check_write(context, repository)
+
+  if !action_settings.is_enabled(context, repository) {
+    raise Conflict('Actions are turned off for this repository.')
+  }
+
+  if run.workflow.state == 'disabled' {
+    raise Conflict('This workflow is turned off.')
+  }
+
+  var job = given.get('job', nil)
+  var wants = job != nil
+      ? @(each) => each.id == job.id
+      : @(each) => !_FINE.contains(each.conclusion)
+
+  run_plans.change(context, repository, @(changes) {
+    _check_repeatable(context, run)
+
+    var conn = context.db
+    var now = db.now_ms()
+    var before = workflow_runs.jobs_of(context, run)
+    var is_all = job == nil and !given.get('failed', false)
+
+    if !is_all and !before.some(@(each) => !each.is_call() and wants(each)) {
+      raise Conflict(
+        job == nil
+            ? 'This run has no failed jobs.'
+            : 'This job belongs to an earlier attempt.',
+      )
+    }
+
+    conn.insert('workflow_attempts', {
+      run_id: run.id,
+      attempt: run.attempt,
+      conclusion: run.conclusion,
+      starter_id: run.starter_id,
+      started_at: run.started_at,
+      finished_at: run.finished_at,
+    })
+    db.change(conn, run, {
+      attempt: run.attempt + 1,
+      starter_id: context.actor.id,
+      state: 'queued',
+      conclusion: nil,
+      is_cancelled: false,
+      is_debug: given.get('is_debug', false) == true,
+      note: nil,
+      happened_at: now,
+      started_at: now,
+      finished_at: nil,
+      updated_at: now,
+    })
+    run.starter = context.actor
+
+    var source = conn
+        .model(RunFile)
+        .where({ run_id: run.id })
+        .order('id')
+        .first()
+
+    if is_all {
+      run_plans.add_jobs(conn, run, source, nil)
+    } else {
+      _Repeat(conn, run, before, wants).go(nil)
+    }
+
+    run_plans.hold_run(
+      changes,
+      run,
+      run_contexts.concurrency(source.read().concurrency, {
+        tango: run_contexts.about_run(
+          context.acting(run.actor),
+          repository,
+          run,
+          workflow_runs.payload_of(context, run),
+        ),
+        vars: run_contexts.vars(context, repository),
+        inputs: run.inputs == nil ? {} : run.inputs,
+      }),
+    )
+    run_plans.announce_run(context, repository, run, 'requested')
+    changes.look_at(run.id)
+  })
+}
+
+def _check_repeatable(context, run) {
+  run.reload(context.db)
+
+  if !run.is_done() {
+    raise Conflict('This run is still running.')
+  }
+
+  if run.conclusion == 'startup_failure' {
+    raise Conflict(
+      "This run couldn't start because its workflow file has mistakes. Fix the file to start a new run.",
+    )
+  }
+
+  if db.now_ms() - run.created_at > _REPEATED_FOR {
+    raise Conflict('A run can be repeated for 30 days.')
+  }
+
+  if run.attempt >= _MOST_ATTEMPTS {
+    raise Conflict('A run can be repeated up to ${_MOST_ATTEMPTS - 1} times.')
+  }
+}
+
+# Creates the jobs of a new attempt. Jobs that aren't repeated belong to both.
+class _Repeat {
+  var _conn
+  var _run
+  var _jobs
+  var _wants
+
+  @new(conn, run, jobs, wants) {
+    self._conn = conn
+    self._run = run
+    self._jobs = jobs
+    self._wants = wants
+  }
+
+  _children_of(job) {
+    return self._jobs.filter(
+      @(each) => each.parent_id == (job == nil ? nil : job.id),
+    )
+  }
+
+  # Whether a job, or one of the workflow that it uses, has to run again.
+  _is_wanted(job) {
+    var children = self._children_of(job)
+    var wants = self._wants
+
+    return children.is_empty()
+        ? wants(job)
+        : children.some(@(each) => self._is_wanted(each))
+  }
+
+  # Keeps a job and the ones of the workflow that it uses.
+  _keep(job) {
+    db.change(self._conn, job, { last_attempt: self._run.attempt })
+
+    for each in self._children_of(job) {
+      self._keep(each)
+    }
+  }
+
+  # Looks at the jobs of one workflow file.
+  go(above) {
+    var jobs = self._children_of(above)
+    var source = self._conn.model(RunFile).find(jobs[0].file_id)
+    var file = source.read()
+    var wanted = []
+
+    for job in jobs {
+      if self._is_wanted(job) {
+        wanted.append(job.job_key)
+      }
+    }
+
+    # Everything that needs one of them starts from the beginning.
+    var later = []
+    var has_more = true
+
+    while has_more {
+      has_more = false
+
+      for key, about in file.jobs {
+        if !later.contains(key) and
+            about.needs.some(
+              @(each) => wanted.contains(each) or later.contains(each),
+            ) {
+          later.append(key)
+          has_more = true
+        }
+      }
+    }
+
+    for job in jobs {
+      if later.contains(job.job_key) {
+        continue
+      }
+
+      if !self._is_wanted(job) {
+        self._keep(job)
+      } else if !self._children_of(job).is_empty() {
+        self._continue(job)
+      } else if job.details.contains('strategy') {
+        self._copy(job)
+      } else {
+        # Its matrix couldn't be read.
+        later.append(job.job_key)
+      }
+    }
+
+    run_plans.add_jobs(self._conn, self._run, source, above, later)
+  }
+
+  # A job whose workflow only runs some of its jobs again.
+  _continue(job) {
+    db.change(self._conn, job, {
+      last_attempt: self._run.attempt,
+      state: 'in_progress',
+      conclusion: nil,
+      is_cancelled: false,
+      cancelled_at: nil,
+      note: nil,
+      outputs: nil,
+      finished_at: nil,
+    })
+    self.go(job)
+  }
+
+  # The same job of the matrix again.
+  _copy(job) {
+    self._conn.model(WorkflowJob).create({
+      run_id: job.run_id,
+      repository_id: job.repository_id,
+      parent_id: job.parent_id,
+      attempt: self._run.attempt,
+      last_attempt: self._run.attempt,
+      position: job.position,
+      part: job.part,
+      job_key: job.job_key,
+      name: job.name,
+      file_id: job.file_id,
+      details: job.details,
+      labels: job.labels,
+      runner_group: job.runner_group,
+      can_fail: job.can_fail,
+      is_planned: true,
+      created_at: db.now_ms(),
+    })
+  }
+}
+
+/**
+ * Lets a run of a pull request from a fork start.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param WorkflowRun run
+ * @throws Conflict if it doesn't wait for this
+ */
+def approve(context, repository, run) {
+  _check_write(context, repository)
+
+  run_plans.change(context, repository, @(changes) {
+    run.reload(context.db)
+
+    if !run.needs_approval or run.is_done() {
+      raise Conflict("This run doesn't need an approval.")
+    }
+
+    db.change(context.db, run, {
+      needs_approval: false,
+      state: 'queued',
+      updated_at: db.now_ms(),
+    })
+    audit.record(context, 'run.approve', repository.owner, {
+      run: _title(repository, run),
+    })
+    changes.look_at(run.id)
+  })
+}
+
+/**
+ * The environments that jobs of a run wait for.
+ *
+ * @param Context context
+ * @param WorkflowRun run
+ * @returns list: `environment`, its `jobs`, `reviewers`, `since`, when the first
+ *    one started to wait, `ready_at`, when the wait time is over, and
+ *    `can_review`, whether the current user can approve them
+ */
+def waiting(context, run) {
+  var by_id = {}
+
+  for job in workflow_runs.jobs_of(context, run) {
+    if job.state == 'waiting' and job.environment_id != nil {
+      if !by_id.contains(job.environment_id) {
+        by_id[job.environment_id] = []
+      }
+
+      by_id[job.environment_id].append(job)
+    }
+  }
+
+  var all = by_id
+      .keys()
+      .map(@(id) => environments.with_id(context, id))
+      .compact()
+  var reviewers = environments.reviewers(context, all)
+  var own = environments
+      .reviewed_by(context, all)
+      .filter(@(each) => !_is_self_review(context, run, each))
+      .map(@(each) => each.id)
+
+  return all.map(@(environment) {
+    var jobs = by_id[environment.id]
+
+    return {
+      environment,
+      jobs,
+      reviewers: reviewers[environment.id],
+      since: jobs[0].queued_at,
+      ready_at: jobs[0].ready_at,
+      can_review:
+          own.contains(environment.id) and
+          jobs.some(@(job) => !job.is_approved),
+    }
+  })
+}
+
+def _is_self_review(context, run, environment) {
+  return environment.prevents_self_review and
+      context.actor != nil and
+      (context.actor.id == run.actor_id or context.actor.id == run.starter_id)
+}
+
+/**
+ * Approves or rejects the jobs that wait for environments.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param WorkflowRun run
+ * @param dict given: `environments`, a list of IDs, `is_approved` and `comment`
+ * @throws Forbidden if someone else has to do this
+ */
+def review(context, repository, run, given: dict) {
+  access.check(context, repository, 'read')
+
+  var comment = _comment_in(given)
+
+  run_plans.change(context, repository, @(changes) {
+    var chosen = _chosen(context, run, given.environments)
+
+    for each in chosen {
+      if !each.can_review {
+        raise Forbidden(
+          "You can't review deployments to ${each.environment.name}.",
+        )
+      }
+    }
+
+    for each in chosen {
+      _decide(
+        changes,
+        repository,
+        run,
+        each,
+        comment,
+        given.is_approved == true,
+      )
+    }
+
+    changes.look_at(run.id)
+  })
+}
+
+/**
+ * Starts the jobs that wait for environments without an approval and without the
+ * wait time.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param WorkflowRun run
+ * @param dict given: `environments`, a list of IDs, and `comment`
+ * @throws Forbidden if an environment doesn't allow it
+ */
+def bypass(context, repository, run, given: dict) {
+  access.check(context, repository, 'admin')
+
+  var comment = _comment_in(given)
+
+  run_plans.change(context, repository, @(changes) {
+    var chosen = _chosen(context, run, given.environments)
+
+    for each in chosen {
+      if !each.environment.allows_bypass {
+        raise Forbidden(
+          "The settings of ${each.environment.name} don't allow this.",
+        )
+      }
+    }
+
+    for each in chosen {
+      for job in each.jobs {
+        db.change(context.db, job, { is_approved: true, ready_at: db.now_ms() })
+      }
+
+      _record(context, repository, run, each.environment, 'bypassed', comment)
+    }
+
+    changes.look_at(run.id)
+  })
+}
+
+def _comment_in(given) {
+  var comment = given.get('comment', nil)
+  var text = comment == nil ? '' : comment.trim()
+
+  if text.length() > _LONGEST_COMMENT {
+    raise Invalid(
+      "The comment can't be longer than ${_LONGEST_COMMENT} characters.",
+      'comment',
+    )
+  }
+
+  return text.is_empty() ? nil : text
+}
+
+# The entries of `waiting()` for the selected environments.
+def _chosen(context, run, ids) {
+  var found = waiting(
+    context,
+    run,
+  ).filter(@(each) => ids.contains(each.environment.id))
+
+  if found.is_empty() {
+    raise Invalid(
+      'Select an environment that the run waits for.',
+      'environments',
+    )
+  }
+
+  return found
+}
+
+def _decide(changes, repository, run, entry, comment, is_approved) {
+  var context = changes.context
+  var environment = entry.environment
+
+  _record(
+    context,
+    repository,
+    run,
+    environment,
+    is_approved ? 'approved' : 'rejected',
+    comment,
+  )
+
+  for job in entry.jobs {
+    if is_approved {
+      db.change(context.db, job, { is_approved: true })
+    } else {
+      run_plans.finish_job(changes, repository, run, job, {
+        conclusion: 'failure',
+        note: '${context.actor.name} rejected the deployment to ${environment.name}.',
+      })
+    }
+  }
+}
+
+# How each decision is called in the audit log.
+var _ACTIONS = {
+  approved: 'deployment.approve',
+  rejected: 'deployment.reject',
+  bypassed: 'deployment.bypass',
+}
+
+def _record(context, repository, run, environment, state, comment) {
+  context.db.model(DeploymentReview).create({
+    run_id: run.id,
+    attempt: run.attempt,
+    environment_id: environment.id,
+    account_id: context.actor.id,
+    state,
+    comment,
+    created_at: db.now_ms(),
+  })
+  audit.record(context, _ACTIONS[state], repository.owner, {
+    run: _title(repository, run),
+    environment: environment.name,
+  })
+}
+
+/**
+ * What people decided about the deployments of a run, with the latest first.
+ *
+ * @param Context context
+ * @param WorkflowRun run
+ * @returns list
+ */
+def reviews_of(context, run) {
+  return context.db
+      .model(DeploymentReview)
+      .include(['account', 'environment'])
+      .where({ run_id: run.id })
+      .order('id desc')
+      .all()
+}
+
+/**
+ * Deletes a run with its logs and artifacts.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param WorkflowRun run
+ * @throws Conflict if it's still running
+ */
+def remove(context, repository, run) {
+  _check_write(context, repository)
+
+  run_plans.change(context, repository, @(changes) {
+    run.reload(context.db)
+
+    if !run.is_done() {
+      raise Conflict('This run is still running. Cancel it first.')
+    }
+
+    action_files.forget_run(context.db, run.id)
+    context.db.delete('workflow_runs', { id: run.id })
+    changes.has_result(run.head_commit)
+    audit.record(context, 'run.delete', repository.owner, {
+      run: _title(repository, run),
+    })
+  })
+}

@@ -1,0 +1,544 @@
+/**
+ * @module app.domain.action_values
+ *
+ * Secrets and variables, which workflows can use. They belong to an
+ * organization, a repository or an environment, and the closest one counts.
+ *
+ * Secrets are encrypted, and nobody can read them after they were saved.
+ */
+
+import sql.model { Definition, Model }
+
+import ..actions.workflow { is_variable_name }
+import ..db
+import ..errors { Conflict, Invalid, NotFound }
+import .access
+import .accounts { Account }
+import .audit
+import .environments { Environment }
+
+/**
+ * A secret.
+ */
+class ActionSecret < Model {
+  var id
+  var owner_id
+  var repository_id
+  var environment_id
+  var name
+  var value
+
+  # One of `VISIBILITIES` for organizations.
+  var visibility
+  var created_at
+  var updated_at
+
+  static define(model: Definition) {
+    model.table('action_secrets')
+    model.hidden(['value'])
+  }
+}
+
+/**
+ * A variable.
+ */
+class ActionVariable < Model {
+  var id
+  var owner_id
+  var repository_id
+  var environment_id
+  var name
+  var value
+  var visibility
+  var created_at
+  var updated_at
+
+  static define(model: Definition) {
+    model.table('action_variables')
+  }
+}
+
+/**
+ * The two kinds.
+ *
+ * @type dict
+ */
+var KINDS = {
+  secret: {
+    title: 'secret',
+    many: 'secrets',
+    model: ActionSecret,
+    table: 'action_secrets',
+    places: 'action_secret_repositories',
+    key: 'secret_id',
+    most: { owner: 1000, repository: 100, environment: 100 },
+  },
+  variable: {
+    title: 'variable',
+    many: 'variables',
+    model: ActionVariable,
+    table: 'action_variables',
+    places: 'action_variable_repositories',
+    key: 'variable_id',
+    most: { owner: 1000, repository: 500, environment: 100 },
+  },
+}
+
+/**
+ * The repositories that can use what an organization has.
+ *
+ * @type dict
+ */
+var VISIBILITIES = {
+  all: 'All repositories',
+  'private': 'Private and internal repositories',
+  selected: 'Selected repositories',
+}
+
+# The longest value, in bytes.
+var _LONGEST = 49152
+
+# How many repositories can be selected.
+var _MOST_PLACES = 1000
+
+# The column for a place, and what it's called.
+def _level_of(place) {
+  return instance_of(place, Account)
+      ? 'owner'
+      : instance_of(place, Environment)
+      ? 'environment'
+      : 'repository'
+}
+
+def _key_of(place) {
+  var key = {}
+
+  key['${_level_of(place)}_id'] = place.id
+
+  return key
+}
+
+# Raises an error unless the current user can change them. `repository` is the one
+# of an environment.
+def _check(context, place, repository) {
+  if instance_of(place, Account) {
+    access.check_owner(context, place)
+  } else {
+    access.check(context, repository == nil ? place : repository, 'admin')
+  }
+}
+
+/**
+ * The secrets or variables of a place.
+ *
+ * @param Context context
+ * @param string kind: one of `KINDS`
+ * @param Account|Repository|Environment place
+ * @param ?Repository repository: of the environment
+ * @returns list
+ */
+def of(context, kind: string, place, repository) {
+  _check(context, place, repository)
+
+  return _of(context, kind, place)
+}
+
+def _of(context, kind, place) {
+  return context.db
+      .model(KINDS[kind].model)
+      .where(_key_of(place))
+      .order('name')
+      .all()
+}
+
+/**
+ * Finds one by its name.
+ *
+ * @param Context context
+ * @param string kind
+ * @param Account|Repository|Environment place
+ * @param string name
+ * @param ?Repository repository: of the environment
+ * @returns ActionSecret|ActionVariable
+ * @throws NotFound
+ */
+def named(context, kind: string, place, name: string, repository) {
+  _check(context, place, repository)
+
+  var found = _find(context.db, kind, place, name)
+
+  if found == nil {
+    raise NotFound('${KINDS[kind].title.capitalize()} ${name} not found.')
+  }
+
+  return found
+}
+
+def _find(conn, kind, place, name) {
+  var key = _key_of(place)
+
+  key['name'] = name.upper()
+
+  return conn.model(KINDS[kind].model).find_by(key)
+}
+
+# Why a name can't be used.
+def _problem_with(name) {
+  if name.is_empty() {
+    return 'Enter a name.'
+  }
+
+  if name.length() > 255 {
+    return "The name can't be longer than 255 characters."
+  }
+
+  if !is_variable_name(name) {
+    return "Names can only contain letters, numbers and underscores, and they can't start with a number."
+  }
+
+  return name.upper().starts_with('TANGO_') or
+          name.upper().starts_with('GITHUB_')
+      ? "Names can't start with TANGO_ or GITHUB_."
+      : nil
+}
+
+# The repositories that are selected for one of an organization.
+def _places_in(context, organization, given) {
+  var wanted = given.unique()
+
+  if wanted.length() > _MOST_PLACES {
+    raise Invalid('Select up to ${_MOST_PLACES} repositories.', 'repositories')
+  }
+
+  if !wanted.is_empty() and
+      context.db.count('repositories', {
+            id: wanted,
+            owner_id: organization.id,
+          }) !=
+          wanted.length() {
+    raise Invalid(
+      'Select repositories of ${organization.name}.',
+      'repositories',
+    )
+  }
+
+  return wanted
+}
+
+/**
+ * Creates or changes a secret or variable.
+ *
+ * @param Context context
+ * @param string kind
+ * @param Account|Repository|Environment place
+ * @param dict given: `name`, `value`, `visibility` and `repositories`, the IDs of
+ *    the selected ones. `new_name` renames a variable.
+ * @param ?Repository repository: of the environment
+ * @param ?bool is_new: whether it can't exist yet, or has to if it's `false`
+ * @returns bool: whether it was created
+ * @throws Invalid
+ */
+def put(context, kind: string, place, given: dict, repository, is_new: ?bool) {
+  _check(context, place, repository)
+
+  var about = KINDS[kind]
+  var level = _level_of(place)
+  var name = given.name.trim()
+  var problem = _problem_with(name)
+
+  if problem != nil {
+    raise Invalid(problem, 'name')
+  }
+
+  var value = given.get('value', nil)
+
+  if value != nil and value.to_bytes().length() > _LONGEST {
+    raise Invalid("The value can't be larger than 48 KB.", 'value')
+  }
+
+  if value != nil and value.is_empty() and kind == 'secret' {
+    raise Invalid('Enter a value.', 'value')
+  }
+
+  var visibility = given.get('visibility', nil)
+
+  if level == 'owner' and
+      visibility != nil and
+      !VISIBILITIES.contains(visibility) {
+    raise Invalid('Select an option.', 'visibility')
+  }
+
+  var chosen = level == 'owner' and given.get('repositories', nil) != nil
+      ? _places_in(context, place, given.repositories)
+      : nil
+  var renamed = given.get('new_name', nil)
+
+  if renamed != nil {
+    var wrong = _problem_with(renamed.trim())
+
+    if wrong != nil {
+      raise Invalid(wrong, 'name')
+    }
+
+    renamed = renamed.trim().upper()
+  }
+
+  return db.write(context.db, @(conn) {
+    var found = _find(conn, kind, place, name)
+    var now = db.now_ms()
+
+    if found == nil and is_new == false {
+      raise NotFound('${about.title.capitalize()} ${name} not found.')
+    }
+
+    if found != nil and is_new {
+      raise Invalid('A ${about.title} with this name already exists.', 'name')
+    }
+
+    var values = { updated_at: now }
+
+    if value != nil {
+      values['value'] = kind == 'secret' ? context.secrets().seal(value) : value
+    }
+
+    if level == 'owner' and visibility != nil {
+      values['visibility'] = visibility
+    }
+
+    if found == nil {
+      if value == nil {
+        raise Invalid('Enter a value.', 'value')
+      }
+
+      var row = _key_of(place)
+
+      if conn.count(about.table, row) >= about.most[level] {
+        raise Conflict(
+          'You can add up to ${about.most[level]} ${about.many} here.',
+        )
+      }
+
+      if level == 'owner' and !values.contains('visibility') {
+        values['visibility'] = 'private'
+      }
+
+      row.extend(values)
+      row['name'] = name.upper()
+      row['created_at'] = now
+      found = conn.model(about.model).create(row)
+      _record(context, '${kind}.create', place, repository, found)
+      _choose(conn, about, found, chosen)
+
+      return true
+    }
+
+    if renamed != nil and renamed != found.name {
+      if _find(conn, kind, place, renamed) != nil {
+        raise Invalid('A ${about.title} with this name already exists.', 'name')
+      }
+
+      values['name'] = renamed
+    }
+
+    db.change(conn, found, values)
+    _record(context, '${kind}.edit', place, repository, found)
+    _choose(conn, about, found, chosen)
+
+    return false
+  })
+}
+
+# Saves the repositories that can use one of an organization.
+def _choose(conn, about, record, chosen) {
+  if record.visibility != 'selected' {
+    var key = {}
+
+    key[about.key] = record.id
+    conn.delete(about.places, key)
+
+    return
+  }
+
+  if chosen == nil {
+    return
+  }
+
+  var key = {}
+
+  key[about.key] = record.id
+  conn.delete(about.places, key)
+
+  if !chosen.is_empty() {
+    conn.insert_many(
+      about.places,
+      chosen.map(@(id) {
+        var row = key.clone()
+
+        row['repository_id'] = id
+
+        return row
+      }),
+    )
+  }
+}
+
+def _record(context, action, place, repository, record) {
+  var level = _level_of(place)
+  var where = level == 'owner'
+      ? place.name
+      : level == 'repository'
+      ? place.path()
+      : '${place.name} of ${repository.path()}'
+
+  audit.record(
+    context,
+    action,
+    level == 'owner'
+        ? place
+        : (level == 'repository' ? place : repository).owner,
+    { name: record.name, place: where },
+  )
+}
+
+/**
+ * Deletes a secret or variable.
+ *
+ * @param Context context
+ * @param string kind
+ * @param Account|Repository|Environment place
+ * @param string name
+ * @param ?Repository repository: of the environment
+ * @throws NotFound
+ */
+def remove(context, kind: string, place, name: string, repository) {
+  var found = named(context, kind, place, name, repository)
+
+  db.write(context.db, @(conn) {
+    conn.delete(KINDS[kind].table, { id: found.id })
+    _record(context, '${kind}.delete', place, repository, found)
+  })
+}
+
+/**
+ * The repositories that can use one of an organization.
+ *
+ * @param Context context
+ * @param string kind
+ * @param ActionSecret|ActionVariable record
+ * @returns list: their IDs
+ */
+def chosen_for(context, kind: string, record) {
+  var about = KINDS[kind]
+
+  return context.db.fetch_column(
+    'select repository_id from ${about.places} where ${about.key} = ? ' +
+        'order by repository_id',
+    [record.id],
+  )
+}
+
+/**
+ * Adds or removes one of the selected repositories.
+ *
+ * @param Context context
+ * @param string kind
+ * @param Account organization
+ * @param ActionSecret|ActionVariable record
+ * @param number repository_id
+ * @param bool is_chosen
+ */
+def choose(
+  context,
+  kind: string,
+  organization,
+  record,
+  repository_id: number,
+  is_chosen: bool,
+) {
+  _check(context, organization)
+
+  if record.visibility != 'selected' {
+    raise Conflict(
+      'This ${KINDS[kind].title} is available to ${VISIBILITIES[record.visibility].lower()}.',
+    )
+  }
+
+  _places_in(context, organization, [repository_id])
+
+  var about = KINDS[kind]
+  var row = { repository_id }
+
+  row[about.key] = record.id
+  db.write(context.db, @(conn) {
+    conn.delete(about.places, row)
+
+    if is_chosen {
+      conn.insert_many(about.places, [row])
+    }
+
+    _record(context, '${kind}.edit', organization, nil, record)
+  })
+}
+
+/**
+ * The ones of an organization that a repository can use.
+ *
+ * @param Context context
+ * @param string kind
+ * @param Repository repository
+ * @returns list
+ */
+def from_owner(context, kind: string, repository) {
+  if !repository.owner.is_organization() {
+    return []
+  }
+
+  var about = KINDS[kind]
+  var visible = repository.visibility == 'public'
+      ? "visibility = 'all'"
+      : "visibility in ('all', 'private')"
+
+  return context.db
+      .model(about.model)
+      .where({ owner_id: repository.owner_id })
+      .where(
+        "${visible} or (visibility = 'selected' and id in " +
+            '(select ${about.key} from ${about.places} where repository_id = ?))',
+        [repository.id],
+      )
+      .order('name')
+      .all()
+}
+
+/**
+ * The values for a job.
+ *
+ * @param Context context
+ * @param string kind
+ * @param Repository repository
+ * @param ?Environment environment
+ * @returns dict: the values by name
+ */
+def for_job(context, kind: string, repository, environment) {
+  var found = {}
+  var levels = [
+    from_owner(context, kind, repository),
+    _of(context, kind, repository),
+  ]
+
+  if environment != nil {
+    levels.append(_of(context, kind, environment))
+  }
+
+  for level in levels {
+    for each in level {
+      if kind == 'variable' {
+        found[each.name] = each.value
+      } else if context.secrets().can_open(each.value) {
+        found[each.name] = context.secrets().open(each.value)
+      }
+    }
+  }
+
+  return found
+}

@@ -1,0 +1,463 @@
+/**
+ * A repository with workflows, for tests that do the work of the runners.
+ */
+
+import json
+
+import .. ..app.db
+import .. ..app.domain.collaborators
+import .. ..app.domain.edits
+import .. ..app.domain.pulls
+import .. ..app.domain.repositories
+import .. ..app.domain.run_plans
+import .. ..app.domain.workflow_runs
+import .. ..app.git.refs
+import .. ..app.git.store
+import .. ..app.jobs.queue
+import .databases { TestDatabase, empty }
+import .people { make, visitor, with_mail }
+import .receiver { Receiver }
+import .work { finish_jobs }
+
+/**
+ * A job that needs nothing.
+ *
+ * @type string
+ */
+var JOB = '    runs-on: ubuntu-latest
+    steps:
+      - run: make
+'
+
+# How long a runner can be silent, in milliseconds.
+var _LEASE = 120000
+
+/**
+ * The repository `ada/engine`. Ada owns it, Ben can write, Cy can triage and Dee
+ * can only read.
+ */
+class Workbench {
+
+  /**
+   * @type TestDatabase
+   */
+  var database
+
+  /**
+   * @type Connection
+   */
+  var conn
+
+  /**
+   * @type Config
+   */
+  var settings
+
+  /**
+   * Gets webhooks, and is used instead of github.com. Only with
+   * `has_receiver`.
+   * @type ?Receiver
+   */
+  var receiver
+
+  /**
+   * The contexts of the users by name, of the administrator `zoe` and of a
+   * `visitor`.
+   * @type dict
+   */
+  var by
+
+  /**
+   * @type Repository
+   */
+  var engine
+
+  /**
+   * @param ?string server: from `servers()`
+   * @param ?bool has_receiver
+   */
+  @new(server: ?string, has_receiver: ?bool) {
+    self.database = TestDatabase(server)
+    self.conn = self.database.open()
+
+    var values = { url: 'https://git.example.com', 'actions.github_url': '' }
+
+    if has_receiver {
+      self.receiver = Receiver(self.database.folder())
+      values['actions.github_url'] = self.receiver.url
+      values['outgoing.allowed_networks'] = ['127.0.0.0/8']
+    }
+
+    self.settings = with_mail(self.database, values)
+  }
+
+  /**
+   * Closes and deletes the database.
+   */
+  close() {
+    if self.receiver != nil {
+      self.receiver.stop()
+    }
+
+    self.conn.close()
+    self.database.remove()
+  }
+
+  /**
+   * Starts with new accounts and a new repository.
+   *
+   * @param ?dict more: values for the repository
+   */
+  reset(more: ?dict) {
+    empty(self.conn, [
+      'mails',
+      'jobs',
+      'rate_limits',
+      'held_names',
+      'audit_log',
+      'repositories',
+      'action_settings',
+      'remote_actions',
+      'accounts',
+    ])
+
+    # The first account becomes an administrator.
+    self.conn.delete('settings', { name: 'first.account' })
+
+    var as_visitor = visitor(self.conn, self.settings)
+
+    self.by = { visitor: as_visitor }
+
+    for name in ['zoe', 'ada', 'ben', 'cy', 'dee'] {
+      self.by[name] = as_visitor.acting(make(as_visitor, name))
+    }
+
+    var given = { name: 'engine', visibility: 'public', readme: true }
+
+    if more != nil {
+      given.extend(more)
+    }
+
+    self.engine = repositories.create(self.by.ada, given)
+
+    for name, access in { ben: 'write', cy: 'triage', dee: 'read' } {
+      collaborators.put(
+        self.by.ada,
+        self.engine,
+        self.by[name].actor,
+        access,
+        self.by.ada.actor,
+      )
+    }
+
+    self.work()
+    self.conn.delete('mails')
+
+    if self.receiver != nil {
+      self.receiver.clear()
+    }
+  }
+
+  /**
+   * The latest entry of the audit log.
+   *
+   * @returns list: the action and its details
+   */
+  last_entry() {
+    var found = self.conn.fetch_one(
+      'select action, details from audit_log order by id desc limit 1',
+    )
+
+    # MariaDB returns JSON as text.
+    return [
+      found.action,
+      is_string(found.details) ? json.decode(found.details) : found.details,
+    ]
+  }
+
+  /**
+   * Runs all jobs of the queue that are due. Only sending emails can fail.
+   */
+  work() {
+    finish_jobs(self.conn, self.settings)
+
+    for job in self.conn.fetch_all(
+      'select kind, last_error from jobs where last_error is not null ' +
+          "and kind <> 'mail.send'",
+    ) {
+      raise Error('${job.kind} failed: ${job.last_error}')
+    }
+  }
+
+  /**
+   * Runs a scheduled job.
+   *
+   * @param string kind
+   */
+  run_job(kind: string) {
+    queue.enqueue(self.conn, kind, {})
+    self.work()
+  }
+
+  /**
+   * The folder of a repository.
+   *
+   * @param ?Repository repository
+   * @returns string
+   */
+  folder(repository) {
+    return store.path_of(
+      self.settings,
+      (repository == nil ? self.engine : repository).id,
+    )
+  }
+
+  /**
+   * Changes files in a branch, which is created if it doesn't exist.
+   *
+   * @param string name: who does it
+   * @param string branch
+   * @param dict files: the content by path, or `nil` to delete one
+   * @param ?dict more: for `edits.commit()`, and the repository as `in`
+   * @returns string: the commit
+   */
+  commit(name: string, branch: string, files: dict, more: ?dict) {
+    var repository = more == nil ? self.engine : more.get('in', self.engine)
+    var is_new = refs.branch(self.folder(repository), branch) == nil
+    var given = {
+      branch: is_new ? repository.default_branch : branch,
+      message: 'Change files',
+      changes: files.keys().map(
+        @(path) => files[path] == nil
+            ? { path, is_deleted: true }
+            : { path, content: files[path].to_bytes() },
+      ),
+    }
+
+    if is_new {
+      given['new_branch'] = branch
+    }
+
+    if more != nil {
+      given.extend(more)
+    }
+
+    var made = edits.commit(self.by[name], repository, given).commit
+
+    self.work()
+
+    return made
+  }
+
+  /**
+   * Saves a workflow file in the branch `main`.
+   *
+   * @param string content
+   * @param ?string name: of the file
+   * @returns string: the commit
+   */
+  workflow(content: string, name: ?string) {
+    var files = {}
+
+    files['.tango/workflows/${name == nil ? "test.yml" : name}'] = content
+
+    return self.commit('ada', 'main', files)
+  }
+
+  /**
+   * @param string branch
+   * @param ?Repository repository
+   * @returns ?string: its latest commit
+   */
+  tip(branch: string, repository) {
+    var found = refs.branch(self.folder(repository), branch)
+
+    return found == nil ? nil : found.commit
+  }
+
+  /**
+   * Opens a pull request.
+   *
+   * @param string name: who does it
+   * @param string head
+   * @param ?dict more
+   * @returns Pull
+   */
+  open(name: string, head: string, more: ?dict) {
+    var given = { title: 'Fix it', head }
+
+    if more != nil {
+      given.extend(more)
+    }
+
+    var pull = pulls.create(self.by[name], self.engine, given)
+
+    self.work()
+
+    return self.pull(pull.issue.number)
+  }
+
+  /**
+   * @param number number
+   * @returns Pull
+   */
+  pull(number: number) {
+    return pulls.numbered(self.by.ada, self.engine, number)
+  }
+
+  /**
+   * The runs of the repository, with the first one first.
+   *
+   * @param ?dict given: as for `workflow_runs.listed()`
+   * @returns list
+   */
+  runs(given: ?dict) {
+    var wanted = { page: 1, size: 100 }
+
+    if given != nil {
+      wanted.extend(given)
+    }
+
+    return workflow_runs
+        .listed(self.by.ada, self.engine, wanted)
+        .records
+        .reverse()
+  }
+
+  /**
+   * Deletes the runs, so that the next ones are the only ones.
+   */
+  clear() {
+    self.conn.delete('workflow_runs')
+  }
+
+  /**
+   * The only run, or the latest state of another one.
+   *
+   * @param ?WorkflowRun run
+   * @returns WorkflowRun
+   */
+  run(run) {
+    if run != nil {
+      return workflow_runs.by_id(self.by.ada, run.id)
+    }
+
+    var all = self.runs()
+
+    if all.length() != 1 {
+      raise Error('there are ${all.length()} runs')
+    }
+
+    return all[0]
+  }
+
+  /**
+   * @param ?WorkflowRun run: the only one by default
+   * @returns list
+   */
+  jobs(run) {
+    return workflow_runs.jobs_of(self.by.ada, self.run(run))
+  }
+
+  /**
+   * @param string name
+   * @param ?WorkflowRun run
+   * @returns WorkflowJob
+   */
+  job(name: string, run) {
+    for job in self.jobs(run) {
+      if job.name == name {
+        return job
+      }
+    }
+
+    raise Error(
+      'there is no job ${name}, only ${", ".join(self.jobs(run).map(@(job) => job.name))}',
+    )
+  }
+
+  /**
+   * The state of each job, or its result if it's done.
+   *
+   * @param ?WorkflowRun run
+   * @returns dict
+   */
+  states(run) {
+    var found = {}
+
+    for job in self.jobs(run) {
+      found[job.name] = job.is_done() ? job.conclusion : job.state
+    }
+
+    return found
+  }
+
+  /**
+   * The state of a run, or its result if it's done.
+   *
+   * @param ?WorkflowRun run
+   * @returns string
+   */
+  state(run) {
+    var found = self.run(run)
+
+    return found.is_done() ? found.conclusion : found.state
+  }
+
+  /**
+   * Starts a queued job.
+   *
+   * @param string name
+   * @param ?WorkflowRun run
+   */
+  start(name: string, run) {
+    var found = self.run(run)
+    var job = self.job(name, found)
+
+    if job.state != 'queued' {
+      raise Error('${name} is ${job.state}')
+    }
+
+    run_plans.change(self.by.visitor, self.engine, @(changes) {
+      run_plans.start_job(changes, self.engine, found, job, {
+        runner_name: 'mill',
+        lease_until: db.now_ms() + _LEASE,
+      })
+    })
+    self.work()
+  }
+
+  /**
+   * Ends a job. It's started first if it's queued.
+   *
+   * @param string name
+   * @param ?string conclusion: `success` by default
+   * @param ?WorkflowRun run
+   * @param ?dict more: `outputs` or `url`
+   */
+  finish(name: string, conclusion: ?string, run, more: ?dict) {
+    var found = self.run(run)
+
+    if self.job(name, found).state == 'queued' {
+      self.start(name, found)
+    }
+
+    var job = self.job(name, found)
+
+    if job.state != 'in_progress' {
+      raise Error('${name} is ${job.state}')
+    }
+
+    var given = { conclusion: conclusion == nil ? 'success' : conclusion }
+
+    if more != nil {
+      given.extend(more)
+    }
+
+    run_plans.change(self.by.visitor, self.engine, @(changes) {
+      run_plans.finish_job(changes, self.engine, found, job, given)
+      changes.look_at(found.id)
+    })
+    self.work()
+  }
+}

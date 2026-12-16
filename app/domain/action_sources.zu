@@ -1,0 +1,294 @@
+/**
+ * @module app.domain.action_sources
+ *
+ * Finds the repositories of actions and workflows that others use, such as
+ * `docker/login-action@v3`. They can be on this server or on github.com.
+ */
+
+import sql.model { Model }
+
+import ..db
+import ..errors { Invalid }
+import ..git.refs
+import ..git.store
+import ..git.trees
+import ..outgoing
+import ..outgoing { Unreachable }
+import .action_settings
+import .addresses
+import .repositories
+
+# The largest workflow file, in bytes.
+var _LARGEST = 524288
+
+# How often the time of the last use is saved, in milliseconds.
+var _SAVED_EVERY = 3600000
+
+/**
+ * A repository on github.com whose actions were used here. Its name stays with
+ * github.com, so nobody can replace an action that others already use by creating
+ * a repository with the same name.
+ */
+class RemoteAction < Model {
+  var id
+  var name
+  var created_at
+  var used_at
+}
+
+/**
+ * Where an action or a workflow comes from.
+ */
+class ActionSource {
+
+  /**
+   * The repository, such as `docker/login-action`.
+   * @type string
+   */
+  var name
+
+  /**
+   * The branch, the tag or the hash, as it's written.
+   * @type string
+   */
+  var ref
+
+  /**
+   * The repository on this server, or `nil` if it's on github.com.
+   * @type ?Repository
+   */
+  var repository
+
+  /**
+   * The hash of the commit. `nil` if it isn't known.
+   * @type ?string
+   */
+  var commit
+
+  /**
+   * Whether it belongs to the same user or organization as the repository that
+   * uses it.
+   * @type bool
+   */
+  var is_own
+
+  @new(name: string, ref: string, repository, commit: ?string, is_own: bool) {
+    self.name = name
+    self.ref = ref
+    self.repository = repository
+    self.commit = commit
+    self.is_own = is_own
+  }
+
+  /**
+   * Whether it's on this server.
+   *
+   * @returns bool
+   */
+  is_here() {
+    return self.repository != nil
+  }
+
+  /**
+   * How it's written in a workflow.
+   *
+   * @param ?string path: in the repository
+   * @returns string
+   */
+  title(path: ?string) {
+    return '${self.name}${path == nil ? "" : "/" + path}@${self.ref}'
+  }
+}
+
+/**
+ * Finds the repository of an action or a workflow.
+ *
+ * @param Context context
+ * @param Repository repository: the one that uses it
+ * @param string name: such as `docker/login-action`
+ * @param string ref
+ * @returns ActionSource
+ * @throws Invalid if the repository can't use it
+ */
+def find(context, repository, name: string, ref: string) {
+  var parts = name.split('/')
+  var local = repositories.at(context, parts[0], parts[1])
+  var is_own = local != nil and local.owner_id == repository.owner_id
+
+  if local != nil and
+      local.state == 'ready' and
+      !local.is_deleted() and
+      (is_own or !_is_remote(context, name)) {
+    if _may_use(context, repository, local) {
+      var found = refs.named(store.path_of(context.config, local.id), ref)
+
+      if found == nil {
+        raise Invalid("${name} doesn't have the branch, tag or commit ${ref}.")
+      }
+
+      return ActionSource(name, ref, local, found.commit, is_own)
+    }
+
+    if is_own {
+      raise Invalid(
+        repository.visibility == 'public'
+            ? "${name} isn't public, so public repositories can't use it."
+            : "${name} is private. Its Actions settings don't allow other repositories to use it.",
+      )
+    }
+  }
+
+  if context.config.get('actions.github_url').is_empty() {
+    raise Invalid("The repository ${name} doesn't exist on this server.")
+  }
+
+  return ActionSource(
+    name,
+    ref,
+    nil,
+    ref.match('/^[0-9a-f]{40}$/') ? ref : nil,
+    false,
+  )
+}
+
+def _is_remote(context, name) {
+  return context.db.count('remote_actions', { name: name.lower() }) > 0
+}
+
+# Everyone can read the logs of a public repository, so it can only use what
+# everyone can see.
+def _may_use(context, repository, source) {
+  if source.id == repository.id or source.visibility == 'public' {
+    return true
+  }
+
+  if repository.visibility == 'public' {
+    return false
+  }
+
+  return source.visibility == 'internal' or
+      (source.owner_id == repository.owner_id and
+          action_settings.own(context, source).sharing == 'owner')
+}
+
+/**
+ * Why the settings don't allow the use of an action or a workflow.
+ *
+ * @param Context context
+ * @param Repository repository: the one that uses it
+ * @param ActionSource source
+ * @param ?string path: in the repository of the source
+ * @returns ?string: `nil` if it's allowed
+ */
+def problem_with(context, repository, source, path: ?string) {
+  return action_settings.problem_with(
+    action_settings.of(context, repository).policies,
+    {
+      name: path == nil ? source.name : '${source.name}/${path}',
+      ref: source.ref,
+      is_own: source.is_own,
+      is_here: source.is_here(),
+    },
+  )
+}
+
+/**
+ * Remembers that an action from github.com is used here.
+ *
+ * @param Context context
+ * @param ActionSource source
+ */
+def remember(context, source) {
+  var now = db.now_ms()
+  var name = source.name.lower()
+
+  if source.is_here() {
+    return
+  }
+
+  db.add_if_missing(context.db, 'remote_actions', {
+    name,
+    created_at: now,
+    used_at: now,
+  })
+  context.db.exec(
+    'update remote_actions set used_at = ? where name = ? and used_at < ?',
+    [now, name, now - _SAVED_EVERY],
+  )
+}
+
+/**
+ * Reads a file of a source.
+ *
+ * @param Context context
+ * @param ActionSource source
+ * @param string path
+ * @returns ?string: `nil` if it doesn't exist
+ * @throws Invalid if github.com can't be reached or the file is too large
+ */
+def read(context, source, path: string) {
+  return source.is_here()
+      ? file_at(context, source.repository.id, source.commit, path)
+      : _download(context, source, path)
+}
+
+/**
+ * Reads a file of a repository on this server.
+ *
+ * @param Context context
+ * @param number repository_id
+ * @param string commit
+ * @param string path
+ * @returns ?string: `nil` if it doesn't exist
+ * @throws Invalid if it's too large
+ */
+def file_at(context, repository_id: number, commit: string, path: string) {
+  var folder = store.path_of(context.config, repository_id)
+  var entry = trees.find(folder, commit, path)
+
+  if entry == nil or entry.kind != 'file' {
+    return nil
+  }
+
+  if entry.size > _LARGEST {
+    raise Invalid('${path} is too large.')
+  }
+
+  return trees.content(folder, entry.id).to_string()
+}
+
+def _download(context, source, path) {
+  var home = context.config.get('actions.github_url')
+  var response = nil
+
+  catch {
+    response = outgoing.fetch(
+      context.config,
+      '${home}/${source.name}/raw/' +
+          addresses.encoded('${source.ref}/${path}'),
+      { limit: _LARGEST },
+    )
+  } as problem
+
+  if problem != nil {
+    if !instance_of(problem, Unreachable) {
+      raise problem
+    }
+
+    raise Invalid("Couldn't download ${source.title(path)}: ${problem.message}")
+  }
+
+  if response.status == 404 {
+    return nil
+  }
+
+  if response.status != 200 {
+    raise Invalid(
+      "Couldn't download ${source.title(path)}: the server responded with ${response.status}.",
+    )
+  }
+
+  remember(context, source)
+
+  return response.body.to_string()
+}

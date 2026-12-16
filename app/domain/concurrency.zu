@@ -1,0 +1,176 @@
+/**
+ * @module app.domain.concurrency
+ *
+ * Concurrency groups. Only one run or job of a group can run at the same time,
+ * and the others wait for it or are cancelled.
+ *
+ * Every function has to be called with the lock of `action_locks`.
+ */
+
+import sql.model { Definition, Model }
+
+/**
+ * The place of a run or a job in a group.
+ */
+class ConcurrencyClaim < Model {
+  var id
+  var repository_id
+
+  # The name of the group in lowercase, and as it's written.
+  var group_key
+  var name
+  var run_id
+
+  # `nil` for a whole run.
+  var job_id
+
+  # Whether it's running, or waits for the one that is.
+  var is_held = false
+
+  # Whether others can wait at the same time.
+  var queues = false
+
+  # The order in which the group is given away.
+  var happened_at
+
+  static define(model: Definition) {
+    model.cast('is_held', 'bool')
+    model.cast('queues', 'bool')
+  }
+}
+
+# The longest name that's stored.
+var _LONGEST = 255
+
+# How many can wait if the group allows more than one.
+var _MOST_WAITING = 100
+
+def _cut(name) {
+  return name.length() > _LONGEST ? name[0, _LONGEST] : name
+}
+
+/**
+ * What identifies a group. Names that only differ in case are the same one.
+ *
+ * @param string name
+ * @returns string
+ */
+def key_of(name: string) {
+  return _cut(name.lower())
+}
+
+# All claims of a group, in the order in which they get it.
+def _of(conn, repository_id, key) {
+  return conn
+      .model(ConcurrencyClaim)
+      .where({ repository_id, group_key: key })
+      .order(['happened_at', 'id'])
+      .all()
+}
+
+/**
+ * Asks for a group.
+ *
+ * @param Connection conn
+ * @param dict given: `repository_id`, `name`, `run_id`, `job_id`, `queues`,
+ *    `cancels`, whether the one that has the group should be stopped, and
+ *    `happened_at`
+ * @returns dict: `claim`, `replaced`, the claims that can't wait any longer,
+ *    which can include this one, and `stopped`, the claim of the run or job that
+ *    should be stopped, or `nil`
+ */
+def ask(conn, given: dict) {
+  var key = key_of(given.name)
+  var before = _of(conn, given.repository_id, key)
+  var claim = conn.model(ConcurrencyClaim).create({
+    repository_id: given.repository_id,
+    group_key: key,
+    name: _cut(given.name),
+    run_id: given.run_id,
+    job_id: given.job_id,
+    is_held: before.is_empty(),
+    queues: given.queues,
+    happened_at: given.happened_at,
+  })
+
+  if claim.is_held {
+    return { claim, replaced: [], stopped: nil }
+  }
+
+  # With the order of their events, because they can arrive in another one.
+  var waiting = _of(
+    conn,
+    given.repository_id,
+    key,
+  ).filter(@(each) => !each.is_held)
+  var replaced = given.queues
+      ? waiting[_MOST_WAITING.min(waiting.length()),]
+      : waiting[0, waiting.length() - 1]
+  var holders = before.filter(@(each) => each.is_held)
+
+  return {
+    claim,
+    replaced,
+    stopped: given.cancels and
+            !holders.is_empty() and
+            !replaced.some(@(each) => each.id == claim.id)
+        ? holders[0]
+        : nil,
+  }
+}
+
+/**
+ * The claims of a run and its jobs.
+ *
+ * @param Connection conn
+ * @param number run_id
+ * @returns list
+ */
+def of_run(conn, run_id: number) {
+  return conn.model(ConcurrencyClaim).where({ run_id }).order('id').all()
+}
+
+/**
+ * Who has the group that a claim waits for.
+ *
+ * @param Connection conn
+ * @param ConcurrencyClaim claim
+ * @returns ?ConcurrencyClaim
+ */
+def holder_of(conn, claim) {
+  return conn.model(ConcurrencyClaim).find_by({
+    repository_id: claim.repository_id,
+    group_key: claim.group_key,
+    is_held: true,
+  })
+}
+
+/**
+ * Gives up claims. The next ones that wait get the groups.
+ *
+ * @param Connection conn
+ * @param list claims
+ * @returns list: the IDs of the runs that can continue
+ */
+def release(conn, claims: list) {
+  if claims.is_empty() {
+    return []
+  }
+
+  conn.delete('concurrency_claims', { id: claims.map(@(each) => each.id) })
+
+  var found = []
+
+  for claim in claims.filter(@(each) => each.is_held) {
+    var next = _of(conn, claim.repository_id, claim.group_key)
+
+    if next.is_empty() or next.some(@(each) => each.is_held) {
+      continue
+    }
+
+    conn.update('concurrency_claims', { is_held: true }, { id: next[0].id })
+    found.append(next[0].run_id)
+  }
+
+  return found.unique()
+}

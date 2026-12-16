@@ -1,0 +1,597 @@
+import test { * }
+
+import ..app.db
+import ..app.domain.action_settings
+import ..app.domain.check_results
+import ..app.domain.edits
+import ..app.domain.issues
+import ..app.domain.comments
+import ..app.domain.merging
+import ..app.domain.people
+import ..app.domain.pulls
+import ..app.domain.releases
+import ..app.domain.repositories
+import ..app.domain.reviews
+import ..app.domain.workflow_triggers
+import ..app.domain.workflows
+import ..app.errors { Conflict, Forbidden, NotFound }
+import ._support.actions { JOB, Workbench }
+import ._support.databases { label, servers }
+import ._support.people { problems_of }
+
+# A workflow with one job.
+def on(events) {
+  return 'name: Test\non: ${events}\njobs:\n  test:\n${JOB}'
+}
+
+for each in servers() {
+  var server = each
+
+  describe('Starting workflows on ${label(server)}', @{
+    var bench = nil
+    var by = nil
+
+    before_all(@{
+      bench = Workbench(server)
+    })
+
+    after_all(@{
+      bench.close()
+    })
+
+    before_each(@{
+      bench.reset()
+      by = bench.by
+    })
+
+    # The events that started runs, with the branch or tag.
+    def started() {
+      return bench.runs().map(@(run) => '${run.event} ${run.ref}')
+    }
+
+    def fork_by(name) {
+      var made = repositories.fork(by[name], bench.engine, {})
+
+      bench.work()
+
+      return repositories.by_id(by[name], made.id)
+    }
+
+    it('happens after a push', @{
+      var commit = bench.workflow(on('push'))
+      var run = bench.run()
+
+      expect([run.event, run.ref, run.commit_id, run.head_commit])
+          .to_equal(['push', 'refs/heads/main', commit, commit])
+      expect([run.name, run.title, run.number, run.attempt])
+          .to_equal(['Test', 'Change files', 1, 1])
+      expect([run.actor.name, run.starter.name, run.head_branch])
+          .to_equal(['ada', 'ada', 'main'])
+      expect(bench.states()).to_equal({ test: 'queued' })
+      expect(bench.job('test').labels).to_equal(['ubuntu-latest'])
+      expect(bench.state()).to_be('queued')
+
+      bench.commit('ben', 'main', { 'a.txt': 'one\n' })
+      expect(bench.runs().map(@(each) => [each.number, each.actor.name]))
+          .to_equal([
+            [1, 'ada'],
+            [2, 'ben'],
+          ])
+    })
+
+    it('uses the files of the pushed commit', @{
+      bench.commit('ben', 'fix', { '.github/workflows/new.yaml': on('push') })
+      expect(started()).to_equal(['push refs/heads/fix'])
+      expect(bench.run().file).to_be('.github/workflows/new.yaml')
+
+      # The folder of this server comes first.
+      bench.clear()
+      bench.commit('ben', 'fix', { '.tango/workflows/b.yml': on('push') })
+      expect(bench.run().file).to_be('.tango/workflows/b.yml')
+    })
+
+    it('depends on branches, tags and paths', @{
+      bench.workflow(
+        on(
+          '{ push: { branches: [main, "release/**"], tags: ["v*"], paths: [src/**] } }',
+        ),
+      )
+      expect(started()).to_equal([])
+      bench.commit('ben', 'main', { 'src/a.txt': 'one' })
+      bench.commit('ben', 'main', { 'docs/a.txt': 'one' })
+      bench.commit('ben', 'fix', { 'src/a.txt': 'two' })
+      bench.commit('ben', 'release/1', { 'src/b.txt': 'three' })
+      expect(started())
+          .to_equal(['push refs/heads/main', 'push refs/heads/release/1'])
+
+      # Paths don't matter for tags.
+      bench.clear()
+      edits.create_tag(by.ben, bench.engine, { name: 'v1', from: 'main' })
+      edits.create_tag(by.ben, bench.engine, { name: 'old', from: 'main' })
+      bench.work()
+      expect(started()).to_equal(['push refs/tags/v1'])
+      expect(bench.run().head_branch).to_be('v1')
+    })
+
+    it('looks at both paths of a file that was moved', @{
+      bench.workflow(on('{ push: { paths: [src/**] } }'))
+      bench.commit('ben', 'main', { 'src/a.txt': 'one\ntwo\nthree\n' })
+      bench.clear()
+      edits.commit(by.ben, bench.engine, {
+        branch: 'main',
+        message: 'Move a file',
+        changes: [
+          {
+            path: 'lib/a.txt',
+            from: 'src/a.txt',
+            content: 'one\ntwo\nthree\n'.to_bytes(),
+          },
+        ],
+      })
+      bench.work()
+      expect(started()).to_equal(['push refs/heads/main'])
+    })
+
+    it('can be skipped with the commit message', @{
+      bench.workflow(on('push'))
+      bench.clear()
+
+      for description in ['[skip ci]', '[no ci]', '\n\nskip-checks: true'] {
+        bench.commit('ben', 'main', { 'a.txt': description }, { description })
+      }
+
+      bench.commit(
+        'ben',
+        'main',
+        { 'a.txt': 'one' },
+        { message: 'Fix a typo [ci skip]' },
+      )
+      expect(started()).to_equal([])
+    })
+
+    it('happens when branches and tags are created and deleted', @{
+      bench.workflow(on('[create, delete]'))
+      edits.create_branch(by.ben, bench.engine, { name: 'fix' })
+      bench.work()
+      expect(started()).to_equal(['create refs/heads/fix'])
+      edits.delete_branch(by.ben, bench.engine, 'fix')
+      bench.work()
+      expect(started())
+          .to_equal(['create refs/heads/fix', 'delete refs/heads/main'])
+    })
+
+    it('uses the merged result for pull requests', @{
+      bench.workflow(on('pull_request'))
+
+      var head = bench.commit('ben', 'fix', { 'a.txt': 'one\n' })
+      var pull = bench.open('ben', 'fix')
+      var run = bench.run()
+
+      expect([run.event, run.action, run.ref])
+          .to_equal(['pull_request', 'opened', 'refs/pull/1/merge'])
+      expect([run.commit_id, run.head_commit])
+          .to_equal([pull.test_commit, head])
+      expect(pull.test_commit).not.to_be(head)
+      expect([run.head_branch, run.base_branch, run.title])
+          .to_equal(['fix', 'main', 'Fix it'])
+      expect(run.issue_id).to_be(pull.issue_id)
+      expect(pull.status).to_be('pending')
+
+      bench.clear()
+      bench.commit('ben', 'fix', { 'a.txt': 'two\n' })
+      expect(bench.run().action).to_be('synchronize')
+
+      # This type isn't one of the usual ones.
+      issues.edit(by.ben, bench.pull(1).issue, { title: 'Repair it' })
+      bench.work()
+      expect(bench.runs().length()).to_be(1)
+    })
+
+    it('waits until conflicts are resolved', @{
+      bench.workflow(on('pull_request'))
+      bench.commit('ben', 'fix', { 'a.txt': 'one\n' })
+      bench.commit('ada', 'main', { 'a.txt': 'two\n' })
+      bench.open('ben', 'fix')
+      expect(started()).to_equal([])
+      bench.commit('ben', 'fix', { 'a.txt': nil, 'b.txt': 'one\n' })
+      expect(started()).to_equal(['pull_request refs/pull/1/merge'])
+    })
+
+    it('compares all commits of a pull request with the paths', @{
+      bench.workflow(
+        on('{ pull_request: { branches: [main], paths-ignore: [docs/**] } }'),
+      )
+      bench.commit('ben', 'fix', { 'docs/a.md': 'one\n' })
+      bench.open('ben', 'fix')
+      expect(started()).to_equal([])
+      bench.commit('ben', 'fix', { 'a.txt': 'one\n' })
+      bench.commit('ben', 'fix', { 'docs/a.md': 'two\n' })
+      expect(bench.runs().length()).to_be(2)
+    })
+
+    it('can use the default branch for pull requests', @{
+      bench.workflow(
+        on('{ pull_request_target: { types: [labeled, opened] } }'),
+      )
+      bench.commit('ben', 'fix', {
+        '.tango/workflows/test.yml': on('[push, pull_request]'),
+      })
+      bench.clear()
+      bench.open('ben', 'fix')
+
+      var runs = bench.runs()
+
+      expect(runs.map(@(run) => run.event))
+          .to_equal(['pull_request', 'pull_request_target'])
+      expect([runs[1].ref, runs[1].commit_id])
+          .to_equal(['refs/heads/main', bench.tip('main')])
+      expect(runs[1].head_commit).to_be(bench.tip('fix'))
+    })
+
+    it('happens after the merge of a pull request', @{
+      bench.workflow(on('{ push: , pull_request: { types: [closed] } }'))
+      bench.commit('ben', 'fix', { 'a.txt': 'one\n' })
+      bench.clear()
+      merging.merge(by.ada, bench.open('ben', 'fix'), {})
+      bench.work()
+
+      var pull = bench.pull(1)
+
+      expect(started().sort())
+          .to_equal(['pull_request refs/heads/main', 'push refs/heads/main'])
+      expect(bench.runs().map(@(run) => run.commit_id))
+          .to_equal([pull.merge_commit] * 2)
+    })
+
+    it('happens after reviews and comments', @{
+      bench.workflow(on('[pull_request_review, issue_comment, issues]'))
+      bench.commit('ben', 'fix', { 'a.txt': 'one\n' })
+
+      var pull = bench.open('ben', 'fix')
+
+      reviews.submit(by.ada, pull, { state: 'approved' })
+      bench.work()
+      expect(started()).to_equal(['pull_request_review refs/pull/1/merge'])
+      bench.clear()
+      comments.add(by.ada, pull.issue, { body: 'Thanks!' })
+      bench.work()
+
+      var run = bench.run()
+
+      expect(
+        [run.event, run.ref, run.title, run.issue_id],
+      ).to_equal(['issue_comment', 'refs/heads/main', 'Fix it', pull.issue_id])
+      bench.clear()
+      issues.create(by.dee, bench.engine, { title: 'It broke' })
+      bench.work()
+      expect([bench.run().event, bench.run().title])
+          .to_equal(['issues', 'It broke'])
+    })
+
+    it('happens after a release with its tag', @{
+      bench.workflow(on('release'))
+      releases.create(by.ada, bench.engine, {
+        tag: 'v1',
+        target: 'main',
+        title: 'One',
+      })
+      bench.work()
+      expect(started().unique()).to_equal(['release refs/tags/v1'])
+      expect(bench.runs().map(@(run) => run.action).sort())
+          .to_equal(['created', 'published', 'released'])
+    })
+
+    it('happens after another workflow, up to three levels', @{
+      bench.workflow(on('push'))
+      bench.clear()
+      bench.workflow(
+        'name: Next\non: { workflow_run: { workflows: [Test], types: [completed] } }\n' +
+            'jobs:\n  next:\n${JOB}',
+        'next.yml',
+      )
+      bench.workflow(
+        'name: Loop\non: { workflow_run: { workflows: [Next, Loop], types: [requested] } }\n' +
+            'jobs:\n  loop:\n${JOB}',
+        'loop.yml',
+      )
+      bench.clear()
+      bench.commit('ben', 'main', { 'a.txt': 'one\n' })
+      bench.finish('test')
+      expect(bench.runs().map(@(run) => [run.name, run.depth]))
+          .to_equal([
+            ['Test', 0],
+            ['Next', 1],
+            ['Loop', 2],
+            ['Loop', 3],
+          ])
+      expect(bench.runs()[1].ref).to_be('refs/heads/main')
+    })
+
+    it('shows the mistakes in a file', @{
+      bench.workflow('on: push\njobs:\n  test:\n    steps: []\n')
+
+      var run = bench.run()
+
+      expect([run.state, run.conclusion, run.note]).to_equal([
+        'completed',
+        'startup_failure',
+        'The workflow file has mistakes.',
+      ])
+      expect(run.name).to_be('.tango/workflows/test.yml')
+      expect(run.problems.is_empty()).to_be(false)
+      expect(bench.jobs()).to_be_empty()
+
+      var checks = check_results.of(by.ada, bench.engine.id, [run.head_commit])
+
+      expect(check_results.combined(checks[run.head_commit])).to_be('failure')
+
+      # Also if the events can't be read.
+      bench.clear()
+      bench.workflow('on: [push\njobs: 1\n')
+      expect(bench.state()).to_be('startup_failure')
+    })
+
+    it('shows mistakes in the name of a run', @{
+      bench.workflow(
+        'run-name: \${{ fromJSON("{") }}\n${on("push")}'.replace(
+          '"{"',
+          "'{'",
+          false,
+        ),
+      )
+      expect(bench.state()).to_be('startup_failure')
+      bench.clear()
+      bench.workflow('run-name: By \${{ tango.actor }}\n${on("push")}')
+      expect(bench.run().title).to_be('By ada')
+    })
+
+    it('needs Actions to be turned on', @{
+      action_settings.change(by.ada, bench.engine, { enabled: 'none' })
+      bench.workflow(on('push'))
+      expect(started()).to_equal([])
+      action_settings.change(by.ada, bench.engine, { enabled: 'all' })
+      bench.commit('ben', 'main', { 'a.txt': 'one' })
+      expect(started().length()).to_be(1)
+
+      var workflow = workflows.find(by.ada, bench.engine, 'test.yml')
+
+      workflows.set_active(by.ben, bench.engine, workflow, false)
+      bench.commit('ben', 'main', { 'a.txt': 'two' })
+      expect(started().length()).to_be(1)
+      expect(@() => workflows.set_active(by.cy, bench.engine, workflow, true))
+          .to_raise_instance_of(Forbidden)
+      workflows.set_active(by.ben, bench.engine, workflow, true)
+      bench.commit('ben', 'main', { 'a.txt': 'three' })
+      expect(started().length()).to_be(2)
+    })
+
+    it('lists the workflows of the default branch', @{
+      bench.workflow(on('{ push: , workflow_dispatch: }'))
+      bench.workflow(
+        'name: Other\n${on("pull_request")}'.replace('name: Test\n', '', false),
+        'b.yml',
+      )
+      bench.commit('ben', 'fix', { '.tango/workflows/c.yml': on('push') })
+
+      var names = @() => workflows
+          .of(by.ada, bench.engine)
+          .map(@(each) => '${each.name} ${each.file_name} ${each.state}')
+
+      expect(names()).to_equal([
+        'Other b.yml active',
+        'Test test.yml active',
+        'Test c.yml active',
+      ])
+      expect(workflows.find(by.ada, bench.engine, 'test.yml').has_dispatch())
+          .to_be(true)
+      bench.commit('ada', 'main', { '.tango/workflows/b.yml': nil })
+      expect(names()).to_equal(['Test test.yml active', 'Test c.yml active'])
+      expect(@() => workflows.find(by.ada, bench.engine, 'd.yml'))
+          .to_raise_instance_of(NotFound)
+    })
+
+    it('keeps the history when the folder of GitHub is renamed', @{
+      var content = on('{ push: , workflow_dispatch: }')
+
+      bench.commit('ada', 'main', { '.github/workflows/test.yml': content })
+
+      var before = workflows.find(by.ada, bench.engine, 'test.yml')
+
+      expect(before.path).to_be('.github/workflows/test.yml')
+      edits.commit(by.ada, bench.engine, {
+        branch: 'main',
+        message: 'Rename the folder',
+        changes: [
+          {
+            path: '.tango/workflows/test.yml',
+            from: '.github/workflows/test.yml',
+            content: content.to_bytes(),
+          },
+        ],
+      })
+      bench.work()
+
+      var after = workflows.find(
+        by.ada,
+        bench.engine,
+        '.github/workflows/test.yml',
+      )
+
+      expect([after.id, after.path, after.state])
+          .to_equal([before.id, '.tango/workflows/test.yml', 'active'])
+      expect(bench.runs().map(@(run) => [run.number, run.file]))
+          .to_equal([
+            [1, '.github/workflows/test.yml'],
+            [2, '.tango/workflows/test.yml'],
+          ])
+      expect(workflows.of(by.ada, bench.engine).length()).to_be(1)
+
+      # A branch from before still has the old folder.
+      edits.create_branch(by.ben, bench.engine, {
+        name: 'old',
+        from: bench.runs()[0].commit_id,
+      })
+      workflow_triggers.dispatch(by.ben, bench.engine, after, 'old', {})
+      bench.work()
+      expect(bench.runs().last().file).to_be('.github/workflows/test.yml')
+    })
+
+    it('can be done by hand', @{
+      bench.workflow(
+        on(
+          '{ workflow_dispatch: { inputs: { level: { type: choice, options: [low, high], default: low }, count: { type: number }, dry: { type: boolean, required: true } } } }',
+        ),
+      )
+
+      var workflow = workflows.find(by.ada, bench.engine, 'test.yml')
+      var start = @(name, ref, given) => workflow_triggers.dispatch(
+        by[name],
+        bench.engine,
+        workflow,
+        ref,
+        given,
+      )
+      var run = start('ben', 'main', { count: '3', dry: 'true' })
+
+      bench.work()
+      expect([run.event, run.ref, run.actor.name, run.title])
+          .to_equal(['workflow_dispatch', 'refs/heads/main', 'ben', 'Test'])
+      expect(bench.run().inputs).to_equal({ level: 'low', count: 3, dry: true })
+      expect(bench.states()).to_equal({ test: 'queued' })
+
+      expect(
+        problems_of(@() => start('ben', 'main', { level: 'top', dry: 1 }))
+            .inputs,
+      )
+          .not
+          .to_be(nil)
+      expect(problems_of(@() => start('ben', 'nothing', {})).ref)
+          .to_be('Branch or tag nothing not found.')
+      expect(@() => start('cy', 'main', { dry: 'true' }))
+          .to_raise_instance_of(Forbidden)
+      bench.commit('ben', 'old', { '.tango/workflows/test.yml': on('push') })
+      expect(problems_of(@() => start('ben', 'old', {})).ref)
+          .to_contain("can't be started by hand")
+      bench.commit('ben', 'old', { '.tango/workflows/test.yml': nil })
+      expect(problems_of(@() => start('ben', 'old', {})).ref)
+          .to_be(".tango/workflows/test.yml isn't in old.")
+      workflows.set_active(by.ben, bench.engine, workflow, false)
+      expect(@() => start('ben', 'main', { dry: 'true' }))
+          .to_raise_instance_of(Conflict)
+    })
+
+    it('can be done by other services', @{
+      bench.workflow(on('{ repository_dispatch: { types: [built] } }'))
+
+      var send = @(name, type, payload) {
+        workflow_triggers.send_event(by[name], bench.engine, type, payload)
+        bench.work()
+      }
+
+      send('ben', 'other', {})
+      expect(started()).to_equal([])
+      send('ben', 'built', { version: 3 })
+      expect([bench.run().action, bench.run().title])
+          .to_equal(['built', 'built'])
+      expect(problems_of(@() => send('ben', '', {})).event_type)
+          .to_contain('required')
+      expect(
+        problems_of(@() => send('ben', 'built', { text: 'a' * 70000 }))
+            .client_payload,
+      )
+          .to_contain('too large')
+      expect(@() => send('dee', 'built', {})).to_raise_instance_of(Forbidden)
+    })
+
+    it('happens at certain times', @{
+      bench.workflow(
+        on('{ schedule: [{ cron: "*/5 * * * *" }, { cron: "0 4 * * 1" }] }'),
+      )
+
+      var all = bench.conn.fetch_all(
+        'select * from workflow_schedules order by id',
+      )
+
+      expect(all.map(@(each) => each.cron))
+          .to_equal(['*/5 * * * *', '0 4 * * 1'])
+      expect(all[0].next_run_at > db.now_ms()).to_be(true)
+      expect(all[0].next_run_at - db.now_ms() <= 300000).to_be(true)
+      expect(started()).to_equal([])
+
+      # An hour was missed, but it starts once.
+      bench.conn.update(
+        'workflow_schedules',
+        { next_run_at: db.now_ms() - 3600000 },
+        { id: all[0].id },
+      )
+
+      bench.run_job('actions.schedules')
+      bench.run_job('actions.schedules')
+
+      var run = bench.run()
+
+      expect([run.event, run.ref, run.actor.name, run.title])
+          .to_equal(['schedule', 'refs/heads/main', 'ada', 'Test'])
+      expect(
+        bench.conn.fetch_value(
+              'select next_run_at from workflow_schedules where id = ?',
+              [all[0].id],
+            ) >
+            db.now_ms(),
+      )
+          .to_be(true)
+
+      # The schedules follow the file.
+      bench.workflow(on('{ schedule: [{ cron: "0 4 * * 1" }] }'))
+      expect(bench.conn.fetch_column('select cron from workflow_schedules'))
+          .to_equal(['0 4 * * 1'])
+      bench.commit('ada', 'main', { '.tango/workflows/test.yml': nil })
+      expect(bench.conn.count('workflow_schedules')).to_be(0)
+    })
+
+    it('waits for an approval of new contributors', @{
+      bench.workflow(on('pull_request'))
+
+      var fork = fork_by('dee')
+
+      expect(action_settings.of(by.dee, fork).is_enabled).to_be(false)
+      bench.commit('dee', 'fix', { 'a.txt': 'one\n' }, { 'in': fork })
+
+      var pull = bench.open('dee', 'dee:fix')
+      var run = bench.run()
+
+      expect([run.is_from_fork, run.needs_approval, run.state])
+          .to_equal([true, true, 'waiting'])
+      expect(bench.states()).to_equal({ test: 'pending' })
+
+      # Someone whose pull request was merged isn't new anymore.
+      merging.merge(by.ada, pull, {})
+      bench.work()
+      bench.clear()
+      bench.commit('dee', 'more', { 'b.txt': 'one\n' }, { 'in': fork })
+      bench.open('dee', 'dee:more')
+      expect([bench.run().needs_approval, bench.state()])
+          .to_equal([false, 'queued'])
+      bench.clear()
+      action_settings.change(by.ada, bench.engine, { approval: 'all' })
+      bench.commit('dee', 'more', { 'b.txt': 'two\n' }, { 'in': fork })
+      expect(bench.run().needs_approval).to_be(true)
+    })
+
+    it('starts nothing for forks of private repositories', @{
+      bench.reset({ visibility: 'private' })
+      by = bench.by
+      bench.workflow(on('pull_request'))
+      action_settings.change(by.ada, bench.engine, { approval: 'new' })
+
+      var fork = fork_by('ben')
+
+      bench.commit('ben', 'fix', { 'a.txt': 'one\n' }, { 'in': fork })
+      bench.open('ben', 'ben:fix')
+      expect(started()).to_equal([])
+      action_settings.change(by.ada, bench.engine, { fork_runs: true })
+      bench.commit('ben', 'fix', { 'a.txt': 'two\n' }, { 'in': fork })
+      expect(bench.run().needs_approval).to_be(false)
+    })
+  })
+}

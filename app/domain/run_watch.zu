@@ -1,0 +1,123 @@
+/**
+ * @module app.domain.run_watch
+ *
+ * Ends the jobs that nothing else ends: ones whose runner is gone, that don't stop
+ * after they were cancelled, or that wait for too long.
+ */
+
+import ..db
+import .repositories
+import .run_plans
+import .workflow_runs
+import .workflow_runs { WorkflowJob }
+
+# How long a job waits for a runner, in milliseconds.
+var _QUEUED_FOR = 86400000
+
+# How many jobs are looked at together.
+var _BATCH = 200
+
+/**
+ * The scheduled job for this.
+ *
+ * @param JobContext context
+ * @param dict _payload
+ */
+def look_at_all(context, _payload) {
+  var now = db.now_ms()
+
+  _end(
+    context,
+    "state = 'queued' and queued_at < ?",
+    now - _QUEUED_FOR,
+    'failure',
+    @(_job) => 'No runner took this job within 24 hours.',
+  )
+  _end(
+    context,
+    "state = 'in_progress' and lease_until < ?",
+    now,
+    'failure',
+    @(job) => 'The runner ${job.runner_name} stopped responding.',
+  )
+
+  # Jobs that use a workflow don't have a lease. They end with the jobs in it.
+  _each(
+    context,
+    "state = 'in_progress' and is_cancelled = true and cancelled_at < ? " +
+        'and lease_until is not null',
+    now,
+    @(job) {
+      if now - job.cancelled_at > job.details.get('cancel_timeout', 5) * 60000 {
+        _finish(context, job, 'cancelled', job.note)
+      }
+    },
+  )
+  _end_approvals(context, now)
+}
+
+# Calls `body` with every job that meets a condition.
+def _each(context, condition, value, body) {
+  var after = 0
+
+  while true {
+    var found = context.db
+        .model(WorkflowJob)
+        .where(condition, [value])
+        .where('id > ?', [after])
+        .order('id')
+        .limit(_BATCH)
+        .all()
+
+    for job in found {
+      body(job)
+      after = job.id
+      context.renew()
+    }
+
+    if found.length() < _BATCH {
+      return
+    }
+  }
+}
+
+def _end(context, condition, value, conclusion, describe) {
+  _each(context, condition, value, @(job) {
+    _finish(context, job, conclusion, describe(job))
+  })
+}
+
+# Ends a job, unless it has changed in the meantime.
+def _finish(context, job, conclusion, note) {
+  var repository = repositories.by_id(context, job.repository_id)
+  var run = workflow_runs.by_id(context, job.run_id)
+  var state = job.state
+  var lease = job.lease_until
+
+  if repository == nil or run == nil {
+    return
+  }
+
+  run_plans.change(context, repository, @(changes) {
+    job.reload(context.db)
+
+    if job.state == state and job.lease_until == lease {
+      run_plans.finish_job(changes, repository, run, job, { conclusion, note })
+      changes.look_at(run.id)
+    }
+  })
+}
+
+# Nobody has reviewed the deployments of these runs for a long time.
+def _end_approvals(context, now) {
+  var ids = context.db.fetch_column(
+    "select distinct run_id from workflow_jobs where state = 'waiting' " +
+        'and queued_at < ? and is_approved = false',
+    [now - run_plans.APPROVAL_TIME],
+  )
+
+  for id in ids {
+    run_plans.advance(context, { run: id })
+    context.renew()
+  }
+}

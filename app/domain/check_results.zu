@@ -1,0 +1,264 @@
+/**
+ * @module app.domain.check_results
+ *
+ * The results of commits from both sources: the statuses that services report,
+ * and the checks of workflows and services.
+ */
+
+import ..db
+import ..jobs.queue
+import .statuses
+
+/**
+ * The latest result of a check.
+ */
+class CheckResult {
+
+  /**
+   * @type string
+   */
+  var name
+
+  /**
+   * The workflow it belongs to, or `nil`.
+   * @type ?string
+   */
+  var workflow
+
+  /**
+   * The event that started the workflow.
+   * @type ?string
+   */
+  var event
+
+  /**
+   * `pending`, `queued`, `in_progress`, or the result: `success`, `failure`,
+   * `error`, `neutral`, `skipped`, `cancelled`, `timed_out`, `action_required`,
+   * `startup_failure` or `stale`.
+   * @type string
+   */
+  var state
+
+  /**
+   * @type ?string
+   */
+  var description
+
+  /**
+   * Where the details are: a URL, or a path in the repository.
+   * @type ?string
+   */
+  var url
+
+  /**
+   * Who reported it. `nil` for workflows.
+   * @type ?Account
+   */
+  var creator
+
+  /**
+   * @type ?number
+   */
+  var started_at
+
+  /**
+   * @type ?number
+   */
+  var finished_at
+
+  /**
+   * The ID of the `CheckRun`, or `nil` for a status.
+   * @type ?number
+   */
+  var check_id
+
+  @new(values: dict) {
+    for name, value in values {
+      setprop(self, name, value)
+    }
+  }
+
+  /**
+   * What it means for a merge.
+   *
+   * @returns string: `pending`, `success` or `failure`
+   */
+  outcome() {
+    return _OUTCOMES.get(self.state, 'failure')
+  }
+}
+
+# Results that aren't here count as failures.
+var _OUTCOMES = {
+  pending: 'pending',
+  queued: 'pending',
+  in_progress: 'pending',
+  success: 'success',
+  neutral: 'success',
+  skipped: 'success',
+}
+
+# How long the names of checks are suggested for rules, in milliseconds.
+var _RECENT = 30 * 86400000
+
+/**
+ * The latest result of each check for several commits.
+ *
+ * @param Context context
+ * @param number repository_id
+ * @param list commit_ids
+ * @returns dict: a list of `CheckResult` for each commit, sorted by name
+ */
+def of(context, repository_id: number, commit_ids: list) {
+  var found = {}
+
+  if commit_ids.is_empty() {
+    return found
+  }
+
+  for commit, all in statuses.latest(context, repository_id, commit_ids) {
+    found[commit] = all.map(
+      @(status) => CheckResult({
+        name: getprop(status, 'context'),
+        state: status.state,
+        description: status.description,
+        url: status.url,
+        creator: status.creator,
+        started_at: status.created_at,
+      }),
+    )
+  }
+
+  for commit, all in _checks(context, repository_id, commit_ids) {
+    found[commit] = (found[commit] + all).sort(@(one, other) {
+      return one.name.lower().compare(other.name.lower())
+    })
+  }
+
+  return found
+}
+
+# The latest check with each name of a workflow or service.
+def _checks(context, repository_id, commit_ids) {
+  var found = {}
+  var latest = {}
+
+  for row in context.db.fetch_all(
+    'select c.id, c.commit_id, c.name, c.state, c.conclusion, c.url, c.title, ' +
+        'c.started_at, c.finished_at, c.job_id, s.run_id, s.creator_id, ' +
+        'r.workflow_id, r.event, r.name as workflow ' +
+        'from check_runs c join check_suites s on s.id = c.suite_id ' +
+        'left join workflow_runs r on r.id = s.run_id ' +
+        'left join workflow_jobs j on j.id = c.job_id ' +
+        'where c.repository_id = ? and c.commit_id in ' +
+        '(${", ".join(["?"] * commit_ids.length())}) ' +
+        # Jobs of earlier attempts don't count.
+        'and (c.job_id is null or j.last_attempt = r.attempt) order by c.id',
+    [repository_id] + commit_ids,
+  ) {
+    latest['${row.commit_id}:${row.workflow_id}:${row.event}:${row.creator_id}:${row.name}'] = row
+  }
+
+  for row in latest.values() {
+    if !found.contains(row.commit_id) {
+      found[row.commit_id] = []
+    }
+
+    found[row.commit_id].append(
+      CheckResult({
+        name: row.name,
+        workflow: row.workflow,
+        event: row.event,
+        state: row.state == 'completed' ? row.conclusion : row.state,
+        description: row.title,
+        url: row.run_id == nil
+            ? row.url
+            : '/actions/runs/${row.run_id}' +
+                  (row.job_id == nil ? '' : '/job/${row.job_id}'),
+        started_at: row.started_at,
+        finished_at: row.finished_at,
+        check_id: row.id,
+      }),
+    )
+  }
+
+  return found
+}
+
+/**
+ * The result of several checks together.
+ *
+ * @param list all: from `of()`
+ * @returns ?string: `failure` if one of them failed, `pending` if one isn't
+ *    finished, `success`, or `nil` without checks
+ */
+def combined(all: list) {
+  if all.is_empty() {
+    return nil
+  }
+
+  for outcome in ['failure', 'pending'] {
+    if all.some(@(each) => each.outcome() == outcome) {
+      return outcome
+    }
+  }
+
+  return 'success'
+}
+
+/**
+ * Saves the result of a commit for the pull requests whose latest commit it is,
+ * which lists show and searches use.
+ *
+ * @param Context context
+ * @param number repository_id
+ * @param string commit_id
+ */
+def update_pulls(context, repository_id: number, commit_id: string) {
+  context.db.exec(
+    'update pulls set status = ? where head_commit = ? ' +
+        'and issue_id in (select id from issues where repository_id = ?)',
+    [
+      combined(of(context, repository_id, [commit_id])[commit_id]),
+      commit_id,
+      repository_id,
+    ],
+  )
+}
+
+/**
+ * Call this after a result of a commit has changed, in the same `db.write()`.
+ *
+ * @param Context context
+ * @param number repository_id
+ * @param string commit_id
+ */
+def changed(context, repository_id: number, commit_id: string) {
+  update_pulls(context, repository_id, commit_id)
+  queue.enqueue(
+    context.db,
+    'pulls.checked',
+    { repository: repository_id, commit: commit_id },
+    { priority: 2, key: 'pulls.checked:${repository_id}:${commit_id}' },
+  )
+}
+
+/**
+ * The names of the checks that had a result lately, to choose from.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns list
+ */
+def recent_names(context, repository) {
+  var since = db.now_ms() - _RECENT
+  var found = context.db.fetch_column(
+    'select context from commit_statuses ' +
+        'where repository_id = ? and created_at > ? ' +
+        'union select name from check_runs ' +
+        'where repository_id = ? and created_at > ?',
+    [repository.id, since, repository.id, since],
+  )
+
+  return found.sort(@(one, other) => one.lower().compare(other.lower()))
+}

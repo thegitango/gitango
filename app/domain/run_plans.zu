@@ -1,0 +1,1550 @@
+/**
+ * @module app.domain.run_plans
+ *
+ * Decides what happens next in the runs of workflows: which jobs start, wait, are
+ * skipped or cancelled, and when a run is done.
+ *
+ * Only `change()` changes the state of runs and jobs. It locks the repository, so
+ * two jobs that finish at the same time can't both start the next one.
+ */
+
+import ..actions.expressions
+import ..actions.expressions { ExpressionError }
+import ..actions.matrix as matrices
+import ..actions.permissions
+import ..actions.values
+import ..db
+import ..errors { Invalid }
+import ..jobs.queue
+import .action_settings
+import .check_results
+import .check_runs
+import .concurrency
+import .deployments
+import .environments
+import .events
+import .repositories
+import .run_contexts
+import .workflow_runs
+import .workflow_runs { RunFile, WorkflowJob }
+
+# How long a job can take without `timeout-minutes`, and at most, in minutes.
+var _USUAL_TIMEOUT = 360
+var _LONGEST_TIMEOUT = 7200
+
+# How long a job has to stop after it was cancelled, in minutes.
+var _CANCEL_TIMEOUT = 5
+
+/**
+ * How long jobs wait for an approval, in milliseconds.
+ *
+ * @type number
+ */
+var APPROVAL_TIME = 30 * 86400000
+
+var _LONGEST_NAME = 255
+
+# The result of a job for expressions, which only know four.
+var _RESULTS = {
+  success: 'success',
+  neutral: 'success',
+  skipped: 'skipped',
+  cancelled: 'cancelled',
+  timed_out: 'cancelled',
+}
+
+/**
+ * The changes to the runs of a repository, in one transaction.
+ */
+class RunChanges {
+
+  /**
+   * @type Context
+   */
+  var context
+
+  /**
+   * @type Repository
+   */
+  var repository
+
+  # The IDs of the runs that have to be looked at.
+  var _wanted = []
+
+  # The commits whose results have changed.
+  var _commits = {}
+
+  @new(context, repository) {
+    self.context = context
+    self.repository = repository
+    self._wanted = []
+    self._commits = {}
+  }
+
+  /**
+   * Looks at a run at the end.
+   *
+   * @param number id
+   */
+  look_at(id: number) {
+    if !self._wanted.contains(id) {
+      self._wanted.append(id)
+    }
+  }
+
+  /**
+   * Remembers that a commit has new results.
+   *
+   * @param string commit_id
+   */
+  has_result(commit_id: string) {
+    self._commits[commit_id] = true
+  }
+
+  /**
+   * Looks at all the runs, also at the ones that can continue because of others.
+   */
+  finish() {
+    while !self._wanted.is_empty() {
+      var run = workflow_runs.by_id(self.context, self._wanted.remove_at(0))
+
+      if run != nil and !run.is_done() {
+        _Plan(self, run).advance()
+      }
+    }
+
+    for commit in self._commits.keys() {
+      check_results.changed(self.context, self.repository.id, commit)
+    }
+  }
+}
+
+/**
+ * Changes runs. Nothing else can change the ones of the same repository until
+ * it's done.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param function(1) body: receives the `RunChanges`
+ * @returns any: what `body` returns
+ */
+def change(context, repository, body) {
+  return db.write(context.db, @(conn) {
+    _lock(conn, repository.id)
+
+    var changes = RunChanges(context, repository)
+    var result = body(changes)
+
+    changes.finish()
+
+    return result
+  })
+}
+
+# Every change updates this row first, and so waits for the others.
+def _lock(conn, id) {
+  var take = @ => conn.exec(
+    'update action_locks set turn = turn + 1 where repository_id = ?',
+    [id],
+  ).rows_affected
+
+  if take() == 0 {
+    db.add_if_missing(conn, 'action_locks', { repository_id: id, turn: 0 })
+    take()
+  }
+}
+
+/**
+ * The job that continues a run, such as after the time that an environment
+ * requires.
+ *
+ * @param JobContext context
+ * @param dict payload: the `run`
+ */
+def advance(context, payload: dict) {
+  var run = workflow_runs.by_id(context, payload.run)
+
+  if run == nil or run.is_done() {
+    return
+  }
+
+  var repository = repositories.by_id(context, run.repository_id)
+
+  if repository != nil {
+    change(context, repository, @(changes) {
+      changes.look_at(run.id)
+    })
+  }
+}
+
+/**
+ * Creates the jobs of a workflow file. They wait until `change()` looks at them.
+ *
+ * @param Connection conn
+ * @param WorkflowRun run
+ * @param RunFile source
+ * @param ?WorkflowJob above: the job that uses this workflow
+ * @param ?list only: the IDs of the jobs to create, or `nil` for all
+ */
+def add_jobs(conn, run, source, above, only: ?list) {
+  var now = db.now_ms()
+
+  for position, key in source.read().jobs.keys() {
+    if only != nil and !only.contains(key) {
+      continue
+    }
+
+    var wanted = source.read().jobs[key]
+    var name = wanted.name == nil or wanted.name.contains('\${{')
+        ? key
+        : wanted.name
+
+    conn.model(WorkflowJob).create({
+      run_id: run.id,
+      repository_id: run.repository_id,
+      parent_id: above == nil ? nil : above.id,
+      attempt: run.attempt,
+      last_attempt: run.attempt,
+      position,
+      part: 0,
+      job_key: key,
+      name: _short(above == nil ? name : '${above.name} / ${name}'),
+      file_id: source.id,
+      details: wanted.contains('uses') ? { uses: wanted['uses'] } : {},
+      labels: [],
+      created_at: now,
+    })
+  }
+}
+
+def _short(name) {
+  return name.length() > _LONGEST_NAME ? name[0, _LONGEST_NAME] : name
+}
+
+/**
+ * The labels that a runner needs for a job.
+ *
+ * @param any given: the value of `runs-on`
+ * @returns dict: `labels` and `group`
+ */
+def runner_for(given) {
+  var group = nil
+  var labels = given
+
+  if is_dict(given) {
+    group = values.property(given, 'group')
+    labels = values.property(given, 'labels')
+  }
+
+  var all = []
+
+  for each in is_list(labels) ? labels : [labels] {
+    # An expression can have a list as its result.
+    for label in is_list(each) ? each : [each] {
+      var text = values.to_text(label).trim()
+
+      if !text.is_empty() {
+        all.append(text)
+      }
+    }
+  }
+
+  return {
+    labels: all.unique(),
+    group: group == nil ? nil : values.to_text(group),
+  }
+}
+
+# The jobs of one workflow file in a run: the ones of the run itself, or the ones
+# of a workflow that a job uses.
+class _Scope {
+
+  # The job that uses it, or `nil`.
+  var above
+  var file
+  var jobs
+  var inputs
+
+  # Whether the run or the job above was cancelled.
+  var is_cancelled
+
+  @new(above, file, jobs, inputs, is_cancelled) {
+    self.above = above
+    self.file = file
+    self.jobs = jobs
+    self.inputs = inputs
+    self.is_cancelled = is_cancelled
+  }
+
+  with_key(key) {
+    return self.jobs.filter(@(job) => job.job_key == key)
+  }
+
+  is_done(key) {
+    return self.with_key(key).every(@(job) => job.is_done())
+  }
+
+  # The result of all jobs with an ID, as in `needs.build.result`.
+  result_of(key) {
+    var all = self.with_key(key).map(@(job) => _result_of(job))
+
+    for result in ['failure', 'cancelled', 'success'] {
+      if all.contains(result) {
+        return result
+      }
+    }
+
+    return 'skipped'
+  }
+
+  # The outputs of all jobs with an ID. Of a matrix, the last job counts.
+  outputs_of(key) {
+    var found = {}
+
+    for job in self.with_key(key).sort(@(one, other) {
+      return (one.finished_at == nil ? 0 : one.finished_at) -
+          (other.finished_at == nil ? 0 : other.finished_at)
+    }) {
+      if job.outputs != nil {
+        for name, value in job.outputs {
+          if value != '' or !found.contains(name) {
+            found[name] = value
+          }
+        }
+      }
+    }
+
+    return found
+  }
+
+  # A job with all the ones that it needs, directly or through others.
+  ancestors_of(key) {
+    var found = []
+    var waiting = self.file.jobs[key].needs.clone()
+
+    while !waiting.is_empty() {
+      var each = waiting.remove_at(0)
+
+      if !found.contains(each) {
+        found.append(each)
+        waiting.extend(self.file.jobs[each].needs)
+      }
+    }
+
+    return found
+  }
+}
+
+def _result_of(job) {
+  return job.can_fail and job.has_failed()
+      ? 'success'
+      : _RESULTS.get(job.conclusion, 'failure')
+}
+
+# One look at a run.
+class _Plan {
+  var _changes
+  var _context
+  var _conn
+  var _repository
+  var _run
+  var _jobs
+  var _files
+  var _claims
+  var _about
+  var _vars
+  var _settings
+
+  @new(changes, run) {
+    self._changes = changes
+    self._context = changes.context.acting(run.actor)
+    self._conn = changes.context.db
+    self._repository = changes.repository
+    self._run = run
+    self._files = {}
+  }
+
+  advance() {
+    var run = self._run
+
+    if run.needs_approval {
+      if run.is_cancelled {
+        self._finish_run('cancelled')
+      }
+
+      return
+    }
+
+    self._claims = concurrency.of_run(self._conn, run.id)
+
+    var own = self._claims.filter(@(claim) => claim.job_id == nil)
+
+    if own.some(@(claim) => !claim.is_held) {
+      if run.is_cancelled {
+        self._finish_run('cancelled')
+      } else if run.state != 'pending' {
+        db.change(self._conn, run, {
+          state: 'pending',
+          updated_at: db.now_ms(),
+        })
+      }
+
+      return
+    }
+
+    self._jobs = workflow_runs.jobs_of(self._context, run)
+
+    # A job that's done can make others start or end.
+    while self._look() {}
+
+    self._set_state()
+  }
+
+  # The contexts that all jobs have in common.
+  _contexts(scope) {
+    if self._about == nil {
+      self._about = run_contexts.about_run(
+        self._context,
+        self._repository,
+        self._run,
+        workflow_runs.payload_of(self._context, self._run),
+      )
+      self._vars = run_contexts.vars(self._context, self._repository)
+    }
+
+    return { tango: self._about, vars: self._vars, inputs: scope.inputs }
+  }
+
+  _file(id) {
+    if !self._files.contains(id) {
+      self._files[id] = self._conn.model(RunFile).find(id).read()
+    }
+
+    return self._files[id]
+  }
+
+  _children_of(job) {
+    return self._jobs.filter(
+      @(each) => each.parent_id == (job == nil ? nil : job.id),
+    )
+  }
+
+  # The scope of the run, and the ones of the jobs that use a workflow.
+  _scopes() {
+    var run = self._run
+    var found = []
+    var waiting = [nil]
+
+    while !waiting.is_empty() {
+      var above = waiting.remove_at(0)
+      var jobs = self._children_of(above)
+
+      if jobs.is_empty() {
+        continue
+      }
+
+      var outer = above == nil
+          ? nil
+          : found.filter(
+              @(scope) => scope.jobs.some(@(job) => job.id == above.id),
+            )[0]
+
+      found.append(
+        _Scope(
+          above,
+          self._file(jobs[0].file_id),
+          jobs,
+          above == nil
+              ? (run.inputs == nil ? {} : run.inputs)
+              : above.details.get('inputs', {}),
+          above == nil
+              ? run.is_cancelled
+              : outer.is_cancelled or above.is_cancelled,
+        ),
+      )
+      waiting.extend(
+        jobs.filter(@(job) => job.is_call() and job.state == 'in_progress'),
+      )
+    }
+
+    return found
+  }
+
+  # Looks at all jobs once. Returns whether something has changed.
+  _look() {
+    var is_changed = false
+
+    for scope in self._scopes() {
+      if scope.is_cancelled {
+        is_changed = self._cancel_in(scope) or is_changed
+      } else if scope.above != nil {
+        var group = self._enter(scope.above)
+
+        if group == 'new' {
+          return true
+        }
+
+        if group == 'waiting' {
+          continue
+        }
+      }
+
+      for key in scope.file.jobs.keys() {
+        for job in scope.with_key(key) {
+          if job.state == 'pending' and !job.is_planned {
+            if scope.file.jobs[key].needs.every(
+              @(each) => scope.is_done(each),
+            ) {
+              self._plan(scope, key, job)
+              is_changed = true
+            }
+          }
+        }
+
+        is_changed = self._stop_matrix(scope, key) or is_changed
+
+        for job in scope.with_key(key) {
+          if job.is_planned and
+              (job.state == 'pending' or job.state == 'waiting') {
+            is_changed = self._start(scope, key, job) or is_changed
+          }
+        }
+      }
+
+      if scope.above != nil and
+          scope.above.state == 'in_progress' and
+          scope.jobs.every(@(job) => job.is_done()) {
+        self._finish_call(scope)
+        is_changed = true
+      }
+
+      # The jobs of the other scopes may be new.
+      if is_changed {
+        return true
+      }
+    }
+
+    return false
+  }
+
+  # The functions for the status, in the condition of a job.
+  _functions(scope, key) {
+    var ancestors = scope.ancestors_of(key)
+    var is_cancelled = scope.is_cancelled
+
+    return {
+      always: @(_given) => true,
+      cancelled: @(_given) => is_cancelled,
+      success: @(_given) => !is_cancelled and
+          ancestors.every(@(each) => scope.result_of(each) == 'success'),
+      failure: @(_given) => !is_cancelled and
+          ancestors.some(@(each) => scope.result_of(each) == 'failure'),
+    }
+  }
+
+  _needs(scope, key) {
+    var found = {}
+
+    for each in scope.file.jobs[key].needs {
+      found[each] = {
+        result: scope.result_of(each),
+        outputs: scope.outputs_of(each),
+      }
+    }
+
+    return found
+  }
+
+  # Whether the condition of a job applies.
+  _is_wanted(scope, key) {
+    var contexts = self._contexts(scope)
+
+    contexts['needs'] = self._needs(scope, key)
+
+    return expressions
+        .condition(scope.file.jobs[key]['if'])
+        .applies(contexts, self._functions(scope, key))
+  }
+
+  # Decides about a job whose needs are done: skips it, or creates the jobs of its
+  # matrix.
+  _plan(scope, key, job) {
+    var wanted = scope.file.jobs[key]
+
+    catch {
+      if !self._is_wanted(scope, key) {
+        # A skipped job would count as a success.
+        db.change(self._conn, job, { is_planned: true })
+        self._finish(scope, job, scope.is_cancelled ? 'cancelled' : 'skipped')
+
+        return
+      }
+
+      var contexts = self._contexts(scope)
+
+      contexts['needs'] = self._needs(scope, key)
+
+      var strategy = wanted.strategy == nil ? {} : wanted.strategy
+      var all = matrices.combinations(
+        expressions.fill(strategy.get('matrix', nil), contexts),
+      )
+      var fail_fast = expressions.fill(strategy.get('fail_fast', nil), contexts)
+      var parallel = expressions.fill(
+        strategy.get('max_parallel', nil),
+        contexts,
+      )
+
+      for part, matrix in all {
+        var own = contexts.clone()
+
+        own['matrix'] = matrix
+        own['strategy'] = {
+          'fail-fast': fail_fast == nil ? true : values.is_true(fail_fast),
+          'job-index': part,
+          'job-total': all.length(),
+          'max-parallel': parallel == nil
+              ? all.length()
+              : values.to_number(parallel),
+        }
+
+        var target = part == 0
+            ? job
+            : self._conn.model(WorkflowJob).create({
+                run_id: job.run_id,
+                repository_id: job.repository_id,
+                parent_id: job.parent_id,
+                attempt: job.attempt,
+                last_attempt: job.last_attempt,
+                position: job.position,
+                part,
+                job_key: key,
+                name: job.name,
+                file_id: job.file_id,
+                details: {},
+                labels: [],
+                created_at: db.now_ms(),
+              })
+
+        db.change(
+          self._conn,
+          target,
+          self._planned(scope, key, own, strategy.get('matrix', nil) != nil),
+        )
+
+        if part > 0 {
+          self._jobs.append(target)
+          scope.jobs.append(target)
+        }
+
+        self._report(target)
+      }
+    } as problem
+
+    if problem != nil {
+      if !instance_of(problem, ExpressionError) and
+          !instance_of(problem, Invalid) {
+        raise problem
+      }
+
+      db.change(self._conn, job, { is_planned: true })
+      self._finish(scope, job, 'failure', problem.message)
+    }
+  }
+
+  # The values of a job with its own matrix.
+  _planned(scope, key, contexts, has_matrix) {
+    var wanted = scope.file.jobs[key]
+    var fill = @(value) => expressions.fill(value, contexts)
+    var name = wanted.name == nil ? key : values.to_text(fill(wanted.name))
+
+    if has_matrix and (wanted.name == nil or !_uses_matrix(wanted.name)) {
+      var label = matrices.label(contexts.matrix)
+
+      if !label.is_empty() {
+        name += ' (${label})'
+      }
+    }
+
+    if scope.above != nil {
+      name = '${scope.above.name} / ${name}'
+    }
+
+    var details = {
+      matrix: contexts.matrix,
+      strategy: contexts.strategy,
+      permissions: self._permissions(scope, wanted),
+      cache_mode: _first([
+        wanted.cache_mode,
+        scope.file.cache_mode,
+        scope.above == nil ? nil : scope.above.details.get('cache_mode', nil),
+      ]),
+    }
+
+    details['concurrency'] = run_contexts.concurrency(
+      wanted.concurrency,
+      contexts,
+    )
+
+    if wanted.contains('uses') {
+      details['uses'] = wanted['uses']
+      details['with'] = fill(wanted['with'])
+
+      return { name: _short(name), details, is_planned: true }
+    }
+
+    var runner = runner_for(fill(wanted.runs_on))
+
+    if runner.labels.is_empty() and runner.group == nil {
+      raise Invalid('runs-on of the job ${key} is empty.')
+    }
+
+    var environment = wanted.environment
+
+    if environment != nil {
+      var place = values.to_text(fill(environment.name)).trim()
+
+      if !place.is_empty() {
+        details['environment'] = {
+          name: place,
+          url: environment.url,
+          deploys: environment.deploys,
+        }
+      }
+    }
+
+    details['timeout'] = _minutes(
+      fill(wanted.timeout_minutes),
+      _USUAL_TIMEOUT,
+      _LONGEST_TIMEOUT,
+    )
+    details['cancel_timeout'] = _minutes(
+      fill(wanted.cancel_timeout_minutes),
+      _CANCEL_TIMEOUT,
+      _LONGEST_TIMEOUT,
+    )
+
+    return {
+      name: _short(name),
+      details,
+      labels: runner.labels,
+      runner_group: runner.group,
+      can_fail: values.is_true(fill(wanted.continue_on_error)),
+      is_planned: true,
+    }
+  }
+
+  # What the token of a job can do. A workflow that's used can't do more than the
+  # job that uses it.
+  _permissions(scope, wanted) {
+    if self._settings == nil {
+      self._settings = action_settings.of(self._context, self._repository)
+    }
+
+    var given = _first([wanted.permissions, scope.file.permissions])
+    var above = scope.above == nil ? nil : scope.above.details.permissions
+    var found = given != nil
+        ? permissions.read(given)
+        : above != nil
+        ? above
+        : permissions.usual(self._settings.permissions == 'write')
+
+    if above != nil {
+      found = permissions.least(found, above)
+    }
+
+    var can_write = !self._run.is_from_fork or
+        (self._repository.visibility != 'public' and self._settings.fork_writes)
+
+    return can_write ? found : permissions.reading(found)
+  }
+
+  # Stops the other jobs of a matrix if one of them has failed.
+  _stop_matrix(scope, key) {
+    var all = scope.with_key(key)
+
+    if all.length() < 2 or
+        !all.some(
+          @(job) => job.is_done() and
+              job.details.contains('strategy') and
+              job.details.strategy['fail-fast'] and
+              _result_of(job) == 'failure',
+        ) {
+      return false
+    }
+
+    var is_changed = false
+
+    for job in all {
+      is_changed = self._cancel_job(
+            scope,
+            job,
+            'Cancelled because another job of the matrix failed.',
+          ) or
+          is_changed
+    }
+
+    return is_changed
+  }
+
+  # Stops the jobs of a scope that don't want to run after it was cancelled.
+  _cancel_in(scope) {
+    var is_changed = false
+
+    for job in scope.jobs {
+      if job.is_done() or job.is_cancelled or !job.is_planned {
+        continue
+      }
+
+      var stays = false
+
+      catch {
+        stays = self._is_wanted(scope, job.job_key)
+      } as problem
+
+      if problem != nil and !instance_of(problem, ExpressionError) {
+        raise problem
+      }
+
+      if !stays {
+        is_changed = self._cancel_job(scope, job, nil) or is_changed
+      }
+    }
+
+    return is_changed
+  }
+
+  # Ends a job that hasn't started, or tells the runner to stop it. Returns whether
+  # something has changed.
+  _cancel_job(scope, job, note) {
+    if job.is_done() or job.is_cancelled {
+      return false
+    }
+
+    if job.state == 'in_progress' {
+      db.change(self._conn, job, {
+        is_cancelled: true,
+        cancelled_at: db.now_ms(),
+        note,
+      })
+
+      # The workflow may not be loaded yet, and then nothing else ends it.
+      if job.is_call() and self._children_of(job).is_empty() {
+        self._finish(scope, job, 'cancelled', note)
+      }
+
+      return true
+    }
+
+    db.change(self._conn, job, { is_planned: true, is_cancelled: true })
+    self._finish(scope, job, 'cancelled', note)
+
+    return true
+  }
+
+  # Starts a job, if nothing keeps it waiting. Returns whether something has
+  # changed.
+  _start(scope, key, job) {
+    if job.state == 'pending' {
+      if !self._has_slot(scope, key, job) {
+        return false
+      }
+
+      var group = self._group_of(scope, job)
+
+      if group != 'held' {
+        return group == 'new'
+      }
+    }
+
+    if !self._is_approved(scope, job) {
+      return job.is_done()
+    }
+
+    var now = db.now_ms()
+
+    if job.is_call() {
+      db.change(self._conn, job, {
+        state: 'in_progress',
+        queued_at: now,
+        started_at: now,
+      })
+      queue.enqueue(
+        self._conn,
+        'actions.load',
+        { job: job.id },
+        { priority: 2 },
+      )
+    } else {
+      db.change(self._conn, job, { state: 'queued', queued_at: now, note: nil })
+      self._report(job)
+      self._announce_job(job, 'queued')
+      self._set_deployment(job, 'queued')
+    }
+
+    return true
+  }
+
+  # Whether a matrix allows another job at the same time.
+  _has_slot(scope, key, job) {
+    var all = scope.with_key(key)
+    var most = job.details.strategy['max-parallel']
+
+    if all.length() <= most {
+      return true
+    }
+
+    var active = all.filter(
+      @(each) => each.id != job.id and
+          (each.state == 'waiting' or
+              each.state == 'queued' or
+              each.state == 'in_progress' or
+              (each.state == 'pending' and
+                  self._claims.some(@(claim) => claim.job_id == each.id))),
+    )
+
+    return active.length() < most.max(1)
+  }
+
+  # Whether a job has its concurrency group: `held`, also if it doesn't need one,
+  # `waiting`, or `new` if it has just asked for it. Other jobs may be cancelled
+  # then, so everything has to be read again.
+  _group_of(scope, job) {
+    return self._hold(
+      job,
+      job.details.get('concurrency', nil),
+      scope.above,
+      @(note) {
+        self._finish(scope, job, 'cancelled', note)
+      },
+    )
+  }
+
+  # The same for the group in the workflow that a job uses. None of its jobs start
+  # before that.
+  _enter(job) {
+    return self._hold(job, job.details.get('inner', nil), job, @(note) {
+      db.change(self._conn, job, {
+        is_cancelled: true,
+        cancelled_at: db.now_ms(),
+        note,
+      })
+    })
+  }
+
+  # Asks for a group. `above` is the lowest job that can't end before the one that
+  # asks, and `cancel` is called if it can't have the group.
+  _hold(job, wanted, above, cancel) {
+    if wanted == nil {
+      return 'held'
+    }
+
+    var key = concurrency.key_of(wanted.group)
+    var own = self._claims.filter(
+      @(claim) => claim.job_id == job.id and claim.group_key == key,
+    )
+
+    if !own.is_empty() {
+      return own[0].is_held ? 'held' : 'waiting'
+    }
+
+    var ids = [nil]
+
+    while above != nil {
+      ids.append(above.id)
+      above = self._job_with(above.parent_id)
+    }
+
+    if self._claims.some(
+      @(claim) => ids.contains(claim.job_id) and claim.group_key == key,
+    ) {
+      cancel(
+        'Cancelled because the concurrency group ${wanted.group} is already used by the workflow that this job belongs to.',
+      )
+
+      return 'new'
+    }
+
+    var claim = join_group(self._changes, self._run, job, wanted)
+
+    if claim == nil {
+      cancel(_replaced_by(wanted.group))
+    } else if !claim.is_held {
+      db.change(self._conn, job, {
+        note: 'Waiting for the concurrency group ${wanted.group}.',
+      })
+    }
+
+    self._claims = concurrency.of_run(self._conn, self._run.id)
+    self._jobs = workflow_runs.jobs_of(self._context, self._run)
+
+    return 'new'
+  }
+
+  _job_with(id) {
+    for job in self._jobs {
+      if job.id == id {
+        return job
+      }
+    }
+
+    return nil
+  }
+
+  # Whether the environment of a job lets it start.
+  _is_approved(scope, job) {
+    var wanted = job.details.get('environment', nil)
+
+    if wanted == nil {
+      return true
+    }
+
+    var place = nil
+
+    if job.state == 'pending' {
+      catch {
+        place = environments.of_deployment(
+          self._context,
+          self._repository,
+          wanted.name,
+        )
+      } as problem
+
+      if problem != nil {
+        if !instance_of(problem, Invalid) {
+          raise problem
+        }
+
+        self._finish(scope, job, 'failure', problem.message)
+
+        return false
+      }
+
+      if !environments.allows_ref(
+        self._context,
+        self._repository,
+        place,
+        self._run.ref,
+      ) {
+        self._finish(
+          scope,
+          job,
+          'failure',
+          "${run_contexts.short(self._run.ref)} can't be deployed to ${place.name} because of the settings of the environment.",
+        )
+
+        return false
+      }
+
+      db.change(self._conn, job, {
+        environment_id: place.id,
+        ready_at: db.now_ms() + place.wait_minutes * 60000,
+      })
+
+      if wanted.deploys {
+        deployments.for_job(
+          self._context,
+          self._repository,
+          self._run,
+          job,
+          place.name,
+        )
+      }
+    } else if job.environment_id != nil {
+      place = environments.with_id(self._context, job.environment_id)
+    }
+
+    # Someone may have deleted it while the job was waiting.
+    if place == nil {
+      return true
+    }
+
+    var now = db.now_ms()
+    var needs_review = !job.is_approved and
+        !environments.reviewers(self._context, [place])[place.id].is_empty()
+
+    if needs_review and
+        job.state == 'waiting' and
+        now - job.queued_at > APPROVAL_TIME {
+      self._finish(
+        scope,
+        job,
+        'failure',
+        'Nobody approved the deployment to ${place.name} within 30 days.',
+      )
+
+      return false
+    }
+
+    if !needs_review and now >= job.ready_at {
+      return true
+    }
+
+    var note = needs_review
+        ? 'Waiting for an approval of the deployment to ${place.name}.'
+        : 'Waiting for the wait time of ${place.name}.'
+
+    if job.state == 'waiting' {
+      if job.note != note {
+        db.change(self._conn, job, { note })
+      }
+
+      return false
+    }
+
+    db.change(self._conn, job, { state: 'waiting', queued_at: now, note })
+    self._report(job)
+    self._announce_job(job, 'waiting')
+    self._set_deployment(job, 'waiting')
+
+    if job.ready_at > now {
+      queue.enqueue(
+        self._conn,
+        'actions.advance',
+        { run: self._run.id },
+        { delay: (job.ready_at - now) // 1000 + 1, priority: 2 },
+      )
+    }
+
+    return false
+  }
+
+  # Ends a job.
+  _finish(_scope, job, conclusion, note) {
+    finish_job(self._changes, self._repository, self._run, job, {
+      conclusion,
+      note: note == nil ? job.note : note,
+    })
+    self._claims = self._claims.filter(@(claim) => claim.job_id != job.id)
+  }
+
+  # Ends a job whose workflow is done, and gives it the outputs.
+  _finish_call(scope) {
+    var above = scope.above
+    var results = scope.file.jobs.keys().map(@(key) => scope.result_of(key))
+    var conclusion = 'skipped'
+    var problem = nil
+    var outputs = {}
+
+    for result in ['failure', 'cancelled', 'success'] {
+      if conclusion == 'skipped' and results.contains(result) {
+        conclusion = result
+      }
+    }
+
+    var contexts = self._contexts(scope)
+
+    contexts['jobs'] = {}
+
+    for key in scope.file.jobs.keys() {
+      contexts['jobs'][key] = {
+        result: scope.result_of(key),
+        outputs: scope.outputs_of(key),
+      }
+    }
+
+    var wanted = scope.file.events.get('workflow_call', {})
+
+    for name, value in wanted.get('outputs', {}) {
+      catch {
+        outputs[name] = values.to_text(expressions.fill(value, contexts))
+      } as problem
+
+      if problem != nil and !instance_of(problem, ExpressionError) {
+        raise problem
+      }
+    }
+
+    finish_job(self._changes, self._repository, self._run, above, {
+      conclusion,
+      outputs,
+      note: above.note,
+    })
+    self._claims = self._claims.filter(@(claim) => claim.job_id != above.id)
+  }
+
+  _report(job) {
+    report_job(self._changes, self._repository, self._run, job)
+  }
+
+  _announce_job(job, action) {
+    announce_job(self._context, self._repository, self._run, job, action)
+  }
+
+  _set_deployment(job, state) {
+    set_deployment(self._context, self._repository, self._run, job, state)
+  }
+
+  # Gives the run the state that follows from its jobs.
+  _set_state() {
+    var run = self._run
+    var top = self._children_of(nil)
+
+    if top.every(@(job) => job.is_done()) {
+      var has = @(wanted) => top.some(
+        @(job) => wanted.contains(job.conclusion) and
+            _result_of(job) != 'success',
+      )
+
+      self._finish_run(
+        run.is_cancelled and top.some(@(job) => _result_of(job) != 'success')
+            ? 'cancelled'
+            : has(workflow_runs.FAILURES)
+            ? 'failure'
+            : has(['cancelled'])
+            ? 'cancelled'
+            : top.every(@(job) => job.conclusion == 'skipped')
+            ? 'skipped'
+            : 'success',
+      )
+
+      return
+    }
+
+    # Jobs that use a workflow only count with the ones in it.
+    var leaves = self._jobs.filter(@(job) => !job.is_call())
+    var is = @(state) => leaves.some(@(job) => job.state == state)
+    var has_run = leaves.some(@(job) => job.started_at != nil)
+    var state = is('in_progress')
+        ? 'in_progress'
+        : is('queued')
+        ? (has_run ? 'in_progress' : 'queued')
+        : is('waiting')
+        ? 'waiting'
+        : has_run
+        ? 'in_progress'
+        : 'queued'
+
+    if run.state == state {
+      return
+    }
+
+    var is_first = state == 'in_progress' and
+        run.state != 'in_progress' and
+        run.state != 'waiting'
+
+    db.change(self._conn, run, { state, updated_at: db.now_ms() })
+    check_runs.follow_run(self._context, self._repository, run)
+
+    if is_first {
+      announce_run(self._context, self._repository, run, 'in_progress')
+    }
+  }
+
+  _finish_run(conclusion) {
+    finish_run(self._changes, self._repository, self._run, conclusion)
+  }
+}
+
+# Whether a name has a value of the matrix in it.
+def _uses_matrix(name) {
+  return name.contains('\${{') and
+      expressions.Template(name)
+          .expressions()
+          .some(@(each) => each.uses().contexts.contains('matrix'))
+}
+
+def _first(all) {
+  for each in all {
+    if each != nil {
+      return each
+    }
+  }
+
+  return nil
+}
+
+def _minutes(value, usual, most) {
+  var number = value == nil ? usual : values.to_number(value)
+
+  return number != number or number <= 0 ? usual : number.min(most)
+}
+
+def _replaced_by(group) {
+  return 'Cancelled because a newer run is waiting for the concurrency group ${group}.'
+}
+
+/**
+ * Asks for a concurrency group. Others may be cancelled because of it.
+ *
+ * @param RunChanges changes
+ * @param WorkflowRun run
+ * @param ?WorkflowJob job: `nil` for the whole run
+ * @param dict wanted: `group`, `cancels` and `queues`
+ * @returns ?ConcurrencyClaim: `nil` if a newer one is already waiting for it
+ */
+def join_group(changes, run, job, wanted: dict) {
+  var conn = changes.context.db
+  var found = concurrency.ask(conn, {
+    repository_id: run.repository_id,
+    name: wanted.group,
+    run_id: run.id,
+    job_id: job == nil ? nil : job.id,
+    queues: wanted.queues,
+    cancels: wanted.cancels,
+    happened_at: run.happened_at,
+  })
+  var is_replaced = false
+
+  concurrency.release(conn, found.replaced)
+
+  for claim in found.replaced {
+    if claim.id == found.claim.id {
+      is_replaced = true
+      continue
+    }
+
+    _stop(changes, claim, _replaced_by(wanted.group))
+  }
+
+  if found.stopped != nil {
+    _stop(changes, found.stopped, _replaced_by(wanted.group))
+  }
+
+  return is_replaced ? nil : found.claim
+}
+
+# Cancels the run or the job that a claim belongs to.
+def _stop(changes, claim, note) {
+  var conn = changes.context.db
+
+  if claim.job_id == nil {
+    conn.update(
+      'workflow_runs',
+      { is_cancelled: true, note },
+      { id: claim.run_id },
+    )
+  } else {
+    var job = conn.model(WorkflowJob).find_by({ id: claim.job_id })
+
+    if job == nil or job.is_done() {
+      return
+    }
+
+    if job.state == 'in_progress' {
+      db.change(conn, job, {
+        is_cancelled: true,
+        cancelled_at: db.now_ms(),
+        note,
+      })
+    } else {
+      finish_job(
+        changes,
+        changes.repository,
+        workflow_runs.by_id(changes.context, claim.run_id),
+        job,
+        { conclusion: 'cancelled', note },
+      )
+    }
+  }
+
+  changes.look_at(claim.run_id)
+}
+
+/**
+ * Makes a run wait for its concurrency group.
+ *
+ * @param RunChanges changes
+ * @param WorkflowRun run
+ * @param ?dict group: from `run_contexts.concurrency()`
+ */
+def hold_run(changes, run, group: ?dict) {
+  if group != nil and join_group(changes, run, nil, group) == nil {
+    db.change(changes.context.db, run, {
+      is_cancelled: true,
+      note: _replaced_by(group.group),
+    })
+  }
+}
+
+/**
+ * Starts a job on a runner.
+ *
+ * @param RunChanges changes
+ * @param Repository repository
+ * @param WorkflowRun run
+ * @param WorkflowJob job: `queued`
+ * @param dict given: `runner_id`, `runner_name` and `lease_until`, when the runner
+ *    has to report next
+ */
+def start_job(changes, repository, run, job, given: dict) {
+  var values = given.clone()
+  var context = changes.context.acting(run.actor)
+
+  values.extend({ state: 'in_progress', started_at: db.now_ms(), note: nil })
+  db.change(changes.context.db, job, values)
+  report_job(changes, repository, run, job)
+  announce_job(context, repository, run, job, 'in_progress')
+  set_deployment(context, repository, run, job, 'in_progress')
+  changes.look_at(run.id)
+}
+
+/**
+ * Ends a job.
+ *
+ * @param RunChanges changes
+ * @param Repository repository
+ * @param WorkflowRun run
+ * @param WorkflowJob job
+ * @param dict given: `conclusion`, `note`, `outputs` and `url`, of the environment
+ */
+def finish_job(changes, repository, run, job, given: dict) {
+  var conn = changes.context.db
+  var context = changes.context.acting(run.actor)
+  var now = db.now_ms()
+
+  db.change(conn, job, {
+    state: 'completed',
+    conclusion: given.conclusion,
+    note: given.get('note', nil),
+    outputs: given.get('outputs', nil),
+    is_planned: true,
+    lease_until: nil,
+    finished_at: now,
+  })
+
+  for id in concurrency.release(
+    conn,
+    concurrency.of_run(conn, run.id).filter(@(claim) => claim.job_id == job.id),
+  ) {
+    changes.look_at(id)
+  }
+
+  conn.delete('job_tokens', { job_id: job.id })
+
+  if job.is_call() {
+    return
+  }
+
+  report_job(changes, repository, run, job)
+  announce_job(context, repository, run, job, 'completed')
+  set_deployment(
+    context,
+    repository,
+    run,
+    job,
+    given.conclusion == 'success'
+        ? 'success'
+        : given.conclusion == 'skipped' or given.conclusion == 'cancelled'
+        ? 'inactive'
+        : 'failure',
+    given.get('url', nil),
+  )
+}
+
+/**
+ * Updates the check of a job.
+ *
+ * @param RunChanges changes
+ * @param Repository repository
+ * @param WorkflowRun run
+ * @param WorkflowJob job
+ */
+def report_job(changes, repository, run, job) {
+  if job.is_call() {
+    return
+  }
+
+  check_runs.follow_job(changes.context.acting(run.actor), repository, run, job)
+  changes.has_result(run.head_commit)
+}
+
+/**
+ * Announces that a job has changed.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param WorkflowRun run
+ * @param WorkflowJob job
+ * @param string action: `waiting`, `queued`, `in_progress` or `completed`
+ */
+def announce_job(context, repository, run, job, action: string) {
+  events.announce(context, 'workflow_job', action, repository, {
+    run: run.id,
+    job: job.id,
+  })
+}
+
+/**
+ * Announces that a run has changed.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param WorkflowRun run
+ * @param string action: `requested`, `in_progress` or `completed`
+ */
+def announce_run(context, repository, run, action: string) {
+  events.announce(context, 'workflow_run', action, repository, {
+    run: run.id,
+    attempt: run.attempt,
+  })
+}
+
+/**
+ * Changes the state of the deployment of a job, if it has one.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param WorkflowRun run
+ * @param WorkflowJob job
+ * @param string state: one of `deployments.STATES`
+ * @param ?string url: where it can be seen
+ */
+def set_deployment(context, repository, run, job, state: string, url: ?string) {
+  if job.environment_id == nil {
+    return
+  }
+
+  var deployment = deployments.of_job(context, job)
+
+  if deployment != nil and deployment.state != state {
+    deployments.set_state(context, repository, deployment, {
+      state,
+      url,
+      log_url: context.config.url(
+        '/${repository.path()}${run.path()}/job/${job.id}',
+      ),
+    })
+  }
+}
+
+/**
+ * Ends a run.
+ *
+ * @param RunChanges changes
+ * @param Repository repository
+ * @param WorkflowRun run
+ * @param string conclusion
+ */
+def finish_run(changes, repository, run, conclusion: string) {
+  var conn = changes.context.db
+  var context = changes.context.acting(run.actor)
+  var now = db.now_ms()
+
+  db.change(conn, run, {
+    state: 'completed',
+    conclusion,
+    needs_approval: false,
+    finished_at: now,
+    updated_at: now,
+  })
+
+  for id in concurrency.release(conn, concurrency.of_run(conn, run.id)) {
+    changes.look_at(id)
+  }
+
+  # Jobs that were never looked at, because the run was waiting.
+  conn.update(
+    'workflow_jobs',
+    {
+      state: 'completed',
+      conclusion: 'cancelled',
+      is_planned: true,
+      finished_at: now,
+    },
+    { run_id: run.id, state: 'pending' },
+  )
+
+  check_runs.follow_run(context, repository, run)
+  changes.has_result(run.head_commit)
+  announce_run(context, repository, run, 'completed')
+}

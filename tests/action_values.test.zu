@@ -1,0 +1,318 @@
+import test { * }
+
+import ..app.db
+import ..app.domain.action_settings
+import ..app.domain.action_values
+import ..app.domain.environments
+import ..app.domain.keychain
+import ..app.domain.organizations
+import ..app.domain.repositories
+import ..app.domain.run_contexts
+import ..app.errors { Conflict, Forbidden, NotFound }
+import ._support.actions { Workbench }
+import ._support.databases { label, servers }
+import ._support.people { problems_of }
+
+for each in servers() {
+  var server = each
+
+  describe('Secrets and variables on ${label(server)}', @{
+    var bench = nil
+    var by = nil
+    var acme = nil
+
+    # A public and a private repository of `acme`.
+    var site = nil
+    var core = nil
+
+    before_all(@{
+      bench = Workbench(server)
+    })
+
+    after_all(@{
+      bench.close()
+    })
+
+    before_each(@{
+      bench.reset()
+      by = bench.by
+      acme = organizations.create(by.ada, by.ada.actor, { name: 'acme' })
+      site = make_repository('site', 'public')
+      core = make_repository('core', 'private')
+    })
+
+    def make_repository(name, visibility) {
+      return repositories.by_id(
+        by.ada,
+        repositories.create(by.ada, { owner: acme, name, visibility }).id,
+      )
+    }
+
+    def put(kind, place, given, is_new) {
+      return action_values.put(by.ada, kind, place, given, nil, is_new)
+    }
+
+    def values(kind, repository, environment) {
+      return action_values.for_job(by.visitor, kind, repository, environment)
+    }
+
+    def names(kind, place, repository) {
+      return action_values
+          .of(by.ada, kind, place, repository)
+          .map(@(each) => each.name)
+    }
+
+    it('are created, changed and deleted', @{
+      for kind in ['secret', 'variable'] {
+        expect(put(kind, bench.engine, { name: ' api_key ', value: 'one' }))
+            .to_be_truthy()
+        expect(bench.last_entry())
+            .to_equal([
+              '${kind}.create',
+              { name: 'API_KEY', place: 'ada/engine' },
+            ])
+        expect(put(kind, bench.engine, { name: 'Api_Key', value: 'two' }))
+            .to_be_falsy()
+        expect(bench.last_entry()[0]).to_be('${kind}.edit')
+        expect(names(kind, bench.engine)).to_equal(['API_KEY'])
+        expect(values(kind, bench.engine)).to_equal({ API_KEY: 'two' })
+        action_values.remove(by.ada, kind, bench.engine, 'api_key')
+        expect(bench.last_entry()[0]).to_be('${kind}.delete')
+        expect(values(kind, bench.engine)).to_equal({})
+        expect(@{
+          action_values.named(by.ada, kind, bench.engine, 'API_KEY')
+        }).to_raise_instance_of(NotFound)
+      }
+    })
+
+    it('keep secrets encrypted', @{
+      put('secret', bench.engine, { name: 'KEY', value: 'open sesame' })
+
+      var found = action_values.named(by.ada, 'secret', bench.engine, 'KEY')
+
+      expect(found.value).not.to_contain('sesame')
+      expect(found.to_dict().contains('value')).to_be_falsy()
+      expect(keychain.change(by.zoe)).to_equal({ done: 1, lost: 0 })
+      expect(values('secret', bench.engine)).to_equal({ KEY: 'open sesame' })
+
+      # A secret whose encryption key is lost is missing.
+      bench.conn.update('action_secrets', { value: 'abc' }, { id: found.id })
+      expect(values('secret', bench.engine)).to_equal({})
+    })
+
+    it('need valid names and values', @{
+      var wrong = @(given, kind) => problems_of(@{
+        put(kind == nil ? 'secret' : kind, bench.engine, given)
+      })
+
+      expect(wrong({ name: ' ', value: 'a' }))
+          .to_equal({ name: 'Enter a name.' })
+      expect(wrong({ name: 'A' * 256, value: 'a' }))
+          .to_equal({ name: "The name can't be longer than 255 characters." })
+
+      for name in ['1ST', 'MY-KEY', 'MY KEY', 'A.B', 'É'] {
+        expect(wrong({ name, value: 'a' }).name)
+            .to_start_with('Names can only contain letters, numbers')
+      }
+
+      for name in ['TANGO_KEY', 'tango_key', 'GITHUB_TOKEN'] {
+        expect(wrong({ name, value: 'a' }))
+            .to_equal({ name: "Names can't start with TANGO_ or GITHUB_." })
+      }
+
+      expect(wrong({ name: 'A', value: '' }))
+          .to_equal({ value: 'Enter a value.' })
+      expect(wrong({ name: 'A' })).to_equal({ value: 'Enter a value.' })
+      expect(wrong({ name: 'A', value: 'é' * 24577 }))
+          .to_equal({ value: "The value can't be larger than 48 KB." })
+
+      # Variables can be empty.
+      put('variable', bench.engine, { name: 'A', value: '' })
+      expect(values('variable', bench.engine)).to_equal({ A: '' })
+      put('secret', bench.engine, { name: 'B', value: 'é' * 24576 })
+      expect(values('secret', bench.engine).B.length()).to_be(24576)
+    })
+
+    it('tell whether the name exists', @{
+      put('variable', bench.engine, { name: 'A', value: '1' }, true)
+      expect(
+        problems_of(@{
+          put('variable', bench.engine, { name: 'a', value: '1' }, true)
+        }),
+      ).to_equal({ name: 'A variable with this name already exists.' })
+      expect(@{
+        put('variable', bench.engine, { name: 'B', value: '1' }, false)
+      }).to_raise_instance_of(NotFound)
+
+      # A variable keeps its value when only the name changes.
+      put('variable', bench.engine, { name: 'A', new_name: 'c' }, false)
+      expect(values('variable', bench.engine)).to_equal({ C: '1' })
+      put('variable', bench.engine, { name: 'D', value: '2' })
+      expect(
+        problems_of(@{
+          put('variable', bench.engine, { name: 'D', new_name: 'C' }, false)
+        }),
+      ).to_equal({ name: 'A variable with this name already exists.' })
+      expect(
+        problems_of(@{
+          put('variable', bench.engine, {
+            name: 'D',
+            new_name: 'TANGO_D',
+          }, false)
+        }),
+      ).to_equal({ name: "Names can't start with TANGO_ or GITHUB_." })
+    })
+
+    it('are limited', @{
+      var now = db.now_ms()
+
+      bench.conn.insert_many(
+        'action_secrets',
+        (0..100).to_list().map(
+          @(number) => ({
+            repository_id: bench.engine.id,
+            name: 'KEY_${number}',
+            value: 'abc',
+            created_at: now,
+            updated_at: now,
+          }),
+        ),
+      )
+      expect(@{
+        put('secret', bench.engine, { name: 'ONE_MORE', value: 'a' })
+      }).to_raise_instance_of(Conflict)
+
+      # The ones that exist can still be changed.
+      put('secret', bench.engine, { name: 'KEY_1', value: 'a' })
+      expect(values('secret', bench.engine)).to_equal({ KEY_1: 'a' })
+    })
+
+    it('can only be managed by administrators', @{
+      put('secret', acme, { name: 'A', value: 'a' })
+      put('secret', bench.engine, { name: 'A', value: 'a' })
+
+      for name in ['ben', 'dee'] {
+        expect(@{
+          action_values.of(by[name], 'secret', bench.engine)
+        }).to_raise_instance_of(Forbidden)
+        expect(@{
+          action_values.put(by[name], 'secret', bench.engine, {
+            name: 'A',
+            value: 'b',
+          })
+        }).to_raise_instance_of(Forbidden)
+        expect(@{
+          action_values.remove(by[name], 'secret', bench.engine, 'A')
+        }).to_raise_instance_of(Forbidden)
+        expect(@{
+          action_values.of(by[name], 'secret', acme)
+        }).to_raise()
+      }
+
+      expect(values('secret', bench.engine)).to_equal({ A: 'a' })
+    })
+
+    it('of an environment replace the ones of the repository', @{
+      put('variable', acme, { name: 'A', value: 'acme', visibility: 'all' })
+      put('variable', acme, { name: 'B', value: 'acme', visibility: 'all' })
+      put('variable', site, { name: 'B', value: 'site' })
+      put('variable', site, { name: 'C', value: 'site' })
+
+      var place = environments.create(by.ada, site, 'Production')
+
+      action_values.put(by.ada, 'variable', place, {
+        name: 'C',
+        value: 'production',
+      }, site)
+      expect(bench.last_entry())
+          .to_equal([
+            'variable.create',
+            { name: 'C', place: 'Production of acme/site' },
+          ])
+      expect(values('variable', site))
+          .to_equal({ A: 'acme', B: 'site', C: 'site' })
+      expect(values('variable', site, place))
+          .to_equal({ A: 'acme', B: 'site', C: 'production' })
+      expect(names('variable', place, site)).to_equal(['C'])
+      environments.remove(by.ada, site, place)
+      expect(bench.conn.count('action_variables')).to_be(4)
+    })
+
+    it('of an organization are shared with its repositories', @{
+      var seen = @(repository) => action_values
+          .from_owner(by.visitor, 'secret', repository)
+          .map(@(each) => each.name)
+
+      put('secret', acme, { name: 'DEFAULT', value: '1' })
+      put('secret', acme, { name: 'EVERY', value: '1', visibility: 'all' })
+      put('secret', acme, {
+        name: 'SOME',
+        value: '1',
+        visibility: 'selected',
+        repositories: [site.id],
+      })
+
+      # By default, public repositories don't get them.
+      expect(seen(site)).to_equal(['EVERY', 'SOME'])
+      expect(seen(core)).to_equal(['DEFAULT', 'EVERY'])
+      expect(seen(bench.engine)).to_equal([])
+
+      var some = action_values.named(by.ada, 'secret', acme, 'SOME')
+      var chosen = @() => action_values.chosen_for(by.ada, 'secret', some)
+
+      action_values.choose(by.ada, 'secret', acme, some, core.id, true)
+      action_values.choose(by.ada, 'secret', acme, some, core.id, true)
+      expect(chosen()).to_equal([site.id, core.id])
+      action_values.choose(by.ada, 'secret', acme, some, site.id, false)
+      expect(chosen()).to_equal([core.id])
+      expect(seen(site)).to_equal(['EVERY'])
+
+      # A new value keeps the selected repositories.
+      put('secret', acme, { name: 'SOME', value: '2' })
+      expect(chosen()).to_equal([core.id])
+      expect(values('secret', core).SOME).to_be('2')
+      put('secret', acme, { name: 'SOME', value: '2', visibility: 'all' })
+      expect(chosen()).to_equal([])
+
+      expect(@{
+        action_values.choose(
+          by.ada,
+          'secret',
+          acme,
+          action_values.named(by.ada, 'secret', acme, 'EVERY'),
+          site.id,
+          true,
+        )
+      }).to_raise_instance_of(Conflict)
+      expect(
+        problems_of(@{
+          put('secret', acme, {
+            name: 'SOME',
+            visibility: 'selected',
+            repositories: [bench.engine.id],
+          })
+        }),
+      ).to_equal({ repositories: 'Select repositories of acme.' })
+      expect(
+        problems_of(@{
+          put('secret', acme, { name: 'A', value: '1', visibility: 'public' })
+        }),
+      ).to_equal({ visibility: 'Select an option.' })
+    })
+
+    it('are only given to forks if the settings allow it', @{
+      var has = @(repository, is_from_fork) {
+        return run_contexts.has_secrets(by.visitor, repository, {
+          is_from_fork,
+        })
+      }
+
+      expect([has(site, false), has(site, true), has(core, true)])
+          .to_equal([true, false, false])
+      action_settings.change(by.ada, acme, { fork_secrets: true })
+
+      # Everyone can fork a public repository.
+      expect([has(site, true), has(core, true)]).to_equal([false, true])
+    })
+  })
+}

@@ -1,0 +1,265 @@
+/**
+ * @module app.domain.workflow_calls
+ *
+ * Loads the workflows that jobs use instead of steps.
+ */
+
+import ..actions.expressions { ExpressionError }
+import ..db
+import ..errors { Invalid }
+import .action_sources
+import .repositories
+import .run_contexts
+import .run_plans
+import .workflow_runs
+import .workflow_runs { RunFile, WorkflowJob }
+import .workflows
+
+# How many workflows can use each other, with the one of the run, and how many
+# others a run can load.
+var _DEEPEST = 10
+var _MOST = 50
+
+/**
+ * The job that loads the workflow of a job.
+ *
+ * @param JobContext context
+ * @param dict payload: the `job`
+ */
+def load(context, payload: dict) {
+  var job = context.db.model(WorkflowJob).find_by({ id: payload.job })
+
+  if job == nil or job.state != 'in_progress' or _is_loaded(context, job) {
+    return
+  }
+
+  var run = workflow_runs.by_id(context, job.run_id)
+  var repository = repositories.by_id(context, job.repository_id)
+
+  if run == nil or repository == nil {
+    return
+  }
+
+  var found = nil
+
+  catch {
+    found = _read(context.acting(run.actor), repository, run, job)
+  } as problem
+
+  if problem != nil and
+      !instance_of(problem, Invalid) and
+      !instance_of(problem, ExpressionError) {
+    raise problem
+  }
+
+  run_plans.change(context, repository, @(changes) {
+    job.reload(context.db)
+
+    if job.is_done() or _is_loaded(context, job) {
+      return
+    }
+
+    if problem != nil {
+      run_plans.finish_job(changes, repository, run, job, {
+        conclusion: 'failure',
+        note: problem.message,
+      })
+    } else {
+      _add(context, run, job, found)
+    }
+
+    changes.look_at(run.id)
+  })
+}
+
+def _is_loaded(context, job) {
+  return context.db.count('workflow_jobs', { parent_id: job.id }) > 0
+}
+
+def _add(context, run, job, found) {
+  var details = job.details.clone()
+
+  details['inputs'] = found.inputs
+  details['inner'] = found.concurrency
+  found.values['run_id'] = run.id
+  db.change(context.db, job, { details })
+  run_plans.add_jobs(
+    context.db,
+    run,
+    context.db.model(RunFile).create(found.values),
+    job,
+  )
+}
+
+# Finds the workflow of a job and checks it. Returns the `values` of its
+# `RunFile`, the `inputs` and the `concurrency` group.
+def _read(context, repository, run, job) {
+  var uses = job.details['uses']
+  var caller = context.db.model(RunFile).find(job.file_id)
+
+  _check_limits(context, run, job)
+
+  var place = uses.match('/^[.$]\\//')
+      ? _beside(context, repository, caller, uses[2,])
+      : _elsewhere(context, repository, uses)
+
+  if place.content == nil {
+    raise Invalid("The workflow ${uses} doesn't exist.")
+  }
+
+  var file = workflows.read('job-${job.id}', place.content, place.path)
+
+  if !file.is_valid() {
+    var problem = file.problems[0]
+
+    raise Invalid(
+      'The workflow ${uses} has mistakes. Line ${problem.line}: ${problem.message}',
+    )
+  }
+
+  if !file.events.contains('workflow_call') {
+    raise Invalid(
+      "The workflow ${uses} can't be used by others. Add workflow_call to its events.",
+    )
+  }
+
+  var about = file.events.workflow_call
+  var contexts = {
+    tango: run_contexts.about_run(
+      context,
+      repository,
+      run,
+      workflow_runs.payload_of(context, run),
+    ),
+    vars: run_contexts.vars(context, repository),
+    inputs: {},
+  }
+  var problems = []
+
+  _check_secrets(caller, job, about, problems)
+
+  var inputs = run_contexts.inputs(
+    about.inputs,
+    job.details['with'],
+    contexts,
+    @(problem) {
+      problems.append(problem)
+    },
+  )
+
+  if !problems.is_empty() {
+    raise Invalid('The workflow ${uses} can\'t start. ${" ".join(problems)}')
+  }
+
+  contexts['inputs'] = inputs
+
+  return {
+    inputs,
+    concurrency: run_contexts.concurrency(file.concurrency, contexts),
+    values: {
+      repository: place.repository,
+      path: place.path,
+      ref: place.ref,
+      commit_id: place.commit,
+      content: place.content,
+    },
+  }
+}
+
+def _check_limits(context, run, job) {
+  var depth = 1
+  var above = job
+
+  while above.parent_id != nil {
+    above = context.db.model(WorkflowJob).find(above.parent_id)
+    depth++
+  }
+
+  if depth >= _DEEPEST {
+    raise Invalid('Up to ${_DEEPEST} levels of workflows can use each other.')
+  }
+
+  if context.db.count('workflow_files', { run_id: run.id }) > _MOST {
+    raise Invalid('A run can use up to ${_MOST} other workflows.')
+  }
+}
+
+# A workflow in the same repository and commit as the one that uses it.
+def _beside(context, repository, caller, path) {
+  var found = {
+    repository: caller.repository,
+    path,
+    ref: caller.ref,
+    commit: caller.commit_id,
+  }
+
+  if caller.repository == nil {
+    found['content'] = action_sources.file_at(
+      context,
+      repository.id,
+      caller.commit_id,
+      path,
+    )
+
+    return found
+  }
+
+  var source = action_sources.find(
+    context,
+    repository,
+    caller.repository,
+    caller.commit_id == nil ? caller.ref : caller.commit_id,
+  )
+
+  found['content'] = action_sources.read(context, source, path)
+
+  return found
+}
+
+# A workflow such as `ada/tools/.tango/workflows/test.yml@v1`.
+def _elsewhere(context, repository, uses) {
+  var parts = uses.match('/^([^\\/]+\\/[^\\/]+)\\/([^@]+)@(.+)$/')
+  var source = action_sources.find(context, repository, parts[1], parts[3])
+  var problem = action_sources.problem_with(
+    context,
+    repository,
+    source,
+    parts[2],
+  )
+
+  if problem != nil {
+    raise Invalid(problem)
+  }
+
+  return {
+    repository: source.name,
+    path: parts[2],
+    ref: source.ref,
+    commit: source.commit,
+    content: action_sources.read(context, source, parts[2]),
+  }
+}
+
+# Whether the job passes on the secrets that the workflow needs. They're only read
+# when a runner takes one of its jobs.
+def _check_secrets(caller, job, about, problems) {
+  var given = caller.read().jobs[job.job_key].secrets
+
+  if given == 'inherit' {
+    return
+  }
+
+  var names = given.keys().map(@(name) => name.lower())
+
+  for name in names {
+    if !about.secrets.keys().some(@(each) => each.lower() == name) {
+      problems.append("It doesn't have the secret ${name}.")
+    }
+  }
+
+  for name, secret in about.secrets {
+    if secret.is_required and !names.contains(name.lower()) {
+      problems.append('It needs the secret ${name}.')
+    }
+  }
+}

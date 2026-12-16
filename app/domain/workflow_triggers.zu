@@ -1,0 +1,954 @@
+/**
+ * @module app.domain.workflow_triggers
+ *
+ * Starts workflows: after an event, at a certain time, or by hand.
+ */
+
+import ..actions.cron { Schedule }
+import ..actions.event_names
+import ..actions.expressions
+import ..actions.expressions { ExpressionError }
+import ..actions.filters
+import ..actions.values
+import ..db
+import ..errors { Conflict, Invalid }
+import ..git.commits
+import ..git.diffs
+import ..git.refs
+import ..git.store
+import ..jobs.queue
+import .access
+import .accounts
+import .action_settings
+import .check_runs
+import .issues
+import .pulls
+import .repositories
+import .run_contexts
+import .run_plans
+import .workflow_runs
+import .workflow_runs { RunFile, WorkflowRun }
+import .workflows
+import .workflows { Workflow, WorkflowSchedule }
+
+# How many runs can start each other.
+var _DEEPEST = 3
+
+# How many tags a push can have so that workflows start for them.
+var _MOST_TAGS = 3
+
+# How many schedules are looked at together.
+var _BATCH = 100
+
+# The largest payload of a `repository_dispatch` event, in characters.
+var _LARGEST = 65535
+
+# The events that use the test merge of a pull request.
+var _WITH_MERGE = [
+  'pull_request',
+  'pull_request_review',
+  'pull_request_review_comment',
+]
+
+# What in a commit message keeps workflows from starting.
+var _SKIP = '/\\[(?:skip ci|ci skip|no ci|skip actions|actions skip)\\]|\\n\\n\\n?skip-checks: *true\\s*$/i'
+
+/**
+ * Queues the job that starts the workflows for an event. Call this in the same
+ * `db.write()` as the change. What a workflow does starts no others, except if it
+ * asks for it.
+ *
+ * @param Context context
+ * @param dict event: from `events.announce_at()`, with a repository
+ */
+def prepare(context, event: dict) {
+  if !event_names.EVENTS.contains(event.name) or
+      event.details.get('is_own', false) or
+      (context.actor != nil and
+          context.actor.is_bot() and
+          event.name != 'repository_dispatch') or
+      !workflows.may_start(context, event.repository, event.name) {
+    return
+  }
+
+  var job = event.clone()
+
+  job['at'] = db.now_ms()
+  queue.enqueue(context.db, 'actions.trigger', job, { priority: 2 })
+}
+
+/**
+ * The job that starts the workflows for an event.
+ *
+ * @param JobContext context
+ * @param dict event
+ */
+def trigger(context, event: dict) {
+  var repository = repositories.by_id(context, event.repository)
+
+  if repository == nil or
+      repository.state != 'ready' or
+      repository.is_archived() or
+      repository.is_deleted() or
+      !action_settings.is_enabled(context, repository) {
+    return
+  }
+
+  var actor = event.actor == nil ? nil : accounts.find(context, event.actor)
+
+  if actor != nil and actor.is_suspended() {
+    return
+  }
+
+  # A deploy key pushes for the owner.
+  if actor == nil and repository.owner.is_person() {
+    actor = repository.owner
+  }
+
+  var as_actor = context.acting(actor)
+
+  for name in event.name == 'pull_request'
+      ? ['pull_request', 'pull_request_target']
+      : [event.name] {
+    var place = _place_of(as_actor, repository, event, name)
+
+    if place == nil {
+      continue
+    }
+
+    var found = _files_for(as_actor, repository, event, name, place)
+
+    if found.is_empty() {
+      continue
+    }
+
+    var body = _body_of(as_actor, event)
+
+    if body == nil {
+      return
+    }
+
+    _start(as_actor, repository, found, {
+      event: name,
+      action: event.action,
+      event_key: event.once,
+      payload: body,
+      happened_at: event.at,
+      place,
+      depth: place.get('depth', 0),
+    })
+  }
+}
+
+# Describes an event. `nil` if what it's about is gone by now.
+def _body_of(context, event) {
+  if event.get('body', nil) == nil {
+    import ..payloads
+
+    event['body'] = payloads.build(context, event)
+  }
+
+  return event.body
+}
+
+# The latest commit of the default branch, with its ref.
+def _home_of(context, repository) {
+  var branch = refs.branch(
+    store.path_of(context.config, repository.id),
+    repository.default_branch,
+  )
+
+  return branch == nil ? nil : _at_ref(branch)
+}
+
+# A branch or tag, as from `_place_of()`.
+def _at_ref(found) {
+  return {
+    ref: found.full(),
+    commit: found.commit,
+    head_commit: found.commit,
+    head_branch: found.name,
+  }
+}
+
+# Where an event happened: the `ref` and the `commit` that its jobs use, the
+# `head_commit` that gets the results, and more. `nil` if nothing can start.
+def _place_of(context, repository, event, name) {
+  var folder = store.path_of(context.config, repository.id)
+  var details = event.details
+  var home = _home_of(context, repository)
+
+  if home == nil {
+    return nil
+  }
+
+  if name == 'push' or name == 'create' {
+    if details.after == store.NOTHING {
+      home['pushed'] = details.ref
+
+      return home
+    }
+
+    var commit = refs.full_ids(folder, ['${details.after}^{commit}'])[0]
+
+    # A tag can be on something else than a commit, and so many tags at once are
+    # from a copy of another repository.
+    return commit == nil or
+            (details.ref.starts_with('refs/tags/') and
+                details.get('tags', 1) > _MOST_TAGS)
+        ? nil
+        : {
+            ref: details.ref,
+            commit,
+            head_commit: commit,
+            head_branch: run_contexts.short(details.ref),
+            pushed: details.ref,
+          }
+  }
+
+  if _WITH_MERGE.contains(name) or name == 'pull_request_target' {
+    return _place_of_pull(context, repository, event, name, home)
+  }
+
+  if name == 'merge_group' {
+    return {
+      ref: details.ref,
+      commit: details.commit,
+      head_commit: details.commit,
+      head_branch: run_contexts.short(details.ref),
+      base_branch: details.branch,
+    }
+  }
+
+  if name == 'release' {
+    var body = _body_of(context, event)
+
+    if body == nil {
+      return nil
+    }
+
+    var tag = refs.tag(folder, body.release.tag_name)
+
+    # A draft doesn't have a tag yet.
+    return tag == nil ? home : _at_ref(tag)
+  }
+
+  if name == 'deployment' or name == 'deployment_status' {
+    var body = _body_of(context, event)
+
+    if body == nil {
+      return nil
+    }
+
+    var about = body.deployment
+    var found = refs.find(folder, about.ref)
+    var is_named = found != nil and found.kind != 'commit'
+
+    return {
+      ref: is_named ? found.full() : '',
+      commit: about.sha,
+      head_commit: about.sha,
+      head_branch: is_named ? found.name : nil,
+    }
+  }
+
+  if name == 'workflow_run' {
+    var run = workflow_runs.by_id(context, details.run)
+
+    if run == nil or run.depth >= _DEEPEST {
+      return nil
+    }
+
+    home['depth'] = run.depth + 1
+    home['run'] = run
+  }
+
+  if name == 'issues' or name == 'issue_comment' {
+    home['issue_id'] = details.issue
+  }
+
+  return home
+}
+
+def _place_of_pull(context, repository, event, name, home) {
+  var pull = pulls.by_issue(context, event.details.issue)
+
+  if pull == nil {
+    return nil
+  }
+
+  # A later push has its own event.
+  if event.action == 'synchronize' and
+      event.details.new_commit != pull.head_commit {
+    return nil
+  }
+
+  var found = {
+    pull,
+    issue_id: pull.issue_id,
+    head_commit: pull.head_commit,
+    head_branch: pull.head_branch,
+    base_branch: pull.base_branch,
+    head_repository_id: pull.head_repository_id,
+    is_from_fork: pull.is_from_fork(),
+  }
+
+  if name == 'pull_request_target' {
+    # These run with all permissions, so a fork can't choose what they do.
+    found.extend({ ref: home.ref, commit: home.commit, is_from_fork: false })
+
+    return found
+  }
+
+  if pull.is_merged() {
+    found.extend({
+      ref: 'refs/heads/${pull.base_branch}',
+      commit: pull.merge_commit,
+    })
+
+    return found
+  }
+
+  if !allows_fork(context, repository, pull) {
+    return nil
+  }
+
+  if pull.is_open() {
+    pulls.look_again(context, pull)
+  }
+
+  # There's nothing to test while it has conflicts.
+  if pull.test_commit == nil {
+    return nil
+  }
+
+  found.extend({
+    ref: 'refs/pull/${pull.issue.number}/merge',
+    commit: pull.test_commit,
+  })
+
+  return found
+}
+
+# The workflow files that an event starts.
+def _files_for(context, repository, event, name, place) {
+  var files = workflows.files_at(context.config, repository.id, place.commit)
+
+  if files.is_empty() {
+    return []
+  }
+
+  if name == 'push' or name == 'pull_request' {
+    var message = _message_of(context, repository, place.head_commit)
+
+    if message.match(_SKIP) {
+      return []
+    }
+  }
+
+  var paths = nil
+  var found = []
+
+  for each in files {
+    var file = each.file
+
+    # What a file with mistakes wants to do isn't known. A push shows them.
+    if !file.is_valid() and file.events.is_empty() {
+      if name == 'push' and place.pushed.starts_with('refs/heads/') {
+        found.append(each)
+      }
+
+      continue
+    }
+
+    if !file.events.contains(name) {
+      continue
+    }
+
+    var settings = file.events[name]
+
+    if !event_names.allows_type(name, settings, event.action) or
+        !_allows_place(event, name, settings, place) {
+      continue
+    }
+
+    if filters.needs_paths(settings) and
+        !(name == 'push' and place.pushed.starts_with('refs/tags/')) {
+      if paths == nil {
+        paths = _changed_paths(context, repository, event, name, place)
+      }
+
+      if paths != false and !filters.allows_paths(settings, paths) {
+        continue
+      }
+    }
+
+    found.append(each)
+  }
+
+  return found
+}
+
+def _message_of(context, repository, commit) {
+  var found = commits.one(store.path_of(context.config, repository.id), commit)
+
+  return found == nil ? '' : found.message()
+}
+
+# Whether the filters of an event allow its branch or tag.
+def _allows_place(event, name, settings, place) {
+  if name == 'push' {
+    return filters.allows_ref(
+      settings,
+      place.pushed.starts_with('refs/tags/') ? 'tag' : 'branch',
+      run_contexts.short(place.pushed),
+    )
+  }
+
+  if name == 'pull_request' or
+      name == 'pull_request_target' or
+      name == 'merge_group' {
+    return filters.allows_ref(settings, 'branch', place.base_branch)
+  }
+
+  if name == 'workflow_run' {
+    return filters.chooses(settings.workflows, place.run.name) and
+        (place.run.head_branch == nil or
+            filters.allows_ref(settings, 'branch', place.run.head_branch))
+  }
+
+  return true
+}
+
+# The files that a push or a pull request changes. `false` if they can't be
+# compared.
+def _changed_paths(context, repository, event, name, place) {
+  var folder = store.path_of(context.config, repository.id)
+
+  if name != 'push' {
+    return _paths_between(
+      folder,
+      place.pull.start_commit,
+      place.pull.head_commit,
+    )
+  }
+
+  var details = event.details
+
+  if details.after == store.NOTHING {
+    return false
+  }
+
+  var before = details.before
+
+  if before == store.NOTHING or refs.full_ids(folder, [before])[0] == nil {
+    import .pushes
+
+    # Compares a new branch with the commit that it started from.
+    var new = pushes.new_commits(folder, {
+      ref: details.ref,
+      before: store.NOTHING,
+      after: details.after,
+    }, 1000)
+
+    if new.is_empty() {
+      return []
+    }
+
+    before = new[0].parents.get(0)
+  }
+
+  return _paths_between(folder, before, details.after)
+}
+
+# The paths of the changed files. A file that was moved has two.
+def _paths_between(folder, from, to) {
+  var found = []
+
+  for change in diffs.changes(folder, from, to) {
+    found.append(change.path)
+
+    if change.old_path != change.path {
+      found.append(change.old_path)
+    }
+  }
+
+  return found
+}
+
+# Creates a run for each workflow file.
+def _start(context, repository, files, given) {
+  return run_plans.change(context, repository, @(changes) {
+    return files
+        .map(@(each) => _create(context, changes, repository, each, given))
+        .compact()
+  })
+}
+
+def _short(text) {
+  var line = text.split('\n')[0].trim()
+
+  return line.length() > 255 ? line[0, 254] + '…' : line
+}
+
+# What a run is called without `run-name`.
+def _title_for(context, repository, file, given) {
+  var place = given.place
+
+  if place.contains('pull') {
+    return place.pull.issue.title
+  }
+
+  if place.get('issue_id', nil) != nil {
+    var issue = issues.by_id(context, place.issue_id)
+
+    if issue != nil {
+      return issue.title
+    }
+  }
+
+  if ['push', 'create', 'merge_group'].contains(given.event) {
+    var message = _message_of(context, repository, place.head_commit)
+
+    if !message.trim().is_empty() {
+      return message.trim()
+    }
+  }
+
+  return given.event == 'repository_dispatch' ? given.action : file.name
+}
+
+# Creates a run. Returns `nil` if the workflow is turned off, or if the same event
+# has already started it.
+def _create(context, changes, repository, source, given) {
+  var conn = context.db
+  var file = source.file
+  var place = given.place
+  var workflow = workflows.of_file(conn, repository.id, source.path, file.name)
+
+  if workflow.state == 'disabled' and given.event != 'rerun' {
+    return nil
+  }
+
+  var key = given.get('event_key', nil)
+
+  if key != nil {
+    key = '${key}:${given.event}'
+
+    if conn.count('workflow_runs', {
+          workflow_id: workflow.id,
+          event_key: key,
+        }) >
+        0 {
+      return nil
+    }
+  }
+
+  var now = db.now_ms()
+  var number = workflow.runs + 1
+  var actor = context.actor == nil ? nil : context.actor.id
+
+  db.change(conn, workflow, { runs: number })
+
+  var run = conn.model(WorkflowRun).create({
+    repository_id: repository.id,
+    workflow_id: workflow.id,
+    number,
+    attempt: 1,
+    name: _short(file.name),
+    title: _short(_title_for(context, repository, file, given)),
+    file: source.path,
+    event: given.event,
+    action: given.get('action', nil),
+    event_key: key,
+    depth: given.get('depth', 0),
+    inputs: given.get('inputs', nil),
+    ref: place.ref,
+    commit_id: place.commit,
+    head_branch: place.get('head_branch', nil),
+    head_commit: place.head_commit,
+    base_branch: place.get('base_branch', nil),
+    head_repository_id: place.get('head_repository_id', repository.id),
+    issue_id: place.get('issue_id', nil),
+    actor_id: actor,
+    starter_id: actor,
+    state: 'queued',
+    is_from_fork: place.get('is_from_fork', false),
+    happened_at: given.happened_at,
+    created_at: now,
+    started_at: now,
+    updated_at: now,
+  })
+
+  run.workflow = workflow
+  run.actor = context.actor
+  run.starter = context.actor
+  conn.insert_many('workflow_payloads', [
+    { run_id: run.id, content: given.payload },
+  ])
+
+  var kept = conn.model(RunFile).create({
+    run_id: run.id,
+    repository: nil,
+    path: source.path,
+    ref: nil,
+    commit_id: place.commit,
+    content: source.content,
+  })
+  var problems = file.problems.clone()
+  var group = nil
+
+  if problems.is_empty() {
+    group = _prepare_run(context, repository, run, file, given, problems)
+  }
+
+  check_runs.suite_of(conn, run)
+  run_plans.announce_run(context, repository, run, 'requested')
+
+  if !problems.is_empty() {
+    db.change(conn, run, { problems, note: 'The workflow file has mistakes.' })
+    run_plans.finish_run(changes, repository, run, 'startup_failure')
+    check_runs.add_failed_run(context, repository, run)
+
+    return run
+  }
+
+  run_plans.add_jobs(conn, run, kept, nil)
+
+  if _needs_approval(context, repository, run, place) {
+    db.change(conn, run, { needs_approval: true, state: 'waiting' })
+  }
+
+  run_plans.hold_run(changes, run, group)
+  changes.look_at(run.id)
+
+  return run
+}
+
+# Evaluates the name and the concurrency group of a run.
+def _prepare_run(context, repository, run, file, given, problems) {
+  var contexts = {
+    tango: run_contexts.about_run(context, repository, run, given.payload),
+    vars: run_contexts.vars(context, repository),
+    inputs: run.inputs == nil ? {} : run.inputs,
+  }
+  var group = nil
+
+  catch {
+    if file.run_name != nil {
+      var title = values
+          .to_text(expressions.fill(file.run_name, contexts))
+          .trim()
+
+      if !title.is_empty() {
+        db.change(context.db, run, { title: _short(title) })
+      }
+    }
+
+    group = run_contexts.concurrency(file.concurrency, contexts)
+  } as problem
+
+  if problem != nil {
+    if !instance_of(problem, ExpressionError) {
+      raise problem
+    }
+
+    problems.append({ line: 1, message: problem.message })
+  }
+
+  return group
+}
+
+# Whether someone has to approve a run of a pull request from a fork first.
+def _needs_approval(context, repository, run, place) {
+  if !run.is_from_fork {
+    return false
+  }
+
+  var approval = action_settings.of(context, repository).approval
+  var people = [context.actor, place.pull.issue.author].compact()
+
+  return people.is_empty() or
+      people.some(@(account) {
+        if access.can(context.acting(account), repository, 'write') {
+          return false
+        }
+
+        return approval == 'all' or
+            !_has_contributed(
+              context,
+              account,
+              approval == 'new' ? nil : repository,
+            )
+      })
+}
+
+# Whether a pull request of someone was merged, in a repository or anywhere.
+def _has_contributed(context, account, repository) {
+  return context.db.fetch_value(
+        'select count(*) from issues join pulls on pulls.issue_id = issues.id ' +
+            'where author_id = ? and merged_at is not null' +
+            (repository == nil ? '' : ' and repository_id = ${repository.id}'),
+        [account.id],
+      ) >
+      0
+}
+
+/**
+ * Whether the pull requests of a repository can start workflows. In private ones,
+ * the settings decide about the ones from forks.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param Pull pull
+ * @returns bool
+ */
+def allows_fork(context, repository, pull) {
+  return !pull.is_from_fork() or
+      repository.visibility == 'public' or
+      action_settings.of(context, repository).fork_runs
+}
+
+/**
+ * Starts a workflow by hand.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param Workflow workflow
+ * @param string ref: a branch or tag
+ * @param dict given: the values of the inputs
+ * @returns WorkflowRun
+ * @throws Invalid
+ */
+def dispatch(context, repository, workflow, ref: string, given: dict) {
+  access.check(context, repository, 'write')
+  _check_on(context, repository)
+
+  if workflow.state != 'active' {
+    raise Conflict('This workflow is turned off.')
+  }
+
+  var folder = store.path_of(context.config, repository.id)
+  var found = refs.named(folder, ref)
+
+  if found == nil or found.kind == 'commit' {
+    raise Invalid('Branch or tag ${ref} not found.', 'ref')
+  }
+
+  var source = nil
+
+  for each in workflows.files_at(context.config, repository.id, found.commit) {
+    if workflow.is_in(each.path) {
+      source = each
+    }
+  }
+
+  if source == nil {
+    raise Invalid("${workflow.path} isn't in ${ref}.", 'ref')
+  }
+
+  if !source.file.events.contains('workflow_dispatch') {
+    raise Invalid(
+      "This workflow can't be started by hand. Add workflow_dispatch to its events.",
+      'ref',
+    )
+  }
+
+  var errors = []
+  var inputs = run_contexts.inputs(
+    source.file.events.workflow_dispatch.get('inputs', {}),
+    given,
+    { vars: run_contexts.vars(context, repository), tango: {} },
+    @(message) {
+      errors.append({ field: 'inputs', message })
+    },
+  )
+
+  if !errors.is_empty() {
+    raise Invalid(errors)
+  }
+
+  import .events
+
+  var about = {
+    inputs: _as_text(inputs),
+    ref: found.full(),
+    workflow: source.path,
+  }
+
+  return db.write(context.db, @(_conn) {
+    var started = _start(
+      context,
+      repository,
+      [source],
+      {
+        event: 'workflow_dispatch',
+        action: nil,
+        inputs,
+        payload: _describe(context, repository, about),
+        happened_at: db.now_ms(),
+        place: _at_ref(found),
+      },
+    )
+
+    about['is_own'] = true
+    events.announce(context, 'workflow_dispatch', nil, repository, about)
+
+    return started[0]
+  })
+}
+
+# `tango.event.inputs` has all values as text.
+def _as_text(inputs) {
+  var found = {}
+
+  for name, value in inputs {
+    found[name] = values.to_text(value)
+  }
+
+  return found
+}
+
+def _describe(context, repository, body) {
+  import ..payloads
+
+  return payloads.around(context, repository, body)
+}
+
+def _check_on(context, repository) {
+  if repository.is_archived() {
+    raise Conflict('This repository is archived and read only.')
+  }
+
+  if !action_settings.is_enabled(context, repository) {
+    raise Conflict('Actions are turned off for this repository.')
+  }
+}
+
+/**
+ * Starts the workflows that wait for an event of another service.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string type: chosen by the service
+ * @param dict payload
+ * @throws Invalid
+ */
+def send_event(context, repository, type: string, payload: dict) {
+  access.check(context, repository, 'write')
+  _check_on(context, repository)
+
+  if type.trim().is_empty() or type.length() > 100 {
+    raise Invalid(
+      'event_type is required and can have up to 100 characters.',
+      'event_type',
+    )
+  }
+
+  import json
+
+  if json.encode(payload).length() > _LARGEST {
+    raise Invalid('client_payload is too large.', 'client_payload')
+  }
+
+  import .events
+
+  db.write(context.db, @(_conn) {
+    events.announce(context, 'repository_dispatch', type, repository, {
+      payload,
+    })
+  })
+}
+
+/**
+ * The job that starts scheduled workflows. A schedule that was missed while the
+ * server was off starts once.
+ *
+ * @param JobContext context
+ * @param dict _payload
+ */
+def run_schedules(context, _payload: dict) {
+  while true {
+    var now = db.now_ms()
+    var due = context.db
+        .model(WorkflowSchedule)
+        .where('next_run_at <= ?', [now])
+        .order('next_run_at')
+        .limit(_BATCH)
+        .all()
+
+    for schedule in due {
+      var at = schedule.next_run_at
+
+      # Only one worker can take it.
+      if context.db.update(
+            'workflow_schedules',
+            {
+              next_run_at: Schedule(schedule.cron).next(now, schedule.timezone),
+            },
+            { id: schedule.id, next_run_at: at },
+          ) ==
+          1 {
+        _run_schedule(context, schedule, at)
+      }
+
+      context.renew()
+    }
+
+    if due.length() < _BATCH {
+      return
+    }
+  }
+}
+
+def _run_schedule(context, schedule, at) {
+  var workflow = context.db.model(Workflow).find_by({
+    id: schedule.workflow_id,
+    state: 'active',
+  })
+
+  if workflow == nil {
+    return
+  }
+
+  var repository = repositories.by_id(context, workflow.repository_id)
+
+  if repository == nil or
+      repository.state != 'ready' or
+      repository.is_archived() or
+      repository.is_deleted() or
+      !action_settings.is_enabled(context, repository) {
+    return
+  }
+
+  var actor = schedule.account_id == nil
+      ? nil
+      : accounts.find(context, schedule.account_id)
+
+  if actor == nil or actor.is_suspended() {
+    actor = repository.owner.is_person() ? repository.owner : nil
+  }
+
+  var as_actor = context.acting(actor)
+  var place = _home_of(context, repository)
+
+  if place == nil {
+    return
+  }
+
+  var source = workflows
+      .files_at(context.config, repository.id, place.commit)
+      .filter(@(each) => workflow.is_in(each.path))
+
+  _start(as_actor, repository, source, {
+    event: 'schedule',
+    action: nil,
+    event_key: 'schedule:${schedule.id}:${at}',
+    payload: _describe(as_actor, repository, {
+      schedule: schedule.cron,
+      workflow: workflow.path,
+    }),
+    happened_at: at,
+    place,
+  })
+}
