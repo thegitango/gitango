@@ -1,0 +1,381 @@
+import json
+import test { * }
+
+import ..app.db
+import ..app.domain.access_tokens
+import ..app.domain.collaborators
+import ..app.domain.edits
+import ..app.domain.repositories
+import ._support.api { Api }
+import ._support.databases { TestDatabase, label, servers }
+import ._support.gitango { Gitango }
+import ._support.people { make, visitor, with_mail }
+import ._support.work { finish_jobs }
+
+for each in servers() {
+  var server = each
+
+  describe('The API for texts on ${label(server)}', @{
+    var database = nil
+    var gitango = nil
+    var api = nil
+    var conn = nil
+    var settings = nil
+    var by = {}
+    var engine = nil
+    var here = '/repos/ada/engine'
+
+    before_all(@{
+      database = TestDatabase(server)
+      gitango = Gitango(
+        database.settings({ 'uploads.max_size': '1000', 'api.limit': '0' }),
+      )
+      api = Api(gitango)
+      conn = db.open(database.config())
+      settings = with_mail(database, { url: gitango.url })
+    })
+
+    after_all(@{
+      if api != nil {
+        api.close()
+      }
+
+      if conn != nil {
+        conn.close()
+      }
+
+      if gitango != nil {
+        gitango.stop()
+      }
+
+      database.remove()
+    })
+
+    # Ada owns the repository, Ben can write and Cleo can only read.
+    before_each(@{
+      for table in ['jobs', 'mails', 'repositories', 'accounts'] {
+        conn.delete(table)
+      }
+
+      by = {}
+
+      var context = visitor(conn, settings)
+
+      for name in ['ada', 'ben', 'cleo'] {
+        by[name] = context.acting(make(context, name))
+        api.tokens[name] = access_tokens.make(by[name], by[name].actor, {
+          name: 'Test',
+          scopes: ['repo:write', 'account:write'],
+          days: 7,
+        }).token
+      }
+
+      engine = repositories.create(by.ada, {
+        name: 'engine',
+        visibility: 'public',
+        readme: true,
+      })
+      collaborators.put(by.ada, engine, by.ben.actor, 'write', by.ada.actor)
+    })
+
+    def hide_engine() {
+      repositories.set_visibility(by.ada, engine, 'private')
+    }
+
+    describe('keeps the versions of', @{
+      # Edits a text as Cleo, who wrote it, and as Ada, and checks its versions.
+      def check(path, method, first) {
+        var versions = '${path}/versions'
+
+        expect(
+          api.got(nil, 'GET', versions).map(@(each) {
+            return [each.user.login, each.body, each.current]
+          }),
+        ).to_equal([
+          ['cleo', first, true],
+        ])
+
+        api.got('cleo', method, path, { body: 'The key is 1234' })
+        api.got('ada', method, path, { body: 'The key is gone' })
+
+        var found = api.got(nil, 'GET', versions)
+
+        expect(found.map(@(each) => [each.user.login, each.body]))
+            .to_equal([
+              ['ada', 'The key is gone'],
+              ['cleo', 'The key is 1234'],
+              ['cleo', first],
+            ])
+        expect(found.map(@(each) => each.current))
+            .to_equal([true, false, false])
+        expect(found[0].id).to_be_nil()
+        expect(api.list(nil, '${versions}?per_page=1&page=2', 'body'))
+            .to_equal(['The key is 1234'])
+
+        # People with write access can delete one, and the author can too.
+        var old = '${versions}/${found[1].id}'
+
+        api.refused(401, nil, 'DELETE', old)
+        api.got('cleo', 'DELETE', old)
+        api.got('ben', 'DELETE', '${versions}/${found[2].id}')
+        expect(api.list(nil, versions, 'body'))
+            .to_equal(['The key is gone', nil, nil])
+        expect(api.refused(404, 'ada', 'DELETE', '${versions}/0'))
+            .to_be('Version not found.')
+      }
+
+      it('issues', @{
+        api.got('cleo', 'POST', '${here}/issues', {
+          title: 'Leak',
+          body: 'It drips',
+        })
+        check('${here}/issues/1', 'PATCH', 'It drips')
+      })
+
+      it('comments', @{
+        api.got('ada', 'POST', '${here}/issues', { title: 'Leak' })
+
+        var comment = api.got('cleo', 'POST', '${here}/issues/1/comments', {
+          body: 'Here too',
+        })
+        var path = '${here}/issues/comments/${comment.id}'
+
+        check(path, 'PATCH', 'Here too')
+
+        # Only the own comments of someone who can't write.
+        var other = api.got('ada', 'POST', '${here}/issues/1/comments', {
+          body: 'One',
+        })
+
+        path = '${here}/issues/comments/${other.id}'
+        api.got('ada', 'PATCH', path, { body: 'Two' })
+
+        var id = api.got('cleo', 'GET', '${path}/versions')[1].id
+
+        expect(api.refused(403, 'cleo', 'DELETE', '${path}/versions/${id}'))
+            .to_be('You can only change your own comments.')
+
+        # A version of another text.
+        expect(
+          api.refused(404, 'ada', 'DELETE', '${here}/issues/1/versions/${id}'),
+        ).to_be('Version not found.')
+        hide_engine()
+        api.refused(404, 'cleo', 'GET', '${path}/versions')
+      })
+
+      it('reviews and comments on changes', @{
+        edits.commit(by.ben, engine, {
+          branch: 'main',
+          new_branch: 'leak',
+          message: 'Fix the leak',
+          changes: [
+            { path: 'pump.txt', content: 'one\n'.to_bytes() },
+          ],
+        })
+        api.got('ben', 'POST', '${here}/pulls', {
+          title: 'Stop the leak',
+          head: 'leak',
+          base: 'main',
+        })
+        finish_jobs(conn, settings)
+
+        var review = api.got('cleo', 'POST', '${here}/pulls/1/reviews', {
+          event: 'COMMENT',
+          body: 'Looks good',
+          comments: [
+            { path: 'pump.txt', line: 1, body: 'Why one?' },
+          ],
+        })
+        var comment = api.got('cleo', 'GET', '${here}/pulls/1/comments')[0]
+
+        check('${here}/pulls/1/reviews/${review.id}', 'PUT', 'Looks good')
+        check('${here}/pulls/comments/${comment.id}', 'PATCH', 'Why one?')
+      })
+    })
+
+    it('renders Markdown', @{
+      var html = @(who, body) {
+        var answer = api.ask(who, 'POST', '/markdown', body)
+
+        expect([answer.status, answer.as_text()])
+            .to_equal([200, answer.as_text()])
+
+        return answer.as_text()
+      }
+
+      api.got('ada', 'POST', '${here}/issues', { title: 'Leak' })
+      expect(html(nil, { text: '**Fast**\nand @ada, see #1' }))
+          .to_contain('<strong>Fast</strong>\nand @ada, see #1')
+      expect(
+        html(nil, { text: '<script>alert(1)</script>[x](javascript:a)' }),
+      ).not.to_match('/<script|href/')
+
+      # As in a comment.
+      var shown = html('cleo', {
+        text: 'One\n@ada, see #1 and ada/engine#1',
+        mode: 'gfm',
+        context: 'ada/engine',
+      })
+
+      expect(shown).to_contain('<br')
+      expect(shown).to_contain('href="${gitango.url}/ada"')
+      expect(shown.count('href="${gitango.url}/ada/engine/issues/1"')).to_be(2)
+
+      # Without a repository, #1 doesn't belong to any.
+      shown = html('cleo', { text: '#1 and ada/engine#1', mode: 'gfm' })
+      expect(shown.count('href="${gitango.url}/ada/engine/issues/1"')).to_be(1)
+
+      # Nobody learns about repositories that they can't see.
+      hide_engine()
+      expect(html('cleo', { text: 'ada/engine#1', mode: 'gfm' })).not
+          .to_contain('href')
+      api.refused(404, 'cleo', 'POST', '/markdown', {
+        text: '#1',
+        mode: 'gfm',
+        context: 'ada/engine',
+      })
+
+      for body, message in {
+        '{}': 'text: text is required.',
+        '{"text":"a","mode":"html"}': 'mode: mode must be markdown or gfm.',
+        '{"text":"a","mode":"gfm","context":"engine"}': 'context: context must be the path of a repository, such as ada/engine.',
+      } {
+        expect(api.refused(422, nil, 'POST', '/markdown', json.decode(body)))
+            .to_be(message)
+      }
+
+      expect(api.refused(422, nil, 'POST', '/markdown', { text: 'a' * 400001 }))
+          .to_be("text: text can't be longer than 400000 characters.")
+    })
+
+    it('attaches files', @{
+      var files = '${here}/attachments'
+      var made = @(who, name, content) {
+        return json.decode(
+          api.ask(who, 'POST', '${files}?name=${name}', content).as_text(),
+        )
+      }
+      var picture = made('cleo', 'pump%20photo.png', 'not really')
+      var text = made('cleo', 'log.txt', 'It drips')
+
+      expect([picture.name, picture.size, text.name, text.size])
+          .to_equal(['pump-photo.png', 10, 'log.txt', 8])
+      expect(picture.markdown)
+          .to_be('![pump-photo](${picture.browser_download_url})')
+      expect(text.markdown).to_be('[log.txt](${text.browser_download_url})')
+      expect(text.browser_download_url).to_start_with(gitango.url)
+      expect(api.ask(nil, 'GET', '${files}/${text.id}').as_text())
+          .to_be('It drips')
+
+      hide_engine()
+      api.refused(404, nil, 'GET', '${files}/${text.id}')
+      api.refused(404, 'cleo', 'GET', '${files}/${text.id}')
+      expect(api.ask('ben', 'GET', '${files}/${text.id}').as_text())
+          .to_be('It drips')
+      api.refused(404, 'ben', 'GET', '${files}/nothing')
+
+      expect(api.refused(422, 'ben', 'POST', files, 'a'))
+          .to_be('name: name is required.')
+      expect(api.refused(422, 'ben', 'POST', '${files}?name=a.txt', ''))
+          .to_be('file: This file is empty.')
+      api.refused(413, 'ben', 'POST', '${files}?name=a.txt', 'a' * 1001)
+      api.refused(404, 'cleo', 'POST', '${files}?name=a.txt', 'a')
+      api.refused(401, nil, 'POST', '${files}?name=a.txt', 'a')
+    })
+
+    it('saves searches', @{
+      var searches = '${here}/saved-searches'
+      var bugs = api.got('cleo', 'POST', searches, {
+        name: 'Bugs',
+        query: 'is:open label:bug',
+      })
+
+      expect([bugs.name, bugs.query, bugs.type])
+          .to_equal(['Bugs', 'is:open label:bug', 'issue'])
+      expect(bugs.html_url)
+          .to_be('${gitango.url}/ada/engine/issues?q=is%3Aopen%20label%3Abug')
+
+      var drafts = api.got('cleo', 'POST', searches, {
+        name: 'Drafts',
+        query: 'draft:true',
+        type: 'pull',
+      })
+
+      expect(drafts.html_url)
+          .to_be('${gitango.url}/ada/engine/pulls?q=draft%3Atrue')
+      expect(api.list('cleo', searches, 'name')).to_equal(['Bugs', 'Drafts'])
+      expect(api.list('cleo', '${searches}?type=pull', 'name'))
+          .to_equal(['Drafts'])
+      expect(api.got('cleo', 'GET', '${searches}/${bugs.id}')).to_equal(bugs)
+
+      # They belong to the one who saved them.
+      expect(api.list('ada', searches, 'name')).to_equal([])
+      api.refused(404, 'ada', 'GET', '${searches}/${bugs.id}')
+      expect(api.refused(404, 'ada', 'DELETE', '${searches}/${bugs.id}'))
+          .to_be('Saved search not found.')
+      api.refused(401, nil, 'GET', searches)
+
+      api.got('cleo', 'DELETE', '${searches}/${bugs.id}')
+      expect(api.list('cleo', searches, 'name')).to_equal(['Drafts'])
+      expect(
+        api.refused(422, 'cleo', 'POST', searches, {
+          name: ' ',
+          query: 'is:open',
+        }),
+      )
+          .to_be('name: Enter a name.')
+      expect(
+        api.refused(422, 'cleo', 'POST', searches, {
+          name: 'All',
+          query: 'is:open',
+          type: 'commit',
+        }),
+      )
+          .to_be('type: type must be issue or pull.')
+      hide_engine()
+      api.refused(404, 'cleo', 'GET', searches)
+    })
+
+    it('saves replies', @{
+      var replies = '/user/saved-replies'
+      var thanks = api.got('cleo', 'POST', replies, {
+        title: 'Thanks',
+        body: 'Thank you!',
+      })
+
+      api.got('cleo', 'POST', replies, { title: 'Duplicate', body: 'See #1' })
+      expect(api.list('cleo', replies, 'title'))
+          .to_equal(['Duplicate', 'Thanks'])
+      expect(api.got('cleo', 'GET', '${replies}/${thanks.id}')).to_equal(thanks)
+
+      var changed = api.got('cleo', 'PATCH', '${replies}/${thanks.id}', {
+        body: 'Thanks a lot!',
+      })
+
+      expect([changed.title, changed.body])
+          .to_equal(['Thanks', 'Thanks a lot!'])
+      expect(
+        api.refused(422, 'cleo', 'PATCH', '${replies}/${thanks.id}', {
+          title: '',
+        }),
+      )
+          .to_be('title: Enter a title.')
+
+      for method in ['GET', 'PATCH', 'DELETE'] {
+        expect(
+          api.refused(
+            404,
+            'ada',
+            method,
+            '${replies}/${thanks.id}',
+            method == 'PATCH' ? {} : nil,
+          ),
+        )
+            .to_be('Saved reply not found.')
+      }
+
+      api.got('cleo', 'DELETE', '${replies}/${thanks.id}')
+      expect(api.list('cleo', replies, 'title')).to_equal(['Duplicate'])
+    })
+  })
+}

@@ -252,6 +252,48 @@ Comments and reviews have their own reactions:
 | Comments on the changes of a pull request | `/pulls/comments/:id/reactions` |
 | Reviews | `/pulls/:number/reviews/:id/reactions` |
 
+### Edit history
+
+Gitango keeps the earlier versions of a text when someone edits it. The endpoints
+below start with `/repos/:owner/:repo`.
+
+| Versions of | Endpoint |
+| --- | --- |
+| Descriptions of issues and pull requests | `GET /issues/:number/versions` |
+| Comments on issues and pull requests | `GET /issues/comments/:id/versions` |
+| Comments on the changes of a pull request | `GET /pulls/comments/:id/versions` |
+| Reviews | `GET /pulls/:number/reviews/:id/versions` |
+
+To delete the text of an earlier version, for example because it has a password,
+send `DELETE` to the address of the versions with the ID at the end, such as
+`/issues/12/versions/34`.
+
+### Attachments
+
+| Endpoint | Description |
+| --- | --- |
+| `POST /repos/:owner/:repo/attachments?name=` | Upload a file for an issue or a comment |
+| `GET /repos/:owner/:repo/attachments/:id` | Download a file |
+
+Send the content of the file as the request body. The response has a `markdown` field.
+Add it to the text of an issue or a comment to show the file there.
+
+### Markdown
+
+`POST /markdown` renders a `text` as HTML. With `"mode": "gfm"`, it's rendered like a
+comment, with links to people, issues and commits. Send the repository that `#12`
+belongs to as `context`, such as `ada/engine`.
+
+### Saved searches and replies
+
+| Endpoint | Description |
+| --- | --- |
+| `GET /repos/:owner/:repo/saved-searches` | List your saved searches. Add `?type=issue` or `?type=pull` to filter them. |
+| `POST /repos/:owner/:repo/saved-searches` | Save a search with a `name`, a `query` and a `type` |
+| `GET /repos/:owner/:repo/saved-searches/:id`, `DELETE /repos/:owner/:repo/saved-searches/:id` | Get or delete a saved search |
+| `GET /user/saved-replies`, `POST /user/saved-replies` | List your saved replies or add one |
+| `GET /user/saved-replies/:id`, `PATCH /user/saved-replies/:id`, `DELETE /user/saved-replies/:id` | Get, update or delete a saved reply |
+
 ### Labels and milestones
 
 | Endpoint | Description |
