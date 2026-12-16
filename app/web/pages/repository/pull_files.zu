@@ -1,0 +1,535 @@
+/**
+ * @module app.web.pages.repository.pull_files
+ *
+ * The changed files of a pull request, and everything for reviewing them:
+ * conversations about lines, reviews and suggested changes.
+ */
+
+import wire
+
+import .. .. ..domain.comments
+import .. .. ..domain.issues
+import .. .. ..domain.pull_branches
+import .. .. ..domain.pull_updates
+import .. .. ..domain.pulls
+import .. .. ..domain.reactions
+import .. .. ..domain.review_threads
+import .. .. ..domain.reviews
+import .. .. ..domain.saved_replies
+import .. .. ..errors { Invalid, NotFound }
+import .. .. ..git.commits
+import .. .. ..git.store
+import .. .. ..words { read_number }
+import .. ..client
+import .. ..threads
+import .. ..visit { MISSING, Redirect }
+import .changes
+import .common
+import .pull as pull_page
+
+var _HOME = '/:owner/:repo/pull/:number'
+var _HASH = '/^[0-9a-f]{40}$/'
+
+/**
+ * @param HttpServer server
+ * @param Site site
+ */
+def register(server, site) {
+  server.get('${_HOME}/files', site.page(show))
+  server.get('${_HOME}/files/:range', site.page(show))
+  server.post('${_HOME}/viewed', site.page(set_viewed))
+  server.post('${_HOME}/threads', site.page(start_thread))
+  server.post('${_HOME}/threads/:thread', site.page(reply))
+  server.post('${_HOME}/threads/:thread/resolve', site.page(resolve))
+  server.post('${_HOME}/suggestions', site.page(apply_suggestions))
+  server.post('${_HOME}/reviews', site.page(submit_review))
+  server.post('${_HOME}/reviews/discard', site.page(discard_review))
+  server.post('${_HOME}/reviews/:review/dismiss', site.page(dismiss_review))
+}
+
+def _folder(visit, pull) {
+  return store.path_of(visit.site.config, pull.issue.repository_id)
+}
+
+# The commits in the address: all changes, the ones of a single commit, or the
+# ones between two commits.
+def _range_in(visit, pull) {
+  var given = visit.param('range')
+
+  if given == nil {
+    return { from: pull.start_commit, to: pull.head_commit }
+  }
+
+  var parts = given.split('..')
+
+  if parts.length() > 2 or parts.some(@(part) => !part.match(_HASH)) {
+    raise NotFound(MISSING)
+  }
+
+  var found = commits.read(_folder(visit, pull), parts)
+
+  if found.length() != parts.length() {
+    raise NotFound(MISSING)
+  }
+
+  var range = parts.length() == 2
+      ? { from: parts[0], to: parts[1] }
+      : {
+          from: found[0].parents.is_empty() ? nil : found[0].parents[0],
+          to: parts[0],
+        }
+
+  if range.from == pull.start_commit and
+      range.to == pull.head_commit and
+      parts.length() == 2 {
+    raise Redirect('${pull.path()}/files')
+  }
+
+  return range
+}
+
+# The page with the changes between two commits.
+def _address_of(pull, from, to) {
+  var page = '${pull.path()}/files'
+
+  return from == pull.start_commit and to == pull.head_commit
+      ? page
+      : from == nil
+      ? '${page}/${to}'
+      : '${page}/${from}..${to}'
+}
+
+# Where a conversation is in the changes between two commits. Returns `path` and
+# `line`, or `nil` if it's about lines that aren't part of them.
+def _place_of(thread, pull, from, to) {
+  var is_old = thread.side == 'old'
+  var here = is_old ? from : to
+
+  if !thread.is_outdated and
+      here == (is_old ? pull.start_commit : pull.head_commit) {
+    return { path: thread.path, line: thread.line }
+  }
+
+  return thread.commit_id == here
+      ? { path: thread.first_path, line: thread.first_line }
+      : nil
+}
+
+/**
+ * The conversations about the changes between two commits, for the option `notes`
+ * of `changes.values_for()`.
+ *
+ * @param Visit visit
+ * @param Pull pull
+ * @param ?string from: `nil` for the first commit
+ * @param string to
+ * @returns dict: `below` and `lines`, and the functions `on_file`, which returns
+ *    the HTML of the conversations about a whole file, and `count`, how many
+ *    conversations a file has that aren't resolved
+ */
+def notes_for(visit, pull, from: ?string, to: string) {
+  var context = visit.context()
+  var issue = pull.issue
+  var rights = issues.rights(context, issue.repository, issue)
+  var shown = []
+  var by_place = {}
+
+  for thread in review_threads.of(context, pull) {
+    var place = _place_of(thread, pull, from, to)
+
+    if place == nil {
+      continue
+    }
+
+    var path = '${thread.side}:${place.path}'
+
+    if !by_place.contains(path) {
+      by_place[path] = []
+    }
+
+    by_place[path].append({ thread, line: place.line })
+    shown.append(thread)
+  }
+
+  var cards = threads.described(
+    visit,
+    pull,
+    rights,
+    shown,
+    _address_of(pull, from, to),
+  )
+  var drawn = @(entries) => ''.join(
+    entries.map(@(each) => _draw(visit, rights, cards[each.thread.id])),
+  )
+
+  # Conversations about deleted lines know the path from before the change or the
+  # one from after it.
+  var on_side = @(change, side) {
+    var paths = side == 'old'
+        ? [change.old_path, change.path].unique()
+        : [change.path]
+
+    return paths.reduce(
+      @(found, path) => found + by_place.get('${side}:${path}', []),
+      [],
+    )
+  }
+  var all_of = @(change) => on_side(change, 'old') + on_side(change, 'new')
+
+  return {
+    below: @(change, side, line, is_split) {
+      var here = on_side(change, side).filter(@(each) => each.line == line)
+
+      return here.is_empty() ? '' : changes.note_row(is_split, drawn(here))
+    },
+    lines: @(change) => ['old', 'new'].reduce(
+      @(found, side) => found +
+          on_side(change, side)
+              .filter(@(each) => each.line != nil)
+              .map(@(each) => { side, line: each.line }),
+      [],
+    ),
+    on_file: @(change) => drawn(
+      all_of(change).filter(@(each) => each.line == nil),
+    ),
+    count: @(change) => all_of(change)
+        .filter(@(each) => !each.thread.is_resolved())
+        .length(),
+  }
+}
+
+# Draws a conversation.
+def _draw(visit, rights, card) {
+  return visit.site.render('parts/pulls/thread.html', {
+    card,
+    emoji: reactions.EMOJI,
+    can_react: rights.comment,
+    hide_reasons: comments.HIDDEN,
+    is_cut: false,
+  })
+}
+
+/**
+ * A conversation for the script on the page, after a change.
+ *
+ * @param Visit visit: with the page in `next`, if it isn't the one of the pull
+ *    request
+ * @param Pull pull
+ * @param number id
+ * @returns dict: `html`, which is empty if the conversation doesn't exist anymore,
+ *    and `pending`, how many comments the user hasn't submitted yet
+ */
+def card_of(visit, pull, id: number) {
+  var context = visit.context()
+  var issue = pull.issue
+  var rights = issues.rights(context, issue.repository, issue)
+  var review = reviews.pending(context, pull)
+  var back = visit.next()
+  var html = ''
+
+  catch {
+    var thread = review_threads.find(context, pull, id)
+
+    html = _draw(
+      visit,
+      rights,
+      threads.described(visit, pull, rights, [
+        thread,
+      ], back == '/' ? nil : back)[id],
+    )
+  } as problem {
+    if !instance_of(problem, NotFound) {
+      raise problem
+    }
+  }
+
+  return {
+    html,
+    pending: review == nil ? 0 : reviews.count_comments(context, review),
+  }
+}
+
+# What a script or a browser gets after a change of a conversation.
+def _after(visit, pull, comment) {
+  if client.wants_json(visit.request) {
+    return card_of(visit, pull, comment.thread_id)
+  }
+
+  var back = visit.next()
+
+  return (back == '/' ? '' : back) + '#review-comment-${comment.id}'
+}
+
+# The menu for seeing only a part of the changes.
+def _parts_of(visit, pull, range, is_all) {
+  var context = visit.context()
+  var page = '${pull.path()}/files'
+  var found = {
+    title: 'All commits',
+    all: { url: page, is_here: is_all },
+    since: nil,
+    commits: pulls
+        .commits_of(context, pull, 0, pulls.MOST_COMMITS)
+        .map(
+          @(commit) => {
+            id: commit.id,
+            subject: commit.subject,
+            url: '${page}/${commit.id}',
+            is_here: visit.param('range') == commit.id,
+          },
+        ),
+  }
+
+  if !is_all {
+    found.title = visit.param('range').contains('..')
+        ? '${range.from[0, 7]} to ${range.to[0, 7]}'
+        : 'Commit ${range.to[0, 7]}'
+  }
+
+  if visit.viewer == nil {
+    return found
+  }
+
+  var mine = reviews
+      .of(context, pull)
+      .filter(@(review) => review.author_id == visit.viewer.id)
+
+  if !mine.is_empty() and mine.last().commit_id != pull.head_commit {
+    var between = '${mine.last().commit_id}..${pull.head_commit}'
+
+    if commits.one(_folder(visit, pull), mine.last().commit_id) != nil {
+      found['since'] = {
+        url: '${page}/${between}',
+        is_here: visit.param('range') == between,
+      }
+
+      if found.since.is_here {
+        found.title = 'Since your last review'
+      }
+    }
+  }
+
+  return found
+}
+
+/**
+ * Shows the changed files.
+ */
+def show(visit) {
+  var pull = pull_page.in_address(visit)
+  var context = visit.context()
+  var issue = pull.issue
+  var repository = issue.repository
+
+  pulls.look_again(context, pull)
+
+  var range = _range_in(visit, pull)
+  var is_all = range.from == pull.start_commit and range.to == pull.head_commit
+  var notes = notes_for(visit, pull, range.from, range.to)
+  var values = changes.values_for(
+    visit,
+    _folder(visit, pull),
+    range.from,
+    range.to,
+    { notes },
+  )
+  var all = values.files.map(@(each) => each.change)
+  var viewed = is_all ? pulls.viewed(context, pull, all) : []
+  var owners = is_all ? reviews.owners_of(context, pull).paths : {}
+  var count = notes.count
+  var on_file = notes.on_file
+
+  for each in values.files {
+    each['is_viewed'] = viewed.contains(each.change.path)
+    each['owners'] = owners.get(each.change.path, [])
+    each['count'] = count(each.change)
+    each['notes'] = wire.safe(on_file(each.change))
+  }
+
+  var review = reviews.pending(context, pull)
+  var is_own = visit.viewer != nil and issue.author_id == visit.viewer.id
+
+  values.extend(pull_page.values_for(visit, pull, 'files'))
+  values.extend({
+    is_all,
+    back: _address_of(pull, range.from, range.to),
+    parts: _parts_of(visit, pull, range, is_all),
+    viewed_count: viewed.length(),
+    pending: review,
+    pending_count: review == nil ? 0 : reviews.count_comments(context, review),
+    can_comment: values.rights.comment,
+    can_apply: pull.is_open() and pulls.can_push(context, pull),
+    can_decide: pull.is_open() and !is_own,
+    is_own,
+    replies: values.rights.comment ? saved_replies.all(context) : [],
+  })
+  common.show(visit, repository, 'pull-files.html', values)
+}
+
+/**
+ * Remembers whether the user has seen a file.
+ */
+def set_viewed(visit) {
+  var form = visit.form()
+  var path = form.get('path', '')
+
+  pull_page.change(visit, @(context, pull) {
+    pulls.set_viewed(context, pull, path, form.get('viewed', '') == 'yes')
+
+    return '${pull.path()}/files'
+  })
+}
+
+# A line number in a form.
+def _line_in(form, name) {
+  var number = read_number(form.get(name, nil), 0)
+
+  return number == 0 ? nil : number
+}
+
+/**
+ * Starts a conversation about a line, several lines or a file.
+ */
+def start_thread(visit) {
+  var form = visit.form()
+  var given = {
+    path: form.get('path', nil),
+    side: form.get('side', '') == 'old' ? 'old' : 'new',
+    line: _line_in(form, 'line'),
+    start_line: _line_in(form, 'start_line'),
+    body: client.text_in(form, 'body'),
+    in_review: form.contains('in_review'),
+  }
+
+  for name in ['from', 'to'] {
+    if form.get(name, '').match(_HASH) {
+      given[name] = form[name]
+    }
+  }
+
+  pull_page.change(
+    visit,
+    @(context, pull) => _after(
+      visit,
+      pull,
+      review_threads.start(context, pull, given),
+    ),
+  )
+}
+
+/**
+ * Adds a comment to a conversation.
+ */
+def reply(visit) {
+  var form = visit.form()
+  var given = {
+    body: client.text_in(form, 'body'),
+    in_review: form.contains('in_review'),
+  }
+
+  pull_page.change(visit, @(context, pull) {
+    var thread = review_threads.find(context, pull, visit.id('thread'))
+
+    return _after(
+      visit,
+      pull,
+      review_threads.reply(context, pull, thread, given),
+    )
+  })
+}
+
+/**
+ * Resolves a conversation, or opens it again.
+ */
+def resolve(visit) {
+  var is_resolved = visit.form().get('resolved', '') == 'yes'
+
+  pull_page.change(visit, @(context, pull) {
+    var thread = review_threads.find(context, pull, visit.id('thread'))
+
+    review_threads.set_resolved(context, pull, thread, is_resolved)
+
+    return _after(visit, pull, thread.comments[0])
+  })
+}
+
+/**
+ * Commits the suggested changes that the user selected.
+ */
+def apply_suggestions(visit) {
+  var form = visit.form()
+  var only = form.get('only', '')
+  var keys = only.is_empty() ? visit.ticked('suggestions') : [only]
+  var chosen = keys.map(@(key) {
+    var parts = key.split(':')
+
+    if parts.length() != 2 {
+      raise Invalid('Select a suggestion.')
+    }
+
+    return {
+      comment: read_number(parts[0], 0),
+      position: read_number(parts[1], 0),
+    }
+  })
+
+  pull_page.change(visit, @(context, pull) {
+    pull_branches.apply_suggestions(context, pull, {
+      suggestions: chosen,
+      title: form.get('title', nil),
+      text: client.text_in(form, 'text'),
+    })
+    pull_updates.update(context, pull)
+
+    var back = visit.next()
+
+    return back == '/' ? nil : '${pull.path()}/files'
+  }, 'Suggestions applied.')
+}
+
+/**
+ * Submits a review with its comments.
+ */
+def submit_review(visit) {
+  var form = visit.form()
+
+  pull_page.change(visit, @(context, pull) {
+    var review = reviews.submit(context, pull, {
+      state: form.get('state', 'commented'),
+      body: client.text_in(form, 'body'),
+      commit: form.get('commit', nil),
+    })
+
+    return '#review-${review.id}'
+  }, 'Review submitted.')
+}
+
+/**
+ * Deletes a review that wasn't submitted.
+ */
+def discard_review(visit) {
+  pull_page.change(visit, @(context, pull) {
+    var review = reviews.pending(context, pull)
+
+    if review != nil {
+      reviews.discard(context, pull, review)
+    }
+
+    return '${pull.path()}/files'
+  }, 'Review deleted.')
+}
+
+/**
+ * Dismisses a review, so it doesn't count anymore.
+ */
+def dismiss_review(visit) {
+  var why = visit.form().get('message', nil)
+
+  pull_page.change(visit, @(context, pull) {
+    var review = reviews.find(context, pull, visit.id('review'))
+
+    reviews.dismiss(context, pull, review, why)
+
+    return '#review-${review.id}'
+  })
+}

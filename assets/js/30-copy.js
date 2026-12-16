@@ -68,9 +68,14 @@
     copyWith(button, async () => (await site.html(button.dataset.copyFile)).text);
   }
 
-  for (const button of document.querySelectorAll('[data-copy-url]')) {
-    copyWith(button, () => new URL(button.dataset.copyUrl, location.href).href);
-  }
+  site.prepareWith((part) => {
+    for (const button of part.querySelectorAll('[data-copy-url]')) {
+      copyWith(
+        button,
+        () => new URL(button.dataset.copyUrl, location.href).href,
+      );
+    }
+  });
 
   // An address that always shows the same version of a file.
   for (const button of document.querySelectorAll('[data-copy-link]')) {

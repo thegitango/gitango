@@ -114,10 +114,16 @@
   }
 
   const button = document.createElement('button');
-  let count = 0;
+  const canPickSeveral = Boolean(
+    form.content.querySelector('[name="start_line"]'),
+  );
 
   const prepare = (part) => {
     for (const table of part.querySelectorAll('.diff-table')) {
+      if (table.closest('.notes, .file-notes')) {
+        continue;
+      }
+
       table.tabIndex = 0;
       table.setAttribute(
         'aria-label',
@@ -131,10 +137,18 @@
 
   button.type = 'button';
   button.className = 'line-button';
-  button.title = 'Comment on this line';
+  button.title = canPickSeveral
+    ? 'Comment on this line, or drag to select several'
+    : 'Comment on this line';
   button.setAttribute('aria-label', 'Comment on this line');
   button.tabIndex = -1;
   button.textContent = '+';
+
+  // The rows of a table with numbers of lines.
+  const rowsIn = (table) =>
+    [...table.rows].filter(
+      (row) => !row.matches('.notes, .gap') && row.querySelector('[data-side]'),
+    );
 
   // The cell with the number of the line that's commented on. Both numbers of
   // an unchanged line are in the same row, and the new one is used.
@@ -142,7 +156,7 @@
     const cell = target.closest('td');
     const row = cell?.closest('.diff-table tr');
 
-    if (!row || row.matches('.notes, .gap')) {
+    if (!row || row.matches('.notes, .gap') || row.closest('.notes, .file-notes')) {
       return undefined;
     }
 
@@ -155,17 +169,82 @@
       : cell.previousElementSibling?.dataset.side && cell.previousElementSibling;
   };
 
-  const open = (cell) => {
-    const row = cell.parentElement;
-    const { n, side } = cell.dataset;
-    const name = `${side}-${n}`;
+  const numberOf = (cell) => Number(cell.dataset.n);
+
+  // The lines between two cells of the same side, with the first one at the top.
+  const between = (one, other) => {
+    const table = one.closest('table');
+    const { side } = one.dataset;
+    const rows = rowsIn(table);
+    const ends = [one, other].map((cell) => rows.indexOf(cell.parentElement));
+    const cells = rows
+      .slice(Math.min(...ends), Math.max(...ends) + 1)
+      .map((row) => row.querySelector(`[data-side="${side}"]`))
+      .filter(Boolean);
+
+    return { rows: rows.slice(Math.min(...ends), Math.max(...ends) + 1), cells };
+  };
+
+  let picked = [];
+
+  const pick = (rows) => {
+    for (const row of picked) {
+      row.classList.remove('is-picked');
+    }
+
+    picked = rows;
+
+    for (const row of rows) {
+      row.classList.add('is-picked');
+    }
+  };
+
+  // Adds the form below a place, unless it's already there.
+  const addForm = (place, values, title) => {
+    const copy = site.copyOf(form);
+    const added = copy.querySelector('form');
+    const { elements } = added;
+    const heading = added.querySelector('[data-lines-title]');
+    const suggest = added.querySelector('[data-suggest-change]');
+
+    for (const [field, value] of Object.entries(values)) {
+      if (elements[field]) {
+        elements[field].value = value;
+      }
+    }
+
+    if (heading) {
+      heading.textContent = title;
+    }
+
+    if (suggest) {
+      suggest.hidden = values.side !== 'new' || !values.line;
+    }
+
+    site.prepare(copy);
+    place(copy);
+    site.prepareWriting(added);
+    added.querySelector('textarea').focus();
+
+    return added;
+  };
+
+  const open = (cell, other = cell) => {
+    const { cells, rows } = between(cell, other);
+    const first = cells[0];
+    const end = cells.at(-1);
+    const { side } = end.dataset;
+    const row = rows.at(-1);
+    const isOne = first === end;
+    const name = `${side}-${isOne ? '' : `${first.dataset.n}-`}${end.dataset.n}`;
+    const about = side === 'old' ? ' of the old version' : '';
     let last = row;
 
     while (last.nextElementSibling?.matches('.notes')) {
       last = last.nextElementSibling;
 
       if (last.dataset.name === name) {
-        last.querySelector('textarea').focus();
+        last.querySelector('textarea')?.focus();
 
         return;
       }
@@ -177,42 +256,205 @@
     added.className = 'notes';
     added.dataset.name = name;
     inside.colSpan = isSplit ? 4 : 3;
-    inside.append(form.content.cloneNode(true));
     added.append(inside);
     last.after(added);
 
-    const fields = added.querySelector('form').elements;
-    const text = added.querySelector('textarea');
+    const part = addForm(
+      (copy) => inside.append(copy),
+      {
+        path: row.closest('[data-path]').dataset.path,
+        side,
+        line: end.dataset.n,
+        start_line: isOne ? '' : first.dataset.n,
+      },
+      isOne
+        ? `Comment on line ${end.dataset.n}${about}`
+        : `Comment on lines ${first.dataset.n} to ${end.dataset.n}${about}`,
+    );
 
-    fields.path.value = row.closest('[data-path]').dataset.path;
-    fields.side.value = side;
-    fields.line.value = n;
-    text.id = `line-body-${++count}`;
-    site.prepareWriting(added);
-    added.querySelector('[data-cancel]').addEventListener('click', () => {
+    part.querySelector('[data-cancel]').addEventListener('click', () => {
       added.remove();
+      pick([]);
       row.closest('table').focus();
     });
-    text.focus();
   };
+
+  // Comments on a whole file.
+  for (const each of view.querySelectorAll('[data-comment-file]')) {
+    each.hidden = false;
+    each.addEventListener('click', (event) => {
+      event.preventDefault();
+
+      const file = each.closest('[data-path]');
+      const notes = file.querySelector('[data-file-notes]');
+
+      file.open = true;
+
+      if (notes.querySelector(':scope > form')) {
+        notes.querySelector(':scope > form textarea').focus();
+
+        return;
+      }
+
+      const part = addForm(
+        (copy) => notes.append(copy),
+        { path: file.dataset.path, side: 'new', line: '', start_line: '' },
+        'Comment on this file',
+      );
+
+      part
+        .querySelector('[data-cancel]')
+        .addEventListener('click', () => part.remove());
+    });
+  }
+
+  // Starts the text of a suggested change with the lines it replaces.
+  view.addEventListener('click', (event) => {
+    const suggest = event.target.closest('[data-suggest-change]');
+
+    if (!suggest) {
+      return;
+    }
+
+    const part = suggest.closest('form');
+    const table = part.closest('.notes').closest('table');
+    const { start_line: start, line } = part.elements;
+    const texts = [];
+
+    for (
+      let number = Number(start.value || line.value);
+      number <= Number(line.value);
+      number++
+    ) {
+      const cell = rowsIn(table)
+        .map((row) =>
+          row.querySelector(`:scope > [data-side="new"][data-n="${number}"]`),
+        )
+        .find(Boolean);
+
+      // Hidden lines aren't loaded.
+      if (!cell) {
+        site.say('Show all lines first.');
+
+        return;
+      }
+
+      texts.push(
+        cell.parentElement
+          .querySelector(isSplit ? ':scope > td:last-child' : ':scope > td.c')
+          .textContent.replace(/\n$/, ''),
+      );
+    }
+
+    const text = part.querySelector('textarea');
+    const words = texts.join('\n');
+    const longest = Math.max(
+      2,
+      ...[...words.matchAll(/`+/g)].map(([ticks]) => ticks.length),
+    );
+    const fence = '`'.repeat(longest + 1);
+    const before = text.value && !text.value.endsWith('\n') ? '\n' : '';
+
+    site.insert(text, `${before}${fence}suggestion\n${words}\n${fence}\n`);
+  });
+
+  let dragged;
+  let latest;
 
   view.addEventListener('mouseover', (event) => {
     const cell = cellOf(event.target);
 
-    if (cell && button.parentElement !== cell) {
+    if (cell && button.parentElement !== cell && !dragged) {
       cell.append(button);
     }
   });
 
-  button.addEventListener('click', () => open(button.parentElement));
+  // Dragging the button over other lines selects them too. With Shift, it's
+  // everything up to the last line that was commented on.
+  const isNear = (cell, other) =>
+    cell &&
+    other &&
+    cell.closest('table') === other.closest('table') &&
+    other.isConnected;
 
-  // With the keyboard: the arrow keys move between lines, and Enter comments.
-  view.addEventListener('focusin', (event) => {
-    if (event.target.matches('.diff-table')) {
-      event.target.querySelector('.is-chosen') ??
-        event.target.querySelector('tr:has([data-side])')?.classList.add(
-          'is-chosen',
+  button.addEventListener('pointerdown', (event) => {
+    const start = button.parentElement;
+
+    event.preventDefault();
+
+    if (!canPickSeveral) {
+      return;
+    }
+
+    dragged = { start, end: start };
+    pick([start.parentElement]);
+
+    const move = ({ clientX, clientY }) => {
+      const under = document.elementFromPoint(clientX, clientY);
+      const cell = under && cellOf(under);
+      const same =
+        cell &&
+        cell.parentElement.querySelector(
+          `:scope > [data-side="${start.dataset.side}"]`,
         );
+
+      if (isNear(same, start)) {
+        dragged.end = same;
+        pick(between(start, same).rows);
+      }
+    };
+    const stop = () => {
+      document.removeEventListener('pointermove', move);
+    };
+
+    document.addEventListener('pointermove', move);
+    document.addEventListener('pointerup', stop, { once: true });
+    document.addEventListener('pointercancel', stop, { once: true });
+  });
+
+  // The button doesn't get a click if it was released over another line.
+  document.addEventListener('pointerup', (event) => {
+    if (!dragged) {
+      return;
+    }
+
+    const { start, end } = dragged;
+
+    dragged = undefined;
+
+    const from =
+      event.shiftKey && isNear(start, latest) &&
+      latest.dataset.side === start.dataset.side
+        ? latest
+        : start;
+
+    pick(between(from, end).rows);
+    latest = end;
+    open(from, end);
+  });
+
+  button.addEventListener('click', (event) => {
+    // A pointer has opened the form already.
+    if (!canPickSeveral || event.detail === 0) {
+      open(button.parentElement);
+    }
+  });
+
+  // With the keyboard: the arrow keys move between lines, with Shift they select
+  // several, and Enter comments.
+  let anchor;
+
+  const mark = (row) => {
+    row.closest('table').querySelector('.is-chosen')?.classList.remove('is-chosen');
+    row.classList.add('is-chosen');
+    row.scrollIntoView({ block: 'nearest' });
+  };
+
+  view.addEventListener('focusin', (event) => {
+    const table = event.target;
+
+    if (table.matches('.diff-table') && !table.querySelector('.is-chosen')) {
+      rowsIn(table)[0]?.classList.add('is-chosen');
     }
   });
 
@@ -222,6 +464,8 @@
     }
   });
 
+  const lastCell = (row) => [...row.querySelectorAll(':scope > [data-side]')].at(-1);
+
   view.addEventListener('keydown', (event) => {
     const table = event.target;
 
@@ -229,21 +473,44 @@
       return;
     }
 
-    const rows = [...table.rows].filter((row) => row.querySelector('[data-side]'));
+    const rows = rowsIn(table);
     const at = rows.findIndex((row) => row.matches('.is-chosen'));
 
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       const next = rows[at + (event.key === 'ArrowDown' ? 1 : -1)];
 
-      if (next) {
-        event.preventDefault();
-        rows[at]?.classList.remove('is-chosen');
-        next.classList.add('is-chosen');
-        next.scrollIntoView({ block: 'nearest' });
+      if (!next) {
+        return;
+      }
+
+      event.preventDefault();
+      mark(next);
+
+      if (!event.shiftKey || !canPickSeveral) {
+        anchor = undefined;
+        pick([]);
+
+        return;
+      }
+
+      anchor ??= lastCell(rows[at]);
+
+      const end = next.querySelector(
+        `:scope > [data-side="${anchor.dataset.side}"]`,
+      );
+
+      if (end) {
+        pick(between(anchor, end).rows);
       }
     } else if (event.key === 'Enter' && rows[at]) {
       event.preventDefault();
-      open([...rows[at].querySelectorAll('[data-side]')].at(-1));
+
+      const end =
+        anchor &&
+        rows[at].querySelector(`:scope > [data-side="${anchor.dataset.side}"]`);
+
+      open(end ? anchor : lastCell(rows[at]), end || lastCell(rows[at]));
+      anchor = undefined;
     }
   });
 })();

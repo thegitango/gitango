@@ -1,0 +1,604 @@
+/**
+ * @module app.web.pages.repository.pull
+ *
+ * The page of a pull request, and everything that can be done with the pull
+ * request itself. The issue pages handle what both have in common, and
+ * `pull_files` shows the changed files.
+ */
+
+import .. .. ..domain.auto_merge
+import .. .. ..domain.issue_links
+import .. .. ..domain.issues
+import .. .. ..domain.merge_queue
+import .. .. ..domain.merging
+import .. .. ..domain.notifications
+import .. .. ..domain.pull_branches
+import .. .. ..domain.pull_updates
+import .. .. ..domain.pulls
+import .. .. ..domain.requirements
+import .. .. ..domain.reviews
+import .. .. ..errors { NotFound }
+import .. .. ..git.refs
+import .. .. ..git.store
+import .. ..client
+import .. ..issue_fields
+import .. ..merge_box
+import .. ..timelines
+import .. ..visit { MISSING, Redirect }
+import .common
+import .history
+import .issue as issue_page
+
+var _HOME = '/:owner/:repo/pull/:number'
+
+# How many commits a page shows.
+var _PER_PAGE = 100
+
+# How many lines of a file with conflicts are visible at once.
+var _MOST_ROWS = 30
+
+# How reviewers are shown in the sidebar.
+var _REVIEWERS = {
+  waiting: { title: 'Review requested', icon: 'dot-fill', look: 'wait' },
+  approved: { title: 'Approved', icon: 'check', look: 'good' },
+  changes_requested: {
+    title: 'Requested changes',
+    icon: 'file-diff',
+    look: 'bad',
+  },
+  commented: { title: 'Commented', icon: 'comment', look: 'quiet' },
+  dismissed: { title: 'Review dismissed', icon: 'comment', look: 'quiet' },
+}
+
+/**
+ * @param HttpServer server
+ * @param Site site
+ */
+def register(server, site) {
+  server.get('${_HOME}/commits', site.page(show_commits))
+  server.get('${_HOME}/commit/:id', site.page(show_commit))
+  server.get('${_HOME}/commits/:id', site.page(show_commit))
+  server.get('${_HOME}/checks', site.page(show_checks))
+  server.get('${_HOME}/box', site.page(show_box))
+  server.get('${_HOME}/conflicts', site.page(show_conflicts))
+  server.post('${_HOME}/conflicts', site.page(solve_conflicts))
+
+  for name, action in {
+    merge,
+    'auto-merge': start_auto_merge,
+    'auto-merge/stop': stop_auto_merge,
+    queue: add_to_queue,
+    'queue/remove': remove_from_queue,
+    'queue/first': move_to_front,
+    draft: set_draft,
+    'fork-edits': set_fork_edits,
+    update: update_branch,
+    'branch/delete': delete_branch,
+    'branch/restore': restore_branch,
+    revert,
+    copy,
+    reviewers: set_reviewers,
+    'reviewers/ask': ask_again,
+  } {
+    server.post('${_HOME}/${name}', site.page(action))
+  }
+}
+
+/**
+ * The pull request in the address.
+ *
+ * @param Visit visit
+ * @returns Pull
+ * @throws NotFound
+ */
+def in_address(visit) {
+  return _pull_of(issue_page.in_address(visit))
+}
+
+def _pull_of(issue) {
+  if issue.kind != 'pull' {
+    raise NotFound(MISSING)
+  }
+
+  return issue.pull
+}
+
+/**
+ * Runs an action and returns to the pull request, or shows it with the problem.
+ *
+ * @param Visit visit
+ * @param function(2) action: receives the `Context` and the `Pull`. It can return
+ *    where to go next, as in `issue.change()`.
+ * @param ?string done: the message to show
+ */
+def change(visit, action, done: ?string) {
+  issue_page.change(
+    visit,
+    @(context, issue) => action(context, _pull_of(issue)),
+    done,
+  )
+}
+
+# A name as an argument for a shell. Names of branches can have characters that a
+# shell would run.
+def _argument(name) {
+  return name.match('/^[\\w.:\\/-]+$/')
+      ? name
+      : "'" + name.replace("'", "'\\''", false) + "'"
+}
+
+# The commands to get the branch.
+def _commands(pull) {
+  var name = _argument(pull.head_branch)
+
+  return [
+    pull.is_from_fork()
+        ? 'git fetch origin ' +
+              _argument('pull/${pull.issue.number}/head:${pull.head_branch}')
+        : 'git fetch origin ${name}',
+    'git switch ${name}',
+  ]
+}
+
+/**
+ * What all pages of a pull request show at the top.
+ *
+ * @param Visit visit
+ * @param Pull pull: after `pulls.look_again()`
+ * @param string tab: `talk`, `commits`, `checks` or `files`
+ * @returns dict
+ */
+def values_for(visit, pull, tab: string) {
+  var context = visit.context()
+  var issue = pull.issue
+  var repository = issue.repository
+  var source = pull.head_repository
+  var checks = merge_box.checks_of(
+    context,
+    repository,
+    pull.head_commit,
+    pull.is_open()
+        ? requirements.checks_for(context, repository, pull.base_branch)
+        : [],
+  )
+
+  return {
+    at: 'pulls',
+    under: '#${issue.number}',
+    issue,
+    pull,
+    page: issue.path(),
+    is_pull: true,
+    word: 'pull request',
+    rights: issues.rights(context, repository, issue),
+    tab,
+    checks,
+    commands: _commands(pull),
+
+    # The branch can be gone, or in a fork that the user can't see.
+    has_head:
+        source != nil and
+        !source.is_deleted() and
+        pulls.head_tip(context, pull) != nil,
+    head_home: source == nil ? nil : '/${source.path()}',
+    wrong: {},
+  }
+}
+
+# The people and teams in the sidebar, and the options of its menu.
+def _reviewers(visit, pull, rights, choices) {
+  var context = visit.context()
+  var found = reviews.reviewers(context, pull)
+  var asked = found.filter(@(each) => each.state == 'waiting')
+  var values = {
+    reviewers: found.map(
+      @(each) => {
+        account: each.account,
+        team: each.team,
+        name: each.account != nil
+            ? each.account.name
+            : '${each.team.organization.name}/${each.team.slug}',
+        state: each.state,
+        about: _REVIEWERS[each.state],
+        is_owner: each.request != nil and each.request.is_owner,
+      },
+    ),
+    reviewer_choices: [],
+  }
+
+  if choices == nil or !pull.is_open() {
+    return values
+  }
+
+  var people = choices.people.map(@(each) => each.account)
+
+  # People who were asked are always in the menu, so they can be removed.
+  for each in asked {
+    if each.account != nil and
+        !people.some(@(account) => account.id == each.account.id) {
+      people.append(each.account)
+    }
+  }
+
+  values.reviewer_choices = issue_fields.reviewers(
+    context,
+    pull.issue.repository,
+    people,
+    pull.issue.author_id,
+    asked.map(@(each) => each.request.name()),
+  )
+
+  return values
+}
+
+/**
+ * Shows the conversation.
+ *
+ * @param Visit visit
+ * @param Issue issue: of the kind `pull`
+ * @param dict given: the values of a rejected form
+ * @param dict wrong: its errors
+ */
+def show_talk(visit, issue, given: dict, wrong: dict) {
+  var context = visit.context()
+  var pull = issue.pull
+  var box = merge_box.values_for(visit, pull)
+  var values = issue_page.values_for(visit, issue, given, wrong)
+  var links = issue_links.of(context, issue)
+
+  values.extend(values_for(visit, pull, 'talk'))
+  values.extend({
+    box,
+    links,
+    wrong,
+    can_set_edits:
+        pull.is_open() and
+        pull.is_from_fork() and
+        pull.head_repository != nil and
+        pulls.can_push(context, pull) and
+        issue.author_id == (visit.viewer == nil ? 0 : visit.viewer.id),
+    pending: reviews.pending(context, pull),
+    can_apply: pull.is_open() and pulls.can_push(context, pull),
+  })
+  values.extend(
+    _reviewers(visit, pull, values.rights, values.get('choices', nil)),
+  )
+  values.extend(timelines.read(visit, issue, values.rights))
+  notifications.mark_seen(context, 'issue:${issue.id}')
+  common.show(visit, issue.repository, 'pull.html', values)
+}
+
+/**
+ * Sends the part about merging, for the script that keeps it up to date.
+ */
+def show_box(visit) {
+  var pull = in_address(visit)
+
+  visit.response.html(
+    visit.site.render(
+      'parts/pulls/box.html',
+      merge_box.values_for(visit, pull),
+    ),
+  )
+}
+
+/**
+ * Lists the commits.
+ */
+def show_commits(visit) {
+  var pull = in_address(visit)
+  var context = visit.context()
+  var repository = pull.issue.repository
+
+  pulls.look_again(context, pull)
+
+  var page = visit.page()
+  var found = pulls.commits_of(context, pull, (page - 1) * _PER_PAGE, _PER_PAGE)
+  var values = values_for(visit, pull, 'commits')
+
+  values.extend({
+    groups: history.by_day(
+      history.rows_for(visit, repository, found, values.page),
+    ),
+    list: {
+      page,
+      pages: (pull.commits / _PER_PAGE).ceil().max(1),
+      total: pull.commits,
+    },
+  })
+  common.show(visit, repository, 'pull-commits.html', values)
+}
+
+/**
+ * Redirects to the changes of a single commit.
+ */
+def show_commit(visit) {
+  var pull = in_address(visit)
+  var found = refs.find(
+    store.path_of(visit.site.config, pull.issue.repository_id),
+    visit.param('id'),
+  )
+
+  if found == nil {
+    raise NotFound(MISSING)
+  }
+
+  raise Redirect('${pull.path()}/files/${found.commit}')
+}
+
+/**
+ * Lists the status checks of the latest commit.
+ */
+def show_checks(visit) {
+  var pull = in_address(visit)
+
+  pulls.look_again(visit.context(), pull)
+  common.show(
+    visit,
+    pull.issue.repository,
+    'pull-checks.html',
+    values_for(visit, pull, 'checks'),
+  )
+}
+
+/**
+ * Merges it.
+ */
+def merge(visit) {
+  var form = visit.form()
+
+  change(visit, @(context, pull) {
+    merging.merge(context, pull, {
+      method: form.get('method', nil),
+      title: form.get('title', nil),
+      text: form.contains('text') ? client.text_in(form, 'text') : nil,
+      commit: form.get('commit', nil),
+      bypasses: form.contains('bypass'),
+    })
+  })
+}
+
+/**
+ * Merges it when it meets all requirements.
+ */
+def start_auto_merge(visit) {
+  var form = visit.form()
+
+  change(visit, @(context, pull) {
+    auto_merge.start(context, pull, {
+      method: form.get('method', nil),
+      title: form.get('title', nil),
+      text: form.contains('text') ? client.text_in(form, 'text') : nil,
+    })
+  })
+}
+
+/**
+ * Turns the automatic merge off.
+ */
+def stop_auto_merge(visit) {
+  change(visit, @(context, pull) => auto_merge.stop(context, pull))
+}
+
+# The page of the queue, if the form is from there.
+def _next(visit) {
+  return visit.form().contains('next') ? visit.next() : nil
+}
+
+/**
+ * Adds it to the merge queue.
+ */
+def add_to_queue(visit) {
+  change(visit, @(context, pull) {
+    merge_queue.add(context, pull, false)
+  })
+}
+
+/**
+ * Takes it out of the merge queue.
+ */
+def remove_from_queue(visit) {
+  change(visit, @(context, pull) {
+    merge_queue.remove(context, pull)
+
+    return _next(visit)
+  })
+}
+
+/**
+ * Moves it to the front of the merge queue.
+ */
+def move_to_front(visit) {
+  change(visit, @(context, pull) {
+    merge_queue.move_first(context, pull)
+
+    return _next(visit)
+  })
+}
+
+/**
+ * Converts it to a draft, or marks it as ready for review.
+ */
+def set_draft(visit) {
+  var is_draft = visit.form().get('draft', '') == 'yes'
+
+  change(visit, @(context, pull) => pulls.set_draft(context, pull, is_draft))
+}
+
+/**
+ * Sets whether people with write access can push to the branch of the fork.
+ */
+def set_fork_edits(visit) {
+  var allows = visit.form().get('allow', '') == 'yes'
+
+  change(visit, @(context, pull) => pulls.set_edits(context, pull, allows))
+}
+
+/**
+ * Adds the latest commits of the base branch.
+ */
+def update_branch(visit) {
+  var form = visit.form()
+
+  change(visit, @(context, pull) {
+    pull_branches.update(context, pull, {
+      method: form.get('method', 'merge'),
+      commit: form.get('commit', nil),
+    })
+    pull_updates.update(context, pull)
+  }, 'Branch updated.')
+}
+
+/**
+ * Deletes the branch after merging or closing.
+ */
+def delete_branch(visit) {
+  change(
+    visit,
+    @(context, pull) => pulls.delete_branch(context, pull),
+    'Branch deleted.',
+  )
+}
+
+/**
+ * Creates the deleted branch again.
+ */
+def restore_branch(visit) {
+  change(
+    visit,
+    @(context, pull) => pulls.restore_branch(context, pull),
+    'Branch restored.',
+  )
+}
+
+/**
+ * Opens a pull request that undoes a merged one.
+ */
+def revert(visit) {
+  change(
+    visit,
+    @(context, pull) => pull_branches.revert(context, pull).path(),
+    'Pull request opened.',
+  )
+}
+
+/**
+ * Opens a pull request with the same changes for another branch.
+ */
+def copy(visit) {
+  var target = visit.form().get('target', '').trim()
+
+  change(
+    visit,
+    @(context, pull) => pull_branches.copy(context, pull, target).path(),
+    'Pull request opened.',
+  )
+}
+
+/**
+ * Asks the selected people and teams for a review, and takes back the other
+ * requests.
+ */
+def set_reviewers(visit) {
+  var names = visit.ticked('reviewers')
+  var other = visit.form().get('other_reviewers', '').trim()
+
+  if !other.is_empty() {
+    names += other.split('/[\\s,]+/')
+  }
+
+  change(visit, @(context, pull) {
+    var before = reviews
+        .requests_of(context, pull)
+        .map(@(request) => request.name())
+    var wanted = names.map(@(name) => name.lower())
+    var known = before.map(@(name) => name.lower())
+    var added = names.filter(@(name) => !known.contains(name.lower()))
+    var removed = before.filter(@(name) => !wanted.contains(name.lower()))
+
+    if !added.is_empty() {
+      reviews.request(context, pull, added)
+    }
+
+    if !removed.is_empty() {
+      reviews.remove_requests(context, pull, removed)
+    }
+  })
+}
+
+/**
+ * Asks someone who has already reviewed it again.
+ */
+def ask_again(visit) {
+  var name = visit.form().get('reviewer', '')
+
+  change(visit, @(context, pull) => reviews.request(context, pull, [name]))
+}
+
+/**
+ * Shows the files with conflicts in editors.
+ */
+def show_conflicts(visit) {
+  visit.person()
+
+  var pull = in_address(visit)
+
+  _show_conflicts(visit, pull, {}, {})
+}
+
+def _show_conflicts(visit, pull, given, wrong) {
+  var found = pull_branches.conflicts(visit.context(), pull)
+
+  if found.files.is_empty() {
+    raise Redirect(pull.path())
+  }
+
+  var values = values_for(visit, pull, 'talk')
+
+  values.extend({
+    under: [
+      { title: '#${pull.issue.number}', url: pull.path() },
+      { title: 'Resolve conflicts', url: visit.request.path },
+    ],
+    files: found.files.map(@(file) {
+      file['rows'] = file.text == nil
+          ? 0
+          : (file.text.split('\n').length() + 1).min(_MOST_ROWS)
+
+      return file
+    }),
+    head_commit: found.head,
+    base_commit: found.base,
+    can_solve: found.files.every(@(file) => file.can_edit),
+    given,
+    wrong,
+  })
+  common.show(visit, pull.issue.repository, 'pull-conflicts.html', values)
+}
+
+/**
+ * Commits the files without the conflicts.
+ */
+def solve_conflicts(visit) {
+  visit.person()
+
+  var pull = in_address(visit)
+  var form = visit.form()
+  var paths = visit.ticked('path')
+  var texts = visit.ticked('text')
+  var files = {}
+
+  for index, path in paths {
+    files[path] = index < texts.length() ? texts[index] : ''
+  }
+
+  visit.attempt(@{
+    pull_branches.solve(visit.context(), pull, {
+      head: form.get('head', ''),
+      base: form.get('base', ''),
+      files,
+    })
+    pull_updates.update(visit.context(), pull)
+    visit.go(pull.path(), 'Conflicts resolved.')
+  }, @(wrong) => _show_conflicts(visit, pull, files, wrong))
+}

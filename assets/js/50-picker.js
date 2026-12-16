@@ -44,7 +44,7 @@
         .map((input) => input.parentElement.querySelector('[data-pick]'))
         .filter(Boolean)
         .map((each) => each.textContent);
-      const other = part.querySelector('[name="other"]');
+      const other = part.querySelector('.pick-other input');
 
       if (other) {
         names.push(...other.value.split(/[\s,]+/).filter(Boolean));

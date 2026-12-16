@@ -1,25 +1,64 @@
-// Forms with unsaved changes, dropped files, files of releases and generated
-// release notes.
+// Forms with unsaved changes, lists of fields, dropped files, files of releases and
+// generated release notes.
 (() => {
-  for (const form of document.querySelectorAll('[data-unsaved]')) {
-    const start = () => new URLSearchParams(new FormData(form)).toString();
-    const before = start();
-    let isSent = false;
+  site.prepareWith((part) => {
+    for (const form of part.querySelectorAll('[data-unsaved]')) {
+      const start = () => new URLSearchParams(new FormData(form)).toString();
+      const before = start();
+      let isSent = false;
 
-    form.addEventListener('submit', () => {
-      isSent = true;
-    });
+      form.addEventListener('submit', (event) => {
+        isSent = !event.defaultPrevented;
+      });
 
-    addEventListener('beforeunload', (event) => {
-      if (!isSent && start() !== before) {
-        event.preventDefault();
+      addEventListener('beforeunload', (event) => {
+        if (!isSent && form.isConnected && start() !== before) {
+          event.preventDefault();
+        }
+      });
+
+      // Going back to this page after submitting shows it as it was.
+      addEventListener('pageshow', () => {
+        isSent = false;
+      });
+    }
+  });
+
+  // Lists of fields, such as the checks of a rule. The last row is always empty.
+  for (const list of document.querySelectorAll('[data-entries]')) {
+    const rows = () => [...list.querySelectorAll('[data-entry]')];
+    const field = (row) => row.querySelector('input:not([type="hidden"])');
+
+    const update = () => {
+      const last = rows().at(-1);
+
+      if (field(last).value.trim()) {
+        const next = last.cloneNode(true);
+
+        field(next).value = '';
+        list.append(next);
+      }
+
+      for (const row of rows()) {
+        row.querySelector('[data-remove-entry]').hidden =
+          row === rows().at(-1);
+      }
+    };
+
+    list.addEventListener('input', update);
+    list.addEventListener('click', (event) => {
+      const row = event.target
+        .closest('[data-remove-entry]')
+        ?.closest('[data-entry]');
+
+      if (row) {
+        const next = row.nextElementSibling;
+
+        row.remove();
+        field(next).focus();
       }
     });
-
-    // Going back to this page after submitting shows it as it was.
-    addEventListener('pageshow', () => {
-      isSent = false;
-    });
+    update();
   }
 
   for (const area of document.querySelectorAll('[data-drop]')) {

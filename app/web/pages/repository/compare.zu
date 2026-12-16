@@ -1,0 +1,335 @@
+/**
+ * @module app.web.pages.repository.compare
+ *
+ * Comparing two branches, tags or commits, and opening a pull request with the
+ * changes.
+ */
+
+import .. .. ..domain.access
+import .. .. ..domain.comparison
+import .. .. ..domain.issues
+import .. .. ..domain.proposals
+import .. .. ..domain.pulls
+import .. .. ..domain.repositories
+import .. .. ..domain.saved_replies
+import .. .. ..words { read_number }
+import .. ..client
+import .. ..issue_fields
+import .. ..visit { Redirect }
+import .changes
+import .common
+import .history
+
+# How many commits a comparison lists.
+var _MOST_COMPARED = 250
+
+/**
+ * @param HttpServer server
+ * @param Site site
+ */
+def register(server, site) {
+  server.get('/:owner/:repo/compare', site.page(show))
+  server.get('/:owner/:repo/compare/*rest', site.page(show))
+  server.post('/:owner/:repo/compare/*rest', site.page(create))
+}
+
+# One side of a comparison in the form.
+def _side_in(visit, repository, name) {
+  var owner = visit.query('${name}_owner').trim()
+  var ref = visit.query(name).trim()
+
+  if ref.is_empty() {
+    ref = repository.default_branch
+  }
+
+  return owner.is_empty() ? ref : '${owner}:${ref}'
+}
+
+# A list in the address, such as `labels=bug,docs`.
+def _list_in(visit, name) {
+  return visit
+      .query(name)
+      .split(',')
+      .map(@(each) => each.trim())
+      .filter(@(each) => !each.is_empty())
+}
+
+/**
+ * Compares two branches, tags or commits.
+ */
+def show(visit) {
+  var rest = visit.param('rest')
+  var given = rest == nil ? '' : rest
+  var repository = common.repository_of(
+    visit,
+    common.with_query(
+      visit,
+      '/compare' + (given.is_empty() ? '' : '/' + client.encoded_path(given)),
+    ),
+  )
+  var expands = visit.query('expand') == '1'
+
+  if repository.state != 'ready' or repository.is_empty() {
+    raise Redirect('/${repository.path()}')
+  }
+
+  # The form sends each side on its own.
+  if !visit.query('base').is_empty() or !visit.query('head').is_empty() {
+    raise Redirect(
+      proposals.compare_path(
+            repository,
+            _side_in(visit, repository, 'base'),
+            _side_in(visit, repository, 'head'),
+          ) +
+          (expands ? '?expand=1' : ''),
+    )
+  }
+
+  # A fork is compared with the original first.
+  if given.is_empty() {
+    var target = proposals.target_of(visit.context(), repository)
+
+    if target.id != repository.id {
+      given = '${target.owner.name}:${target.default_branch}...${repository.default_branch}'
+    }
+  }
+
+  var ending = given.match('/^(.+)\\.(diff|patch)$/')
+  var found = comparison.open(
+    visit.context(),
+    repository,
+    ending ? ending[1] : given,
+  )
+
+  if ending and found.problem == nil {
+    raise Redirect(
+      '/${found.base.repository.path()}/patch/${found.start}..${found.head.ref.commit}.${ending[2]}' +
+          (found.other == nil ? '' : '?with=${found.other.path()}'),
+    )
+  }
+
+  var offer = _offer(visit, found)
+
+  if !expands or offer == nil or offer.number != nil {
+    _show(visit, repository, found, offer, nil, {})
+
+    return
+  }
+
+  visit.person()
+
+  # The form belongs to the repository that gets the changes.
+  if found.base.repository.id != repository.id {
+    raise Redirect(offer.url)
+  }
+
+  _show(visit, repository, found, offer, _first_values(visit, found), {})
+}
+
+# Whether the changes can become a pull request: `nil` if not, and otherwise
+# `url`, the address of the form, and `number`, the pull request if there is one.
+def _offer(visit, found) {
+  if found.problem != nil {
+    return nil
+  }
+
+  var context = visit.context()
+  var target = found.base.repository
+  var source = found.head.repository
+
+  if target.is_archived() or
+      !found.base.ref.is_branch() or
+      !found.head.ref.is_branch() {
+    return nil
+  }
+
+  var number = pulls.existing(
+    context,
+    target,
+    found.base.ref.name,
+    source,
+    found.head.ref.name,
+  )
+
+  if number != nil {
+    return { number, home: '/${target.path()}' }
+  }
+
+  if pulls.problem_with(context, target, found) != nil or
+      (visit.viewer != nil and !issues.rights(context, target, nil).comment) {
+    return nil
+  }
+
+  return {
+    number: nil,
+    url: proposals.form_path(
+      target,
+      found.base.ref.name,
+      source,
+      found.head.ref.name,
+    ),
+  }
+}
+
+# The texts that a pull request can start with, and what's in the form first. The
+# address can have values for all fields.
+def _first_values(visit, found) {
+  var templates = pulls.templates(visit.context(), found.base.repository)
+  var name = visit.query('template')
+  var usual = pulls.suggestion_for(
+    found,
+    templates.named.get(name, templates.body),
+  )
+
+  return {
+    title: visit.query('title') == '' ? usual.title : visit.query('title'),
+    body: visit.query('body') == '' ? usual.body : visit.query('body'),
+    labels: _list_in(visit, 'labels'),
+    people: _list_in(visit, 'assignees'),
+    reviewers: _list_in(visit, 'reviewers'),
+    milestone: read_number(visit.query('milestone'), 0),
+    allows_edits: true,
+    templates: templates.named.keys(),
+    template: name,
+  }
+}
+
+# Shows a comparison, with the form for a pull request if there are values for it.
+def _show(visit, repository, found, offer, given, wrong) {
+  var context = visit.context()
+  var values = {
+    at: given == nil ? 'compare' : 'pulls',
+    base_text: found.base_text,
+    head_text: found.head_text,
+    base: found.base,
+    head: found.head,
+    is_direct: found.is_direct,
+    relatives: repositories.relatives(context, repository),
+    problem: found.problem,
+    files: [],
+    groups: [],
+    count: 0,
+    offer,
+    given,
+    wrong,
+  }
+
+  if found.problem != nil {
+    common.show(visit, repository, 'compare.html', values)
+
+    return
+  }
+
+  if given != nil {
+    values.extend(_form_values(visit, repository, found, given))
+  }
+
+  var added = found.commits(0, _MOST_COMPARED)
+
+  values.extend(
+    changes.values_for(
+      visit,
+      found.folder,
+      found.start,
+      found.head.ref.commit,
+      { env: found.env, other: found.other },
+    ),
+  )
+  values.extend({
+    groups: history.by_day(
+      history.rows_for(
+        visit,
+        repository,
+        added.commits,
+        '/${found.head.repository.path()}',
+      ),
+    ),
+    count: added.commits.length(),
+    has_more: added.has_more,
+
+    # The commits of the other repository are read through the one of the base.
+    files_home: '/${found.base.repository.path()}',
+    commits_home: '/${found.head.repository.path()}',
+  })
+  common.show(visit, repository, 'compare.html', values)
+}
+
+# What the form needs besides its values.
+def _form_values(visit, repository, found, given) {
+  var context = visit.context()
+  var rights = issues.rights(context, repository, nil)
+  var choices = rights.triage
+      ? issue_fields.choices(context, repository, nil, given)
+      : nil
+
+  return {
+    under: 'New pull request',
+    rights,
+    choices,
+    reviewer_choices: choices == nil
+        ? []
+        : issue_fields.reviewers(
+            context,
+            repository,
+            choices.people.map(@(each) => each.account),
+            visit.viewer.id,
+            given.reviewers,
+          ),
+    can_allow_edits:
+        found.head.repository.id != repository.id and
+        access.can(context, found.head.repository, 'write'),
+    replies: saved_replies.all(context),
+  }
+}
+
+# The names in a field for people who aren't in the menu.
+def _typed(form, name) {
+  var text = form.get(name, '').trim()
+
+  return text.is_empty() ? [] : text.split('/[\\s,]+/')
+}
+
+/**
+ * Opens a pull request.
+ */
+def create(visit) {
+  visit.person()
+
+  var repository = common.repository_of(visit)
+  var context = visit.context()
+  var form = visit.form()
+  var found = comparison.open(context, repository, visit.param('rest'))
+  var given = {
+    title: form.get('title', ''),
+    body: client.text_in(form, 'body'),
+    labels: visit.ticked('labels'),
+    people: visit.ticked('people') + _typed(form, 'other'),
+    reviewers: visit.ticked('reviewers') + _typed(form, 'other_reviewers'),
+    milestone: read_number(form.get('milestone', nil), 0),
+    allows_edits: form.contains('allows_edits'),
+    templates: [],
+    template: '',
+  }
+
+  visit.attempt(
+    @{
+      var pull = pulls.create(context, repository, {
+        base: found.base_text,
+        head: found.head_text,
+        title: given.title,
+        body: given.body,
+        labels: given.labels,
+        assignees: given.people,
+        reviewers: given.reviewers,
+        milestone: given.milestone == 0 ? nil : given.milestone,
+        is_draft: form.contains('draft'),
+        allows_edits: given.allows_edits,
+      })
+
+      visit.go(pull.path())
+    },
+    @(wrong) {
+      return _show(visit, repository, found, _offer(visit, found), given, wrong)
+    },
+  )
+}

@@ -1,0 +1,301 @@
+/**
+ * @module app.domain.proposals
+ *
+ * Branches that can become pull requests, and changes by people who can't push to
+ * a repository.
+ */
+
+import url
+
+import ..db
+import ..errors { NotFound }
+import ..git.merges
+import ..git.refs
+import ..git.store
+import .access
+import .edits
+import .forks
+import .pulls
+import .pushes { Push }
+import .repositories
+
+var _BRANCHES = 'refs/heads/'
+
+# How long a pushed branch is offered, in milliseconds.
+var _RECENT = 3600000
+
+# How many branches are offered at once.
+var _MOST = 3
+
+# How many of the latest pushes are searched for branches.
+var _SEARCHED = 50
+
+/**
+ * The repository that pull requests from a repository usually go to.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns Repository: the original of a fork, if the current user can see it and
+ *    it accepts changes, otherwise the repository itself
+ */
+def target_of(context, repository) {
+  var origin = forks.origin_of(context, repository)
+
+  return origin != nil and
+          origin.state == 'ready' and
+          !origin.is_empty() and
+          !origin.is_archived()
+      ? origin
+      : repository
+}
+
+# Encodes a name for an address. The slashes stay.
+def _encoded(name) {
+  return '/'.join(name.split('/').map(@(part) => url.encode(part, true, false)))
+}
+
+/**
+ * The path of the page that compares two branches.
+ *
+ * @param Repository repository
+ * @param string base
+ * @param string head: with the owner in front of it if it's in a fork, such as
+ *    `ada:fix`
+ * @returns string
+ */
+def compare_path(repository, base: string, head: string) {
+  return '/${repository.path()}/compare/${_encoded(base)}...${_encoded(head)}'
+}
+
+/**
+ * The path of the form for a pull request.
+ *
+ * @param Repository target: where the changes go
+ * @param string base: the branch there
+ * @param Repository source: the repository with the changes
+ * @param string head: the branch there
+ * @returns string
+ */
+def form_path(target, base: string, source, head: string) {
+  return compare_path(
+        target,
+        base,
+        source.id == target.id ? head : '${source.owner.name}:${head}',
+      ) +
+      '?expand=1'
+}
+
+# The latest push to each branch, with the latest first.
+def _pushed(context, sources) {
+  var found = {}
+  var latest = context.db
+      .model(Push)
+      .where({
+        repository_id: sources.map(@(source) => source.id),
+        account_id: context.actor.id,
+      })
+      .where('created_at > ?', [db.now_ms() - _RECENT])
+      .order('id desc')
+      .limit(_SEARCHED)
+      .all()
+
+  for push in latest {
+    for change in push.refs {
+      var key = '${push.repository_id} ${change.ref}'
+
+      if change.ref.starts_with(_BRANCHES) and !found.contains(key) {
+        found[key] = {
+          repository_id: push.repository_id,
+          name: change.ref[_BRANCHES.length(),],
+          at: push.created_at,
+        }
+      }
+    }
+  }
+
+  return found.values()
+}
+
+# Whether a branch has commits that aren't in the branch it would be merged into.
+def _has_changes(context, target, home, commit) {
+  var folder = store.path_of(context.config, target.id)
+
+  # The commits of a fork may be unknown here.
+  return home != nil and
+      (refs.object(folder, commit) == nil or
+          !merges.is_ancestor(folder, commit, home.commit))
+}
+
+/**
+ * The branches that the current user pushed within the last hour and that don't
+ * have a pull request yet. This includes their fork of the repository.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns list: `{ repository, name, at, target }`, where `repository` has the
+ *    branch and `target` is the repository for the pull request
+ */
+def recent_branches(context, repository) {
+  if context.actor == nil or
+      repository.is_archived() or
+      repository.state != 'ready' or
+      repository.is_empty() {
+    return []
+  }
+
+  var fork = repositories.fork_of(context, context.actor, repository)
+  var sources = fork == nil ? [repository] : [repository, fork]
+  var target = target_of(context, repository)
+  var found = []
+  var home = nil
+
+  for pushed in _pushed(context, sources) {
+    var source = pushed.repository_id == repository.id ? repository : fork
+
+    if source.id == target.id and pushed.name == target.default_branch {
+      continue
+    }
+
+    var branch = refs.branch(
+      store.path_of(context.config, source.id),
+      pushed.name,
+    )
+
+    if branch == nil {
+      continue
+    }
+
+    var pull = pulls
+        .by_branch(context, source, [pushed.name])
+        .get(pushed.name, nil)
+
+    if pull != nil and (pull.is_open() or pull.head_commit == branch.commit) {
+      continue
+    }
+
+    if home == nil {
+      home = refs.branch(
+        store.path_of(context.config, target.id),
+        target.default_branch,
+      )
+    }
+
+    if !_has_changes(context, target, home, branch.commit) {
+      continue
+    }
+
+    found.append({
+      repository: source,
+      name: pushed.name,
+      at: pushed.at,
+      target,
+    })
+
+    if found.length() == _MOST {
+      break
+    }
+  }
+
+  return found
+}
+
+/**
+ * What Git shows after a push: the pull requests of the branches, or where to open
+ * one.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param list refs: the changes, from `pushes.read()`
+ * @returns list: lines of text
+ */
+def hints(context, repository, refs: list) {
+  var names = refs
+      .filter(
+        @(change) => change.after != store.NOTHING and
+            change.ref.starts_with(_BRANCHES),
+      )
+      .map(@(change) => change.ref[_BRANCHES.length(),])
+      .filter(@(name) => name != repository.default_branch)
+
+  # Someone who pushes many branches at once doesn't want a link for each.
+  if context.actor == nil or names.is_empty() or names.length() > _MOST {
+    return []
+  }
+
+  var target = target_of(context, repository)
+  var known = pulls.by_branch(context, repository, names)
+  var found = []
+
+  for name in names {
+    var pull = known.get(name, nil)
+    var is_open = pull != nil and pull.is_open()
+
+    found.extend([
+      is_open
+          ? 'View the pull request for ${name}:'
+          : 'Create a pull request for ${name}:',
+      '  ' +
+          context.config.url(
+            is_open
+                ? pull.path()
+                : form_path(target, target.default_branch, repository, name),
+          ),
+    ])
+  }
+
+  return found
+}
+
+/**
+ * Suggests a name for a new branch, such as `ada-patch-1`.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns string: a name that isn't in use
+ */
+def branch_name(context, repository) {
+  var start = '${context.actor.name}-patch-'
+  var names = refs.names(store.path_of(context.config, repository.id), 'branch')
+  var number = 1
+
+  while names.contains('${start}${number}') {
+    number++
+  }
+
+  return '${start}${number}'
+}
+
+/**
+ * Commits changes to a new branch of a fork. The branch starts at a branch of the
+ * original, even if the fork is behind.
+ *
+ * @param Context context
+ * @param Repository origin
+ * @param Repository fork
+ * @param dict given: as in `edits.commit()`. `branch` is the one of the original
+ *    and `new_branch` is required.
+ * @returns dict: `commit` and `branch`
+ * @throws Invalid
+ * @throws Conflict
+ */
+def commit(context, origin, fork, given: dict) {
+  access.check(context, origin, 'read')
+  edits.check(context, fork)
+
+  var start = refs.branch(
+    store.path_of(context.config, origin.id),
+    given.branch,
+  )
+
+  if start == nil {
+    raise NotFound("The branch ${given.branch} doesn't exist.")
+  }
+
+  pulls.bring(context, origin, fork, start.commit)
+
+  var values = given.clone()
+
+  values['start'] = start.commit
+
+  return edits.commit(context, fork, values)
+}

@@ -10,7 +10,12 @@ import .. .. ..domain.access
 import .. .. ..domain.code
 import .. .. ..domain.edits
 import .. .. ..domain.emails
+import .. .. ..domain.issues
 import .. .. ..domain.languages
+import .. .. ..domain.proposals
+import .. .. ..domain.pulls
+import .. .. ..domain.repositories
+import .. .. ..domain.requirements
 import .. .. ..errors { Conflict, Invalid, NotFound }
 import .. .. ..git.refs
 import .. .. ..git.store
@@ -62,6 +67,17 @@ def register(server, site) {
   )
 }
 
+# How the current user can change a branch: `write` for a branch they choose,
+# `branch` for only this one, because it belongs to a pull request that allows it,
+# or `fork` for a new branch of their fork.
+def _way_for(context, repository, branch) {
+  if access.can(context, repository, 'write') {
+    return 'write'
+  }
+
+  return pulls.allows_push(context, repository, branch) ? 'branch' : 'fork'
+}
+
 # The repository, the branch and the file in the address. Only branches can be
 # changed.
 def _find(visit, action) {
@@ -74,22 +90,25 @@ def _find(visit, action) {
   )
   var context = visit.context()
 
-  if !access.can(context, repository, 'write') {
-    raise NotFound(MISSING)
+  if repository.is_archived() {
+    raise Conflict('This repository is archived and read only.')
   }
-
-  edits.check(context, repository)
 
   # The first file of an empty repository creates the default branch.
   if repository.is_empty() {
-    if action != 'new' and action != 'upload' {
+    if (action != 'new' and action != 'upload') or
+        !access.can(context, repository, 'write') {
       raise NotFound(MISSING)
     }
+
+    edits.check(context, repository)
 
     var branch = repository.default_branch
 
     return {
       repository,
+      way: 'write',
+      fork: nil,
       place: code.Place(
         store.path_of(visit.site.config, repository.id),
         refs.Ref('branch', branch, store.NOTHING),
@@ -106,6 +125,18 @@ def _find(visit, action) {
     raise Conflict(
       'You can only change files on a branch. Choose a branch first.',
     )
+  }
+
+  var way = _way_for(context, repository, place.ref.name)
+  var fork = nil
+
+  if way == 'fork' {
+    # Blocked users can't open pull requests.
+    if !issues.rights(context, repository, nil).comment {
+      raise NotFound(MISSING)
+    }
+
+    fork = repositories.fork_of(context, visit.viewer, repository)
   }
 
   var entry = trees.find(place.folder, place.ref.commit, place.path)
@@ -142,7 +173,29 @@ def _find(visit, action) {
     }
   }
 
-  return { repository, place, entry, data }
+  return { repository, way, fork, place, entry, data }
+}
+
+# Whether the user first needs a fork that they can change. Shows how to get one.
+def _needs_fork(visit, found) {
+  if found.way != 'fork' or
+      (found.fork != nil and
+          found.fork.state == 'ready' and
+          !found.fork.is_archived()) {
+    return false
+  }
+
+  var repository = found.repository
+
+  common.show(visit, repository, 'propose.html', {
+    at: 'code',
+    under: 'Propose changes',
+    fork: found.fork,
+    next: common.with_query(visit, visit.request.path),
+    back: files.address_of(repository, found.place.ref.name, ''),
+  })
+
+  return true
 }
 
 def _show(visit, action, found, given, wrong) {
@@ -150,6 +203,10 @@ def _show(visit, action, found, given, wrong) {
   var repository = found.repository
   var values = files.values_for(visit, repository, place, 'tree')
   var branch = place.ref.name
+  var context = visit.context()
+  var needs_pull = found.way == 'write' and
+      !repository.is_empty() and
+      requirements.needs_pull(context, repository, branch)
   var shown = {
     path: action == 'new' or action == 'upload'
         ? place.path.is_empty() ? '' : place.path + '/'
@@ -157,8 +214,13 @@ def _show(visit, action, found, given, wrong) {
     content: found.data == nil ? '' : found.data.to_string(),
     message: '',
     description: '',
-    target: 'same',
-    new_branch: '',
+    target: needs_pull ? 'new' : 'same',
+    new_branch: found.way == 'branch' or repository.is_empty()
+        ? ''
+        : proposals.branch_name(
+            context,
+            found.fork == nil ? repository : found.fork,
+          ),
   }
 
   shown.extend(given)
@@ -183,6 +245,9 @@ def _show(visit, action, found, given, wrong) {
     given: shown,
     wrong,
     is_first: repository.is_empty(),
+    way: found.way,
+    fork: found.fork,
+    needs_pull,
     grammar: language == nil ? nil : language.grammar,
     was: found.entry == nil ? '' : found.entry.id,
     address:
@@ -191,7 +256,7 @@ def _show(visit, action, found, given, wrong) {
     back:
         '/${repository.path()}/${found.entry == nil or found.entry.is_folder() ? "tree" : "blob"}/${client.encoded_path(branch)}' +
         (place.path.is_empty() ? '' : '/' + client.encoded_path(place.path)),
-    email: emails.for_commits(visit.context(), visit.viewer),
+    email: emails.for_commits(context, visit.viewer),
     default_message: action == 'delete'
         ? 'Delete ${place.path.split("/").last()}'
         : action == 'upload'
@@ -214,6 +279,12 @@ def _show(visit, action, found, given, wrong) {
 }
 
 def _open(visit, action) {
+  var found = _find(visit, action)
+
+  if _needs_fork(visit, found) {
+    return
+  }
+
   var given = {}
 
   # Links can suggest a name for a new file, such as `LICENSE`.
@@ -221,7 +292,7 @@ def _open(visit, action) {
     given['path'] = visit.query('name')
   }
 
-  _show(visit, action, _find(visit, action), given, {})
+  _show(visit, action, found, given, {})
 }
 
 # The text of a form has `\r\n` line breaks. The file keeps the ones it had.
@@ -288,8 +359,39 @@ def _changes_from(visit, action, found, form) {
   ]
 }
 
+# Commits the changes where the user can, and returns the repository with the
+# commit as well.
+def _commit(visit, found, given, changes, message) {
+  var context = visit.context()
+  var is_new = given.target == 'new' or found.way == 'fork'
+  var name = given.get('new_branch', '').trim()
+
+  if is_new and name.is_empty() {
+    raise Invalid('Enter a branch name.', 'new_branch')
+  }
+
+  var values = {
+    branch: found.place.ref.name,
+    new_branch: is_new ? name : nil,
+    message,
+    description: given.get('description', ''),
+    changes,
+  }
+  var source = found.way == 'fork' ? found.fork : found.repository
+  var made = found.way == 'fork'
+      ? proposals.commit(context, found.repository, source, values)
+      : edits.commit(context, source, values)
+
+  return { source, is_new, branch: made.branch, commit: made.commit }
+}
+
 def _save(visit, action) {
   var found = _find(visit, action)
+
+  if _needs_fork(visit, found) {
+    return
+  }
+
   var form = visit.form()
   var given = { target: form.get('target', 'same') }
 
@@ -302,19 +404,30 @@ def _save(visit, action) {
   visit.attempt(
     @{
       var changes = _changes_from(visit, action, found, form)
-      var made = edits.commit(visit.context(), found.repository, {
-        branch: found.place.ref.name,
-        new_branch: given.target == 'new'
-            ? given.get('new_branch', '').trim()
-            : nil,
-        message: given.get('message', '').trim().is_empty() and
-                action == 'upload' and
-                changes.length() == 1
-            ? 'Add ${changes[0].path.split("/").last()}'
-            : given.get('message', ''),
-        description: given.get('description', ''),
-        changes,
-      })
+      var message = given.get('message', '')
+
+      if message.trim().is_empty() and
+          action == 'upload' and
+          changes.length() == 1 {
+        message = 'Add ${changes[0].path.split("/").last()}'
+      }
+
+      var made = _commit(visit, found, given, changes, message)
+
+      # A new branch is usually for a pull request.
+      if made.is_new {
+        visit.go(
+          proposals.form_path(
+            found.repository,
+            found.place.ref.name,
+            made.source,
+            made.branch,
+          ),
+        )
+
+        return
+      }
+
       var start = '/${found.repository.path()}'
       var name = client.encoded_path(made.branch)
 

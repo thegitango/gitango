@@ -1,0 +1,976 @@
+import json
+import test { * }
+
+import ..app.db
+import ..app.domain.blocks
+import ..app.domain.collaborators
+import ..app.domain.comments
+import ..app.domain.edits
+import ..app.domain.issues
+import ..app.domain.pulls
+import ..app.domain.repositories
+import ..app.domain.review_threads
+import ..app.domain.reviews
+import ..app.domain.rulesets
+import ..app.domain.statuses
+import ..app.git.refs
+import ..app.git.store
+import ..app.git.trees
+import ._support.browser { Browser }
+import ._support.databases { TestDatabase, label, servers }
+import ._support.gitango { Gitango }
+import ._support.people { PASSWORD, make, visitor, with_mail }
+import ._support.work { finish_jobs }
+
+# A file with the lines "line 1" to "line 30", and some of them changed.
+def lines(changes) {
+  var all = []
+
+  for number in 1..31 {
+    all.append(
+      changes != nil and changes.contains('${number}')
+          ? changes['${number}']
+          : 'line ${number}',
+    )
+  }
+
+  return '\n'.join(all) + '\n'
+}
+
+for each in servers() {
+  var server = each
+
+  describe('Pull request pages on ${label(server)}', @{
+    var database = nil
+    var gitango = nil
+    var conn = nil
+    var settings = nil
+    var context = nil
+    var by = nil
+    var engine = nil
+    var pages = nil
+    var guest = nil
+
+    before_all(@{
+      database = TestDatabase(server)
+      gitango = Gitango(database.settings())
+      conn = db.open(database.config())
+      settings = with_mail(database, { url: gitango.url })
+    })
+
+    after_all(@{
+      if conn != nil {
+        conn.close()
+      }
+
+      if gitango != nil {
+        gitango.stop()
+      }
+
+      database.remove()
+    })
+
+    # Ada owns the repository, Ben can write, and Dee can only read.
+    before_each(@{
+      for table in [
+        'sessions',
+        'rate_limits',
+        'held_names',
+        'jobs',
+        'mails',
+        'repositories',
+        'accounts',
+      ] {
+        conn.delete(table)
+      }
+
+      context = visitor(conn, settings)
+      by = {}
+      pages = {}
+
+      for name in ['ada', 'ben', 'dee'] {
+        by[name] = context.acting(make(context, name))
+      }
+
+      engine = repositories.create(by.ada, {
+        name: 'engine',
+        visibility: 'public',
+        readme: true,
+      })
+      collaborators.put(by.ada, engine, by.ben.actor, 'write', by.ada.actor)
+      save('ada', 'main', { 'pump.txt': lines() }, 'Add the pump')
+      guest = Browser(gitango.url)
+    })
+
+    after_each(@{
+      guest.close()
+
+      for browser in pages.values() {
+        browser.close()
+      }
+    })
+
+    # The browser of a user, who signs in the first time.
+    def page_of(name) {
+      if !pages.contains(name) {
+        var browser = Browser(gitango.url)
+
+        browser.open('/sign-in')
+        browser.send('/sign-in', { login: name, password: PASSWORD })
+        pages[name] = browser
+      }
+
+      return pages[name]
+    }
+
+    def folder() {
+      return store.path_of(database.config(), engine.id)
+    }
+
+    # Commits files to a branch, which is created if it doesn't exist.
+    def save(name, branch, files, message) {
+      var is_new = refs.branch(folder(), branch) == nil
+      var given = {
+        branch: is_new ? 'main' : branch,
+        message,
+        changes: files.keys().map(
+          @(path) => files[path] == nil
+              ? { path, is_deleted: true }
+              : { path, content: files[path].to_bytes() },
+        ),
+      }
+
+      if is_new {
+        given['new_branch'] = branch
+      }
+
+      var made = edits.commit(by[name], engine, given).commit
+
+      finish_jobs(conn, settings)
+
+      return made
+    }
+
+    def open(name, branch, more) {
+      var given = { title: 'Stop the leak', head: branch }
+
+      if more != nil {
+        given.extend(more)
+      }
+
+      return pulls.create(by[name], engine, given)
+    }
+
+    def again(pull) {
+      return pulls.numbered(by.ada, engine, pull.issue.number)
+    }
+
+    def titles(browser, selector) {
+      return browser.document
+          .query_selector_all(selector)
+          .map(@(found) => found.text_content().replace('/\\s+/', ' ').trim())
+    }
+
+    # Whether a page has a form for an address.
+    def has_form(browser, action) {
+      return browser.document.query_selector('form[action="${action}"]') != nil
+    }
+
+    it('show a pull request', @{
+      save('ben', 'fix', {
+        'pump.txt': lines({ '5': 'line five' }),
+      }, 'Fix it')
+
+      var pull = open('ben', 'fix', { body: 'It **leaks**.' })
+      var page = pull.path()
+
+      for path in [
+        '',
+        '/commits',
+        '/checks',
+        '/files',
+        '/files/${pull.head_commit}',
+        '/box',
+      ] {
+        for browser in [guest, page_of('ada'), page_of('dee')] {
+          expect(browser.open(page + path)).to_be(200)
+        }
+      }
+    })
+
+    describe('propose changes', @{
+      var change = {
+        content: lines({ '5': 'line five' }),
+        message: 'Fix it',
+        new_branch: 'dee-patch-1',
+      }
+
+      it('from a fork', @{
+        var page = page_of('dee')
+        var address = '/ada/engine/edit/main/pump.txt'
+
+        page.open('/ada/engine/blob/main/pump.txt')
+        expect(page.document.query_selector('a[href="${address}"]')).not
+            .to_be_nil()
+        guest.open('/ada/engine/blob/main/pump.txt')
+        expect(guest.document.query_selector('a[href="${address}"]'))
+            .to_be_nil()
+
+        page.open(address)
+        page.send('/ada/engine/fork')
+        expect(page.path).to_be(address)
+        finish_jobs(conn, settings)
+
+        # The branch starts at the latest commit of the original, which the fork
+        # doesn't have yet.
+        var latest = save('ada', 'main', { 'new.txt': 'new\n' }, 'Add a file')
+
+        page.open(address)
+        expect(page.read('main h2')).to_be('Propose changes')
+        page.send(address, change)
+        expect(page.path)
+            .to_be('/ada/engine/compare/main...dee%3Adee-patch-1?expand=1')
+        page.send('/ada/engine/compare/main...dee%3Adee-patch-1')
+        expect(page.path).to_be('/ada/engine/pull/1')
+
+        var pull = pulls.numbered(by.ada, engine, 1)
+
+        expect(pull.issue.title).to_be('Fix it')
+        expect(pull.start_commit).to_be(latest)
+        expect(pull.head_repository.path()).to_be('dee/engine')
+
+        # People with write access can change the branch of the pull request, but
+        # can't create another one in the fork.
+        var theirs = '/dee/engine/edit/dee-patch-1/pump.txt'
+        var other = page_of('ben')
+
+        other.open('/dee/engine/blob/dee-patch-1/pump.txt')
+        expect(other.document.query_selector('a[href="${theirs}"]')).not
+            .to_be_nil()
+        other.open(theirs)
+        expect(other.document.query_selector('input[name="new_branch"]'))
+            .to_be_nil()
+        other.send(theirs, {
+          content: lines({ '5': 'five' }),
+          message: 'Shorten',
+        })
+        expect(other.path).to_be('/dee/engine/blob/dee-patch-1/pump.txt')
+        other.open('/dee/engine/edit/main/pump.txt')
+        expect(other.read('h1'))
+            .to_be('Fork this repository to propose changes')
+      })
+
+      it('with a new branch if the rules require a pull request', @{
+        rulesets.create(by.ada, engine, {
+          name: 'Main',
+          target: 'branch',
+          include: ['main'],
+          rules: {
+            pull_request: { approvals: 0 },
+          },
+        })
+
+        var page = page_of('ben')
+        var address = '/ada/engine/edit/main/pump.txt'
+
+        page.open(address)
+        expect(
+          page.document
+              .query_selector('input[value="same"]')
+              .has_attribute('disabled'),
+        )
+            .to_be(true)
+        expect(
+          page.document
+              .query_selector('input[name="new_branch"]')
+              .get_attribute('value'),
+        )
+            .to_be('ben-patch-1')
+        page.send(address, change)
+        expect(page.path)
+            .to_be('/ada/engine/compare/main...dee-patch-1?expand=1')
+      })
+
+      it('only if the author is not blocked', @{
+        blocks.add(by.ada, by.ada.actor, by.dee.actor)
+        expect(page_of('dee').open('/ada/engine/edit/main/pump.txt')).to_be(404)
+      })
+
+      it('for branches that were pushed recently', @{
+        save('ben', 'fix', {
+          'pump.txt': lines({ '5': 'five' }),
+        }, 'Fix it')
+
+        var page = page_of('ben')
+        var form = '/ada/engine/compare/main...fix?expand=1'
+        var offers = @(path) {
+          page.open(path)
+
+          return page.document.query_selector('.recent a[href="${form}"]') !=
+              nil
+        }
+
+        expect(offers('/ada/engine')).to_be(true)
+        expect(offers('/ada/engine/pulls')).to_be(true)
+        page_of('ada').open('/ada/engine')
+        expect(titles(page_of('ada'), '.recent')).to_be([])
+
+        page.open('/ada/engine/branches')
+        expect(page.document.query_selector('.item a[href="${form}"]')).not
+            .to_be_nil()
+        open('ben', 'fix')
+        expect(offers('/ada/engine')).to_be(false)
+        page.open('/ada/engine/branches')
+        expect(titles(page, '.branch-pull')).to_be(['Open #1'])
+        expect(page.document.query_selector('.item a[href="${form}"]'))
+            .to_be_nil()
+      })
+    })
+
+    it('send the changes as text', @{
+      save('ben', 'fix', {
+        'pump.txt': lines({ '5': 'five' }),
+      }, 'Fix it')
+
+      var pull = open('ben', 'fix')
+
+      guest.open('/ada/engine/pull/1.diff')
+      expect(guest.answer.as_text()).to_start_with('diff --git')
+      expect(guest.answer.as_text()).to_contain('\n+five\n')
+      guest.open('/ada/engine/pull/1.patch')
+      expect(guest.answer.as_text()).to_start_with('From ${pull.head_commit}')
+      expect(guest.open('/ada/engine/pull/2.diff')).to_be(404)
+    })
+
+    describe('open a pull request', @{
+      before_each(@{
+        save('ben', 'fix', {
+          'pump.txt': lines({ '5': 'five' }),
+        }, 'Fix it')
+      })
+
+      it('from the comparison', @{
+        var page = page_of('ben')
+        var address = '/ada/engine/compare/main...fix'
+
+        page.open(address)
+        expect(
+          page.document.query_selector('a[href="${address}?expand=1"]'),
+        ).not.to_be_nil()
+        page.open('${address}?expand=1&title=A%20title&labels=bug')
+        page.send(address, {
+          body: 'Closes the gap.',
+          people: 'ada',
+          reviewers: 'ada',
+        })
+        expect(page.path).to_be('/ada/engine/pull/1')
+
+        var pull = pulls.numbered(by.ada, engine, 1)
+
+        expect(pull.issue.title).to_be('A title')
+        expect(pull.issue.body).to_be('Closes the gap.')
+        expect(pull.issue.labels.map(@(label) => label.name)).to_equal(['bug'])
+        expect(pull.issue.assignees.map(@(account) => account.name))
+            .to_equal(['ada'])
+        expect(reviews.requests_of(by.ada, pull)[0].account.name).to_be('ada')
+        page.open(address)
+        expect(
+          page.document.query_selector('main a[href="/ada/engine/pull/1"]'),
+        ).not.to_be_nil()
+      })
+
+      it('as a draft', @{
+        var page = page_of('ben')
+        var address = '/ada/engine/compare/main...fix'
+
+        page.open('${address}?expand=1')
+        page.send(address, { title: 'Try this', draft: 'yes' })
+        expect(page.text()).to_contain('This pull request is a draft')
+        page.send('/ada/engine/pull/1/draft', { draft: 'no' })
+        expect(page.text()).not.to_contain('This pull request is a draft')
+        page.send('/ada/engine/pull/1/draft', { draft: 'yes' })
+        expect(pulls.numbered(by.ada, engine, 1).is_draft).to_be_true()
+      })
+
+      it('with the template of the repository', @{
+        save('ada', 'main', {
+          '.github/pull_request_template.md': 'What changed?',
+        }, 'Add a template')
+
+        var page = page_of('ben')
+
+        page.open('/ada/engine/compare/main...fix?expand=1')
+        expect(page.read('textarea[name="body"]')).to_be('What changed?')
+      })
+
+      it('and keep the text if something is wrong', @{
+        var page = page_of('ben')
+        var address = '/ada/engine/compare/main...fix'
+
+        page.open('${address}?expand=1')
+        expect(page.send(address, { title: '', body: 'A long text' }))
+            .to_be(422)
+        expect(page.read('textarea[name="body"]')).to_be('A long text')
+      })
+
+      it('only when signed in', @{
+        guest.open('/ada/engine/compare/main...fix?expand=1')
+        expect(guest.path).to_start_with('/sign-in')
+      })
+    })
+
+    describe('merge', @{
+      var pull = nil
+      var home = nil
+
+      before_each(@{
+        save('ben', 'fix', {
+          'pump.txt': lines({ '5': 'five' }),
+        }, 'Fix it')
+        pull = open('ben', 'fix')
+        home = pull.path()
+      })
+
+      for method in ['merge', 'squash', 'rebase'] {
+        var way = method
+
+        it('with ${way}', @{
+          var page = page_of('ben')
+
+          page.open(home)
+          page.send('${home}/merge', { method: way })
+          expect(page.path).to_be(home)
+          expect(page.text()).to_contain('Pull request merged')
+          expect(again(pull).method).to_be(way)
+        })
+      }
+
+      it('and clean up', @{
+        var page = page_of('ben')
+
+        page.open(home)
+        page.send('${home}/merge')
+        page.send('${home}/branch/delete')
+        expect(page.text()).to_contain('Branch deleted.')
+        expect(refs.branch(folder(), 'fix')).to_be_nil()
+        page.send('${home}/branch/restore')
+        expect(page.text()).to_contain('Branch restored.')
+        expect(refs.branch(folder(), 'fix')).not.to_be_nil()
+      })
+
+      it('and undo or copy the changes', @{
+        edits.create_branch(by.ada, engine, { name: 'stable', from: 'main' })
+
+        var page = page_of('ben')
+
+        page.open(home)
+        page.send('${home}/merge')
+        page.send('${home}/copy', { target: 'stable' })
+        expect(page.path).to_be('/ada/engine/pull/2')
+        expect(pulls.numbered(by.ada, engine, 2).base_branch).to_be('stable')
+        page.open(home)
+        page.send('${home}/revert')
+        expect(page.path).to_be('/ada/engine/pull/3')
+        expect(page.read('h1')).to_contain('Revert')
+      })
+
+      it('only with write access', @{
+        for browser in [guest, page_of('dee')] {
+          browser.open(home)
+          expect(has_form(browser, '${home}/merge')).to_be(false)
+          expect(has_form(browser, '${home}/draft')).to_be(false)
+        }
+
+        for action in ['merge', 'update', 'draft', 'branch/delete', 'revert'] {
+          expect([403, 409]).to_contain(
+            page_of('dee').try_to('${home}/${action}', {
+              method: 'merge',
+              commit: pull.head_commit,
+            }),
+          )
+        }
+
+        expect(again(pull).is_open()).to_be_true()
+      })
+
+      it('when the requirements are met', @{
+        repositories.edit(by.ada, engine, { allows_auto_merge: true })
+        rulesets.create(by.ada, engine, {
+          name: 'Main',
+          include: ['main'],
+          rules: {
+            pull_request: { approvals: 1 },
+          },
+          bypasses: [
+            { level: 'admin', is_for_pulls: true },
+          ],
+        })
+
+        var page = page_of('ben')
+
+        page.open(home)
+        expect(
+          page.text(),
+        ).to_contain('An approval from someone with write access is required.')
+        expect(has_form(page, '${home}/merge')).to_be(false)
+        page.send('${home}/auto-merge', { method: 'squash' })
+        expect(page.text()).to_contain('Auto merge is enabled')
+        page.send('${home}/auto-merge/stop')
+        expect(page.text()).not.to_contain('Auto merge is enabled')
+        page.send('${home}/auto-merge', { method: 'squash' })
+
+        # An administrator can merge it anyway, but has to say so.
+        var boss = page_of('ada')
+
+        boss.open(home)
+        expect(
+          boss.try_to('${home}/merge', {
+            method: 'merge',
+            commit: pull.head_commit,
+          }),
+        )
+            .not
+            .to_be(302)
+        expect(again(pull).is_open()).to_be_true()
+
+        boss.open('${home}/files')
+        boss.send('${home}/reviews', { state: 'approved' })
+        finish_jobs(conn, settings)
+        expect(again(pull).method).to_be('squash')
+      })
+
+      it('and bypass the rules', @{
+        rulesets.create(by.ada, engine, {
+          name: 'Main',
+          include: ['main'],
+          rules: {
+            pull_request: { approvals: 1 },
+          },
+          bypasses: [
+            { level: 'admin', is_for_pulls: true },
+          ],
+        })
+
+        var page = page_of('ada')
+
+        page.open(home)
+        page.send('${home}/merge', { method: 'rebase' })
+        expect(page.text()).to_contain('Pull request merged')
+        expect(rulesets.results(by.ada, engine, 'bypassed', 1, 10).total)
+            .to_be(1)
+      })
+
+      it('with the merge queue', @{
+        rulesets.create(by.ada, engine, {
+          name: 'Main',
+          include: ['main'],
+          rules: {
+            checks: {
+              names: ['test'],
+            },
+            merge_queue: {},
+          },
+        })
+        statuses.add(by.ada, engine, pull.head_commit, {
+          state: 'success',
+          context: 'test',
+        })
+
+        var page = page_of('ben')
+
+        page.open(home)
+        page.send('${home}/queue')
+        expect(page.text()).to_contain('In the merge queue')
+        finish_jobs(conn, settings)
+        page.open('/ada/engine/pulls')
+        expect(
+          page.document.query_selector('a[href="/ada/engine/queue/main"]'),
+        ).not.to_be_nil()
+        page.open('/ada/engine/queue/main')
+        expect(page.text()).to_contain('Stop the leak')
+        expect(page.text()).to_contain('1 without a result')
+        expect(guest.open('/ada/engine/queue/main')).to_be(200)
+        expect(has_form(guest, '${home}/queue/remove')).to_be(false)
+        page.send('${home}/queue/remove')
+        expect(page.path).to_be('/ada/engine/queue/main')
+        expect(page.text()).to_contain('The merge queue is empty')
+        expect(guest.open('/ada/engine/queue/other')).to_be(404)
+      })
+    })
+
+    it('change the title and the base branch', @{
+      edits.create_branch(by.ada, engine, { name: 'next', from: 'main' })
+      save('ben', 'fix', {
+        'pump.txt': lines({ '5': 'five' }),
+      }, 'Fix it')
+
+      var pull = open('ben', 'fix')
+      var page = page_of('ben')
+
+      page.open(pull.path())
+      page.send('${pull.path()}/edit', { title: 'Tighten it', base: 'next' })
+      expect(page.read('h1')).to_start_with('Tighten it')
+      expect(again(pull).base_branch).to_be('next')
+      page.send('${pull.path()}/edit', { base: 'missing' })
+      expect(page.text()).to_contain("The branch missing doesn't exist")
+    })
+
+    it('update the branch', @{
+      save('ben', 'fix', {
+        'pump.txt': lines({ '5': 'five' }),
+      }, 'Fix it')
+
+      var pull = open('ben', 'fix')
+
+      save('ada', 'main', { 'new.txt': 'new\n' }, 'Add a file')
+
+      var page = page_of('ben')
+
+      page.open(pull.path())
+      page.send('${pull.path()}/update', { method: 'merge' })
+      expect(page.text()).to_contain('Branch updated.')
+      expect(again(pull).commits).to_be(2)
+    })
+
+    it('resolve conflicts', @{
+      save('ben', 'fix', {
+        'pump.txt': lines({ '5': 'five' }),
+      }, 'Fix it')
+
+      var pull = open('ben', 'fix')
+
+      save('ada', 'main', {
+        'pump.txt': lines({ '5': 'cinq' }),
+      }, 'Translate')
+
+      var page = page_of('ben')
+      var address = '${pull.path()}/conflicts'
+
+      page.open(address)
+      expect(page.read('textarea[name="text"]')).to_contain('<<<<<<<')
+      expect(page.send(address)).to_be(422)
+      page.send(address, {
+        text: lines({ '5': 'fünf' }),
+      })
+      expect(page.path).to_be(pull.path())
+      expect(page.text()).to_contain('Conflicts resolved.')
+      expect(page_of('dee').open(address)).to_be(403)
+    })
+
+    describe('review', @{
+      var pull = nil
+      var home = nil
+      var ben = nil
+      var ada = nil
+
+      before_each(@{
+        save('ben', 'fix', {
+          'pump.txt': lines({ '5': 'five' }),
+        }, 'Fix it')
+        pull = open('ben', 'fix')
+        home = pull.path()
+        ben = page_of('ben')
+        ada = page_of('ada')
+        ben.open('${home}/files')
+        ada.open('${home}/files')
+      })
+
+      def about_line(body, more) {
+        var values = {
+          path: 'pump.txt',
+          side: 'new',
+          line: '5',
+          body,
+          next: '${home}/files',
+        }
+
+        if more != nil {
+          values.extend(more)
+        }
+
+        return values
+      }
+
+      it('with conversations about lines', @{
+        ada.send('${home}/threads', about_line('Why **five**?'))
+        expect(ada.path).to_start_with('${home}/files')
+        expect(titles(ada, '.thread .markdown strong')).to_be(['five'])
+
+        var thread = review_threads.of(by.ada, pull)[0]
+        var address = '${home}/threads/${thread.id}'
+
+        # Scripts get the new conversation back.
+        var answer = ben.fetch(address, {
+          body: 'Because',
+          next: '${home}/files',
+        })
+
+        expect(answer.status).to_be(200)
+        expect(json.encode(answer.said)).to_contain('Because')
+        ben.open(home)
+        expect(titles(ben, '.thread .markdown')).to_be(['Why five?', 'Because'])
+        ben.send('${address}/resolve', { resolved: 'yes' })
+        expect(titles(ben, '.thread .label')).to_contain('Resolved')
+        expect(page_of('dee').open('${home}/files')).to_be(200)
+        expect(page_of('dee').try_to('${address}/resolve', { resolved: 'no' }))
+            .to_be(403)
+      })
+
+      it('and submit all comments at once', @{
+        ada.fetch('${home}/threads', about_line('First', { in_review: 'yes' }))
+        ada.fetch(
+          '${home}/threads',
+          about_line('Second', { line: '6', in_review: 'yes' }),
+        )
+        ben.open(home)
+        expect(ben.text()).not.to_contain('First')
+        ada.open('${home}/files')
+        expect(ada.read('[data-pending]')).to_be('2')
+        ada.send('${home}/reviews', {
+          state: 'changes_requested',
+          body: 'Two questions',
+        })
+        expect(ada.path).to_start_with('${home}#review-')
+        ben.open(home)
+        expect(ben.text()).to_contain('Two questions')
+        expect(ben.text()).to_contain('requested changes')
+        expect(ben.text()).to_contain('Second')
+      })
+
+      it('and change their mind', @{
+        ada.fetch('${home}/threads', about_line('First', { in_review: 'yes' }))
+        ada.open('${home}/files')
+        ada.send('${home}/reviews/discard')
+        expect(ada.text()).to_contain('Review deleted.')
+        expect(review_threads.of(by.ada, pull)).to_be([])
+      })
+
+      it('and dismiss a review', @{
+        ada.send('${home}/reviews', { state: 'changes_requested', body: 'No' })
+
+        var review = reviews.of(by.ada, pull)[0]
+        var address = '${home}/reviews/${review.id}/dismiss'
+
+        expect(page_of('dee').open(home)).to_be(200)
+        expect(has_form(page_of('dee'), address)).to_be(false)
+        ada.send(address, { message: 'Talked about it' })
+        expect(ada.text()).to_contain('Talked about it')
+      })
+
+      it('but not their own pull request', @{
+        expect(
+          ben.document
+              .query_selector('input[value="approved"]')
+              .has_attribute('disabled'),
+        )
+            .to_be(true)
+        ben.send('${home}/reviews', { state: 'approved' })
+        expect(ben.text()).to_contain("can't approve your own pull request")
+      })
+
+      it('and remember viewed files', @{
+        ada.fetch('${home}/viewed', { path: 'pump.txt', viewed: 'yes' })
+        ada.open('${home}/files')
+        expect(ada.read('[data-viewed-count]')).to_be('1')
+        save('ben', 'fix', {
+          'pump.txt': lines({ '5': 'fifth' }),
+        }, 'Again')
+        ada.open('${home}/files')
+        expect(ada.read('[data-viewed-count]')).to_be('0')
+      })
+
+      it('and look at a part of the changes', @{
+        var first = pull.head_commit
+
+        save('ben', 'fix', {
+          'pump.txt': lines({ '5': 'fifth' }),
+        }, 'Again')
+
+        var last = again(pull).head_commit
+
+        for range in [first, last, '${first}..${last}'] {
+          expect(guest.open('${home}/files/${range}')).to_be(200)
+          expect(guest.text()).to_contain('a part of the changes')
+        }
+
+        expect(guest.open('${home}/files/${"ab" * 20}')).to_be(404)
+        expect(guest.open('${home}/files/x')).to_be(404)
+      })
+
+      it('and apply suggestions', @{
+        ada.send('${home}/threads', about_line('```suggestion\nfifth\n```'))
+        ben.open(home)
+
+        var key = ben.document
+            .query_selector('input[name="suggestions"]')
+            .get_attribute('value')
+
+        ben.send('${home}/suggestions', { only: key, title: 'Use the number' })
+        expect(ben.text()).to_contain('Suggestions applied.')
+        expect(ben.text()).to_contain('Use the number')
+        expect(ben.text()).to_contain('Applied in')
+        expect(again(pull).commits).to_be(2)
+      })
+
+      it('when asked', @{
+        ben.open(home)
+        ben.send('${home}/reviewers', { reviewers: 'ada' })
+        expect(titles(ben, '.reviewers .name')).to_be(['ada'])
+        ada.send('${home}/reviews', { state: 'approved' })
+        ben.open(home)
+        ben.send('${home}/reviewers/ask', { reviewer: 'ada' })
+        expect(
+          reviews.requests_of(by.ada, pull).map(@(request) => request.name()),
+        ).to_equal(['ada'])
+        ben.send('${home}/reviewers', { reviewers: nil })
+        expect(reviews.requests_of(by.ada, pull)).to_be([])
+      })
+    })
+
+    describe('find pull requests', @{
+      before_each(@{
+        for number in 1..4 {
+          save('ben', 'fix-${number}', {
+            'file-${number}.txt': 'new\n',
+          }, 'Fix ${number}')
+          open(number == 3 ? 'ada' : 'ben', 'fix-${number}', {
+            title: 'Fix number ${number}',
+            is_draft: number == 2,
+          })
+        }
+
+        issues.create(by.ada, engine, { title: 'Just an issue' })
+      })
+
+      it('of a repository', @{
+        var found = @(query) {
+          guest.open('/ada/engine/pulls${query}')
+
+          return titles(guest, '.issue-row .name')
+        }
+
+        expect(found(''))
+            .to_be(['Fix number 3', 'Fix number 2', 'Fix number 1'])
+        expect(found('?q=is%3Aopen%20draft%3Atrue')).to_be(['Fix number 2'])
+        expect(found('?q=author%3Aada')).to_be(['Fix number 3'])
+        guest.open('/ada/engine/issues')
+        expect(titles(guest, '.issue-row .name')).to_be(['Just an issue'])
+      })
+
+      it('of everyone', @{
+        var found = @(query) {
+          var page = page_of('ben')
+
+          page.open('/pulls${query}')
+
+          return titles(page, '.issue-row .name')
+        }
+
+        reviews.request(by.ada, pulls.numbered(by.ada, engine, 3), ['ben'])
+        expect(found('')).to_be(['Fix number 2', 'Fix number 1'])
+        expect(found('?view=review-requests')).to_be(['Fix number 3'])
+      })
+
+      it('and close several at once', @{
+        var page = page_of('ben')
+
+        page.open('/ada/engine/pulls')
+        page.send('/ada/engine/pulls/change', {
+          numbers: ['1', '2'],
+          action: 'close',
+        })
+        expect(page.path).to_start_with('/ada/engine/pulls')
+        expect(titles(page, '.issue-row .name')).to_be(['Fix number 3'])
+      })
+
+      it('and save a search', @{
+        var page = page_of('ben')
+
+        page.open('/ada/engine/pulls?q=draft%3Atrue')
+        page.send('/ada/engine/pulls/searches', { name: 'Drafts' })
+        expect(
+          page.document.query_selector(
+            'a[href="/ada/engine/pulls?q=draft%3Atrue"]',
+          ),
+        )
+            .not
+            .to_be_nil()
+        page.open('/ada/engine/issues')
+        expect(page.text()).not.to_contain('Drafts')
+      })
+    })
+
+    it('show checks and pull requests with a commit', @{
+      var commit = save('ben', 'fix', {
+        'pump.txt': lines({ '5': 'five' }),
+      }, 'Fix it')
+
+      open('ben', 'fix')
+      statuses.add(by.ada, engine, commit, {
+        state: 'failure',
+        context: 'test',
+        description: '1 of 12 tests failed',
+      })
+      guest.open('/ada/engine/commit/${commit}')
+      expect(guest.read('#checks h2')).to_be('Some checks failed')
+      expect(guest.text()).to_contain('1 of 12 tests failed')
+      guest.open('/ada/engine/commit/${commit}/refs')
+      expect(guest.document.query_selector('a[href="/ada/engine/pull/1"]')).not
+          .to_be_nil()
+      guest.open('/ada/engine/pull/1/checks')
+      expect(guest.text()).to_contain('1 of 12 tests failed')
+    })
+
+    it('show which pull requests close an issue', @{
+      issues.create(by.ada, engine, { title: 'A leak' })
+      save('ben', 'fix', {
+        'pump.txt': lines({ '5': 'five' }),
+      }, 'Fix it')
+      open('ben', 'fix', { body: 'Closes #1' })
+      guest.open('/ada/engine/issues/1')
+      expect(
+        guest.document.query_selector('aside a[href="/ada/engine/pull/2"]'),
+      ).not.to_be_nil()
+      guest.open('/ada/engine/pull/2')
+      expect(
+        guest.document.query_selector('aside a[href="/ada/engine/issues/1"]'),
+      ).not.to_be_nil()
+    })
+
+    it('show problems of the code owners file', @{
+      save('ada', 'main', {
+        '.github/CODEOWNERS': '* @ben\n/docs @nobody\n',
+      }, 'Add owners')
+
+      var address = '/ada/engine/blob/main/.github/CODEOWNERS'
+
+      page_of('ben').open(address)
+      expect(page_of('ben').text()).to_contain("@nobody doesn't exist")
+      guest.open(address)
+      expect(guest.text()).not.to_contain("@nobody doesn't exist")
+    })
+
+    it('change how pull requests can be merged', @{
+      var page = page_of('ada')
+      var address = '/ada/engine/settings/pulls'
+
+      page.open('/ada/engine/settings')
+      page.send(address, {
+        allows_merge: nil,
+        merge_method: 'squash',
+        squash_title: 'title',
+        deletes_merged: '1',
+      })
+      expect(page.text()).to_contain('Changes saved.')
+      engine = repositories.by_id(by.ada, engine.id)
+      expect(engine.allows_merge).to_be_false()
+      expect(engine.merge_method).to_be('squash')
+      expect(engine.squash_title).to_be('title')
+      expect(engine.deletes_merged).to_be_true()
+      expect(page.send(address, { allows_squash: nil, allows_rebase: nil }))
+          .to_be(422)
+      expect(page.text()).to_contain('Select at least one way to merge.')
+      expect(page_of('ben').try_to(address)).to_be(404)
+    })
+  })
+}

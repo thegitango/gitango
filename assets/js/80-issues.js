@@ -35,6 +35,39 @@
     show();
   }
 
+  // Links to a comment open the parts around it, such as a resolved
+  // conversation. The middle of a long timeline is only loaded for them.
+  const follow = () => {
+    const found = location.hash.match(
+      /^#(comment|review|review-comment)-(\d+)$/,
+    );
+
+    if (!found) {
+      return;
+    }
+
+    const target = document.getElementById(location.hash.slice(1));
+
+    if (target) {
+      let part = target.closest('details:not([open])');
+
+      while (part) {
+        part.open = true;
+        part = part.parentElement.closest('details:not([open])');
+      }
+
+      target.scrollIntoView();
+    } else if (
+      document.querySelector('.timeline-gap') &&
+      !new URLSearchParams(location.search).has(found[1])
+    ) {
+      location.replace(`?${found[1]}=${found[2]}${location.hash}`);
+    }
+  };
+
+  addEventListener('hashchange', follow);
+  follow();
+
   const answer = document.getElementById('answer');
   const text = answer?.querySelector('textarea');
 
@@ -164,7 +197,6 @@
     try {
       const { html } = await site.send(form.action, {
         name: event.submitter.value,
-        comment: form.dataset.reactions,
       });
       const holder = document.createElement('template');
 
@@ -185,10 +217,9 @@
     }
 
     try {
-      await site.send(comment.dataset.tasks, {
+      await site.send(`${comment.dataset.address}/tasks`, {
         position: Number(box.dataset.task),
         is_done: box.checked,
-        comment: comment.dataset.comment || null,
       });
     } catch (error) {
       box.checked = !box.checked;

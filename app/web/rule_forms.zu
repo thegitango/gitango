@@ -1,0 +1,464 @@
+/**
+ * @module app.web.rule_forms
+ *
+ * The rules of repositories and organizations, which have the same pages.
+ */
+
+import ..domain.accounts { Account }
+import ..domain.merging
+import ..domain.repositories
+import ..domain.rulesets
+import ..domain.statuses
+import ..domain.teams
+import ..errors { NotFound }
+import ..words { read_number }
+import .client
+import .rule_texts
+import .visit { MISSING }
+
+# The settings of a rule that was just selected.
+var _USUAL = {
+  pull_request: {
+    approvals: 1,
+    needs_owners: false,
+    dismisses_stale: false,
+    needs_other: false,
+    needs_resolved: false,
+    methods: rulesets.METHODS,
+  },
+  checks: { names: [], is_strict: false },
+  merge_queue: {
+    method: 'merge',
+    most: 5,
+    least: 1,
+    wait: 5,
+    timeout: 60,
+    needs_all: true,
+  },
+  name: { operator: 'starts_with', pattern: '', negate: false },
+  message: { operator: 'starts_with', pattern: '', negate: false },
+  author_email: { operator: 'ends_with', pattern: '', negate: false },
+  committer_email: { operator: 'ends_with', pattern: '', negate: false },
+  paths: { patterns: [] },
+  extensions: { names: [] },
+  file_size: { most: 100 },
+  path_length: { most: 255 },
+}
+
+# The rules with a pattern.
+var _PATTERNS = ['name', 'message', 'author_email', 'committer_email']
+
+# The outcomes that the list of results can show.
+var _OUTCOMES = {
+  blocked: 'Blocked',
+  bypassed: 'Bypassed',
+  reported: 'Report only',
+}
+
+# How many teams the form suggests.
+var _MOST_TEAMS = 100
+
+# Results per page.
+var _PER_PAGE = 30
+
+/**
+ * @param HttpServer server
+ * @param Site site
+ * @param string home: the route of the list
+ * @param function(1) place_of: receives a visit and returns `place`, the repository
+ *    or organization, `path`, the address of the list, and `show`, a function that
+ *    shows a template with values. It also checks that the user can change the
+ *    rules.
+ */
+def register(server, site, home: string, place_of) {
+  var page = @(action) => site.page(@(visit) => action(visit, place_of(visit)))
+
+  server.get(home, page(_show_all))
+  server.post(home, page(_create))
+  server.get('${home}/new', page(_show_new))
+  server.get('${home}/results', page(_show_results))
+  server.get('${home}/:id', page(_show))
+  server.post('${home}/:id', page(_edit))
+  server.post('${home}/:id/delete', page(_delete))
+}
+
+def _show_all(visit, where) {
+  var show = where.show
+
+  var is_shared = instance_of(where.place, Account)
+
+  show('rules.html', {
+    path: where.path,
+    all: rulesets.of(visit.context(), where.place).map(@(ruleset) {
+      var found = rule_texts.described(ruleset)
+
+      # Those of the organization are changed in its settings.
+      found['is_own'] = is_shared or ruleset.repository_id != nil
+
+      return found
+    }),
+    is_shared,
+  })
+}
+
+# The form for a new ruleset.
+def _new(target) {
+  return {
+    name: '',
+    mode: 'active',
+    target,
+    has_default: target == 'branch',
+    has_all: false,
+    include: '',
+    exclude: '',
+    is_everywhere: true,
+    places: '',
+    others: '',
+    rules: target == 'branch' ? { deletion: {}, force_push: {} } : {},
+    levels: {},
+    people: [],
+  }
+}
+
+# The form for a ruleset that exists.
+def _form_of(ruleset) {
+  var conditions = ruleset.conditions
+  var places = conditions.repositories
+  var levels = {}
+  var people = []
+
+  for bypass in ruleset.bypasses {
+    var when_ = bypass.is_for_pulls ? 'pulls' : 'always'
+
+    if bypass.level != nil {
+      levels[bypass.level] = when_
+    } else {
+      people.append({
+        name: bypass.account != nil
+            ? bypass.account.name
+            : '${bypass.team.organization.name}/${bypass.team.slug}',
+        time: when_,
+      })
+    }
+  }
+
+  return {
+    name: ruleset.name,
+    mode: ruleset.mode,
+    target: ruleset.target,
+    has_default: conditions.include.contains(rulesets.DEFAULT),
+    has_all: conditions.include.contains(rulesets.ALL),
+    include: '\n'.join(
+      conditions.include.filter(
+        @(each) => ![rulesets.ALL, rulesets.DEFAULT].contains(each),
+      ),
+    ),
+    exclude: '\n'.join(conditions.exclude),
+    is_everywhere: places.include.contains(rulesets.ALL),
+    places: '\n'.join(places.include.filter(@(each) => each != rulesets.ALL)),
+    others: '\n'.join(places.exclude),
+    rules: ruleset.rules,
+    levels,
+    people,
+  }
+}
+
+# The lines of a field without the empty ones.
+def _lines(text) {
+  return text
+      .split('\n')
+      .map(@(line) => line.trim())
+      .filter(@(line) => !line.is_empty())
+}
+
+# The settings of a rule in the form.
+def _settings_in(visit, kind) {
+  var form = visit.form()
+  var text = @(name) => form.get('${kind}_${name}', '')
+  var flag = @(name) => form.contains('${kind}_${name}')
+
+  # Other texts aren't in the range of any setting.
+  var number = @(name) => read_number(text(name).trim(), -1)
+
+  if _PATTERNS.contains(kind) {
+    return {
+      operator: text('operator'),
+      pattern: text('pattern'),
+      negate: text('negate') == 'yes',
+    }
+  }
+
+  using kind {
+    when 'pull_request' {
+      return {
+        approvals: number('approvals'),
+        needs_owners: flag('needs_owners'),
+        dismisses_stale: flag('dismisses_stale'),
+        needs_other: flag('needs_other'),
+        needs_resolved: flag('needs_resolved'),
+        methods: visit.ticked('pull_request_methods'),
+      }
+    }
+
+    when 'checks' {
+      return {
+        names: visit
+            .ticked('checks_names')
+            .map(@(name) => name.trim())
+            .filter(@(name) => !name.is_empty()),
+        is_strict: flag('is_strict'),
+      }
+    }
+
+    when 'merge_queue' {
+      return {
+        method: text('method'),
+        most: number('most'),
+        least: number('least'),
+        wait: number('wait'),
+        timeout: number('timeout'),
+        needs_all: flag('needs_all'),
+      }
+    }
+
+    when 'paths' {
+      return { patterns: _lines(text('patterns')) }
+    }
+    when 'extensions' {
+      return { names: _lines(text('names')) }
+    }
+    when 'file_size', 'path_length' {
+      return { most: number('most') }
+    }
+  }
+
+  return {}
+}
+
+# What the user has sent.
+def _form_in(visit, target) {
+  var form = visit.form()
+  var rules = {}
+  var levels = {}
+  var people = []
+  var times = visit.ticked('people_time')
+
+  for kind in visit.ticked('rules') {
+    rules[kind] = _settings_in(visit, kind)
+  }
+
+  for level in rulesets.BYPASS_LEVELS.keys() {
+    if form.contains('level_${level}') {
+      levels[level] = form.get('level_${level}_time', 'always')
+    }
+  }
+
+  for position, name in visit.ticked('people') {
+    if !name.trim().is_empty() {
+      people.append({
+        name: name.trim(),
+        time: position < times.length() ? times[position] : 'always',
+      })
+    }
+  }
+
+  return {
+    name: form.get('name', ''),
+    mode: form.get('mode', ''),
+    target,
+    has_default: form.contains('has_default'),
+    has_all: form.contains('has_all'),
+    include: form.get('include', ''),
+    exclude: form.get('exclude', ''),
+    is_everywhere: form.get('everywhere', 'yes') == 'yes',
+    places: form.get('places', ''),
+    others: form.get('others', ''),
+    rules,
+    levels,
+    people,
+  }
+}
+
+# The form as `rulesets` expects it.
+def _given_from(form) {
+  var include = _lines(form.include)
+
+  if form.has_default {
+    include.insert(rulesets.DEFAULT, 0)
+  }
+
+  if form.has_all {
+    include.insert(rulesets.ALL, 0)
+  }
+
+  var bypasses = form.levels.keys().map(
+    @(level) => { level, is_for_pulls: form.levels[level] == 'pulls' },
+  )
+
+  return {
+    name: form.name,
+    target: form.target,
+    mode: form.mode,
+    include,
+    exclude: _lines(form.exclude),
+    repositories: {
+      include: form.is_everywhere ? [rulesets.ALL] : _lines(form.places),
+      exclude: _lines(form.others),
+    },
+    rules: form.rules,
+    bypasses:
+        bypasses +
+        form.people.map(
+          @(each) => { name: each.name, is_for_pulls: each.time == 'pulls' },
+        ),
+  }
+}
+
+def _show_form(visit, where, ruleset, form, wrong) {
+  var context = visit.context()
+  var is_shared = instance_of(where.place, Account)
+  var owner = is_shared ? where.place : where.place.owner
+  var show = where.show
+  var kinds = []
+
+  for name, kind in rulesets.KINDS {
+    if kind.targets.contains(form.target) {
+      var settings = _USUAL.get(name, {}).clone()
+      var is_on = form.rules.contains(name)
+
+      if is_on {
+        settings.extend(form.rules[name])
+      }
+
+      kinds.append({
+        name,
+        title: kind.title,
+        about: kind.about,
+        is_on,
+        settings,
+        has_pattern: _PATTERNS.contains(name),
+      })
+    }
+  }
+
+  show('rule.html', {
+    path: where.path,
+    under: ruleset == nil ? 'New ruleset' : ruleset.name,
+    ruleset,
+    form,
+    wrong,
+    kinds,
+    is_shared,
+    modes: rulesets.MODES,
+    levels: rulesets.BYPASS_LEVELS,
+    operators: rulesets.OPERATORS,
+    methods: merging.METHODS,
+    known_checks: is_shared ? [] : statuses.recent_names(context, where.place),
+    known_teams: owner.is_organization()
+        ? teams
+              .of(context, owner, { size: _MOST_TEAMS })
+              .records
+              .map(@(team) => '${owner.name}/${team.slug}')
+        : [],
+  })
+}
+
+def _show_new(visit, where) {
+  var target = visit.query('target')
+
+  _show_form(
+    visit,
+    where,
+    nil,
+    _new(rulesets.TARGETS.contains(target) ? target : 'branch'),
+    {},
+  )
+}
+
+def _create(visit, where) {
+  var target = visit.form().get('target', 'branch')
+  var form = _form_in(
+    visit,
+    rulesets.TARGETS.contains(target) ? target : 'branch',
+  )
+
+  visit.attempt(@{
+    var made = rulesets.create(visit.context(), where.place, _given_from(form))
+
+    visit.go(where.path, 'Ruleset ${made.name} created.')
+  }, @(wrong) => _show_form(visit, where, nil, form, wrong))
+}
+
+# The ruleset in the address. The ones of an organization can only be changed in
+# its own settings.
+def _ruleset_in(visit, where) {
+  var ruleset = rulesets.find(visit.context(), where.place, visit.id('id'))
+
+  if !instance_of(where.place, Account) and ruleset.repository_id == nil {
+    raise NotFound(MISSING)
+  }
+
+  return ruleset
+}
+
+def _show(visit, where) {
+  var ruleset = _ruleset_in(visit, where)
+
+  _show_form(visit, where, ruleset, _form_of(ruleset), {})
+}
+
+def _edit(visit, where) {
+  var ruleset = _ruleset_in(visit, where)
+  var form = _form_in(visit, ruleset.target)
+
+  visit.attempt(@{
+    rulesets.edit(visit.context(), where.place, ruleset, _given_from(form))
+    visit.go('${where.path}/${ruleset.id}', 'Changes saved.')
+  }, @(wrong) => _show_form(visit, where, ruleset, form, wrong))
+}
+
+def _delete(visit, where) {
+  var ruleset = _ruleset_in(visit, where)
+
+  rulesets.delete(visit.context(), where.place, ruleset)
+  visit.go(where.path, 'Ruleset ${ruleset.name} deleted.')
+}
+
+def _show_results(visit, where) {
+  var context = visit.context()
+  var outcome = visit.query('outcome')
+  var known = _OUTCOMES.contains(outcome)
+  var list = rulesets.results(
+    context,
+    where.place,
+    known ? outcome : nil,
+    visit.page(),
+    _PER_PAGE,
+  )
+  var show = where.show
+  var paths = {}
+
+  for repository in repositories.visible_of(
+    context,
+    list.records.map(@(result) => result.repository_id).unique(),
+  ) {
+    paths[repository.id] = repository.path()
+  }
+
+  show('rule-results.html', {
+    path: where.path,
+    under: 'Results',
+    list,
+    rows: list.records.map(
+      @(result) => {
+        result,
+        path: paths.get(result.repository_id, nil),
+        title: _OUTCOMES[result.outcome],
+      },
+    ),
+    outcomes: _OUTCOMES,
+    outcome: known ? outcome : '',
+    extra: known ? 'outcome=${client.encoded(outcome)}&' : '',
+    is_shared: instance_of(where.place, Account),
+  })
+}
