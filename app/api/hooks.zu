@@ -1,0 +1,378 @@
+/**
+ * @module app.api.hooks
+ *
+ * Endpoints for the webhooks of repositories, organizations and the server.
+ */
+
+import ..domain.access
+import ..domain.webhooks
+import ..errors { Invalid }
+import ..words { either }
+import .endpoint { Endpoint }
+import .hook_shapes { CONFIG, DELIVERY, FULL_DELIVERY, HOOK }
+import .organizations { organization_in }
+import .repositories { repository_in }
+
+# The fields of `config`.
+var _CONFIG = ['url', 'content_type', 'format', 'secret', 'insecure_ssl']
+
+var _STATES = ['waiting', 'delivered', 'failed']
+
+# The repository or organization in the path, or `nil` for the server.
+def _place_in(call) {
+  if !call.param('repo').is_empty() {
+    return repository_in(call)
+  }
+
+  if call.param('org').is_empty() {
+    return nil
+  }
+
+  var organization = organization_in(call)
+
+  access.check_owner(call.context(), organization)
+
+  return organization
+}
+
+def _find(call, place) {
+  return webhooks.find(call.context(), place, call.id('id'))
+}
+
+# The fields of `config` as `webhooks` expects them.
+def _read_config(config) {
+  var found = {}
+
+  for name in ['url', 'content_type', 'format', 'secret'] {
+    if config.contains(name) {
+      found[name] = config[name]
+    }
+  }
+
+  # GitHub accepts a number as well as a text.
+  var insecure = config.get('insecure_ssl', nil)
+
+  if insecure != nil {
+    if !['0', '1'].contains('${insecure}') {
+      raise Invalid('insecure_ssl must be 0 or 1.', 'insecure_ssl')
+    }
+
+    found['checks_certificate'] = '${insecure}' == '0'
+  }
+
+  return found
+}
+
+# Runs `action` and puts `prefix` in front of the fields of `config` in errors.
+def _named(prefix, action) {
+  catch {
+    return action()
+  } as problem {
+    if !instance_of(problem, Invalid) {
+      raise problem
+    }
+
+    raise Invalid(
+      problem.errors.map(@(error) {
+        return {
+          field: _CONFIG.contains(error.field)
+              ? prefix + error.field
+              : error.field,
+          message: error.message,
+        }
+      }),
+    )
+  }
+}
+
+def _list(call) {
+  var place = _place_in(call)
+
+  call.give_part_of(
+    webhooks.of(call.context(), place).map(@(hook) => { place, hook }),
+  )
+}
+
+# The request body as `webhooks` expects it. `hook` is `nil` for a new one.
+def _given_in(call, hook) {
+  var given = call.given
+  var found = _read_config(given.get('config', {}))
+
+  if given.get('name', nil) != nil and given.name != 'web' {
+    raise Invalid('name must be web.', 'name')
+  }
+
+  for name in ['events', 'is_active'] {
+    if given.get(name, nil) != nil {
+      found[name] = given[name]
+    }
+  }
+
+  if hook == nil {
+    return found
+  }
+
+  var added = given.get('add_events', nil)
+  var removed = given.get('remove_events', nil)
+
+  if added != nil or removed != nil {
+    var events = found.get('events', hook.events)
+
+    if added != nil {
+      events = (events + added).unique()
+    }
+
+    if removed != nil {
+      events = events.filter(@(name) => !removed.contains(name))
+    }
+
+    found['events'] = events
+  }
+
+  return found
+}
+
+def _create(call) {
+  var place = _place_in(call)
+  var hook = _named(
+    'config.',
+    @() => webhooks.create(call.context(), place, _given_in(call, nil)),
+  )
+
+  call.give({ place, hook })
+}
+
+def _edit(call) {
+  var place = _place_in(call)
+  var hook = _find(call, place)
+
+  _named('config.', @{
+    webhooks.edit(call.context(), place, hook, _given_in(call, hook))
+  })
+  call.give({ place, hook })
+}
+
+def _delete(call) {
+  var place = _place_in(call)
+
+  webhooks.delete(call.context(), place, _find(call, place))
+  call.give_nothing()
+}
+
+def _edit_config(call) {
+  var place = _place_in(call)
+  var hook = _find(call, place)
+
+  _named('', @{
+    webhooks.edit(call.context(), place, hook, _read_config(call.given))
+  })
+  call.give(hook)
+}
+
+def _ping(call) {
+  webhooks.ping(call.context(), _find(call, _place_in(call)))
+  call.give_nothing()
+}
+
+def _test(call) {
+  var repository = repository_in(call)
+
+  webhooks.test(call.context(), repository, _find(call, repository))
+  call.give_nothing()
+}
+
+def _list_deliveries(call) {
+  var state = call.choice('state', _STATES + ['all'], 'all')
+
+  call.give_page(
+    webhooks.deliveries(call.context(), _find(call, _place_in(call)), {
+      page: call.page(),
+      size: call.page_size(),
+      state: state == 'all' ? nil : state,
+    }),
+  )
+}
+
+def _delivery_in(call, hook) {
+  return webhooks.delivery(call.context(), hook, call.id('delivery'))
+}
+
+def _send_again(call) {
+  var hook = _find(call, _place_in(call))
+
+  call.give(webhooks.again(call.context(), hook, _delivery_in(call, hook)))
+}
+
+# The fields of `config`. `is_new` is for a webhook that doesn't exist yet.
+def _config_fields(is_new) {
+  return {
+    url: { type: 'string', about: 'URL that gets the events', needed: is_new },
+    content_type: { type: 'string', about: 'json or form. Defaults to json.' },
+    secret: {
+      type: 'string',
+      about:
+          'Used to sign requests' + (is_new ? '' : '. Send null to remove it.'),
+    },
+    insecure_ssl: {
+      type: 'string|integer',
+      about: '1 to skip the check of the TLS certificate. Defaults to 0.',
+    },
+    format: {
+      type: 'string',
+      about: '${either(webhooks.FORMATS.keys())}. Chat apps get messages instead of the payload. Defaults to github.',
+    },
+  }
+}
+
+def _fields(is_new) {
+  var fields = {
+    config: {
+      type: 'object',
+      about: 'Where events are sent and how',
+      needed: is_new,
+      fields: _config_fields(is_new),
+    },
+    events: {
+      type: 'string[]',
+      about:
+          'Events to send, or * for all.' +
+          (is_new ? ' Defaults to push.' : ''),
+    },
+    active: {
+      type: 'boolean',
+      about: 'Whether events are sent.' + (is_new ? ' Defaults to true.' : ''),
+      known_as: 'is_active',
+    },
+  }
+
+  if is_new {
+    fields['name'] = { type: 'string', about: 'Always web' }
+  } else {
+    fields['add_events'] = { type: 'string[]', about: 'More events to send' }
+    fields['remove_events'] = {
+      type: 'string[]',
+      about: 'Events that are no longer sent',
+    }
+  }
+
+  return fields
+}
+
+# The endpoints for a repository, an organization or the server.
+def _endpoints_at(home, name, scope) {
+  return [
+    Endpoint('GET', '${home}/hooks', {
+      about: 'List the webhooks of ${name}',
+      scope,
+      gives: HOOK,
+      is_list: true,
+      is_paged: true,
+      run: _list,
+    }),
+
+    Endpoint('POST', '${home}/hooks', {
+      about: 'Create a webhook for ${name}. Gitango sends it a ping event.',
+      scope,
+      takes: _fields(true),
+      gives: HOOK,
+      status: 201,
+      run: _create,
+    }),
+
+    Endpoint('GET', '${home}/hooks/:id', {
+      about: 'Get a webhook of ${name}',
+      scope,
+      gives: HOOK,
+      run: @(call) {
+        var place = _place_in(call)
+
+        call.give({ place, hook: _find(call, place) })
+      },
+    }),
+
+    Endpoint('PATCH', '${home}/hooks/:id', {
+      about: 'Update a webhook of ${name}. Missing fields stay unchanged.',
+      scope,
+      takes: _fields(false),
+      gives: HOOK,
+      run: _edit,
+    }),
+
+    Endpoint('DELETE', '${home}/hooks/:id', {
+      about: 'Delete a webhook of ${name}',
+      scope,
+      status: 204,
+      run: _delete,
+    }),
+
+    Endpoint('GET', '${home}/hooks/:id/config', {
+      about: 'Get the configuration of a webhook of ${name}',
+      scope,
+      gives: CONFIG,
+      run: @(call) => call.give(_find(call, _place_in(call))),
+    }),
+
+    Endpoint('PATCH', '${home}/hooks/:id/config', {
+      about: 'Update the configuration of a webhook of ${name}. Missing fields stay unchanged.',
+      scope,
+      takes: _config_fields(false),
+      gives: CONFIG,
+      run: _edit_config,
+    }),
+
+    Endpoint('POST', '${home}/hooks/:id/pings', {
+      about: 'Send a ping event to a webhook of ${name}',
+      scope,
+      status: 204,
+      run: _ping,
+    }),
+
+    Endpoint('GET', '${home}/hooks/:id/deliveries', {
+      about: 'List the deliveries of a webhook of ${name} in the last 30 days',
+      scope,
+      query: {
+        state: '${either(_STATES + ["all"])}. Defaults to all.',
+      },
+      gives: DELIVERY,
+      is_list: true,
+      is_paged: true,
+      run: _list_deliveries,
+    }),
+
+    Endpoint('GET', '${home}/hooks/:id/deliveries/:delivery', {
+      about: 'Get a delivery of a webhook of ${name}, with the request and the response',
+      scope,
+      gives: FULL_DELIVERY,
+      run: @(call) => call.give(
+        _delivery_in(call, _find(call, _place_in(call))),
+      ),
+    }),
+
+    Endpoint('POST', '${home}/hooks/:id/deliveries/:delivery/attempts', {
+      about: 'Send a delivery of a webhook of ${name} again. Returns the new delivery.',
+      scope,
+      gives: DELIVERY,
+      status: 202,
+      run: _send_again,
+    }),
+  ]
+}
+
+/**
+ * @type list
+ */
+var ENDPOINTS = _endpoints_at(
+      '/repos/:owner/:repo',
+      'a repository',
+      'repo:admin',
+    ) +
+    [
+      Endpoint('POST', '/repos/:owner/:repo/hooks/:id/tests', {
+        about: 'Send the latest push to a webhook of a repository again. Nothing is sent if the webhook does not get pushes.',
+        scope: 'repo:admin',
+        status: 204,
+        run: _test,
+      }),
+    ] +
+    _endpoints_at('/orgs/:org', 'an organization', 'org:admin') +
+    _endpoints_at('/admin', 'the server', 'server:admin')

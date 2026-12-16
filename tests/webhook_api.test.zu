@@ -1,0 +1,352 @@
+import json
+import test { * }
+
+import ..app.db
+import ..app.domain.access_tokens
+import ..app.domain.collaborators
+import ..app.domain.edits
+import ..app.domain.organizations
+import ..app.domain.repositories
+import ..app.domain.webhooks
+import ._support.api { Api }
+import ._support.databases { TestDatabase, label, servers }
+import ._support.gitango { Gitango }
+import ._support.people { make, problems_of, visitor, with_mail }
+import ._support.receiver { Receiver }
+import ._support.work { finish_jobs }
+
+for each in servers() {
+  var server = each
+
+  describe('Webhook API on ${label(server)}', @{
+    var database = nil
+    var gitango = nil
+    var receiver = nil
+    var api = nil
+    var conn = nil
+    var settings = nil
+    var by = {}
+    var acme = nil
+    var engine = nil
+
+    before_all(@{
+      database = TestDatabase(server)
+      gitango = Gitango(
+        database.settings({ 'outgoing.allowed_networks': '127.0.0.0/8' }),
+      )
+      receiver = Receiver(database.folder())
+      api = Api(gitango)
+      conn = db.open(database.config())
+      settings = with_mail(database, {
+        url: gitango.url,
+        'outgoing.allowed_networks': ['127.0.0.0/8'],
+      })
+    })
+
+    after_all(@{
+      if api != nil {
+        api.close()
+      }
+
+      if receiver != nil {
+        receiver.stop()
+      }
+
+      if conn != nil {
+        conn.close()
+      }
+
+      if gitango != nil {
+        gitango.stop()
+      }
+
+      database.remove()
+    })
+
+    def token_for(name, scopes) {
+      return access_tokens.make(by[name], by[name].actor, {
+        name: 'Test',
+        scopes,
+        days: 7,
+      }).token
+    }
+
+    # Ada is an administrator and owns everything, and Ben can write.
+    before_each(@{
+      for table in [
+        'rate_limits',
+        'held_names',
+        'jobs',
+        'mails',
+        'webhooks',
+        'repositories',
+        'accounts',
+      ] {
+        conn.delete(table)
+      }
+
+      conn.delete('settings', { name: 'first.account' })
+      receiver.clear()
+
+      var context = visitor(conn, settings)
+
+      for name in ['ada', 'ben'] {
+        by[name] = context.acting(make(context, name))
+        api.tokens[name] = token_for(
+          name,
+          ['repo:admin', 'org:admin'] + (name == 'ada' ? ['server:admin'] : []),
+        )
+      }
+
+      acme = organizations.create(by.ada, by.ada.actor, { name: 'acme' })
+      engine = repositories.create(by.ada, {
+        owner: acme,
+        name: 'engine',
+        visibility: 'public',
+        readme: true,
+      })
+      collaborators.put(by.ada, engine, by.ben.actor, 'write', by.ada.actor)
+      work()
+    })
+
+    def work() {
+      finish_jobs(conn, settings)
+    }
+
+    for each_place in ['repository', 'organization', 'server'] {
+      var kind = each_place
+      var home = {
+        repository: '/repos/acme/engine/hooks',
+        organization: '/orgs/acme/hooks',
+        server: '/admin/hooks',
+      }[kind]
+
+      describe('of the ${kind}', @{
+        def place() {
+          return { repository: engine, organization: acme, server: nil }[kind]
+        }
+
+        it('creates, changes and deletes a webhook', @{
+          var made = api.got('ada', 'POST', home, {
+            name: 'web',
+            active: true,
+            events: ['push', 'pull_request'],
+            config: {
+              url: receiver.url + '/hook',
+              content_type: 'form',
+              secret: 'open sesame',
+              insecure_ssl: 1,
+            },
+          })
+
+          expect(made.type).to_be(
+            {
+              repository: 'Repository',
+              organization: 'Organization',
+              server: 'Global',
+            }[kind],
+          )
+          expect(made.events).to_be(['push', 'pull_request'])
+          expect(made.config).to_equal({
+            url: receiver.url + '/hook',
+            content_type: 'form',
+            insecure_ssl: '1',
+            format: 'github',
+            secret: '********',
+          })
+          expect(made.last_response)
+              .to_equal({ code: nil, status: 'unused', message: nil })
+          work()
+
+          var here = '${home}/${made.id}'
+          var found = api.got('ada', 'GET', here)
+
+          expect(found.last_response.status).to_be('active')
+          expect(found.last_response.code).to_be(200)
+          expect(api.got('ada', 'GET', home).length()).to_be(1)
+
+          var changed = api.got('ada', 'PATCH', here, {
+            add_events: ['issues', 'push'],
+            remove_events: ['pull_request'],
+            active: false,
+          })
+
+          expect([changed.events, changed.active])
+              .to_equal([
+                ['push', 'issues'],
+                false,
+              ])
+          expect(changed.config.secret).to_be('********')
+
+          var config = api.got('ada', 'PATCH', '${here}/config', {
+            content_type: 'json',
+            insecure_ssl: '0',
+            secret: nil,
+          })
+
+          expect(config).to_equal({
+            url: receiver.url + '/hook',
+            content_type: 'json',
+            insecure_ssl: '0',
+            format: 'github',
+          })
+          expect(api.got('ada', 'GET', '${here}/config')).to_equal(config)
+          api.got('ada', 'DELETE', here)
+          expect(api.ask('ada', 'GET', here).status).to_be(404)
+          expect(api.got('ada', 'GET', home)).to_be([])
+        })
+
+        it('lists deliveries and sends them again', @{
+          var hook = webhooks.create(by.ada, place(), {
+            url: receiver.url + '/hook',
+          })
+          var here = '${home}/${hook.id}'
+
+          work()
+          api.got('ada', 'POST', '${here}/pings')
+          work()
+
+          var list = api.got('ada', 'GET', '${here}/deliveries')
+
+          expect(list.map(@(each) => [each.event, each.status, each.state]))
+              .to_equal([
+                ['ping', 'OK', 'delivered'],
+                ['ping', 'OK', 'delivered'],
+              ])
+          expect(api.got('ada', 'GET', '${here}/deliveries?state=failed'))
+              .to_be([])
+
+          var one = api.got('ada', 'GET', '${here}/deliveries/${list[0].id}')
+
+          expect(one.request.headers['X-GitHub-Event']).to_be('ping')
+          expect(one.request.payload.hook_id).to_be(hook.id)
+          expect(one.status_code).to_be(200)
+
+          var again = api.got(
+            'ada',
+            'POST',
+            '${here}/deliveries/${list[0].id}/attempts',
+          )
+
+          expect([again.guid, again.redelivery]).to_equal([list[0].guid, true])
+          expect(again.id).not.to_be(list[0].id)
+          expect(api.ask('ada', 'GET', '${here}/deliveries/0').status)
+              .to_be(404)
+        })
+
+        it('explains what is wrong', @{
+          var wrong = @(body) {
+            var answer = api.ask('ada', 'POST', home, body)
+
+            expect(answer.status).to_be(422)
+
+            return json
+                .decode(answer.as_text())
+                .errors
+                .map(@(error) => error.field)
+          }
+          var url = receiver.url + '/hook'
+
+          expect(wrong({})).to_be(['config'])
+          expect(wrong({ config: {} })).to_be(['config.url'])
+          expect(
+            wrong({
+              config: { url: 'nowhere' },
+            }),
+          ).to_be(['config.url'])
+          expect(
+            wrong({
+              config: { url, content_type: 'xml' },
+            }),
+          ).to_be(['config.content_type'])
+          expect(
+            wrong({
+              config: { url, insecure_ssl: '2' },
+            }),
+          ).to_be(['config.insecure_ssl'])
+          expect(
+            wrong({
+              config: { url, insecure_ssl: true },
+            }),
+          ).to_be(['config.insecure_ssl'])
+          expect(
+            wrong({
+              config: { url },
+              events: ['pushes'],
+            }),
+          ).to_be(['events'])
+          expect(
+            wrong({
+              config: { url },
+              name: 'email',
+            }),
+          ).to_be(['name'])
+        })
+
+        it('is only for people who manage it', @{
+          var hook = webhooks.create(by.ada, place(), {
+            url: receiver.url + '/hook',
+          })
+
+          for path in ['', '/${hook.id}', '/${hook.id}/deliveries'] {
+            expect([403, 404])
+                .to_contain(api.ask('ben', 'GET', home + path).status)
+          }
+
+          api.tokens['weak'] = token_for('ada', ['repo:write', 'org:write'])
+          expect(api.ask('weak', 'GET', home).status).to_be(403)
+          expect(api.ask(nil, 'GET', home).status).to_be(401)
+        })
+      })
+    }
+
+    it('sends the latest push as a test', @{
+      edits.commit(by.ada, engine, {
+        branch: 'main',
+        message: 'Add a file',
+        changes: [
+          { path: 'a.txt', content: 'one\n'.to_bytes() },
+        ],
+      })
+      work()
+
+      var hook = webhooks.create(by.ada, engine, {
+        url: receiver.url + '/hook',
+      })
+      var here = '/repos/acme/engine/hooks/${hook.id}'
+
+      work()
+      api.got('ada', 'POST', '${here}/tests')
+      work()
+
+      var list = api.got('ada', 'GET', '${here}/deliveries')
+
+      expect(list.map(@(each) => each.event)).to_be(['push', 'ping'])
+      webhooks.edit(by.ada, engine, hook, {
+        events: ['issues'],
+      })
+      api.got('ada', 'POST', '${here}/tests')
+      expect(api.got('ada', 'GET', '${here}/deliveries').length()).to_be(2)
+    })
+
+    it('only gives administrators tokens for the server', @{
+      var scopes = ['server:admin']
+
+      expect(problems_of(@() => token_for('ben', scopes)))
+          .to_equal({ scopes: 'Select a permission from the list.' })
+      expect(
+        problems_of(
+          @() => access_tokens.make(by.ada, by.ada.actor, {
+            name: 'Test',
+            scopes,
+            repositories: [engine],
+          }),
+        ),
+      ).to_equal({ scopes: "Tokens for selected repositories can't have permissions for the server." })
+
+      # Someone who was an administrator keeps the token, but not the access.
+      conn.update('accounts', { is_admin: false }, { id: by.ada.actor.id })
+      expect(api.ask('ada', 'GET', '/admin/hooks').status).to_be(403)
+    })
+  })
+}
