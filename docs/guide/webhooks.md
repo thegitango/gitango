@@ -161,4 +161,4 @@ A push that changes more than 50 branches and tags at once doesn't send events.
 
 ## Use the API
 
-You can also manage webhooks with the [API](api.md#webhooks).
+You can also manage webhooks with the [API](api.md#create-a-webhook).

@@ -44,7 +44,7 @@ curl --location --remote-name \
 
 Use `latest` in place of the tag to always get the file of the latest release.
 
-For a private repository, use the [API](api.md#releases) with an access token.
+For a private repository, use the [API](api.md#send-requests) with an access token.
 
 ## Change or delete a release
 
