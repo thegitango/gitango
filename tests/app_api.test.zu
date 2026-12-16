@@ -1,0 +1,444 @@
+import base64
+import hash
+import http
+import imagine
+import json
+import test { * }
+
+import ..app.db
+import ..app.domain.access_tokens
+import ..app.domain.oauth_access
+import ..app.domain.oauth_apps
+import ..app.domain.organizations
+import ._support.api { Api, check_answer }
+import ._support.databases { TestDatabase, label, servers }
+import ._support.gitango { Gitango }
+import ._support.people { make, visitor }
+
+var _HOME = 'https://wiki.example.com/done'
+
+var _WIKI = {
+  name: 'Wiki',
+  homepage_url: 'https://wiki.example.com',
+  callback_urls: [_HOME],
+}
+
+for each in servers() {
+  var server = each
+
+  describe('App API on ${label(server)}', @{
+    var database = nil
+    var gitango = nil
+    var api = nil
+    var client = nil
+    var conn = nil
+    var by = {}
+    var acme = nil
+
+    before_all(@{
+      database = TestDatabase(server)
+      gitango = Gitango(database.settings())
+      api = Api(gitango)
+      client = http.HttpClient(gitango.url)
+      conn = db.open(database.config())
+    })
+
+    after_all(@{
+      if api != nil {
+        api.close()
+      }
+
+      if client != nil {
+        client.close()
+      }
+
+      if conn != nil {
+        conn.close()
+      }
+
+      if gitango != nil {
+        gitango.stop()
+      }
+
+      database.remove()
+    })
+
+    def token_for(name, scopes) {
+      return access_tokens.make(by[name], by[name].actor, {
+        name: 'Tests',
+        scopes,
+        days: 7,
+      }).token
+    }
+
+    # Ada is an administrator and owns the organization. Ben is a user.
+    before_each(@{
+      for table in ['rate_limits', 'held_names', 'oauth_apps', 'accounts'] {
+        conn.delete(table)
+      }
+
+      conn.delete('settings')
+
+      var context = visitor(conn, database.config({ url: gitango.url }))
+
+      for name in ['ada', 'ben'] {
+        by[name] = context.acting(make(context, name))
+        api.tokens[name] = token_for(
+          name,
+          ['account:write', 'org:admin'] +
+              (name == 'ada' ? ['server:admin'] : []),
+        )
+      }
+
+      acme = organizations.create(by.ada, by.ada.actor, { name: 'acme' })
+    })
+
+    for each_place in ['user', 'organization', 'server'] {
+      var kind = each_place
+      var home = {
+        user: '/user/oauth-apps',
+        organization: '/orgs/acme/oauth-apps',
+        server: '/admin/oauth-apps',
+      }[kind]
+
+      describe('for apps of ${kind == "user" ? "a user" : "the " + kind}', @{
+        def owner() {
+          return { user: by.ada.actor, organization: acme, server: nil }[kind]
+        }
+
+        it('creates, changes and deletes an app', @{
+          var made = api.got('ada', 'POST', home, _WIKI)
+          var app = oauth_apps.find(by.ada, owner(), made.client_id)
+          var here = '${home}/${made.client_id}'
+
+          expect(made.type).to_be('confidential')
+          expect(made.callback_urls).to_equal([_HOME])
+          expect(made.device_flow).to_be(false)
+          expect(made.expiring_tokens).to_be(true)
+          expect(made.owner == nil ? nil : made.owner.login)
+              .to_be(owner() == nil ? nil : owner().name)
+          expect(made.url).to_be('${gitango.url}/api/v1${here}')
+          expect(oauth_apps.is_secret(by.ada, app, made.client_secret))
+              .to_be(true)
+
+          var changed = api.got('ada', 'PATCH', here, {
+            name: 'Handbook',
+            device_flow: true,
+            callback_urls: [],
+            trusted: true,
+          })
+
+          expect(changed.name).to_be('Handbook')
+          expect(changed.homepage_url).to_be('https://wiki.example.com')
+          expect(changed.callback_urls).to_equal([])
+          expect(changed.trusted).to_be(true)
+          expect(api.got('ada', 'GET', here)).to_equal(changed)
+          expect(api.list('ada', home, 'name')).to_equal(['Handbook'])
+
+          expect(api.ask('ada', 'DELETE', here).status).to_be(204)
+          expect(api.refused(404, 'ada', 'GET', here)).to_be('App not found.')
+        })
+
+        it('manages the secrets, the logo and the access', @{
+          var made = api.got('ada', 'POST', home, _WIKI)
+          var here = '${home}/${made.client_id}'
+          var first = api.got('ada', 'GET', '${here}/secrets')[0]
+          var next = api.got('ada', 'POST', '${here}/secrets')
+
+          expect(first.last_four).to_be(made.client_secret[-4,])
+          expect(next.last_four).to_be(next.client_secret[-4,])
+          expect(next.creator.login).to_be('ada')
+          expect(api.refused(409, 'ada', 'POST', '${here}/secrets'))
+              .to_contain('Delete one first.')
+          api.got('ada', 'DELETE', '${here}/secrets/${first.id}')
+          expect(api.list('ada', '${here}/secrets', 'id')).to_equal([next.id])
+          api.refused(404, 'ada', 'DELETE', '${here}/secrets/${first.id}')
+
+          api.got('ada', 'PUT', '${here}/logo', {
+            image: base64.encode(imagine.create(64, 64, '#336699').to_png()),
+          })
+          expect(api.got('ada', 'GET', here).logo_url).not.to_be(nil)
+          expect(api.refused(422, 'ada', 'PUT', '${here}/logo', { image: 'x' }))
+              .to_contain('image: ')
+          api.got('ada', 'DELETE', '${here}/logo')
+          expect(api.got('ada', 'GET', here).logo_url).to_be(nil)
+
+          var app = oauth_apps.by_client_id(by.ada, made.client_id)
+
+          oauth_access.allow(by.ben, app, ['openid'])
+          expect(api.got('ada', 'GET', here).users).to_be(1)
+          api.got('ada', 'DELETE', '${here}/grants')
+          expect(oauth_access.grant_of(by.ben, app, by.ben.actor)).to_be(nil)
+        })
+
+        it('is closed for others', @{
+          var made = api.got('ada', 'POST', home, _WIKI)
+          var here = '${home}/${made.client_id}'
+          var status = kind == 'server' ? 403 : 404
+
+          api.refused(status, 'ben', 'GET', here)
+          api.refused(status, 'ben', 'PATCH', here, { name: 'Mine' })
+          api.refused(status, 'ben', 'POST', '${here}/secrets')
+          api.refused(status, 'ben', 'DELETE', here)
+        })
+      })
+    }
+
+    it('creates a public app without a secret', @{
+      var made = api.got('ben', 'POST', '/user/oauth-apps', {
+        name: 'Deploy tool',
+        homepage_url: 'https://tool.example.com',
+        type: 'public',
+        device_flow: true,
+      })
+      var here = '/user/oauth-apps/${made.client_id}'
+
+      expect(made.type).to_be('public')
+      expect(made.client_secret).to_be(nil)
+      expect(api.refused(409, 'ben', 'POST', '${here}/secrets'))
+          .to_be("Public apps don't have a client secret.")
+    })
+
+    it('explains what is wrong with the fields', @{
+      var refused = @(body) => api.refused(
+        422,
+        'ben',
+        'POST',
+        '/user/oauth-apps',
+        body,
+      )
+
+      expect(refused({ name: 'Wiki' }))
+          .to_be('homepage_url: homepage_url is required.')
+      expect(
+        refused({ name: 'Wiki', homepage_url: 'https://wiki.example.com' }),
+      ).to_be('callback_urls: Enter at least one callback URL.')
+
+      var wrong = _WIKI.clone()
+
+      wrong['type'] = 'secret'
+      expect(refused(wrong)).to_be('type: type must be confidential or public.')
+    })
+
+    it('only lets administrators trust an app', @{
+      var made = api.got('ben', 'POST', '/user/oauth-apps', _WIKI)
+      var here = '/user/oauth-apps/${made.client_id}'
+
+      api.refused(403, 'ben', 'PATCH', here, { trusted: true })
+
+      # A token without the permission for the server isn't enough.
+      api.tokens['limited'] = token_for('ada', ['account:write'])
+      made = api.got('limited', 'POST', '/user/oauth-apps', _WIKI)
+      here = '/user/oauth-apps/${made.client_id}'
+      api.refused(403, 'limited', 'PATCH', here, { trusted: true })
+      expect(api.got('ada', 'PATCH', here, { trusted: true }).trusted)
+          .to_be(true)
+    })
+
+    it('transfers an app', @{
+      var made = api.got('ada', 'POST', '/user/oauth-apps', _WIKI)
+      var move = '/user/oauth-apps/${made.client_id}/transfer'
+
+      expect(api.refused(422, 'ada', 'POST', move, {}))
+          .to_be('new_owner: new_owner is required.')
+      api.refused(404, 'ada', 'POST', move, { new_owner: 'ben' })
+      expect(api.got('ada', 'POST', move, { new_owner: 'acme' }).owner.login)
+          .to_be('acme')
+      api.refused(404, 'ada', 'POST', move, { new_owner: 'ada' })
+
+      move = '/orgs/acme/oauth-apps/${made.client_id}/transfer'
+      api.tokens['limited'] = token_for('ada', ['org:admin'])
+      api.refused(403, 'limited', 'POST', move, { new_owner: nil })
+      expect(api.got('ada', 'POST', move, { new_owner: nil }).owner).to_be(nil)
+    })
+
+    it('lists the apps of everyone for administrators', @{
+      api.got('ben', 'POST', '/user/oauth-apps', _WIKI)
+      api.got('ada', 'POST', '/orgs/acme/oauth-apps', {
+        name: 'Dashboard',
+        homepage_url: 'https://dashboard.example.com',
+        callback_urls: ['https://dashboard.example.com/done'],
+      })
+
+      expect(api.list('ada', '/admin/oauth-apps/all', 'name'))
+          .to_equal(['Dashboard', 'Wiki'])
+      expect(api.list('ada', '/admin/oauth-apps/all?q=WIK', 'name'))
+          .to_equal(['Wiki'])
+      api.refused(403, 'ben', 'GET', '/admin/oauth-apps/all')
+    })
+
+    describe('for users of an app', @{
+      it('lists the apps with access and revokes it', @{
+        var app = oauth_apps.create(by.ada, acme, {
+          name: 'Wiki',
+          url: 'https://wiki.example.com',
+          callbacks: [_HOME],
+        }).app
+
+        oauth_access.allow(by.ben, app, ['openid', 'repo:read'])
+
+        var found = api.got('ben', 'GET', '/user/authorized-apps')
+
+        expect(found.length()).to_be(1)
+        expect(found[0].app).to_equal({
+          client_id: app.client_id,
+          name: 'Wiki',
+          url: 'https://wiki.example.com',
+        })
+        expect(found[0].scopes).to_equal(['openid', 'repo:read'])
+        expect(api.got('ada', 'GET', '/user/authorized-apps')).to_equal([])
+
+        var here = '/user/authorized-apps/${app.client_id}'
+
+        api.got('ben', 'DELETE', here)
+        api.refused(404, 'ben', 'DELETE', here)
+        api.refused(404, 'ben', 'DELETE', '/user/authorized-apps/nothing')
+      })
+    })
+
+    it('shows the user to every token', @{
+      api.tokens['limited'] = token_for('ben', ['repo:read'])
+
+      var mine = api.got('limited', 'GET', '/user')
+
+      expect(mine.login).to_be('ben')
+      expect(mine.contains('two_factor_authentication')).to_be(false)
+      expect(api.got('ben', 'GET', '/user').two_factor_authentication)
+          .to_be(false)
+      api.refused(403, 'limited', 'GET', '/user/emails')
+    })
+
+    describe('for an app itself', @{
+      var app = nil
+      var secret = nil
+      var token = nil
+
+      before_each(@{
+        var made = oauth_apps.create(by.ada, acme, {
+          name: 'Wiki',
+          url: 'https://wiki.example.com',
+          callbacks: [_HOME],
+        })
+
+        app = made.app
+        secret = made.secret
+        token = token_of(app)
+      })
+
+      # Ben signs in to an app, which gets an access token.
+      def token_of(wanted) {
+        var scopes = ['openid', 'repo:read']
+
+        oauth_access.allow(by.ben, wanted, scopes)
+
+        var code = oauth_access.new_code(by.ben, wanted, {
+          scopes,
+          callback: _HOME,
+          challenge: nil,
+          nonce: nil,
+          signed_in_at: db.now_ms(),
+        })
+
+        return oauth_access.trade_code(by.ben, wanted, {
+          code,
+          callback: nil,
+          verifier: nil,
+        }).access_token
+      }
+
+      def ask(method, end, text, given_secret) {
+        var path = '/applications/${app.client_id}/${end}'
+        var key = given_secret == nil ? secret : given_secret
+        var answer = client.request(method, '/api/v1${path}', {
+          headers: {
+            authorization:
+                'Basic ' + base64.encode('${app.client_id}:${key}'.to_bytes()),
+          },
+          json: { access_token: text },
+        })
+
+        check_answer(method, path, answer)
+
+        return answer
+      }
+
+      def is_valid(text) {
+        return access_tokens.find(by.ben, text) != nil
+      }
+
+      it('checks a token', @{
+        var found = json.decode(ask('POST', 'token', token).as_text())
+
+        expect(found.user.login).to_be('ben')
+        expect(found.app.name).to_be('Wiki')
+        expect(found.scopes).to_equal(['openid', 'repo:read'])
+        expect(found.hashed_token).to_be(hash.sha256(token))
+        expect(found.token_last_eight).to_be(token[-8,])
+        expect(ask('POST', 'token', 'gto_nothing').status).to_be(404)
+      })
+
+      it('only finds its own tokens', @{
+        var other = oauth_apps.create(by.ben, by.ben.actor, {
+          name: 'Other',
+          url: 'https://other.example.com',
+          callbacks: [_HOME],
+        }).app
+
+        expect(ask('POST', 'token', token_of(other)).status).to_be(404)
+        expect(ask('POST', 'token', api.tokens['ben']).status).to_be(404)
+      })
+
+      it('replaces and revokes a token', @{
+        var fresh = json.decode(ask('PATCH', 'token', token).as_text()).token
+
+        expect(is_valid(token)).to_be(false)
+        expect(is_valid(fresh)).to_be(true)
+        expect(ask('DELETE', 'token', fresh).status).to_be(204)
+        expect(is_valid(fresh)).to_be(false)
+        expect(oauth_access.grant_of(by.ben, app, by.ben.actor)).not.to_be(nil)
+      })
+
+      it('gives up its access to an account', @{
+        var other = token_of(app)
+
+        expect(ask('DELETE', 'grant', token).status).to_be(204)
+        expect(is_valid(token)).to_be(false)
+        expect(is_valid(other)).to_be(false)
+        expect(oauth_access.grant_of(by.ben, app, by.ben.actor)).to_be(nil)
+      })
+
+      it('needs the secret of the app in the path', @{
+        var wrong = ask('POST', 'token', token, 'gts_wrong')
+
+        expect(wrong.status).to_be(401)
+        expect(wrong.headers.get('www-authenticate')).to_contain('Basic')
+
+        var other = oauth_apps.create(by.ben, by.ben.actor, {
+          name: 'Other',
+          url: 'https://other.example.com',
+          callbacks: [_HOME],
+        })
+
+        expect(
+          client.post('/api/v1/applications/${app.client_id}/token', nil, {
+            headers: {
+              authorization:
+                  'Basic ' +
+                  base64.encode(
+                    '${other.app.client_id}:${other.secret}'.to_bytes(),
+                  ),
+            },
+            json: { access_token: token },
+          }).status,
+        ).to_be(401)
+        api.refused(
+          401,
+          'ben',
+          'POST',
+          '/applications/${app.client_id}/token',
+          { access_token: token },
+        )
+      })
+    })
+  })
+}

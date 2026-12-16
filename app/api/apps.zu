@@ -1,0 +1,482 @@
+/**
+ * @module app.api.apps
+ *
+ * Endpoints for OAuth apps and the access that users give them.
+ */
+
+import base64
+
+import ..domain.access
+import ..domain.accounts
+import ..domain.oauth_access
+import ..domain.oauth_apps
+import ..errors { Forbidden, Invalid, NotFound }
+import ..words { either }
+import .app_shapes { APP, GRANT, NEW_APP, NEW_SECRET, SECRET, TOKEN }
+import .endpoint { Endpoint }
+import .organizations { organization_in }
+
+var _TYPES = ['confidential', 'public']
+
+# The owner of the apps in the path: the user, an organization, or `nil` for the
+# server.
+def _owner_in(call, home) {
+  if home == '/user' {
+    return call.account
+  }
+
+  if home == '/admin' {
+    return nil
+  }
+
+  var organization = organization_in(call)
+
+  access.check_owner(call.context(), organization)
+
+  return organization
+}
+
+# The app in the path. Administrators can use the ones of everyone below `/admin`.
+def _app_in(call, home) {
+  var client_id = call.param('client')
+
+  return home == '/admin'
+      ? oauth_apps.find_any(call.context(), client_id)
+      : oauth_apps.find(call.context(), _owner_in(call, home), client_id)
+}
+
+# Apps with the number of their users, as `APP` expects them.
+def _counted(call, apps) {
+  var users = oauth_apps.count_users(call.context(), apps)
+
+  return apps.map(@(app) => { app, users: users.get(app.id, 0) })
+}
+
+# The request body as `oauth_apps` expects it.
+def _given_in(call) {
+  var given = call.given.clone()
+  var type = given.get('type', nil)
+
+  given.remove('type')
+
+  if type != nil {
+    if !_TYPES.contains(type) {
+      raise Invalid('type must be ${either(_TYPES)}.', 'type')
+    }
+
+    given['is_public'] = type == 'public'
+  }
+
+  # `oauth_apps` ignores this for everyone else. In the API it's an error.
+  if given.get('is_trusted', nil) == true and
+      !(call.account.is_admin and call.token.allows('server:admin')) {
+    raise Forbidden(
+      "Only administrators can trust an app, with a token that has the server:admin permission.",
+    )
+  }
+
+  return given
+}
+
+def _create(call, home) {
+  var made = oauth_apps.create(
+    call.context(),
+    _owner_in(call, home),
+    _given_in(call),
+  )
+
+  call.give({ app: made.app, users: 0, secret: made.secret })
+}
+
+def _edit(call, home) {
+  var app = _app_in(call, home)
+
+  oauth_apps.edit(call.context(), app, _given_in(call))
+  call.give(_counted(call, [app])[0])
+}
+
+def _set_logo(call, home) {
+  var picture = nil
+
+  catch {
+    picture = base64.decode(call.given.avatar)
+  } as _garbled {
+    raise Invalid('The image must be Base64 encoded.', 'avatar')
+  }
+
+  oauth_apps.set_picture(call.context(), _app_in(call, home), picture)
+  call.give_nothing()
+}
+
+# Transfers an app to a user or an organization, or to the server.
+def _transfer(call, home) {
+  var app = _app_in(call, home)
+  var name = call.given.get('owner', nil)
+  var owner = nil
+
+  if name != nil {
+    owner = accounts.named(call.context(), name)
+
+    if owner.is_organization() and !call.token.allows('org:admin') {
+      raise Forbidden("This token doesn't have the org:admin permission.")
+    }
+  } else if !call.given.contains('owner') {
+    raise Invalid('new_owner is required.', 'owner')
+  }
+
+  oauth_apps.move(call.context(), app, owner)
+  call.give(_counted(call, [app])[0])
+}
+
+# The fields of an app. `is_new` is for one that doesn't exist yet.
+def _fields(is_new) {
+  var fields = {
+    name: { type: 'string', about: 'Name', needed: is_new },
+    homepage_url: {
+      type: 'string',
+      about: 'Homepage URL',
+      needed: is_new,
+      known_as: 'url',
+    },
+    description: { type: 'string', about: 'Description that users see' },
+    callback_urls: {
+      type: 'string[]',
+      about: 'Up to 20 URLs that users can return to after signing in. Optional with the device flow.',
+      known_as: 'callbacks',
+    },
+    device_flow: {
+      type: 'boolean',
+      about:
+          'Whether users can sign in by entering a code in the browser.' +
+          (is_new ? ' Defaults to false.' : ''),
+      known_as: 'allows_device',
+    },
+    expiring_tokens: {
+      type: 'boolean',
+      about:
+          'Whether access tokens expire after 8 hours and can be renewed.' +
+          (is_new ? ' Defaults to true.' : ''),
+      known_as: 'expires_tokens',
+    },
+    trusted: {
+      type: 'boolean',
+      about: 'Whether users sign in without being asked. Only for administrators.',
+      known_as: 'is_trusted',
+    },
+  }
+
+  if is_new {
+    fields['type'] = {
+      type: 'string',
+      about: 'confidential if the app can keep a client secret, or public if it runs on the devices of its users. Defaults to confidential.',
+    }
+  }
+
+  return fields
+}
+
+# The endpoints for a user, an organization or the server. `names` has what the
+# descriptions call `all` apps, `one` of them and a `fresh` one.
+def _endpoints_at(home, names, reads, writes) {
+  var path = '${home}/oauth-apps'
+  var one = '${path}/:client'
+  var run = @(action) => @(call) => action(call, home.split('/:')[0])
+
+  return [
+    Endpoint('GET', path, {
+      about: 'List ${names.all}',
+      scope: reads,
+      gives: APP,
+      is_list: true,
+      is_paged: true,
+      run: run(@(call, at) {
+        call.give_part_of(
+          _counted(call, oauth_apps.of(call.context(), _owner_in(call, at))),
+        )
+      }),
+    }),
+
+    Endpoint('POST', path, {
+      about: 'Create ${names.fresh}',
+      scope: writes,
+      takes: _fields(true),
+      gives: NEW_APP,
+      status: 201,
+      run: run(_create),
+    }),
+
+    Endpoint('GET', one, {
+      about: 'Get ${names.one}',
+      scope: reads,
+      gives: APP,
+      run: run(
+        @(call, at) => call.give(_counted(call, [_app_in(call, at)])[0]),
+      ),
+    }),
+
+    Endpoint('PATCH', one, {
+      about: 'Update ${names.one}. Missing fields stay unchanged.',
+      scope: writes,
+      takes: _fields(false),
+      gives: APP,
+      run: run(_edit),
+    }),
+
+    Endpoint('DELETE', one, {
+      about: 'Delete ${names.one}',
+      scope: writes,
+      status: 204,
+      run: run(@(call, at) {
+        oauth_apps.delete(call.context(), _app_in(call, at))
+        call.give_nothing()
+      }),
+    }),
+
+    Endpoint('PUT', '${one}/logo', {
+      about: 'Update the logo of ${names.one}',
+      scope: writes,
+      takes: {
+        image: {
+          type: 'string',
+          about: 'Base64 encoded PNG, JPEG, GIF or WebP image, up to 5 MB',
+          needed: true,
+          known_as: 'avatar',
+        },
+      },
+      status: 204,
+      run: run(_set_logo),
+    }),
+
+    Endpoint('DELETE', '${one}/logo', {
+      about: 'Delete the logo of ${names.one}',
+      scope: writes,
+      status: 204,
+      run: run(@(call, at) {
+        oauth_apps.set_picture(call.context(), _app_in(call, at), nil)
+        call.give_nothing()
+      }),
+    }),
+
+    Endpoint('GET', '${one}/secrets', {
+      about: 'List the client secrets of ${names.one}',
+      scope: reads,
+      gives: SECRET,
+      is_list: true,
+      run: run(@(call, at) {
+        call.give(oauth_apps.secrets_of(call.context(), _app_in(call, at)))
+      }),
+    }),
+
+    Endpoint('POST', '${one}/secrets', {
+      about: 'Create a client secret for ${names.one}. An app can have two.',
+      scope: writes,
+      gives: NEW_SECRET,
+      status: 201,
+      run: run(@(call, at) {
+        call.give(oauth_apps.add_secret(call.context(), _app_in(call, at)))
+      }),
+    }),
+
+    Endpoint('DELETE', '${one}/secrets/:id', {
+      about: 'Delete a client secret of ${names.one}',
+      scope: writes,
+      status: 204,
+      run: run(@(call, at) {
+        oauth_apps.remove_secret(
+          call.context(),
+          _app_in(call, at),
+          call.id('id'),
+        )
+        call.give_nothing()
+      }),
+    }),
+
+    Endpoint('POST', '${one}/transfer', {
+      about: 'Transfer ${names.one}. Users keep their access.',
+      scope: writes,
+      takes: {
+        new_owner: {
+          type: 'string',
+          about: 'Your username, or an organization that you own. Administrators can send null to transfer it to the server.',
+          known_as: 'owner',
+        },
+      },
+      gives: APP,
+      run: run(_transfer),
+    }),
+
+    Endpoint('DELETE', '${one}/grants', {
+      about: 'Revoke the access of ${names.one} to all accounts',
+      scope: writes,
+      status: 204,
+      run: run(@(call, at) {
+        oauth_access.revoke_all(call.context(), _app_in(call, at))
+        call.give_nothing()
+      }),
+    }),
+  ]
+}
+
+# The access token in the body, which has to belong to the app.
+def _token_in(call) {
+  var text = call.given.access_token
+  var found = oauth_access.look(call.context(), call.app, text)
+
+  if found == nil or found.kind != 'access' {
+    raise NotFound('Token not found.')
+  }
+
+  return found
+}
+
+var _TOKEN_FIELD = {
+  access_token: {
+    type: 'string',
+    about: 'Access token of the app',
+    needed: true,
+  },
+}
+
+/**
+ * @type list
+ */
+var ENDPOINTS = [
+      Endpoint('GET', '/user/authorized-apps', {
+        about: 'List the apps that can access your account',
+        scope: 'account:read',
+        gives: GRANT,
+        is_list: true,
+        is_paged: true,
+        run: @(call) {
+          call.give_part_of(oauth_access.of(call.context(), call.account))
+        },
+      }),
+
+      Endpoint('DELETE', '/user/authorized-apps/:client', {
+        about: 'Revoke the access of an app to your account',
+        scope: 'account:write',
+        status: 204,
+        run: @(call) {
+          var context = call.context()
+          var app = oauth_apps.by_client_id(context, call.param('client'))
+
+          if app == nil {
+            raise NotFound('App not found.')
+          }
+
+          oauth_access.revoke(context, app, call.account)
+          call.give_nothing()
+        },
+      }),
+
+      # Before the endpoints for a single app, because the server takes the first route
+      # that fits.
+      Endpoint('GET', '/admin/oauth-apps/all', {
+        about: 'List the OAuth apps of all users and organizations',
+        scope: 'server:admin',
+        query: { q: 'Part of the name' },
+        gives: APP,
+        is_list: true,
+        is_paged: true,
+        run: @(call) {
+          var list = oauth_apps.of_everyone(
+            call.context(),
+            call.query('q'),
+            call.page(),
+            call.page_size(),
+          )
+
+          call.link_pages(list.page, list.page < list.pages, list.pages)
+          call.give(_counted(call, list.records))
+        },
+      }),
+
+      Endpoint('POST', '/applications/:client/token', {
+        about: 'Check an access token of an app',
+        is_for_apps: true,
+        takes: _TOKEN_FIELD,
+        gives: TOKEN,
+        run: @(call) {
+          var found = _token_in(call)
+
+          found.extend({ text: call.given.access_token, app: call.app })
+          call.give(found)
+        },
+      }),
+
+      Endpoint('PATCH', '/applications/:client/token', {
+        about: 'Replace an access token of an app. The old one stops working.',
+        is_for_apps: true,
+        takes: _TOKEN_FIELD,
+        gives: TOKEN,
+        run: @(call) {
+          _token_in(call)
+
+          var fresh = oauth_access.replace(
+            call.context(),
+            call.app,
+            call.given.access_token,
+          )
+
+          fresh['app'] = call.app
+          call.give(fresh)
+        },
+      }),
+
+      Endpoint('DELETE', '/applications/:client/token', {
+        about: 'Revoke an access token of an app and the ones from the same sign in',
+        is_for_apps: true,
+        takes: _TOKEN_FIELD,
+        status: 204,
+        run: @(call) {
+          _token_in(call)
+          oauth_access.revoke_token(
+            call.context(),
+            call.app,
+            call.given.access_token,
+          )
+          call.give_nothing()
+        },
+      }),
+
+      Endpoint('DELETE', '/applications/:client/grant', {
+        about: 'Revoke the access of an app to the account of a user, with one of their access tokens',
+        is_for_apps: true,
+        takes: _TOKEN_FIELD,
+        status: 204,
+        run: @(call) {
+          oauth_access.revoke(call.context(), call.app, _token_in(call).account)
+          call.give_nothing()
+        },
+      }),
+    ] +
+    _endpoints_at(
+      '/user',
+      {
+        all: 'your OAuth apps',
+        one: 'one of your OAuth apps',
+        fresh: 'an OAuth app',
+      },
+      'account:read',
+      'account:write',
+    ) +
+    _endpoints_at(
+      '/orgs/:org',
+      {
+        all: 'the OAuth apps of an organization',
+        one: 'an OAuth app of an organization',
+        fresh: 'an OAuth app for an organization',
+      },
+      'org:admin',
+      'org:admin',
+    ) +
+    _endpoints_at(
+      '/admin',
+      {
+        all: 'the OAuth apps of the server',
+        one: 'an OAuth app',
+        fresh: 'an OAuth app for the server',
+      },
+      'server:admin',
+      'server:admin',
+    )
