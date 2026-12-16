@@ -1,0 +1,151 @@
+# Rules
+
+Rules protect branches and tags, and define what can be pushed. For example, you
+can require a review before anything reaches `main`. They apply to pushes, the
+website and the API.
+
+## Create a ruleset
+
+A ruleset is a group of rules for the same branches, tags or pushes.
+
+1. Go to **Settings > Rules** in the repository and select **New ruleset**. You
+   need admin access.
+2. Choose a ruleset for branches, tags or pushes.
+3. Enter a name and the branches or tags that the rules apply to.
+4. Select the rules.
+5. Optionally, choose who can bypass them.
+6. Select **Create ruleset**.
+
+If several rulesets apply to a branch, all of their rules apply.
+
+Owners of an organization can create rulesets for several repositories in
+**Settings > Rules** of the organization.
+
+### Choose branches
+
+| Pattern | Matches |
+| --- | --- |
+| `main` | Only `main` |
+| `release/*` | `release/1.0`, but not `release/1.0/fix` |
+| `release/**` | `release/1.0` and `release/1.0/fix` |
+| `v?` | `v1`, but not `v10` |
+
+You can also select the default branch, or all branches, and add exceptions.
+
+### Try rules first
+
+Choose how the rules are enforced:
+
+| Enforcement | Effect |
+| --- | --- |
+| Active | Changes that don't follow the rules are refused |
+| Report only | Nothing is refused, but **Results** lists what would have been |
+| Disabled | The rules are turned off |
+
+**Results** shows the pushes and merges from the last 30 days that didn't follow
+the rules, or that bypassed them.
+
+## Rules for branches and tags
+
+| Rule | Effect | Tags |
+| --- | --- | --- |
+| Restrict creation | Only people on the bypass list can create them | Yes |
+| Restrict updates | Only people on the bypass list can change them | Yes |
+| Restrict deletion | Only people on the bypass list can delete them | Yes |
+| Block force pushes | Pushes can't remove or replace commits | No |
+| Require linear history | Merge commits can't be added | No |
+| Require signed commits | New commits must have a verified signature | No |
+| Require a pull request before merging | Commits can't be pushed directly | No |
+| Require status checks to pass | Commits can only be added after these checks were successful | No |
+| Require merge queue | Pull requests are tested together and merged in order | No |
+| Restrict names | New branches or tags must match a pattern | Yes |
+| Restrict commit messages | The messages of new commits must match a pattern | No |
+| Restrict author or committer email addresses | New commits must use an address that matches a pattern | No |
+
+### Reviews
+
+**Require a pull request before merging** has these options:
+
+| Option | Effect |
+| --- | --- |
+| Required approvals | How many people with write access must approve, up to 10 |
+| Require review from code owners | The [owners](reviews.md#code-owners) of changed files must approve |
+| Dismiss approvals when new commits are pushed | Reviewers have to approve again |
+| Require approval of the latest push | Someone other than the person who pushed last must approve |
+| Require resolved conversations | All conversations about the changes must be resolved |
+| Allowed merge methods | Only these can be used for the branch |
+
+### Status checks
+
+Build servers and other tools can report a result for each commit, such as
+`ci/test`. The result shows next to the commit and in the pull request.
+
+Select **Require status checks to pass** and enter the names of the checks.
+Gitango suggests the names that were reported recently. If you also select
+**Require branches to be up to date before merging**, a pull request has to contain
+the latest commits of the base branch.
+
+To report a result, send it to the API. The access token needs the `repo:write`
+permission.
+
+```sh
+curl https://git.example.com/api/v1/repos/ada/engine/statuses/a1b2c3d4e5f60718293a4b5c6d7e8f9012345678 \
+  --header "Authorization: Bearer gtp_..." \
+  --data '{ "state": "success", "context": "ci/test", "target_url": "https://ci.example.com/builds/512" }'
+```
+
+The state is `pending`, `success`, `failure` or `error`.
+
+### Merge queue
+
+A [merge queue](pull-requests.md#merge-queue) tests pull requests together before
+it merges them.
+
+| Option | Use |
+| --- | --- |
+| Merge method | How the queue merges pull requests |
+| Tested at once | The most pull requests that are tested at the same time |
+| Merged together | The queue waits until this many can be merged |
+| Waiting time | How long it waits for more pull requests, in minutes |
+| Time limit | Checks that take longer count as failed |
+| Require every pull request to pass | Otherwise, only the last one of a group has to pass |
+
+Your build server has to test the commits of the queue and report the results.
+The queue keeps them in `refs/queue/<number>/<branch>`, with the number of the
+pull request:
+
+```sh
+git ls-remote origin "refs/queue/*"
+```
+
+## Rules for pushes
+
+These apply to all branches of the repository:
+
+| Rule | Example |
+| --- | --- |
+| Restrict file paths | `secrets/**` |
+| Restrict file extensions | `exe`, `zip` |
+| Restrict file size | Files larger than 10 MB |
+| Restrict path length | Paths longer than 200 characters |
+
+## Bypass rules
+
+Add people, teams or access levels to the bypass list of a ruleset. For each entry,
+choose when it applies:
+
+| Option | Effect |
+| --- | --- |
+| Always | The rules don't apply to them |
+| For pull requests only | They can merge a pull request that doesn't meet the rules, but can't push directly |
+
+To merge such a pull request, select **Bypass rules and merge**. It's listed in
+**Results**.
+
+Deploy keys can be on the list too. Nobody else can bypass rules, not even
+administrators of the server.
+
+## See the rules of a branch
+
+Everyone who can see the repository can see its active rules. Select the shield
+next to a branch on the **Branches** page, or **View rules** in a pull request.

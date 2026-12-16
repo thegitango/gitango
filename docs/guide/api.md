@@ -103,7 +103,7 @@ Roles have the same names as in the GitHub API: `admin` for owners, and `member`
 | `GET /repositories` | List all repositories you can access |
 | `GET /users/:name/repos` | List the repositories of a user or organization |
 | `GET /repos/:owner/:repo` | Get a repository |
-| `PATCH /repos/:owner/:repo` | Update, rename or archive a repository |
+| `PATCH /repos/:owner/:repo` | Update, rename or archive a repository, or choose how pull requests are merged |
 | `DELETE /repos/:owner/:repo` | Delete a repository |
 | `GET /repos/:owner/:repo/forks` | List forks |
 | `POST /repos/:owner/:repo/forks` | Fork a repository |
@@ -151,6 +151,7 @@ or commit than the default branch, add `?ref=`.
 | `POST /commits/:ref/comments` | Comment on a commit or on a line of it |
 | `GET /comments/:id` | Get a comment |
 | `PATCH /comments/:id`, `DELETE /comments/:id` | Edit or delete a comment |
+| `GET /commits/:ref/pulls` | List the pull requests with a commit |
 | `GET /compare/:base...:head` | Compare two branches, tags or commits |
 
 `GET /commits/:ref` and `GET /compare` can also return text. Send
@@ -161,7 +162,7 @@ header.
 
 | Endpoint | Description |
 | --- | --- |
-| `GET /branches` | List branches |
+| `GET /branches` | List branches. Add `?protected=true` for the ones with rules. |
 | `GET /branches/:branch` | Get a branch |
 | `POST /branches/:branch/rename` | Rename a branch |
 | `GET /tags` | List tags |
@@ -194,7 +195,7 @@ The endpoints below start with `/repos/:owner/:repo`, except for the first one.
 | Endpoint | Description |
 | --- | --- |
 | `GET /issues`, `GET /user/issues`, `GET /orgs/:org/issues` | List your issues in all repositories, in your own ones, or in an organization. Use `filter` to choose between `assigned`, `created`, `mentioned`, `subscribed` and `all`. |
-| `GET /issues` | List the issues of a repository. Filter them with `state`, `labels`, `assignee`, `creator`, `mentioned`, `milestone` and `since`. |
+| `GET /issues` | List the issues and pull requests of a repository. Filter them with `state`, `labels`, `assignee`, `creator`, `mentioned`, `milestone` and `since`. |
 | `POST /issues` | Open an issue |
 | `GET /issues/:number` | Get an issue |
 | `PATCH /issues/:number` | Update, close or reopen an issue |
@@ -206,6 +207,10 @@ The endpoints below start with `/repos/:owner/:repo`, except for the first one.
 | `POST /issues/:number/transfer` | Move an issue to another repository |
 | `GET /assignees` | List the people who can be assigned |
 | `POST /issues/:number/assignees`, `DELETE /issues/:number/assignees` | Assign people or remove them |
+
+As in the GitHub API, every pull request is also an issue. Use these endpoints for
+its labels, assignees, milestone and comments. In lists, pull requests have the
+field `pull_request`. To leave them out, add `?pulls=false`.
 
 ### Comments and reactions
 
@@ -219,8 +224,14 @@ The endpoints below start with `/repos/:owner/:repo`, except for the first one.
 | `POST /issues/:number/reactions` | Add a reaction: `+1`, `-1`, `laugh`, `hooray`, `confused`, `heart`, `rocket` or `eyes` |
 | `DELETE /issues/:number/reactions/:id` | Remove your reaction |
 
-The reactions to comments are at `/issues/comments/:id/reactions`, and for
-comments on commits at `/comments/:id/reactions`.
+Comments and reviews have their own reactions:
+
+| Reactions to | Endpoint |
+| --- | --- |
+| Comments on issues and pull requests | `/issues/comments/:id/reactions` |
+| Comments on commits | `/comments/:id/reactions` |
+| Comments on the changes of a pull request | `/pulls/comments/:id/reactions` |
+| Reviews | `/pulls/:number/reviews/:id/reactions` |
 
 ### Labels and milestones
 
@@ -250,6 +261,85 @@ The labels for new repositories of an organization are at `/orgs/:org/labels`.
 | `GET /issues/:number/duplicates` | List the duplicates of an issue |
 
 These endpoints use the `id` of the other issue, not its number.
+
+### Pull requests
+
+The endpoints below start with `/repos/:owner/:repo`.
+
+| Endpoint | Description |
+| --- | --- |
+| `GET /pulls` | List pull requests. Filter them with `state`, `head` and `base`. |
+| `POST /pulls` | Open a pull request |
+| `GET /pulls/:number` | Get a pull request |
+| `PATCH /pulls/:number` | Update, close or reopen a pull request, or change its base branch |
+| `GET /pulls/:number/commits` | List its commits |
+| `GET /pulls/:number/files` | List the changed files |
+| `PUT /pulls/:number/merge` | Merge a pull request |
+| `GET /pulls/:number/merge` | Check if it was merged. The status is 204 or 404. |
+| `PUT /pulls/:number/auto-merge`, `DELETE /pulls/:number/auto-merge` | Turn auto merge on or off |
+| `PUT /pulls/:number/update-branch` | Add the latest commits of the base branch. Send `"update_method": "rebase"` to rebase. |
+| `GET /pulls/:number/conflicts` | Get the files with conflicts |
+| `POST /pulls/:number/conflicts` | Send the resolved files and commit the merge |
+| `POST /pulls/:number/revert` | Open a pull request that undoes a merged one |
+| `POST /pulls/:number/cherry-pick` | Open a pull request with the same changes for another branch |
+| `GET /merge-queue/:branch` | List the merge queue of a branch |
+| `PUT /pulls/:number/merge-queue`, `DELETE /pulls/:number/merge-queue` | Add a pull request to the merge queue or remove it |
+
+`GET /pulls/:number` can also return the changes as text. Send
+`application/vnd.github.diff` or `application/vnd.github.patch` in the `Accept`
+header.
+
+### Reviews
+
+The endpoints below start with `/repos/:owner/:repo`.
+
+| Endpoint | Description |
+| --- | --- |
+| `GET /pulls/:number/reviews` | List the reviews of a pull request |
+| `POST /pulls/:number/reviews` | Review a pull request. `event` is `APPROVE`, `REQUEST_CHANGES` or `COMMENT`. Without it, only you can see the review until you submit it. |
+| `GET /pulls/:number/reviews/:id` | Get a review |
+| `PUT /pulls/:number/reviews/:id` | Edit the text of a review |
+| `DELETE /pulls/:number/reviews/:id` | Delete a review that you haven't submitted |
+| `POST /pulls/:number/reviews/:id/events` | Submit a review |
+| `PUT /pulls/:number/reviews/:id/dismissals` | Dismiss a review |
+| `GET /pulls/:number/reviews/:id/comments` | List the comments of a review |
+| `GET /pulls/:number/comments`, `GET /pulls/comments` | List the comments on the changes of one or of all pull requests |
+| `POST /pulls/:number/comments` | Comment on a line or a file |
+| `POST /pulls/:number/comments/:id/replies` | Reply to a comment |
+| `GET /pulls/comments/:id` | Get a comment |
+| `PATCH /pulls/comments/:id`, `DELETE /pulls/comments/:id` | Edit, hide or delete a comment |
+| `GET /pulls/:number/threads` | List the conversations about the changes |
+| `PUT /pulls/:number/threads/:id/resolution`, `DELETE /pulls/:number/threads/:id/resolution` | Resolve or reopen a conversation |
+| `POST /pulls/:number/suggestions` | Commit suggested changes |
+| `GET /pulls/:number/requested_reviewers` | List the people and teams who were asked for a review |
+| `POST /pulls/:number/requested_reviewers`, `DELETE /pulls/:number/requested_reviewers` | Ask for a review or cancel the request |
+| `GET /pulls/:number/viewed-files` | List the files that you marked as viewed |
+| `PUT /pulls/:number/viewed-files/:path`, `DELETE /pulls/:number/viewed-files/:path` | Mark a file as viewed or not |
+| `GET /codeowners/errors` | List the mistakes in the `CODEOWNERS` file |
+
+### Status checks
+
+The endpoints below start with `/repos/:owner/:repo`.
+
+| Endpoint | Description |
+| --- | --- |
+| `POST /statuses/:sha` | Report a result for a commit |
+| `GET /commits/:ref/status` | Get the latest result of each check, and the combined one |
+| `GET /commits/:ref/statuses` | List all results |
+
+### Rules
+
+| Endpoint | Description |
+| --- | --- |
+| `GET /repos/:owner/:repo/rulesets` | List the rulesets of a repository, with the ones of its organization |
+| `POST /repos/:owner/:repo/rulesets` | Create a ruleset |
+| `GET /repos/:owner/:repo/rulesets/:id` | Get a ruleset |
+| `PUT /repos/:owner/:repo/rulesets/:id`, `DELETE /repos/:owner/:repo/rulesets/:id` | Update or delete a ruleset |
+| `GET /repos/:owner/:repo/rulesets/rule-suites` | List the pushes and merges that didn't follow the rules |
+| `GET /repos/:owner/:repo/rules/branches/:branch` | List the rules that apply to a branch |
+
+For the rulesets of an organization, use `/orgs/:org/rulesets`. Only owners can see
+them.
 
 ### Notifications
 
@@ -337,6 +427,72 @@ curl https://git.example.com/api/v1/repos/ada/engine/issues/12 \
   --data '{ "state": "closed", "state_reason": "not_planned" }'
 ```
 
+### Open and merge a pull request
+
+```sh
+curl https://git.example.com/api/v1/repos/ada/engine/pulls \
+  --header "Authorization: Bearer gtp_..." \
+  --data '{ "title": "Slow down the fan", "head": "quiet-fan", "base": "main" }'
+```
+
+If the branch is in a fork, send its owner too, such as `"head": "ben:quiet-fan"`.
+
+To merge the pull request, choose `merge`, `squash`, `rebase` or `fast_forward`:
+
+```sh
+curl https://git.example.com/api/v1/repos/ada/engine/pulls/18/merge \
+  --request PUT \
+  --header "Authorization: Bearer gtp_..." \
+  --data '{ "merge_method": "squash", "sha": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678" }'
+```
+
+| Status | Meaning |
+| --- | --- |
+| 200 | The pull request was merged |
+| 405 | It can't be merged yet. The message says what's missing. |
+| 409 | Someone pushed new commits after `sha`. Check them and send the new one. |
+
+If you're on the bypass list of a [rule](rules.md#bypass-rules), send
+`"bypass_rules": true` to merge anyway.
+
+### Review a pull request
+
+```sh
+curl https://git.example.com/api/v1/repos/ada/engine/pulls/18/reviews \
+  --header "Authorization: Bearer gtp_..." \
+  --data '{
+    "event": "REQUEST_CHANGES",
+    "body": "Almost done.",
+    "comments": [
+      { "path": "src/fan.zu", "line": 12, "body": "What if the sensor is missing?" }
+    ]
+  }'
+```
+
+### Protect a branch
+
+This ruleset requires a pull request with one approval and the check `ci/test`:
+
+```sh
+curl https://git.example.com/api/v1/repos/ada/engine/rulesets \
+  --header "Authorization: Bearer gtp_..." \
+  --data '{
+    "name": "Protect main",
+    "enforcement": "active",
+    "conditions": { "ref_name": { "include": ["~DEFAULT_BRANCH"], "exclude": [] } },
+    "rules": [
+      {
+        "type": "pull_request",
+        "parameters": { "required_approving_review_count": 1 }
+      },
+      {
+        "type": "required_status_checks",
+        "parameters": { "required_status_checks": [{ "context": "ci/test" }] }
+      }
+    ]
+  }'
+```
+
 ### Upload a file to a release
 
 Send the file as the request body:
@@ -356,10 +512,10 @@ curl "https://git.example.com/api/v1/repos/ada/engine/releases/12/assets?name=en
 | `account:write` | Read and update your profile, email addresses and keys |
 | `org:read` | View your organizations, their members and teams |
 | `org:write` | Invite people, and manage members and teams |
-| `org:admin` | Full access to your organizations, including settings and deletion |
+| `org:admin` | Full access to your organizations, including settings, rules and deletion |
 | `repo:read` | View and clone your private repositories and internal ones, read issues, watch repositories and manage your notifications |
-| `repo:write` | Push to repositories, change files, branches, issues and releases, write comments, and create new repositories |
-| `repo:admin` | Full access, including settings, collaborators, deploy keys and deletion |
+| `repo:write` | Push to repositories, change files, branches, issues and releases, open, review and merge pull requests, report status checks, write comments, and create new repositories |
+| `repo:admin` | Full access, including settings, rules, collaborators, deploy keys and deletion |
 
 A token never has more access than you do. All tokens can read public
 repositories.

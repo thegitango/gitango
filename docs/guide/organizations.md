@@ -121,6 +121,13 @@ Otherwise they get an email and have 7 days to accept it. Links and Git
 addresses redirect to the new ones. Teams lose their access, because they belong
 to the previous organization. People who were added to the repository keep it.
 
+## Rules for all repositories
+
+Owners can require reviews, status checks and signed commits for several
+repositories at once. Go to **Settings > Rules** of the organization and create a
+ruleset. Repositories can add stricter rules, but they can't turn these off. See
+[Rules](rules.md).
+
 ## Audit log
 
 Owners can see every change to members, teams, repositories and settings in

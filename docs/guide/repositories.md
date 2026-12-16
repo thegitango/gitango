@@ -47,11 +47,12 @@ Repositories** in your account.
 ## Forks
 
 A fork is your own copy of a repository. Use one to propose changes to a
-repository that you can't push to.
+repository that you can't push to: push to your fork and open a
+[pull request](pull-requests.md).
 
 Open the repository and select **Fork**. You and each of your organizations can
-have one fork of a repository. A fork starts with the same visibility as the original and can't be
-more visible than it.
+have one fork of a repository. A fork starts with the same visibility as the
+original and can't be more visible than it.
 
 ### Update a fork
 
@@ -111,6 +112,12 @@ The default branch is the one people see first and get when they clone. It's
 `main`, or the first branch that you push if your project uses another name. You
 can choose a different one in **Settings > General**. The default branch can't
 be deleted.
+
+## Protect branches
+
+Add [rules](rules.md) to require reviews and status checks, or to block force
+pushes. In **Settings > General > Pull requests**, you can choose
+[how pull requests are merged](pull-requests.md#settings).
 
 ## Archive a repository
 

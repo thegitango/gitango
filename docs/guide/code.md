@@ -66,8 +66,6 @@ Other files can be downloaded at these addresses:
 
 ## Change files in the browser
 
-You need write access to the repository.
-
 | To | Do this |
 | --- | --- |
 | Create a file | Select **Add file > Create new file**. Add folders with a `/` in the name. |
@@ -75,9 +73,17 @@ You need write access to the repository.
 | Edit, rename or move a file | Open the file, select **Edit file** and change the text or the path |
 | Delete a file | Open the file and select **Delete file** |
 
-Each change is a commit. Enter a message, and choose whether to commit to the
-current branch or to a new one. Gitango signs these commits, so they show as
-**Verified**.
+Each change is a commit. Enter a message and choose where to save it:
+
+| Option | Result |
+| --- | --- |
+| Commit to the current branch | Your change is in the branch right away |
+| Commit to a new branch and start a pull request | Others can [review](reviews.md) your change first |
+
+Gitango signs these commits, so they show as **Verified**.
+
+Without write access, your change is saved in your fork, and you can open a
+[pull request](pull-requests.md#propose-changes-without-write-access).
 
 If someone else changes the same file while you're editing it, Gitango doesn't
 overwrite their changes. It keeps your text and asks you to open the latest

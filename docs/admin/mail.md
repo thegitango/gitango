@@ -1,7 +1,8 @@
 # Email
 
 Gitango sends emails to confirm addresses, reset passwords, invite users, and
-notify people about issues, releases and security changes. You need an SMTP server to send them.
+notify people about issues, pull requests, releases and security changes. You need
+an SMTP server to send them.
 
 ## Set up email
 

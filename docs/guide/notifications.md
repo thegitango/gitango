@@ -1,17 +1,21 @@
 # Notifications
 
-Gitango notifies you about issues and releases that matter to you, on the website
-and by email.
+Gitango notifies you about issues, pull requests and releases that matter to you,
+on the website and by email.
 
 ## What you get
 
-You get notifications about an issue when you:
+You get notifications about an issue or pull request when you:
 
 * opened it or commented on it
 * are assigned to it
 * are mentioned, or a team you belong to is
+* are asked to review it, or a team you belong to is
 * select **Subscribe** in its sidebar
 * watch the repository
+
+For pull requests, this includes reviews, merges and new commits. If you only
+watch the repository, you aren't notified about new commits.
 
 Select **Unsubscribe** to stop them. You get notifications again if someone
 mentions or assigns you, or when you comment.
@@ -42,8 +46,8 @@ Select the bell at the top of the page. It has a dot when something is unread.
 | Saved | What you saved for later |
 | Done | What you marked as done |
 
-Each issue has one notification. A new comment marks it as unread and moves it
-back to the inbox. Opening the issue marks it as read.
+Each issue and pull request has one notification. A new comment marks it as unread
+and moves it back to the inbox. Opening the issue marks it as read.
 
 Notifications that are done are deleted after 150 days without new activity,
 unless you saved them.
@@ -55,8 +59,8 @@ email:
 
 | Option | Emails |
 | --- | --- |
-| Issues you take part in | When you opened it, commented, were assigned or were mentioned |
-| Repositories you watch | New issues, comments and releases |
+| Issues and pull requests you take part in | When you opened it, commented, or were assigned, mentioned or asked for a review |
+| Repositories you watch | New issues, pull requests, comments and releases |
 | Your own activity | A copy of what you write yourself |
 
 Emails about the same issue belong to one conversation, so email apps show them
@@ -64,8 +68,9 @@ together. Each email has a link to unsubscribe.
 
 ### Reply by email
 
-If your server supports it, you can reply to a notification to add a comment. The
-footer of the email says whether you can. The quoted text and your signature are
+If your server supports it, you can reply to a notification to add a comment. If
+the email is about a single comment on a line of code, your reply continues that
+conversation. The footer of the email says whether you can reply. The quoted text and your signature are
 left out, and attachments aren't added.
 
 Don't forward these emails. The reply address belongs to your account.

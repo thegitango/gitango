@@ -69,6 +69,7 @@ git push --mirror ssh://git@git.example.com:2222/ada/engine.git
 | Files can't be larger than 100 MB | Remove the files from your commits, or use [Git LFS](large-files.md). Deleting them in a new commit isn't enough, because they stay in the history. |
 | The content of these files wasn't uploaded to Git LFS | Install Git LFS, run `git lfs push --all origin` and push again. |
 | main is the default branch and can't be deleted | Choose a different default branch in the repository settings first. |
-| You don't have write access to ada/engine | Ask an administrator of the repository for write access. |
+| You don't have write access to ada/engine | [Fork the repository](pull-requests.md#propose-changes-without-write-access) and open a pull request, or ask an administrator of the repository for write access. |
+| The rules of this repository block changes to main | The message lists the [rules](rules.md) that your push doesn't follow. If changes must be made with a pull request, push to a new branch and open one. |
 | This access token doesn't have permission to do this | Create a token with the `repo:write` permission. If the token only works for some repositories, check that this one is included. |
 | ada/engine is archived and read only | Unarchive it in the repository settings first. |

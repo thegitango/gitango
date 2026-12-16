@@ -102,6 +102,10 @@ reaches the default branch. These words work, in uppercase or lowercase:
 To close an issue of another repository, write `fixes ada/engine#12`. You need
 triage access to that repository, or it has to be your own issue.
 
+You can also write this in the description of a
+[pull request](pull-requests.md#close-issues). The sidebar of the issue shows the
+pull request, and the issue is closed after the merge.
+
 ## Find issues
 
 The search box above the list accepts words and filters:
