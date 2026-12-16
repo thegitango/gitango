@@ -1,0 +1,364 @@
+/**
+ * @module app.domain.artifacts
+ *
+ * The files that jobs of workflows keep, such as a finished program. Each one is an
+ * archive in the file storage.
+ */
+
+import sql.model { Definition, Model }
+import uuid
+
+import ..db
+import ..errors { Conflict, Invalid, NotFound }
+import ..storage
+import .access
+import .action_files
+import .action_settings
+import .workflow_runs { WorkflowRun }
+
+var _DAY = 86400000
+
+# How long an upload can take, in milliseconds.
+var _UPLOADED_IN = _DAY
+
+var _LONGEST_NAME = 255
+var _MOST = 500
+
+# How many artifacts are deleted at once.
+var _BATCH = 200
+
+/**
+ * An artifact.
+ */
+class Artifact < Model {
+  var id
+  var repository_id
+  var run_id
+  var job_id
+  var attempt
+  var name
+  var file_key
+  var size = 0
+
+  # The SHA-256 hash of the archive.
+  var digest
+
+  # Whether it was uploaded completely.
+  var is_ready = false
+  var created_at
+  var expires_at
+
+  /**
+   * @type WorkflowRun
+   */
+  var run
+
+  static define(model: Definition) {
+    model.cast('is_ready', 'bool')
+    model.belongs_to('run', WorkflowRun, { foreign_key: 'run_id' })
+  }
+
+  /**
+   * @returns bool
+   */
+  has_expired() {
+    return self.expires_at <= db.now_ms()
+  }
+}
+
+# Names become the names of files and folders, also on Windows.
+def _check_name(name) {
+  if name.is_empty() {
+    raise Invalid('Enter a name for the artifact.', 'name')
+  }
+
+  if name.length() > _LONGEST_NAME {
+    raise Invalid(
+      "The name of an artifact can't be longer than ${_LONGEST_NAME} characters.",
+      'name',
+    )
+  }
+
+  if name.match('/["<>|*?:\\\\\\/\\x00-\\x1f]/') {
+    raise Invalid(
+      'The name of an artifact can\'t contain these characters: " : < > | * ? \\ /',
+      'name',
+    )
+  }
+}
+
+/**
+ * Prepares an artifact before its content is uploaded.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param WorkflowJob job: running
+ * @param dict given: `name`, `days`, how long it's kept, and `replaces`, whether it
+ *    replaces one with the same name
+ * @returns Artifact
+ * @throws Invalid
+ * @throws Conflict if the run already has one with this name
+ */
+def reserve(context, repository, job, given: dict) {
+  var name = given.name
+
+  _check_name(name)
+
+  var most = action_settings.of(context, repository).days
+  var days = given.get('days', nil)
+  var now = db.now_ms()
+
+  # The settings limit what a workflow asks for.
+  days = !is_number(days) or days < 1 ? most : days.floor().min(most)
+
+  return db.write(context.db, @(conn) {
+    var key = { run_id: job.run_id, attempt: job.attempt }
+    var own = conn.model(Artifact).where(key).all()
+    var same = own.filter(@(each) => each.name.lower() == name.lower())
+
+    # A job can try again after an upload has failed.
+    if !given.get('replaces', false) and
+        same.some(@(each) => each.is_ready or each.job_id != job.id) {
+      raise Conflict(
+        'This run already has an artifact with the name ${name}. Use another name, or replace it.',
+      )
+    }
+
+    _delete(conn, same)
+
+    if own.length() - same.length() >= _MOST {
+      raise Conflict('A run can have up to ${_MOST} artifacts.')
+    }
+
+    return conn.model(Artifact).create({
+      repository_id: repository.id,
+      run_id: job.run_id,
+      job_id: job.id,
+      attempt: job.attempt,
+      name,
+      size: 0,
+      is_ready: false,
+      created_at: now,
+      expires_at: now + days * _DAY,
+    })
+  })
+}
+
+/**
+ * Finds an artifact that a job is uploading.
+ *
+ * @param Context context
+ * @param WorkflowJob job
+ * @param number id
+ * @returns Artifact
+ * @throws NotFound
+ */
+def unfinished(context, job, id: number) {
+  var found = context.db.model(Artifact).find_by({
+    id,
+    job_id: job.id,
+    is_ready: false,
+  })
+
+  if found == nil {
+    raise NotFound('Artifact not found.')
+  }
+
+  return found
+}
+
+/**
+ * The largest size that an artifact can have.
+ *
+ * @param Config config
+ * @returns ?number: in bytes, or `nil` without a limit
+ */
+def limit_for(config) {
+  var limit = config.get('actions.max_artifact_size')
+
+  return limit == 0 ? nil : limit
+}
+
+/**
+ * Where the parts of an upload are saved until it's complete.
+ *
+ * @param Config config
+ * @param Artifact artifact
+ * @returns string
+ */
+def path_for(config, artifact) {
+  return config.path('tmp', 'artifact-${artifact.id}')
+}
+
+/**
+ * Stores the content of an artifact.
+ *
+ * @param Context context
+ * @param Artifact artifact
+ * @param dict received: its `path`, `size` and `sha256`
+ */
+def finish(context, artifact, received: dict) {
+  var key = 'artifacts/${artifact.repository_id}/${uuid.v4()}'
+  var files = storage.open(context.config)
+
+  files.adopt(key, received.path)
+
+  catch {
+    db.change(context.db, artifact, {
+      is_ready: true,
+      file_key: key,
+      size: received.size,
+      digest: received.sha256,
+    })
+  } as problem
+
+  if problem != nil {
+    files.delete(key)
+
+    raise problem
+  }
+}
+
+def _ready(context) {
+  return context.db.model(Artifact).where({ is_ready: true })
+}
+
+/**
+ * The artifacts of a run that can be downloaded. If several attempts have one with
+ * the same name, only the latest one is listed.
+ *
+ * @param Context context
+ * @param number run_id
+ * @returns list: sorted by name
+ */
+def of_run(context, run_id: number) {
+  var found = {}
+
+  for artifact in _ready(context)
+      .where({ run_id })
+      .where('expires_at > ?', [db.now_ms()])
+      .order('id')
+      .all() {
+    found[artifact.name] = artifact
+  }
+
+  return found.values().sort(@(one, other) => one.name.compare(other.name))
+}
+
+/**
+ * The artifacts of a repository or a run, with the latest first. The ones that have
+ * expired are listed until they're deleted.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param dict given: `run`, the ID of one, `name`, `page` and `size`
+ * @returns dict: `records`, `page`, `pages` and `total`
+ */
+def listed(context, repository, given: dict) {
+  access.check_visible(context, repository)
+
+  var found = _ready(context)
+      .include('run')
+      .where({ repository_id: repository.id })
+
+  if given.get('run', nil) != nil {
+    found = found.where({ run_id: given.run })
+  }
+
+  if given.get('name', nil) != nil {
+    found = found.where({ name: given.name })
+  }
+
+  return found.order('id desc').page(given.page, given.size)
+}
+
+/**
+ * Finds an artifact of a repository.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param number id
+ * @returns Artifact
+ * @throws NotFound
+ */
+def find(context, repository, id: number) {
+  access.check_visible(context, repository)
+
+  var found = _ready(context)
+      .include('run')
+      .where({ id, repository_id: repository.id })
+      .first()
+
+  if found == nil {
+    raise NotFound('Artifact not found.')
+  }
+
+  return found
+}
+
+/**
+ * The file of an artifact.
+ *
+ * @param Context context
+ * @param Artifact artifact
+ * @returns string: its path
+ * @throws NotFound if it has expired
+ */
+def path_of(context, artifact) {
+  if artifact.has_expired() {
+    raise NotFound('This artifact has expired.')
+  }
+
+  return storage.open(context.config).path_of(artifact.file_key)
+}
+
+/**
+ * Deletes an artifact.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param Artifact artifact
+ */
+def remove(context, repository, artifact) {
+  access.check(context, repository, 'write')
+  db.write(context.db, @(conn) {
+    _delete(conn, [artifact])
+  })
+}
+
+def _delete(conn, all) {
+  if all.is_empty() {
+    return
+  }
+
+  conn.delete('artifacts', { id: all.map(@(each) => each.id) })
+  action_files.remove(conn, all.map(@(each) => each.file_key).compact())
+}
+
+/**
+ * Deletes the artifacts that have expired, and uploads that were never finished.
+ *
+ * @param Connection conn
+ */
+def sweep(conn) {
+  var now = db.now_ms()
+
+  while true {
+    var found = conn
+        .model(Artifact)
+        .where('expires_at < ? or (is_ready = false and created_at < ?)', [
+          now,
+          now - _UPLOADED_IN,
+        ])
+        .limit(_BATCH)
+        .all()
+
+    db.write(conn, @(conn) {
+      _delete(conn, found)
+    })
+
+    if found.length() < _BATCH {
+      return
+    }
+  }
+}

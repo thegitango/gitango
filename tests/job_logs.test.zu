@@ -1,0 +1,225 @@
+import test { * }
+
+import ..app.db
+import ..app.domain.action_settings
+import ..app.domain.job_logs
+import ..app.domain.runner_jobs
+import ..app.domain.workflow_runs
+import ..app.errors { Conflict, Forbidden }
+import ..app.storage
+import ._support.actions { JOB, Workbench }
+import ._support.databases { label, servers }
+
+var DAY = 86400000
+
+for each in servers() {
+  var server = each
+
+  describe('The log of a job on ${label(server)}', @{
+    var bench = nil
+    var by = nil
+    var runner = nil
+    var order = nil
+
+    before_all(@{
+      bench = Workbench(server)
+    })
+
+    after_all(@{
+      bench.close()
+    })
+
+    before_each(@{
+      bench.reset()
+      by = bench.by
+      bench.workflow('on: push\njobs:\n  build:\n${JOB}')
+      runner = bench.runner()
+      order = bench.ask(runner)
+      runner_jobs.report(by.visitor, runner, order.id, {
+        steps: [
+          { number: 1, name: 'Set up', state: 'in_progress' },
+          { number: 2, name: 'Run make', state: 'pending' },
+        ],
+      })
+    })
+
+    def add(pieces) {
+      runner_jobs.report(by.visitor, runner, order.id, { lines: pieces })
+    }
+
+    def finish() {
+      runner_jobs.finish(by.visitor, runner, order.id, {
+        conclusion: 'success',
+      })
+      bench.work()
+    }
+
+    def read(step, first, most) {
+      return job_logs.read(by.ada, bench.job('build'), step, first, most)
+    }
+
+    def whole() {
+      var parts = []
+
+      job_logs.each_part(by.ada, bench.job('build'), @(part) {
+        parts.append(part)
+      })
+
+      return ''.join(parts)
+    }
+
+    # How many lines each step has.
+    def counts() {
+      return workflow_runs
+          .steps_of(by.ada, [bench.job('build')])[order.id]
+          .map(@(step) => step.lines)
+    }
+
+    it('can be read before and after it was packed', @{
+      add([
+        { step: 1, line: 0, content: 'a\nb' },
+        { step: 2, line: 0, content: 'one' },
+      ])
+      add([
+        { step: 1, line: 2, content: 'c\n\nd ☃' },
+      ])
+
+      # The runner didn't get an answer.
+      add([
+        { step: 1, line: 2, content: 'c\n\nd ☃' },
+        { step: 2, line: 1, content: 'two' },
+      ])
+
+      var check = @{
+        expect(read(1, 0, 10)).to_equal(['a', 'b', 'c', '', 'd ☃'])
+        expect(read(1, 1, 2)).to_equal(['b', 'c'])
+        expect(read(1, 4, 10)).to_equal(['d ☃'])
+        expect(read(1, 5, 10)).to_be_empty()
+        expect(read(2, 0, 10)).to_equal(['one', 'two'])
+        expect(read(3, 0, 10)).to_be_empty()
+        expect(whole()).to_be('a\nb\nc\n\nd ☃\none\ntwo\n')
+        expect(counts()).to_equal([5, 2])
+      }
+
+      check()
+      expect(bench.job('build').log_key).to_be_nil()
+      finish()
+      expect(bench.job('build').log_key).not.to_be_nil()
+      expect(bench.conn.count('job_log_pieces')).to_be(0)
+      check()
+    })
+
+    it('can be long', @{
+      var line = '2026-12-16T09:00:00.0000000Z ' + 'x' * 40
+
+      for part in 0..120 {
+        add([
+          {
+            step: 1,
+            line: part * 100,
+            content: '\n'.join(
+              (0..100).to_list().map(@(i) => '${line}${part * 100 + i}'),
+            ),
+          },
+        ])
+      }
+
+      expect(counts()[0]).to_be(12000)
+
+      var check = @{
+        expect(read(1, 11998, 10)).to_equal(['${line}11998', '${line}11999'])
+        expect(read(1, 4099, 3))
+            .to_equal(['${line}4099', '${line}4100', '${line}4101'])
+        expect(read(1, 0, 12000).length()).to_be(12000)
+        expect(whole().count('\n')).to_be(12000)
+      }
+
+      check()
+      finish()
+      check()
+
+      # The file is much smaller than the text.
+      var size = storage.open(bench.settings).size(bench.job('build').log_key)
+
+      expect(size < bench.job('build').log_size / 4).to_be_true()
+    })
+
+    it('has a limit', @{
+      var values = bench.settings.values
+      var before = values['actions.max_log_size']
+
+      values['actions.max_log_size'] = 100
+      add([
+        { step: 1, line: 0, content: 'a' * 90 },
+      ])
+      add([
+        { step: 1, line: 1, content: 'b' * 90 },
+      ])
+      add([
+        { step: 1, line: 2, content: 'c' },
+      ])
+      expect(read(1, 0, 10).length()).to_be(2)
+      values['actions.max_log_size'] = before
+      add([
+        { step: 1, line: 3, content: 'y' * 70000 },
+      ])
+      expect(read(1, 3, 1)[0].length()).to_be(65539)
+    })
+
+    it('is deleted together with the others of the run', @{
+      add([
+        { step: 1, line: 0, content: 'a' },
+      ])
+      expect(@{
+        job_logs.remove(by.ada, bench.engine, bench.run())
+      }).to_raise_instance_of(Conflict)
+      finish()
+
+      var key = bench.job('build').log_key
+      var files = storage.open(bench.settings)
+
+      expect(files.exists(key)).to_be_true()
+      expect(job_logs.is_gone(bench.job('build'))).to_be_false()
+      expect(@{
+        job_logs.remove(by.cy, bench.engine, bench.run())
+      }).to_raise_instance_of(Forbidden)
+      job_logs.remove(by.ben, bench.engine, bench.run())
+      expect(bench.last_entry())
+          .to_equal([
+            'run.delete_logs',
+            { run: 'ada/engine .tango/workflows/test.yml #1' },
+          ])
+      bench.work()
+      expect(files.exists(key)).to_be_false()
+      expect(job_logs.is_gone(bench.job('build'))).to_be_true()
+      expect(read(1, 0, 10)).to_be_empty()
+    })
+
+    it('is kept as long as the settings say', @{
+      action_settings.change(by.ada, bench.engine, { days: 5 })
+      add([
+        { step: 1, line: 0, content: 'a' },
+      ])
+      finish()
+
+      var left = bench.job('build').log_expires_at - db.now_ms()
+
+      expect(left > 4.9 * DAY and left <= 5 * DAY).to_be_true()
+      bench.run_job('care.outdated')
+      expect(job_logs.is_gone(bench.job('build'))).to_be_false()
+      bench.conn.update(
+        'workflow_jobs',
+        { log_expires_at: 5 },
+        { id: order.id },
+      )
+      bench.run_job('care.outdated')
+      expect(job_logs.is_gone(bench.job('build'))).to_be_true()
+    })
+
+    it('can be empty', @{
+      finish()
+      expect(bench.job('build').log_key).to_be_nil()
+      expect(whole()).to_be('')
+    })
+  })
+}

@@ -1,0 +1,671 @@
+import hash
+import http
+import json
+import jwt
+import test { * }
+
+import ..app.api { ENDPOINTS }
+import ..app.api.job_permissions
+import ..app.api.sections
+import ..app.domain.action_settings
+import ..app.domain.issues
+import ..app.domain.job_tokens
+import ..app.domain.lfs
+import ..app.domain.pulls
+import ..app.domain.repositories
+import ..app.domain.reviews
+import ..app.domain.rulesets
+import ..app.domain.runner_jobs
+import ..app.domain.statuses
+import ._support.actions { JOB, Workbench }
+import ._support.databases { label, servers }
+import ._support.git { Client }
+
+# The sections of the API reference that jobs can't use, although their endpoints
+# belong to a repository.
+var _NEVER = [
+  'deploy-keys',
+  'invitations',
+  'notifications',
+  'saved-searches',
+  'transfers',
+  'watching',
+  'webhooks',
+]
+
+describe('The permissions of jobs', @{
+  it('cover every endpoint of a repository', @{
+    var forgotten = {}
+
+    for endpoint in ENDPOINTS {
+      var section = sections.of(endpoint)
+
+      if endpoint.path.starts_with('/repos/:owner/:repo') and
+          endpoint.scope != 'repo:admin' and
+          job_permissions.of(endpoint) == nil and
+          !_NEVER.contains(section) {
+        forgotten['${endpoint.method} ${endpoint.path}'] = section
+      }
+    }
+
+    expect(forgotten).to_equal({
+      'POST /repos/:owner/:repo/forks': 'repositories',
+      'POST /repos/:owner/:repo/generate': 'repositories',
+
+      # These are about the person who sends the request.
+      'GET /repos/:owner/:repo/pulls/:number/viewed-files': 'reviews',
+      'PUT /repos/:owner/:repo/pulls/:number/viewed-files/*path': 'reviews',
+      'DELETE /repos/:owner/:repo/pulls/:number/viewed-files/*path': 'reviews',
+    })
+  })
+})
+
+for each in servers() {
+  var server = each
+
+  describe('The token of a job on ${label(server)}', @{
+    var bench = nil
+    var by = nil
+    var client = nil
+    var git = nil
+    var runner = nil
+    var order = nil
+
+    before_all(@{
+      bench = Workbench(server)
+      client = http.HttpClient(bench.serve({ 'lfs.max_file_size': '3000000' }))
+    })
+
+    after_all(@{
+      client.close()
+      bench.close()
+    })
+
+    before_each(@{
+      git = Client()
+    })
+
+    after_each(@{
+      git.remove()
+    })
+
+    # Starts a job with these permissions.
+    def start(permissions, more) {
+      bench.reset(more)
+      by = bench.by
+      bench.workflow(
+        'on: push\npermissions: ${permissions}\njobs:\n  build:\n${JOB}',
+      )
+      runner = bench.runner()
+      order = bench.ask(runner)
+      bench.workflow('on: workflow_dispatch\njobs:\n  build:\n${JOB}')
+    }
+
+    def finish() {
+      runner_jobs.finish(by.visitor, runner, order.id, {
+        conclusion: 'success',
+      })
+      bench.work()
+    }
+
+    # Sends a request with the token, and returns the status and the body.
+    def ask(method, path, body) {
+      var sent = {
+        headers: { authorization: 'Bearer ${order.token}' },
+      }
+
+      if body != nil {
+        sent['json'] = body
+      }
+
+      var answer = client.request(method, '/api/v1${path}', sent)
+      var text = answer.as_text()
+
+      if answer.status >= 500 {
+        raise Error(
+          bench.server
+              .log()
+              .split('\n')
+              .filter(@(line) => line.contains('ERROR'))
+              .last(),
+        )
+      }
+
+      bench.work()
+
+      return [answer.status, text.is_empty() ? nil : json.decode(text)]
+    }
+
+    def status(method, path, body) {
+      return ask(method, path, body)[0]
+    }
+
+    # The address of the repository for Git.
+    def address() {
+      return '${bench.server.url.replace("//", "//x-access-token:${order.token}@", false)}/ada/engine.git'
+    }
+
+    describe('for the API', @{
+      it('can do what the workflow allows', @{
+        start('{ contents: read, issues: write }')
+
+        var made = ask('POST', '/repos/ada/engine/issues', { title: 'Broken' })
+
+        expect(made[0]).to_be(201)
+        expect(made[1].user.login).to_be('github-actions[bot]')
+        expect(made[1].user.type).to_be('Bot')
+        expect(
+          status('POST', '/repos/ada/engine/issues/1/labels', {
+            labels: ['bug'],
+          }),
+        ).to_be(200)
+        expect(status('GET', '/repos/ada/engine/contents/README.md')).to_be(200)
+
+        var refused = ask('PUT', '/repos/ada/engine/contents/a.txt', {
+          message: 'Add',
+          content: 'YQ==',
+        })
+
+        expect(refused[0]).to_be(403)
+        expect(refused[1].message).to_be(
+          "The token of this job doesn't have the permission contents: write. Add it to permissions in the workflow.",
+        )
+        expect(
+          status('POST', '/repos/ada/engine/statuses/${bench.tip("main")}', {
+            state: 'success',
+          }),
+        )
+            .to_be(403)
+      })
+
+      it('changes files, but never workflows', @{
+        start('{ contents: write }')
+
+        var put = @(path) => ask('PUT', '/repos/ada/engine/contents/${path}', {
+          message: 'Add',
+          content: 'YQ==',
+          sha: nil,
+        })
+        var made = put('a.txt')
+
+        expect(made[0]).to_be(201)
+        expect(made[1].commit.author.name).to_be('actions')
+
+        for path in ['.tango/workflows/new.yml', '.github/workflows/new.yml'] {
+          var refused = put(path)
+
+          expect(refused[0]).to_be(422)
+          expect(refused[1].message)
+              .to_contain("The jobs of workflows can't change workflow files")
+        }
+
+        var file = ask(
+          'GET',
+          '/repos/ada/engine/contents/.tango/workflows/test.yml',
+        )[1]
+
+        expect(
+          status(
+            'DELETE',
+            '/repos/ada/engine/contents/.tango/workflows/test.yml',
+            { message: 'Delete', sha: file.sha },
+          ),
+        )
+            .to_be(422)
+
+        # A new branch doesn't change them.
+        expect(
+          status('POST', '/repos/ada/engine/git/refs', {
+            ref: 'refs/heads/other',
+            sha: bench.tip('main'),
+          }),
+        )
+            .to_be(201)
+      })
+
+      it('is only for its own repository', @{
+        start('write-all', { visibility: 'private' })
+        repositories.create(by.ada, {
+          name: 'closed',
+          visibility: 'private',
+          readme: true,
+        })
+        repositories.create(by.ada, {
+          name: 'open',
+          visibility: 'public',
+          readme: true,
+        })
+        expect(status('GET', '/repos/ada/engine')).to_be(200)
+        expect(status('GET', '/repos/ada/engine/contents/README.md')).to_be(200)
+        expect(status('GET', '/repos/ada/closed')).to_be(404)
+        expect(status('GET', '/repos/ada/closed/contents/README.md')).to_be(404)
+        expect(status('GET', '/repos/ada/open/contents/README.md')).to_be(200)
+
+        var refused = ask('POST', '/repos/ada/open/issues', { title: 'Hi' })
+
+        expect(refused[0]).to_be(403)
+        expect(
+          refused[1].message,
+        ).to_be("The token of a job can only change the job's own repository.")
+        expect(
+          ask('GET', '/users/ada/repos')[1].map(@(each) => each.name).sort(),
+        ).to_equal(['engine', 'open'])
+      })
+
+      it('reads nothing without the permission for it', @{
+        start('{ contents: read }', { visibility: 'private' })
+        issues.create(by.ada, bench.engine, { title: 'Secret plan' })
+
+        var refused = ask('GET', '/repos/ada/engine/issues')
+
+        expect(refused[0]).to_be(403)
+        expect(refused[1].message).to_contain('issues: read')
+        expect(ask('GET', '/search/issues?q=plan')[1].total_count).to_be(0)
+        start('{ issues: read }', { visibility: 'private' })
+        issues.create(by.ada, bench.engine, { title: 'Secret plan' })
+        expect(status('GET', '/repos/ada/engine/issues')).to_be(200)
+        expect(ask('GET', '/search/issues?q=plan')[1].total_count).to_be(1)
+        expect(status('GET', '/repos/ada/engine/contents/README.md')).to_be(403)
+        expect(status('GET', '/repos/ada/engine')).to_be(200)
+      })
+
+      it('uses the endpoints for issues with pull requests too', @{
+        start('{ pull-requests: write }')
+        bench.commit('ben', 'fix', { 'a.txt': 'a' })
+        bench.open('ben', 'fix')
+        issues.create(by.ada, bench.engine, { title: 'An issue' })
+
+        var comment = @(number) => ask(
+          'POST',
+          '/repos/ada/engine/issues/${number}/comments',
+          { body: 'Thanks' },
+        )
+        var made = comment(1)
+
+        expect(made[0]).to_be(201)
+        expect(comment(2)[0]).to_be(403)
+
+        var place = '/repos/ada/engine/issues/comments/${made[1].id}'
+
+        expect(status('PATCH', place, { body: 'Thank you' })).to_be(200)
+        expect(
+          status('POST', '/repos/ada/engine/issues/1/labels', {
+            labels: ['bug'],
+          }),
+        ).to_be(200)
+        expect(
+          status('POST', '/repos/ada/engine/issues/2/labels', {
+            labels: ['bug'],
+          }),
+        ).to_be(403)
+        expect(status('GET', '/repos/ada/engine/labels')).to_be(200)
+      })
+
+      it('can look up what a user can do', @{
+        start('{ contents: read }')
+
+        var found = ask('GET', '/repos/ada/engine/collaborators/ben/permission')
+
+        expect(found[0]).to_be(200)
+        expect(found[1].permission).to_be('write')
+      })
+
+      it('is not for accounts, organizations and settings', @{
+        start('write-all')
+
+        for path in [
+          '/user',
+          '/user/repos',
+          '/repos/ada/engine/hooks',
+          '/repos/ada/engine/keys',
+          '/repos/ada/engine/notifications',
+          '/admin/users',
+        ] {
+          var refused = ask('GET', path)
+
+          expect([path, refused[0]]).to_equal([path, 403])
+          expect(refused[1].message)
+              .to_be("The token of a job can't do this. Use an access token.")
+        }
+
+        expect(status('PATCH', '/repos/ada/engine', { visibility: 'private' }))
+            .to_be(403)
+        expect(status('POST', '/repos/ada/engine/forks', {})).to_be(403)
+      })
+
+      it('stops working when the job ends', @{
+        start('{ contents: read }')
+        expect(status('GET', '/repos/ada/engine')).to_be(200)
+        finish()
+
+        var refused = ask('GET', '/repos/ada/engine')
+
+        expect(refused[0]).to_be(401)
+        expect(refused[1].message)
+            .to_be('This token has expired, because its job has ended.')
+      })
+
+      it('has a rate limit for each repository', @{
+        start('{ contents: read }')
+        bench.conn.delete('rate_limits')
+        ask('GET', '/repos/ada/engine')
+        expect(bench.conn.fetch_column('select name from rate_limits'))
+            .to_equal(['api for actions of ${bench.engine.id}'])
+      })
+    })
+
+    describe('for pull requests', @{
+      def merge_as_job(path, body) {
+        return ask('PUT', '/repos/ada/engine/pulls/1/${path}', body)
+      }
+
+      it('creates and approves them only if the settings allow it', @{
+        start('{ contents: write, pull-requests: write }')
+        bench.commit('ben', 'fix', { 'a.txt': 'a' })
+        bench.commit('ben', 'next', { 'b.txt': 'b' })
+        bench.open('ben', 'fix')
+
+        var create = @() => ask('POST', '/repos/ada/engine/pulls', {
+          title: 'Update',
+          head: 'next',
+          base: 'main',
+        })
+        var review = @(event) => ask(
+          'POST',
+          '/repos/ada/engine/pulls/1/reviews',
+          { event, body: 'Looks good' },
+        )
+
+        expect(create()[0]).to_be(403)
+        expect(review('APPROVE')[0]).to_be(403)
+        expect(review('APPROVE')[1].message)
+            .to_start_with("Workflows can't create or approve pull requests")
+        expect(review('COMMENT')[0]).to_be(200)
+        action_settings.change(by.ada, bench.engine, { can_approve: true })
+        expect(create()[0]).to_be(201)
+        expect(review('APPROVE')[0]).to_be(200)
+        expect(
+          reviews
+              .decisions(by.ada, bench.pull(1))
+              .map(@(each) => [each.state, each.counts]),
+        )
+            .to_equal([
+              ['approved', true],
+            ])
+      })
+
+      it('merges them, unless they change workflows', @{
+        start('{ contents: write }')
+        issues.create(by.ada, bench.engine, { title: 'Broken' })
+        bench.commit('ben', 'fix', { 'a.txt': 'a' })
+        bench.open('ben', 'fix', { body: 'Fixes #1' })
+        expect(status('PUT', '/repos/ada/engine/pulls/2/merge', {})).to_be(200)
+
+        var pull = bench.pull(2)
+
+        expect(pull.is_merged()).to_be_true()
+        expect(
+          bench.conn.fetch_value('select name from accounts where id = ?', [
+            pull.merged_by,
+          ]),
+        )
+            .to_be('actions[bot]')
+        expect(issues.numbered(by.ada, bench.engine, 1).state).to_be('closed')
+
+        var files = {}
+
+        files['.tango/workflows/new.yml'] = 'on: push\njobs:\n  a:\n${JOB}'
+        bench.commit('ben', 'flow', files)
+        bench.open('ben', 'flow')
+
+        var refused = ask('PUT', '/repos/ada/engine/pulls/3/merge', {})
+
+        expect(refused[0]).not.to_be(200)
+        expect(refused[1].message).to_contain('workflow files')
+        expect(bench.pull(3).is_merged()).to_be_false()
+      })
+
+      it('merges them later, also when the job is over', @{
+        start('{ contents: write, pull-requests: write }')
+        repositories.edit(by.ada, bench.engine, { allows_auto_merge: true })
+        rulesets.create(by.ada, bench.engine, {
+          name: 'Checks',
+          target: 'branch',
+          state: 'active',
+          include: ['~DEFAULT_BRANCH'],
+          rules: {
+            checks: {
+              names: ['ci'],
+            },
+          },
+        })
+        bench.commit('ben', 'fix', { 'a.txt': 'a' })
+        bench.open('ben', 'fix')
+        expect(merge_as_job('auto-merge', { merge_method: 'squash' })[0])
+            .to_be(200)
+        finish()
+        expect(bench.pull(1).is_merged()).to_be_false()
+        statuses.add(by.ben, bench.engine, bench.tip('fix'), {
+          context: 'ci',
+          state: 'success',
+        })
+        bench.work()
+        expect(bench.pull(1).is_merged()).to_be_true()
+      })
+
+      it('adds them to the merge queue', @{
+        start('{ contents: write }')
+        rulesets.create(by.ada, bench.engine, {
+          name: 'Main',
+          target: 'branch',
+          state: 'active',
+          include: ['main'],
+          rules: {
+            checks: {
+              names: ['ci'],
+            },
+            merge_queue: {},
+          },
+        })
+        bench.commit('ben', 'fix', { 'a.txt': 'a' })
+        bench.open('ben', 'fix')
+
+        var pass = @(commit) {
+          statuses.add(by.ben, bench.engine, commit, {
+            context: 'ci',
+            state: 'success',
+          })
+          bench.work()
+        }
+
+        pass(bench.tip('fix'))
+        expect(merge_as_job('merge-queue', {})[0] < 300).to_be_true()
+        finish()
+        pass(bench.conn.fetch_value('select commit_id from merge_queue'))
+        expect(bench.pull(1).is_merged()).to_be_true()
+      })
+
+      it('needs both permissions to merge them later', @{
+        for permissions in ['{ contents: write }', '{ pull-requests: write }'] {
+          start(permissions)
+          repositories.edit(by.ada, bench.engine, { allows_auto_merge: true })
+          bench.commit('ben', 'fix', { 'a.txt': 'a' })
+          bench.open('ben', 'fix')
+          expect(merge_as_job('auto-merge', {})[0]).to_be(403)
+        }
+      })
+    })
+
+    describe('for Git', @{
+      it('pushes commits with the permission for it', @{
+        start('{ contents: write }')
+        issues.create(by.ada, bench.engine, { title: 'Broken' })
+        git.must(['clone', '-q', address(), 'work'])
+        git.save('work/a.txt', 'a')
+        git.must(['add', '.'], 'work')
+        git.must(['commit', '-qm', 'Add a file, fixes #1'], 'work')
+        git.must(['push', '-q', 'origin', 'main'], 'work')
+        bench.work()
+        expect(git.must(['rev-parse', 'HEAD'], 'work').trim())
+            .to_be(bench.tip('main'))
+        expect(issues.numbered(by.ada, bench.engine, 1).state).to_be('closed')
+
+        # Pushes of jobs start no workflows.
+        expect(bench.runs().length()).to_be(1)
+
+        git.save('work/.tango/workflows/test.yml', 'on: push')
+        git.must(['commit', '-qam', 'Change the workflow'], 'work')
+
+        var refused = git.git(['push', 'origin', 'main'], 'work')
+
+        expect(refused.status).not.to_be(0)
+        expect(refused.said)
+            .to_contain("The jobs of workflows can't change workflow files")
+        expect(refused.said).to_contain('.tango/workflows/test.yml')
+      })
+
+      it('can bring workflows from the default branch to others', @{
+        start('{ contents: write }')
+        bench.commit('ben', 'fix', { 'a.txt': 'a' })
+
+        var files = {}
+
+        files['.tango/workflows/more.yml'] = 'on: push\njobs:\n  a:\n${JOB}'
+        bench.commit('ada', 'main', files)
+        files['.tango/workflows/more.yml'] += '      - run: make all\n'
+        bench.commit('ben', 'flow', files)
+        git.must(['clone', '-q', address(), 'work'])
+        git.must(['checkout', '-q', 'fix'], 'work')
+        git.must(['merge', '-q', '--no-edit', 'origin/main'], 'work')
+        git.must(['push', '-q', 'origin', 'fix'], 'work')
+
+        # A new branch for a commit that another one already has.
+        git.must([
+          'push',
+          '-q',
+          'origin',
+          'origin/flow:refs/heads/copy',
+        ], 'work')
+
+        for target in ['main', 'fix'] {
+          var refused = git.git([
+            'push',
+            '-f',
+            'origin',
+            'origin/flow:${target}',
+          ], 'work')
+
+          expect([target, refused.status != 0]).to_equal([target, true])
+          expect(refused.said).to_contain('.tango/workflows/more.yml')
+        }
+
+        git.must(['checkout', '-q', '-b', 'own', 'origin/main'], 'work')
+        git.must(['rm', '-q', '.tango/workflows/more.yml'], 'work')
+        git.must(['commit', '-qm', 'Delete a workflow'], 'work')
+
+        for ref in ['refs/heads/own', 'refs/tags/own'] {
+          expect(git.git(['push', 'origin', 'own:${ref}'], 'work').said)
+              .to_contain('.tango/workflows/more.yml')
+        }
+      })
+
+      it('only reads without it', @{
+        start('{ contents: read }', { visibility: 'private' })
+        git.must(['clone', '-q', address(), 'work'])
+        git.must(['commit', '-q', '--allow-empty', '-m', 'Nothing'], 'work')
+
+        var refused = git.git(['push', 'origin', 'main'], 'work')
+
+        expect(refused.status).not.to_be(0)
+        expect(refused.said).to_contain('contents: write')
+        finish()
+
+        var late = git.git(['fetch'], 'work')
+
+        expect(late.status).not.to_be(0)
+      })
+
+      it('reads nothing without contents', @{
+        start('{ issues: write }', { visibility: 'private' })
+
+        var refused = git.git(['clone', address(), 'work'])
+
+        expect(refused.status).not.to_be(0)
+        expect(refused.said).to_contain('contents: read')
+      })
+
+      it('uploads large files', @{
+        start('{ contents: write }')
+
+        var content = 'large'
+        var batch = client.request(
+          'POST',
+          '/ada/engine.git/info/lfs/objects/batch',
+          {
+            headers: {
+              authorization: 'Bearer ${order.token}',
+              accept: 'application/vnd.git-lfs+json',
+              'content-type': 'application/vnd.git-lfs+json',
+            },
+            body: json.encode({
+              operation: 'upload',
+              transfers: ['basic'],
+              objects: [
+                { oid: hash.sha256(content), size: content.length() },
+              ],
+            }),
+          },
+        )
+
+        expect(batch.status).to_be(200)
+
+        var upload = json.decode(batch.as_text()).objects[0].actions.upload
+        var send = @() => client.request(
+          'PUT',
+          upload.href.replace(bench.server.url, '', false),
+          { headers: upload.header, body: content },
+        ).status
+
+        expect(send()).to_be(200)
+        expect(bench.conn.count('lfs_objects')).to_be(1)
+        finish()
+        expect(send() >= 400).to_be_true()
+      })
+    })
+
+    it('is stored as a hash and replaced when the job is given again', @{
+      start('{ contents: read }')
+      expect(bench.conn.count('job_tokens')).to_be(2)
+      expect(
+        bench.conn
+            .fetch_column('select token_hash from job_tokens')
+            .contains(hash.sha256(order.token)),
+      )
+          .to_be_true()
+
+      var again = bench.ask(runner)
+
+      expect(job_tokens.find(by.visitor, order.token, 'api')).to_be_nil()
+      expect(job_tokens.find(by.visitor, again.token, 'api').id).to_be(order.id)
+      expect(job_tokens.find(by.visitor, again.token, 'service')).to_be_nil()
+      expect(job_tokens.find(by.visitor, again.service.token, 'service').id)
+          .to_be(order.id)
+      bench.conn.update('job_tokens', { expires_at: 5 })
+      expect(job_tokens.find(by.visitor, again.token, 'api')).to_be_nil()
+      bench.run_job('care.outdated')
+      expect(bench.conn.count('job_tokens')).to_be(0)
+    })
+
+    it('tells actions which caches the job can use', @{
+      start('{ contents: read }')
+
+      var claims = jwt.decode(order.service.token).payload
+
+      expect(json.decode(claims.ac))
+          .to_equal([
+            { Scope: 'refs/heads/main', Permission: 3 },
+          ])
+      expect(claims.scp).to_be('Actions.Results:${order.run_id}:${order.id}')
+    })
+  })
+}

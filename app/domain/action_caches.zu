@@ -1,0 +1,565 @@
+/**
+ * @module app.domain.action_caches
+ *
+ * The caches of workflows, such as downloaded packages.
+ *
+ * A cache belongs to the branch or the pull request of the job that saved it. Jobs
+ * can also read the ones of the base branch and the default branch, but not of
+ * other branches. The ones that weren't used for the longest time are deleted when
+ * a repository has too many.
+ */
+
+import hash
+import sql.model { Definition, Model }
+import uuid
+
+import ..db
+import ..errors { Conflict, Invalid, NotFound }
+import ..storage
+import .access
+import .action_files
+
+# How long a cache is kept after its last use, and how long an upload can take, in
+# milliseconds.
+var _DAY = 86400000
+var _KEPT_FOR = 7 * _DAY
+var _UPLOADED_IN = _DAY
+
+# How often the time of the last use is saved, in milliseconds.
+var _SAVED_EVERY = 60000
+
+var _LONGEST_KEY = 512
+var _LONGEST_VERSION = 64
+var _MOST_KEYS = 10
+
+# What caches are sorted by.
+var _ORDERS = { used: 'used_at', created: 'created_at', size: 'size' }
+
+# How many caches are deleted at once.
+var _BATCH = 200
+
+# The events whose jobs can save caches for the default branch. With other events,
+# people without write access could change what its jobs use later.
+var _TRUSTED = [
+  'push',
+  'workflow_dispatch',
+  'repository_dispatch',
+  'schedule',
+  'delete',
+  'registry_package',
+  'page_build',
+]
+
+/**
+ * A cache.
+ */
+class ActionCache < Model {
+  var id
+  var repository_id
+
+  # The branch or the pull request, such as `refs/heads/main`.
+  var ref
+  var cache_key
+
+  # What else has to match, such as the paths. The action calculates it.
+  var version
+
+  # A hash of the ref, the key and the version.
+  var fingerprint
+  var file_key
+  var size = 0
+
+  # Whether it was uploaded completely.
+  var is_ready = false
+  var created_at
+  var used_at
+
+  static define(model: Definition) {
+    model.table('action_caches')
+    model.cast('is_ready', 'bool')
+  }
+}
+
+/**
+ * The refs whose caches a job can use.
+ *
+ * @param Repository repository
+ * @param WorkflowRun run
+ * @param WorkflowJob job
+ * @returns dict: `read`, a list in the order that they're searched, and `write`,
+ *    the ref for new ones, or `nil` if it can't save any
+ */
+def scopes_of(repository, run, job) {
+  var home = 'refs/heads/${repository.default_branch}'
+  var mode = job.details.get('cache_mode', nil)
+  var refs = [run.ref]
+
+  if run.base_branch != nil {
+    refs.append('refs/heads/${run.base_branch}')
+  }
+
+  refs.append(home)
+
+  var can_write = mode == nil
+      ? _TRUSTED.contains(run.event) or
+            (run.ref != home and run.event != 'pull_request_target')
+      : mode == 'write' or mode == 'write-only'
+
+  return {
+    read: mode == 'none' or mode == 'write-only' ? [] : refs.unique(),
+    write: can_write ? run.ref : nil,
+  }
+}
+
+def _fingerprint(ref, key, version) {
+  return hash.sha256('${ref}\n${version}\n${key}')
+}
+
+def _check_key(key, version) {
+  if key.is_empty() or key.length() > _LONGEST_KEY or key.contains(',') {
+    raise Invalid(
+      'A cache key can have up to ${_LONGEST_KEY} characters, without commas.',
+      'key',
+    )
+  }
+
+  if version.is_empty() or version.length() > _LONGEST_VERSION {
+    raise Invalid('Invalid cache version.', 'version')
+  }
+}
+
+/**
+ * Finds the cache for a job: the one with the first key, or the newest one that
+ * starts with one of the keys. The job's own ref comes first.
+ *
+ * @param Context context
+ * @param number repository_id
+ * @param list refs: from `scopes_of()`
+ * @param list keys: the first one is the exact key
+ * @param string version
+ * @returns ?ActionCache
+ * @throws Invalid
+ */
+def find(
+  context,
+  repository_id: number,
+  refs: list,
+  keys: list,
+  version: string,
+) {
+  if keys.is_empty() or keys.length() > _MOST_KEYS {
+    raise Invalid('Send up to ${_MOST_KEYS} cache keys.', 'keys')
+  }
+
+  for key in keys {
+    _check_key(key, version)
+  }
+
+  var found = nil
+
+  for ref in refs {
+    found = _in_ref(context, repository_id, ref, keys, version)
+
+    if found != nil {
+      break
+    }
+  }
+
+  if found != nil and found.used_at < db.now_ms() - _SAVED_EVERY {
+    db.change(context.db, found, { used_at: db.now_ms() })
+  }
+
+  return found
+}
+
+/**
+ * The caches whose key starts with a text, with the latest first.
+ *
+ * @param Context context
+ * @param number repository_id
+ * @param string start
+ * @param number most
+ * @returns list
+ */
+def starting_with(context, repository_id: number, start: string, most: number) {
+  return context.db
+      .model(ActionCache)
+      .where({ repository_id, is_ready: true })
+      .where('substr(cache_key, 1, ?) = ?', [start.length(), start])
+      .order('id desc')
+      .limit(most)
+      .all()
+}
+
+def _in_ref(context, repository_id, ref, keys, version) {
+  var exact = context.db.model(ActionCache).find_by({
+    repository_id,
+    fingerprint: _fingerprint(ref, keys[0], version),
+    is_ready: true,
+  })
+
+  if exact != nil {
+    return exact
+  }
+
+  for key in keys {
+    var found = context.db
+        .model(ActionCache)
+        .where({ repository_id, ref, version, is_ready: true })
+        .where('substr(cache_key, 1, ?) = ?', [key.length(), key])
+        .order('id desc')
+        .first()
+
+    if found != nil {
+      return found
+    }
+  }
+
+  return nil
+}
+
+/**
+ * Reserves a key, before the content is uploaded.
+ *
+ * @param Context context
+ * @param number repository_id
+ * @param string ref: from `scopes_of()`
+ * @param string key
+ * @param string version
+ * @returns ActionCache
+ * @throws Conflict if there's already one
+ */
+def reserve(
+  context,
+  repository_id: number,
+  ref: string,
+  key: string,
+  version: string,
+) {
+  _check_key(key, version)
+
+  var fingerprint = _fingerprint(ref, key, version)
+  var now = db.now_ms()
+
+  return db.write(context.db, @(conn) {
+    var found = conn.model(ActionCache).find_by({ repository_id, fingerprint })
+
+    if found != nil {
+      if found.is_ready or found.created_at > now - _UPLOADED_IN {
+        raise Conflict(
+          found.is_ready
+              ? 'A cache with the key ${key} already exists.'
+              : 'Another job is saving the cache with the key ${key}.',
+        )
+      }
+
+      conn.delete('action_caches', { id: found.id })
+    }
+
+    return conn.model(ActionCache).create({
+      repository_id,
+      ref,
+      cache_key: key,
+      version,
+      fingerprint,
+      size: 0,
+      is_ready: false,
+      created_at: now,
+      used_at: now,
+    })
+  })
+}
+
+/**
+ * Finds a cache that's being uploaded.
+ *
+ * @param Context context
+ * @param number repository_id
+ * @param ?string ref: the one that the job can write
+ * @param number id
+ * @returns ActionCache
+ * @throws NotFound
+ */
+def unfinished(context, repository_id: number, ref: ?string, id: number) {
+  var found = ref == nil
+      ? nil
+      : context.db.model(ActionCache).find_by({
+          id,
+          repository_id,
+          ref,
+          is_ready: false,
+        })
+
+  if found == nil {
+    raise NotFound('Cache not found.')
+  }
+
+  return found
+}
+
+/**
+ * The largest size that a cache can have.
+ *
+ * @param Config config
+ * @returns number: in bytes
+ */
+def limit_for(config) {
+  return config.get('actions.max_cache_size')
+}
+
+/**
+ * Where the parts of an upload are saved until it's complete.
+ *
+ * @param Config config
+ * @param ActionCache cache
+ * @returns string
+ */
+def path_for(config, cache) {
+  return config.path('tmp', 'cache-${cache.id}')
+}
+
+/**
+ * Counts a part of an upload that has arrived.
+ *
+ * @param Context context
+ * @param ActionCache cache
+ * @param number length: in bytes
+ */
+def add_part(context, cache, length: number) {
+  context.db.exec('update action_caches set size = size + ? where id = ?', [
+    length,
+    cache.id,
+  ])
+}
+
+/**
+ * The key of the file of a cache.
+ *
+ * @param Context context
+ * @param number id
+ * @returns string
+ * @throws NotFound
+ */
+def file_of(context, id: number) {
+  var found = context.db.model(ActionCache).find_by({ id, is_ready: true })
+
+  if found == nil {
+    raise NotFound('Cache not found.')
+  }
+
+  return found.file_key
+}
+
+/**
+ * Stores the content of a cache, and deletes others if there's no space left.
+ *
+ * @param Context context
+ * @param ActionCache cache
+ * @param number size
+ * @param string path: the file, which is moved to the storage
+ */
+def finish(context, cache, size: number, path: string) {
+  var key = 'caches/${cache.repository_id}/${uuid.v4()}'
+  var files = storage.open(context.config)
+
+  files.adopt(key, path)
+
+  catch {
+    db.write(context.db, @(conn) {
+      db.change(conn, cache, {
+        is_ready: true,
+        size,
+        file_key: key,
+        used_at: db.now_ms(),
+      })
+      _make_room(conn, cache, limit_for(context.config))
+    })
+  } as problem
+
+  if problem != nil {
+    files.delete(key)
+
+    raise problem
+  }
+}
+
+# Deletes the caches that weren't used for the longest time until the rest fits.
+def _make_room(conn, newest, limit) {
+  var id = newest.repository_id
+  var total = usage(conn, id).size
+
+  while total > limit {
+    var oldest = conn
+        .model(ActionCache)
+        .where({ repository_id: id, is_ready: true })
+        .where('id <> ?', [newest.id])
+        .order(['used_at', 'id'])
+        .limit(_BATCH)
+        .all()
+
+    if oldest.is_empty() {
+      return
+    }
+
+    var chosen = []
+
+    for each in oldest {
+      if total > limit {
+        chosen.append(each)
+        total -= each.size
+      }
+    }
+
+    _delete(conn, chosen)
+  }
+}
+
+def _delete(conn, caches) {
+  if caches.is_empty() {
+    return
+  }
+
+  conn.delete('action_caches', { id: caches.map(@(each) => each.id) })
+  action_files.remove(conn, caches.map(@(each) => each.file_key).compact())
+}
+
+/**
+ * How many caches a repository has, and how large they are together.
+ *
+ * @param Connection conn
+ * @param number repository_id
+ * @returns dict: `count` and `size`, in bytes
+ */
+def usage(conn, repository_id: number) {
+  var key = { repository_id, is_ready: true }
+
+  return {
+    count: conn.count('action_caches', key),
+    size: db.total_size(conn.model(ActionCache).where(key)),
+  }
+}
+
+/**
+ * The caches of a repository.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param dict given: `key`, the start of the key, `ref`, `order`, one of `used`,
+ *    `created` and `size`, `is_ascending`, `page` and `size`, the size of the page
+ * @returns dict: `records`, `page`, `pages` and `total`
+ */
+def listed(context, repository, given: dict) {
+  access.check_visible(context, repository)
+
+  var found = context.db.model(ActionCache).where({
+    repository_id: repository.id,
+    is_ready: true,
+  })
+  var key = given.get('key', nil)
+
+  if key != nil {
+    found = found.where('substr(cache_key, 1, ?) = ?', [key.length(), key])
+  }
+
+  if given.get('ref', nil) != nil {
+    found = found.where({ ref: given.ref })
+  }
+
+  var column = _ORDERS[given.get('order', 'used')]
+  var direction = given.get('is_ascending', false) ? 'asc' : 'desc'
+
+  return found
+      .order(['${column} ${direction}', 'id ${direction}'])
+      .page(given.page, given.size)
+}
+
+/**
+ * Deletes a cache.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param number id
+ * @throws NotFound
+ */
+def remove(context, repository, id: number) {
+  access.check(context, repository, 'write')
+
+  var found = context.db.model(ActionCache).where({
+    id,
+    repository_id: repository.id,
+    is_ready: true,
+  }).all()
+
+  if found.is_empty() {
+    raise NotFound('Cache not found.')
+  }
+
+  db.write(context.db, @(conn) {
+    _delete(conn, found)
+  })
+}
+
+/**
+ * Deletes the caches with a key.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string key
+ * @param ?string ref
+ * @returns list: the deleted ones
+ * @throws NotFound if there are none
+ */
+def remove_key(context, repository, key: string, ref: ?string) {
+  access.check(context, repository, 'write')
+
+  var found = context.db.model(ActionCache).where({
+    repository_id: repository.id,
+    cache_key: key,
+    is_ready: true,
+  })
+
+  if ref != nil {
+    found = found.where({ ref })
+  }
+
+  var all = found.all()
+
+  if all.is_empty() {
+    raise NotFound('Cache not found.')
+  }
+
+  db.write(context.db, @(conn) {
+    _delete(conn, all)
+  })
+
+  return all
+}
+
+/**
+ * Deletes the caches that weren't used for 7 days, and uploads that were never
+ * finished.
+ *
+ * @param Connection conn
+ */
+def sweep(conn) {
+  var now = db.now_ms()
+
+  while true {
+    var found = conn
+        .model(ActionCache)
+        .where(
+          '(is_ready = true and used_at < ?) or (is_ready = false and created_at < ?)',
+          [now - _KEPT_FOR, now - _UPLOADED_IN],
+        )
+        .limit(_BATCH)
+        .all()
+
+    db.write(conn, @(conn) {
+      _delete(conn, found)
+    })
+
+    if found.length() < _BATCH {
+      return
+    }
+  }
+}

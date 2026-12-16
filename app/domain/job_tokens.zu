@@ -1,0 +1,294 @@
+/**
+ * @module app.domain.job_tokens
+ *
+ * The tokens of running jobs. One is for Git and the API, as `TANGO_TOKEN`, and the
+ * other one for artifacts, caches and ID tokens. Both stop working when the job is
+ * done.
+ */
+
+import hash
+import json
+import jwt
+import sql.model { Definition, Model }
+
+import ..db
+import ..errors { Forbidden }
+import .access_tokens
+import .bots
+import .workflow_runs { WorkflowJob }
+
+# How long the tokens work after the time limit of a job, in milliseconds.
+var _EXTRA = 600000
+
+# Permissions that are part of every token.
+var _ALWAYS = ['metadata']
+
+# The issuer of the service tokens, which only Gitango reads.
+var _ISSUER = 'gitango'
+
+/**
+ * A token. Only its hash is stored.
+ */
+class JobToken < Model {
+  var id
+  var job_id
+  var token_hash
+
+  # `api` or `service`.
+  var kind
+  var expires_at
+
+  static define(model: Definition) {
+    model.hidden(['token_hash'])
+  }
+}
+
+/**
+ * What the current request of a job can do.
+ */
+class JobAccess {
+
+  /**
+   * `nil` for what the server does later, as in `acting()`.
+   * @type ?WorkflowJob
+   */
+  var job
+
+  /**
+   * The only repository that it can change. It can also read public ones.
+   * @type number
+   */
+  var repository_id
+
+  /**
+   * The access level in this repository for the current request: `write`, `read`
+   * or `nil`.
+   * @type ?string
+   */
+  var level
+
+  /**
+   * The permission that's missing for the current request, such as `issues: write`.
+   * @type ?string
+   */
+  var missing
+
+  var _permissions
+
+  @new(repository_id: number, job) {
+    self.repository_id = repository_id
+    self.job = job
+    self._permissions = job == nil ? {} : job.details.get('permissions', {})
+  }
+
+  /**
+   * What the workflow gives to the token.
+   *
+   * @param string name: one of `app.actions.permissions.PERMISSIONS`
+   * @returns ?string: `write`, `read` or `nil`
+   */
+  of(name: string) {
+    return _ALWAYS.contains(name) ? 'read' : self._permissions.get(name, nil)
+  }
+
+  /**
+   * Whether the token has a permission.
+   *
+   * @param string name
+   * @param string access: `read` or `write`
+   * @returns bool
+   */
+  allows(name: string, access: string) {
+    var given = self.of(name)
+
+    return given == 'write' or (given == 'read' and access == 'read')
+  }
+
+  /**
+   * Sets the level for a request that needs this permission.
+   *
+   * @param string name
+   * @param string access: `read` or `write`
+   */
+  use(name: string, access: string) {
+    var is_allowed = self.allows(name, access)
+
+    self.level = is_allowed ? access : nil
+    self.missing = is_allowed ? nil : '${name}: ${access}'
+  }
+
+  /**
+   * Sets the highest level that a permission gives.
+   *
+   * @param string name
+   */
+  use_all_of(name: string) {
+    self.level = self.of(name)
+    self.missing = self.level == 'write'
+        ? nil
+        : '${name}: ${self.level == nil ? "read" : "write"}'
+  }
+
+  /**
+   * Raises an error for something that the token can't do.
+   *
+   * @param Repository repository
+   * @throws Forbidden
+   */
+  refuse(repository) {
+    raise Forbidden(
+      repository.id != self.repository_id
+          ? "The token of a job can only change the job's own repository."
+          : self.missing == nil
+          ? "The token of a job can't do this."
+          : "The token of this job doesn't have the permission ${self.missing}. Add it to permissions in the workflow.",
+    )
+  }
+}
+
+# What the toolkit for actions reads from a token without checking it: the scopes of
+# the caches and whether they can be written.
+def _scopes_of(caches) {
+  var found = caches.read.map(@(ref) => ({ Scope: ref, Permission: 1 }))
+
+  if caches.write != nil {
+    found = found.filter(@(each) => each.Scope != caches.write)
+    found.insert({ Scope: caches.write, Permission: 3 }, 0)
+  }
+
+  return found
+}
+
+/**
+ * Creates the two tokens of a job that starts.
+ *
+ * @param Context context
+ * @param WorkflowJob job
+ * @param dict caches: from `action_caches.scopes_of()`
+ * @returns dict: the `api` token, the `service` token and `expires_at`
+ */
+def make(context, job, caches: dict) {
+  var minutes = job.details.get('timeout', 0) +
+      job.details.get('cancel_timeout', 0)
+  var now = db.now_ms()
+  var expires_at = now + (minutes * 60000).ceil() + _EXTRA
+  var api = access_tokens.new_token('job')
+
+  # Some actions expect a JSON Web Token here.
+  var service = jwt.sign(
+    {
+      jti: access_tokens.random_text(20),
+      scp: 'Actions.Results:${job.run_id}:${job.id}',
+      ac: json.encode(_scopes_of(caches)),
+      nbf: now // 1000,
+    },
+    context.secrets().key_for('jobs'),
+    {
+      algorithm: jwt.HS256,
+      issuer: _ISSUER,
+      expires_in: (expires_at - now) // 1000,
+    },
+  )
+
+  db.write(context.db, @(conn) {
+    # A runner that asks again hasn't received the first ones.
+    conn.delete('job_tokens', { job_id: job.id })
+
+    for kind, token in { api, service } {
+      conn.model(JobToken).create({
+        job_id: job.id,
+        token_hash: hash.sha256(token),
+        kind,
+        expires_at,
+      })
+    }
+  })
+
+  return { api, service, expires_at }
+}
+
+/**
+ * Finds the running job of a token.
+ *
+ * @param Context context
+ * @param string text
+ * @param string kind: `api` or `service`
+ * @returns ?WorkflowJob: `nil` if the token isn't valid or the job is done
+ */
+def find(context, text: string, kind: string) {
+  if kind == 'api' and !access_tokens.has_format(text, 'job') {
+    return nil
+  }
+
+  var token = context.db.model(JobToken).find_by({
+    token_hash: hash.sha256(text),
+    kind,
+  })
+
+  return token == nil or token.expires_at <= db.now_ms()
+      ? nil
+      : running(context, token.job_id)
+}
+
+/**
+ * Finds a job that's still running.
+ *
+ * @param Context context
+ * @param number id
+ * @returns ?WorkflowJob
+ */
+def running(context, id: number) {
+  return context.db.model(WorkflowJob).find_by({ id, state: 'in_progress' })
+}
+
+/**
+ * Makes a context act for a job.
+ *
+ * @param Context context
+ * @param WorkflowJob job
+ */
+def enter(context, job) {
+  context.actor = bots.actions(context)
+  context.job = JobAccess(job.repository_id, job)
+}
+
+/**
+ * A context for the rest of something that an account has started, such as a push
+ * or an automatic merge. The account of Actions has no access of its own, and the
+ * job may be over. It could only start this with write access to the repository, so
+ * it has the same access here.
+ *
+ * @param Context context
+ * @param ?Account account
+ * @param number repository_id
+ * @returns Context
+ */
+def acting(context, account, repository_id: number) {
+  var found = context.acting(account)
+
+  if account != nil and account.name == bots.NAME {
+    found.job = JobAccess(repository_id, nil)
+    found.job.level = 'write'
+  }
+
+  return found
+}
+
+/**
+ * Whether someone has sent the token of a job for Git and the API.
+ *
+ * @param string text
+ * @returns bool
+ */
+def looks_right(text: string) {
+  return access_tokens.has_format(text, 'job')
+}
+
+/**
+ * Deletes the tokens whose time is over.
+ *
+ * @param Connection conn
+ */
+def sweep(conn) {
+  conn.model(JobToken).where('expires_at < ?', [db.now_ms()]).delete()
+}

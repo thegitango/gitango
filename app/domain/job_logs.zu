@@ -1,0 +1,518 @@
+/**
+ * @module app.domain.job_logs
+ *
+ * The logs of jobs. While a job is running, its lines are in the database. When
+ * it's done, they're packed into a file.
+ *
+ * The file starts with a line of JSON that lists its parts. Each part follows as
+ * gzip data with some lines of one step, so a page can show a step without reading
+ * the whole log. Every line starts with the time when it was written.
+ */
+
+import compress.gzip
+import json
+import sql.model { Definition, Model }
+import uuid
+
+import ..db
+import ..errors { Conflict }
+import ..jobs.queue
+import ..storage
+import .access
+import .action_files
+import .action_settings
+import .audit
+import .repositories
+import .workflow_runs { WorkflowJob, WorkflowStep }
+
+var _DAY = 86400000
+
+# How large a part of the file is before it's compressed, in bytes.
+var _PART = 262144
+
+# How many pieces are read from the database at once, and how many logs are deleted
+# at once.
+var _AT_ONCE = 50
+var _BATCH = 200
+
+# The longest line, in characters.
+var _LONGEST = 65536
+
+# The start of the file that says how long the list of parts is, in bytes.
+var _HEAD = 10
+
+/**
+ * Some lines of a step.
+ */
+class LogPiece < Model {
+  var id
+  var job_id
+  var step
+
+  # The number of the first line in the step, which starts at 0.
+  var line
+  var content
+
+  static define(model: Definition) {
+    model.table('job_log_pieces')
+  }
+}
+
+/**
+ * The largest log of a job. The runner stops sending lines then.
+ *
+ * @param Config config
+ * @returns number: in bytes
+ */
+def limit_for(config) {
+  return config.get('actions.max_log_size')
+}
+
+def _shortened(text) {
+  var lines = text.split('\n')
+
+  return lines.some(@(line) => line.length() > _LONGEST)
+      ? '\n'.join(
+          lines.map(
+            @(line) => line.length() > _LONGEST
+                ? '${line[0, _LONGEST]}...'
+                : line,
+          ),
+        )
+      : text
+}
+
+/**
+ * Saves lines of a running job. Lines that a runner sends twice are only saved once.
+ *
+ * @param Context context
+ * @param WorkflowJob job
+ * @param list pieces: each with the `step`, the number of the first `line`, and the
+ *    `content`
+ */
+def add(context, job, pieces: list) {
+  var limit = limit_for(context.config)
+  var size = 0
+  var lengths = {}
+
+  for piece in pieces {
+    if piece.content.is_empty() or job.log_size + size > limit {
+      continue
+    }
+
+    var content = _shortened(piece.content)
+
+    if db.add_if_missing(context.db, 'job_log_pieces', {
+      job_id: job.id,
+      step: piece.step,
+      line: piece.line,
+      content,
+    }) {
+      size += content.to_bytes().length()
+      lengths[piece.step] = (piece.line + content.count('\n') + 1).max(
+        lengths.get(piece.step, 0),
+      )
+    }
+  }
+
+  if size > 0 {
+    for step in context.db.model(WorkflowStep).where({
+      job_id: job.id,
+      number: lengths.keys(),
+    }).all() {
+      if lengths[step.number] > step.lines {
+        db.change(context.db, step, { lines: lengths[step.number] })
+      }
+    }
+
+    context.db.exec(
+      'update workflow_jobs set log_size = log_size + ? where id = ?',
+      [size, job.id],
+    )
+    job.log_size += size
+  }
+}
+
+# The pieces of a job in order, some at a time.
+def _each_piece(conn, job_id, body) {
+  var step = -1
+  var line = 0
+
+  while true {
+    var found = conn
+        .model(LogPiece)
+        .where({ job_id })
+        .where('step > ? or (step = ? and line >= ?)', [step, step, line])
+        .order(['step', 'line'])
+        .limit(_AT_ONCE)
+        .all()
+
+    for piece in found {
+      body(piece)
+      step = piece.step
+      line = piece.line + 1
+    }
+
+    if found.length() < _AT_ONCE {
+      return
+    }
+  }
+}
+
+# Collects lines, and calls `body` with each part of the file.
+class _Packer {
+  var parts = []
+
+  var _target
+  var _offset = 0
+  var _step
+  var _first
+  var _lines
+  var _size
+
+  @new(target) {
+    self.parts = []
+    self._target = target
+    self._offset = 0
+    self._lines = []
+    self._size = 0
+  }
+
+  add(piece) {
+    if self._step != piece.step or self._size >= _PART {
+      self.finish()
+      self._step = piece.step
+      self._first = piece.line
+    }
+
+    self._lines.extend(piece.content.split('\n'))
+    self._size += piece.content.length()
+  }
+
+  finish() {
+    if self._lines.is_empty() {
+      return
+    }
+
+    var data = gzip.compress('\n'.join(self._lines) + '\n')
+
+    self._target.write(data)
+    self.parts.append({
+      step: self._step,
+      line: self._first,
+      lines: self._lines.length(),
+      offset: self._offset,
+      size: data.length(),
+    })
+    self._offset += data.length()
+    self._lines = []
+    self._size = 0
+  }
+}
+
+/**
+ * Packs the log of a job that's done.
+ *
+ * @param JobContext context
+ * @param dict payload: the `job`
+ */
+def pack(context, payload: dict) {
+  var job = context.db.model(WorkflowJob).find_by({ id: payload.job })
+
+  if job == nil or !job.is_done() or job.log_key != nil {
+    return
+  }
+
+  var repository = repositories.by_id(context, job.repository_id)
+
+  if repository == nil or
+      context.db.count('job_log_pieces', { job_id: job.id }) == 0 {
+    return
+  }
+
+  var files = storage.open(context.config)
+  var body_path = files.scratch_path()
+  var body = file(body_path, 'wb')
+  var packer = _Packer(body)
+
+  body.open()
+  _each_piece(context.db, job.id, @(piece) {
+    packer.add(piece)
+    context.renew()
+  })
+  packer.finish()
+  body.close()
+
+  var path = files.scratch_path()
+  var index = json.encode(packer.parts).to_bytes()
+  var target = file(path, 'wb')
+
+  target.open()
+  target.write('${index.length()}'.lpad(_HEAD, '0'))
+  target.write(index)
+  _append(target, body_path)
+  target.close()
+  file(body_path).delete()
+
+  var key = 'logs/${job.repository_id}/${uuid.v4()}'
+
+  files.adopt(key, path)
+
+  var is_saved = false
+
+  catch {
+    is_saved = db.write(context.db, @(conn) {
+      conn.delete('job_log_pieces', { job_id: job.id })
+
+      return conn.update(
+            'workflow_jobs',
+            {
+              log_key: key,
+              log_expires_at:
+                  db.now_ms() +
+                  action_settings.of(context, repository).days * _DAY,
+            },
+            { id: job.id },
+          ) >
+          0
+    })
+  } as problem
+
+  # The run may have been deleted in the meantime.
+  if !is_saved {
+    files.delete(key)
+  }
+
+  if problem != nil {
+    raise problem
+  }
+}
+
+def _append(target, path) {
+  var source = file(path, 'rb')
+
+  source.open()
+
+  while true {
+    var data = source.read(_PART)
+
+    if data.is_empty() {
+      break
+    }
+
+    target.write(data)
+  }
+
+  source.close()
+}
+
+/**
+ * Packs the log of a job later.
+ *
+ * @param Connection conn
+ * @param WorkflowJob job
+ */
+def pack_later(conn, job) {
+  queue.enqueue(
+    conn,
+    'actions.pack',
+    { job: job.id },
+    { key: 'actions.pack:${job.id}', priority: 4 },
+  )
+}
+
+# A file with a log.
+class _LogFile {
+  var parts
+
+  var _file
+  var _start
+
+  @new(path) {
+    self._file = file(path, 'rb')
+    self._file.open()
+
+    var length = self._file.read(_HEAD).to_string().to_number()
+
+    self.parts = json.decode(self._file.read(length).to_string())
+    self._start = _HEAD + length
+  }
+
+  # The lines of a part, as text.
+  read(part) {
+    self._file.seek(self._start + part.offset, 0)
+
+    return gzip.decompress(self._file.read(part.size)).to_string()
+  }
+
+  close() {
+    self._file.close()
+  }
+}
+
+def _open(context, job) {
+  return _LogFile(storage.open(context.config).path_of(job.log_key))
+}
+
+/**
+ * Whether the log of a job was deleted, because someone did it or its time was over.
+ *
+ * @param WorkflowJob job
+ * @returns bool
+ */
+def is_gone(job) {
+  return job.log_key == nil and job.log_expires_at != nil
+}
+
+/**
+ * Reads lines of a step.
+ *
+ * @param Context context
+ * @param WorkflowJob job
+ * @param number step
+ * @param number first: the number of the first line, which starts at 0
+ * @param number most: how many lines are read
+ * @returns list: the lines, each starting with the time
+ */
+def read(context, job, step: number, first: number, most: number) {
+  var found = []
+  var take = @(line, lines) {
+    for i, text in lines {
+      if line + i >= first and found.length() < most {
+        found.append(text)
+      }
+    }
+  }
+
+  if job.log_key != nil {
+    var log = _open(context, job)
+
+    for part in log.parts {
+      if part.step == step and
+          part.line + part.lines > first and
+          found.length() < most {
+        take(part.line, log.read(part).split('\n')[0, part.lines])
+      }
+    }
+
+    log.close()
+
+    return found
+  }
+
+  var start = context.db.fetch_value(
+    'select max(line) from job_log_pieces where job_id = ? and step = ? and line <= ?',
+    [job.id, step, first],
+  )
+  var after = start == nil ? 0 : start
+
+  while found.length() < most {
+    var pieces = context.db
+        .model(LogPiece)
+        .where({ job_id: job.id, step })
+        .where('line >= ?', [after])
+        .order('line')
+        .limit(_AT_ONCE)
+        .all()
+
+    for piece in pieces {
+      take(piece.line, piece.content.split('\n'))
+      after = piece.line + 1
+    }
+
+    if pieces.length() < _AT_ONCE {
+      break
+    }
+  }
+
+  return found
+}
+
+/**
+ * Reads the whole log.
+ *
+ * @param Context context
+ * @param WorkflowJob job
+ * @param function(1) body: receives the lines, some at a time, as text
+ */
+def each_part(context, job, body) {
+  if job.log_key == nil {
+    _each_piece(context.db, job.id, @(piece) {
+      body('${piece.content}\n')
+    })
+
+    return
+  }
+
+  var log = _open(context, job)
+
+  for part in log.parts {
+    body(log.read(part))
+  }
+
+  log.close()
+}
+
+/**
+ * Deletes the logs of a run.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param WorkflowRun run
+ * @throws Conflict while it's running
+ */
+def remove(context, repository, run) {
+  access.check(context, repository, 'write')
+
+  if !run.is_done() {
+    raise Conflict("The logs can't be deleted while the run is in progress.")
+  }
+
+  db.write(context.db, @(conn) {
+    var jobs = conn.model(WorkflowJob).where({ run_id: run.id }).all()
+
+    _forget(conn, jobs)
+    audit.record(context, 'run.delete_logs', repository.owner, {
+      run: '${repository.path()} ${run.name} #${run.number}',
+    })
+  })
+}
+
+def _forget(conn, jobs) {
+  var ids = jobs.map(@(job) => job.id)
+
+  if ids.is_empty() {
+    return
+  }
+
+  action_files.remove(conn, jobs.map(@(job) => job.log_key).compact())
+  conn.delete('job_log_pieces', { job_id: ids })
+  conn.update(
+    'workflow_jobs',
+    { log_key: nil, log_expires_at: db.now_ms() },
+    { id: ids },
+  )
+}
+
+/**
+ * Deletes the logs whose time is over.
+ *
+ * @param Connection conn
+ */
+def sweep(conn) {
+  while true {
+    var found = conn
+        .model(WorkflowJob)
+        .where('log_expires_at < ? and log_key is not null', [db.now_ms()])
+        .limit(_BATCH)
+        .all()
+
+    db.write(conn, @(conn) {
+      _forget(conn, found)
+    })
+
+    if found.length() < _BATCH {
+      return
+    }
+  }
+}

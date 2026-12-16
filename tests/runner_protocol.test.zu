@@ -1,0 +1,535 @@
+import hash
+import http
+import json
+import jwt
+import test { * }
+
+import ..app.db
+import ..app.domain.action_caches
+import ..app.domain.environments
+import ..app.domain.repositories
+import ..app.domain.runners
+import ._support.actions { JOB, Workbench }
+import ._support.databases { label, servers }
+import ._support.git { Client }
+
+# The status and the message of an answer.
+def short(answer) {
+  return [answer[0], answer[1].message]
+}
+
+for each in servers() {
+  var server = each
+
+  describe('Runners over HTTP on ${label(server)}', @{
+    var bench = nil
+    var by = nil
+    var client = nil
+    var token = nil
+    var order = nil
+
+    before_all(@{
+      bench = Workbench(server, true)
+      client = http.HttpClient(
+        bench.serve({
+          'actions.max_artifact_size': '2000000',
+          'actions.max_cache_size': '3000000',
+        }),
+      )
+    })
+
+    after_all(@{
+      client.close()
+      bench.close()
+    })
+
+    before_each(@{
+      bench.reset()
+      by = bench.by
+    })
+
+    # Sends a request, and returns the status and the body.
+    def ask(method, path, as_whom, given) {
+      var sent = { headers: {} }
+
+      if as_whom != nil {
+        sent.headers['authorization'] = 'Bearer ${as_whom}'
+      }
+
+      if given != nil {
+        sent.headers.extend(given.get('headers', {}))
+
+        if given.contains('body') {
+          sent['body'] = given.body
+        } else {
+          sent['json'] = given.json
+        }
+      }
+
+      var answer = client.request(
+        method,
+        path.replace(bench.server.url, '', false),
+        sent,
+      )
+      var type = answer.headers.get('content-type', '')
+
+      if answer.status >= 500 {
+        raise Error(
+          bench.server
+              .log()
+              .split('\n')
+              .filter(@(line) => line.contains('ERROR'))
+              .last(),
+        )
+      }
+
+      return [
+        answer.status,
+        type.starts_with('application/json')
+            ? json.decode(answer.as_text())
+            : answer.body,
+      ]
+    }
+
+    def post(path, body) {
+      var answer = ask('POST', '/api/runner${path}', token, { json: body })
+
+      bench.work()
+
+      return answer
+    }
+
+    # Registers a runner for the repository.
+    def register(more) {
+      var given = {
+        token: runners.new_token(by.ada, bench.engine, 'register').token,
+        name: 'mill',
+        os: 'Linux',
+        arch: 'X64',
+        version: '0.1.0',
+        labels: ['ubuntu-latest'],
+      }
+
+      if more != nil {
+        given.extend(more)
+      }
+
+      return ask('POST', '/api/runner/register', nil, { json: given })
+    }
+
+    # Starts the job of a workflow.
+    def start(text) {
+      bench.workflow(text == nil ? 'on: push\njobs:\n  build:\n${JOB}' : text)
+      token = register()[1].token
+      order = post('/jobs', { jobs: [] })[1].job
+    }
+
+    # Sends a request of the running job.
+    def serve(method, path, given) {
+      return ask(
+        method,
+        '${order.service.url}${path}',
+        order.service.token,
+        given,
+      )
+    }
+
+    it('run a job from the start to the end', @{
+      bench.workflow('on: push\njobs:\n  build:\n${JOB}')
+
+      var made = register()
+
+      expect(made[0]).to_be(200)
+      expect(made[1].labels)
+          .to_equal(['self-hosted', 'Linux', 'X64', 'ubuntu-latest'])
+      expect(made[1].place).to_be('ada/engine')
+      expect(made[1].url).to_be(bench.server.url)
+      token = made[1].token
+
+      var found = post('/jobs', { version: '0.1.1', jobs: [] })[1]
+
+      order = found.job
+      expect(order.name).to_be('build')
+      expect(order.contexts.tango.server_url).to_be(bench.server.url)
+      expect(found.wait).to_be(0)
+      expect((found.now - db.now_ms()).abs() < 60000).to_be_true()
+      expect(
+        post('/jobs/${order.id}/report', {
+          steps: [
+            { number: 1, name: 'Run make', state: 'in_progress' },
+          ],
+          lines: [
+            { step: 1, line: 0, content: 'make: done' },
+          ],
+          notes: [
+            { level: 'notice', message: 'Hello', step: 1 },
+          ],
+        }),
+      ).to_equal([
+        200,
+        { is_cancelled: false },
+      ])
+      expect(
+        post('/jobs/${order.id}/finish', {
+          conclusion: 'success',
+          outputs: { size: 3 },
+          steps: [
+            {
+              number: 1,
+              name: 'Run make',
+              state: 'completed',
+              conclusion: 'success',
+            },
+          ],
+        })[0],
+      ).to_be(204)
+      expect(bench.state()).to_be('success')
+      expect(post('/jobs/${order.id}/report', {})[0]).to_be(404)
+
+      var rest = post('/jobs', {})[1]
+
+      expect([rest.job, rest.wait]).to_equal([nil, 1])
+      expect(post('/remove', {})[0]).to_be(204)
+      expect(post('/jobs', {})[0]).to_be(401)
+    })
+
+    it('send requests that the server understands', @{
+      token = 'gtn_wrong'
+      expect(short(post('/jobs', {}))).to_equal([
+        401,
+        "This runner isn't registered any more. Register it again.",
+      ])
+      expect(register({ token: 'gtx_wrong' })[0]).to_be(403)
+      expect(register({ os: 'Plan 9' })[0]).to_be(422)
+      expect(register({ name: 5 })[0]).to_be(422)
+      start()
+      expect(
+        post('/jobs/${order.id}/report', {
+          steps: [
+            { number: 1 },
+          ],
+        })[0],
+      ).to_be(422)
+      expect(post('/jobs/nothing/report', {})[0]).to_be(404)
+    })
+
+    describe('download actions', @{
+      def find(uses) {
+        return post('/jobs/${order.id}/actions', { uses })[1].actions
+      }
+
+      it('from this server and from github.com', @{
+        var greet = repositories.create(by.ben, {
+          name: 'greet',
+          visibility: 'public',
+          readme: true,
+        })
+
+        repositories.create(by.ben, { name: 'closed', readme: true })
+
+        var commit = bench.commit(
+          'ben',
+          'main',
+          { 'say/action.yml': 'name: Say\n' },
+          { 'in': greet },
+        )
+
+        start()
+
+        var found = find([
+          'ben/greet/say@main',
+          'ben/greet@nothing',
+          'docker/login-action@v3',
+        ])
+
+        expect(found[0]).to_equal({
+          uses: 'ben/greet/say@main',
+          name: 'ben/greet',
+          ref: 'main',
+          commit,
+          path: 'say',
+          is_here: true,
+          url: '${bench.server.url}/api/runner/jobs/${order.id}/archive?name=ben%2Fgreet&commit=${commit}',
+        })
+        expect(found[1]).to_equal({
+          uses: 'ben/greet@nothing',
+          problem: "ben/greet doesn't have the branch, tag or commit nothing.",
+        })
+        expect([found[2].is_here, found[2].commit, found[2].url]).to_equal([
+          false,
+          nil,
+          '${bench.receiver.url}/docker/login-action/archive/v3.tar.gz',
+        ])
+
+        var archive = ask('GET', found[0].url, token)
+        var folder = Client()
+
+        expect(archive[0]).to_be(200)
+        folder.save('action.tar.gz', archive[1])
+        folder.run('tar', ['xzf', 'action.tar.gz'])
+        expect(folder.read('action/say/action.yml')).to_be('name: Say\n')
+        folder.remove()
+
+        # A repository that the job can't use.
+        expect(ask('GET', found[0].url.replace('greet', 'closed'), token)[0])
+            .to_be(404)
+        expect(ask('GET', found[0].url, nil)[0]).to_be(401)
+      })
+    })
+
+    describe('keep artifacts', @{
+      it('of a running job', @{
+        start()
+
+        var content = 'zip' * 100000
+        var made = serve('POST', 'artifacts', {
+          json: { name: 'site', days: 5 },
+        })
+
+        expect(made[0]).to_be(200)
+
+        var place = 'artifacts/${made[1].id}'
+
+        expect(serve('GET', place)[0]).to_be(404)
+
+        var send = @(start, part) => serve('PATCH', place, {
+          body: part,
+          headers: {
+            'content-range': 'bytes ${start}-${start + part.length() - 1}/*',
+          },
+        })
+
+        # The parts can arrive in any order.
+        expect(send(100000, content[100000,])[0]).to_be(204)
+        expect(serve('POST', '${place}?size=100000')[0]).to_be(400)
+        expect(send(0, content[0, 100000])[0]).to_be(204)
+
+        var done = serve('POST', '${place}?size=300000')
+
+        expect([done[0], done[1].size]).to_equal([200, 300000])
+        expect(done[1].digest).to_be(hash.sha256(content))
+        expect(send(0, content)[0]).to_be(404)
+
+        var list = serve('GET', 'artifacts')[1].artifacts
+
+        expect(list.map(@(each) => [each.id, each.name, each.size]))
+            .to_equal([
+              [made[1].id, 'site', 300000],
+            ])
+        expect(list[0].digest).to_be(done[1].digest)
+        expect(serve('GET', place)[1].to_string()).to_be(content)
+        expect(
+          serve('GET', place, {
+            headers: { range: 'bytes=0-2' },
+            json: nil,
+          })[1].to_string(),
+        ).to_be('zip')
+        expect(
+          serve('POST', 'artifacts', {
+            json: { name: 'site' },
+          })[0],
+        ).to_be(409)
+        expect(
+          serve('POST', 'artifacts', {
+            json: { name: 'a/b' },
+          })[0],
+        ).to_be(422)
+      })
+
+      it('up to a limit', @{
+        start()
+
+        var made = serve('POST', 'artifacts', {
+          json: { name: 'site' },
+        })[1]
+
+        expect(
+          serve('PATCH', 'artifacts/${made.id}', {
+            body: 'a' * 2000001,
+            headers: { 'content-range': 'bytes 0-2000000/*' },
+          })[0],
+        ).to_be(400)
+        expect(serve('GET', 'artifacts')[1].artifacts).to_be_empty()
+      })
+
+      it('only while the job is running', @{
+        start()
+        post('/jobs/${order.id}/finish', { conclusion: 'success' })
+        expect(short(serve('GET', 'artifacts')))
+            .to_equal([401, 'This token is invalid, or its job has ended.'])
+
+        # The token of a runner isn't enough.
+        expect(ask('GET', '${order.service.url}artifacts', token)[0]).to_be(401)
+      })
+    })
+
+    describe('keep caches', @{
+      var _API = '_apis/artifactcache/'
+
+      def reserve(key, more) {
+        var given = { key, version: 'v1' }
+
+        if more != nil {
+          given.extend(more)
+        }
+
+        return serve('POST', '${_API}caches', { json: given })
+      }
+
+      def send(id, start, content) {
+        var headers = {
+          'content-type': 'application/octet-stream',
+          'content-range': 'bytes ${start}-${start + content.length() - 1}/*',
+        }
+
+        return serve('PATCH', '${_API}caches/${id}', {
+          headers,
+          body: content,
+        })[0]
+      }
+
+      def find(keys) {
+        return serve('GET', '${_API}cache?keys=${keys}&version=v1')
+      }
+
+      it('that arrive in parts', @{
+        start()
+        expect(find('npm-1')[0]).to_be(204)
+
+        var made = reserve('npm-1', { cacheSize: 6 })
+
+        expect(made[0]).to_be(201)
+
+        var id = made[1].cacheId
+
+        expect(send(id, 3, 'def')).to_be(204)
+        expect(
+          serve('POST', '${_API}caches/${id}', {
+            json: { size: 6 },
+          })[0],
+        ).to_be(400)
+        expect(send(id, 0, 'abc')).to_be(204)
+        expect(
+          serve('POST', '${_API}caches/${id}', {
+            json: { size: 6 },
+          })[0],
+        ).to_be(204)
+
+        var found = find('npm-2,npm-')
+
+        expect(found[0]).to_be(200)
+        expect([found[1].cacheKey, found[1].scope, found[1].cacheSize])
+            .to_equal(['npm-1', 'refs/heads/main', 6])
+
+        # The toolkit downloads it without a token.
+        var place = found[1].archiveLocation
+
+        expect(ask('GET', place, nil)[1].to_string()).to_be('abcdef')
+        expect(
+          ask('GET', place, nil, {
+            headers: { range: 'bytes=2-3' },
+            json: nil,
+          })[1].to_string(),
+        ).to_be('cd')
+        expect(ask('GET', place + 'x', nil)[0]).to_be(404)
+        expect(
+          ask('GET', place.replace('files/${id}', 'files/${id + 1}'), nil)[0],
+        ).to_be(404)
+        expect(reserve('npm-1')[0]).to_be(409)
+      })
+
+      it('without the ones of other branches', @{
+        start()
+
+        var made = action_caches.reserve(
+          by.visitor,
+          bench.engine.id,
+          'refs/heads/other',
+          'npm-1',
+          'v1',
+        )
+
+        bench.conn.update('action_caches', { is_ready: true }, { id: made.id })
+        expect(find('npm-1')[0]).to_be(204)
+
+        var all = serve('GET', '${_API}caches?key=npm')[1]
+
+        expect(all.totalCount).to_be(1)
+        expect(all.artifactCaches[0].contains('archiveLocation')).to_be_false()
+      })
+
+      it('up to a limit', @{
+        start()
+        expect(reserve('big', { cacheSize: 3000001 })[0]).to_be(400)
+
+        var id = reserve('big')[1].cacheId
+
+        expect(send(id, 2999999, 'ab')).to_be(400)
+        expect(serve('PATCH', '${_API}caches/${id}', { body: 'ab' })[0])
+            .to_be(400)
+        expect(
+          serve('PATCH', '${_API}caches/${id}', {
+            headers: { 'content-range': 'bytes 0-5/*' },
+            body: 'abc',
+          })[0],
+        ).to_be(400)
+      })
+
+      it('only for jobs that can save them', @{
+        start('on: push\njobs:\n  build:\n    cache-mode: read\n${JOB}')
+        expect(short(reserve('npm-1')))
+            .to_equal([409, "The jobs of this workflow run can't save caches."])
+      })
+    })
+
+    describe('get ID tokens', @{
+      it('that other services can check', @{
+        environments.create(by.ada, bench.engine, 'production')
+        start(
+          'on: push\npermissions: { id-token: write }\njobs:\n' +
+              '  build:\n    environment: production\n${JOB}',
+        )
+
+        var issuer = '${bench.server.url}/_services/token'
+        var about = ask('GET', '${issuer}/.well-known/openid-configuration')[1]
+
+        expect(about.issuer).to_be(issuer)
+
+        var keys = ask('GET', about.jwks_uri)[1]
+        var text = serve('GET', 'id-token?audience=cloud')[1].value
+        var claims = jwt.verify_with_jwks(text, jwt.Jwks(keys), {
+          algorithms: [jwt.RS256],
+          audience: 'cloud',
+          issuer,
+        })
+
+        expect(claims.sub).to_be('repo:ada/engine:environment:production')
+        expect(claims.repository).to_be('ada/engine')
+        expect(claims.ref).to_be('refs/heads/main')
+        expect(claims.sha).to_be(bench.tip('main'))
+        expect(claims.actor).to_be('ada')
+        expect(claims.environment).to_be('production')
+        expect(claims.job_workflow_ref)
+            .to_be('ada/engine/.tango/workflows/test.yml@refs/heads/main')
+        expect(claims.exp - claims.iat).to_be(300)
+
+        for name in claims.keys() {
+          expect(about.claims_supported).to_contain(name)
+        }
+
+        var usual = serve('GET', 'id-token')[1].value
+
+        expect(jwt.decode(usual).payload.aud).to_be('${bench.server.url}/ada')
+      })
+
+      it('only with the permission', @{
+        start()
+
+        var refused = serve('GET', 'id-token?audience=cloud')
+
+        expect(refused[0]).to_be(403)
+        expect(refused[1].message).to_contain('id-token: write')
+      })
+    })
+  })
+}

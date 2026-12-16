@@ -1,0 +1,250 @@
+/**
+ * @module app.web.runner.caches
+ *
+ * Caches for running jobs, with the same requests as the cache service of GitHub.
+ * The toolkit for actions and tools such as BuildKit use it.
+ */
+
+import jwt
+import os
+
+import .. ..domain.action_caches
+import .. ..domain.context { Context }
+import .. ..domain.repositories
+import .. ..domain.workflow_runs
+import .. ..errors { BadRequest, Conflict, Invalid, NotFound }
+import .. ..secrets
+import .. ..storage
+import .. ..words { file_size, read_number, timestamp }
+import ..client
+import .callers
+
+var _PATH = '${callers.SERVICE}/_apis/artifactcache'
+
+# How long the address of a download works, in seconds.
+var _VALID_FOR = 3600
+
+# How many caches are listed at once.
+var _MOST = 100
+
+/**
+ * @param HttpServer server
+ * @param Site site
+ */
+def register(server, site) {
+  server.handle('GET', '${_PATH}/cache', @(request, response) {
+    var found = _with_scopes(site, request, @(context, job, scopes) {
+      return action_caches.find(
+        context,
+        job.repository_id,
+        scopes.read,
+        _keys_in(request),
+        request.query_param('version', ''),
+      )
+    })
+
+    if found == nil {
+      response.status = 204
+    } else {
+      var shown = _described(found)
+
+      shown['archiveLocation'] = _address_of(site.config, found)
+      response.json(shown)
+    }
+  })
+
+  # The toolkit shows these if it finds nothing. They can belong to other branches,
+  # so they have no address.
+  server.handle('GET', '${_PATH}/caches', @(request, response) {
+    response.json(
+      _with_scopes(site, request, @(context, job, _scopes) {
+        var found = action_caches.starting_with(
+          context,
+          job.repository_id,
+          request.query_param('key', ''),
+          _MOST,
+        )
+
+        return {
+          totalCount: found.length(),
+          artifactCaches: found.map(_described),
+        }
+      }),
+    )
+  })
+  server.handle('POST', '${_PATH}/caches', @(request, response) {
+    response.json(
+      _with_scopes(site, request, @(context, job, scopes) {
+        return _reserve(context, job, scopes, client.json_of(request))
+      }),
+      201,
+    )
+  })
+  server.handle('POST', '${_PATH}/caches/:id', @(request, response) {
+    _with_scopes(site, request, @(context, job, scopes) {
+      _finish(
+        context,
+        _wanted(context, request, job, scopes),
+        client.json_of(request),
+      )
+    })
+    response.status = 204
+  })
+  server.transfer('PATCH', '${_PATH}/caches/:id', site.transfer(_receive))
+  server.transfer('GET', '${_PATH}/files/:id', site.transfer(_send))
+}
+
+# Calls `body` with the job that sends the request and the refs whose caches it can
+# use.
+def _with_scopes(site, request, body) {
+  var context = Context(
+    site.connection(),
+    site.config,
+    nil,
+    site.address_of(request),
+  )
+
+  return _scoped(context, request, body)
+}
+
+def _scoped(context, request, body) {
+  var job = callers.job_of(context, request)
+
+  return body(
+    context,
+    job,
+    action_caches.scopes_of(
+      repositories.by_id(context, job.repository_id),
+      workflow_runs.by_id(context, job.run_id),
+      job,
+    ),
+  )
+}
+
+def _keys_in(request) {
+  return request
+      .query_param('keys', '')
+      .split(',')
+      .map(@(key) => key.trim())
+      .filter(@(key) => !key.is_empty())
+}
+
+def _key(config) {
+  return secrets.open(config).key_for('caches')
+}
+
+# The toolkit downloads a cache without the token of the job, so the address has its
+# own.
+def _address_of(config, cache) {
+  var token = jwt.sign(
+    { cache: cache.id },
+    _key(config),
+    { algorithm: jwt.HS256, expires_in: _VALID_FOR },
+  )
+
+  return config.url('${_PATH}/files/${cache.id}?token=${token}')
+}
+
+def _described(cache) {
+  return {
+    cacheId: cache.id,
+    scope: cache.ref,
+    cacheKey: cache.cache_key,
+    cacheVersion: cache.version,
+    cacheSize: cache.size,
+    creationTime: timestamp(cache.created_at),
+  }
+}
+
+def _reserve(context, job, scopes, given) {
+  var key = given.get('key', '')
+  var version = given.get('version', '')
+  var size = given.get('cacheSize', nil)
+  var limit = action_caches.limit_for(context.config)
+
+  if !is_string(key) or !is_string(version) {
+    raise Invalid('Send a key and a version.')
+  }
+
+  if is_number(size) and size > limit {
+    raise BadRequest(
+      'This cache is too large. The maximum is ${file_size(limit)}.',
+    )
+  }
+
+  if scopes.write == nil {
+    raise Conflict("The jobs of this workflow run can't save caches.")
+  }
+
+  return {
+    cacheId: action_caches
+        .reserve(context, job.repository_id, scopes.write, key, version)
+        .id,
+  }
+}
+
+def _wanted(context, request, job, scopes) {
+  return action_caches.unfinished(
+    context,
+    job.repository_id,
+    scopes.write,
+    read_number(request.param('id'), 0),
+  )
+}
+
+# Receives a part of a cache. Several parts can arrive at the same time.
+def _receive(transfer) {
+  var request = transfer.request
+  var config = transfer.site.config
+  var cache = transfer.with_context(@(context) {
+    return _scoped(
+      context,
+      request,
+      @(context, job, scopes) => _wanted(context, request, job, scopes),
+    )
+  })
+  var length = transfer.receive_part(
+    action_caches.path_for(config, cache),
+    action_caches.limit_for(config),
+  )
+
+  transfer.with_context(@(context) {
+    action_caches.add_part(context, cache, length)
+  })
+  transfer.response.status = 204
+}
+
+def _finish(context, cache, given) {
+  var path = action_caches.path_for(context.config, cache)
+  var size = given.get('size', nil)
+
+  if !file(path).exists() or os.stat(path).size != size or cache.size < size {
+    raise BadRequest("The cache wasn't uploaded completely.")
+  }
+
+  action_caches.finish(context, cache, size, path)
+}
+
+def _send(transfer) {
+  var request = transfer.request
+  var config = transfer.site.config
+  var id = read_number(request.param('id'), 0)
+
+  catch {
+    var claims = jwt.verify(request.query_param('token', ''), _key(config), {
+      algorithms: [jwt.HS256],
+    })
+
+    if claims.cache != id {
+      raise NotFound('Cache not found.')
+    }
+  } as _invalid {
+    raise NotFound('Cache not found.')
+  }
+
+  var key = transfer.with_context(
+    @(context) => action_caches.file_of(context, id),
+  )
+
+  transfer.send_file(storage.open(config).path_of(key))
+}

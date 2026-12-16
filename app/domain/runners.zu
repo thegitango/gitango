@@ -1,0 +1,699 @@
+/**
+ * @module app.domain.runners
+ *
+ * Runners, the programs that run the jobs of workflows. A runner belongs to a
+ * repository, an organization or the whole server.
+ *
+ * Someone with access to the settings creates a token, and the runner registers
+ * with it. After that it has its own token.
+ */
+
+import hash
+import sql.model { Definition, Model }
+
+import ..db
+import ..errors { Conflict, Forbidden, Invalid, NotFound }
+import .access_tokens
+import .accounts
+import .accounts { Account }
+import .audit
+import .checks { Checks }
+import .repositories
+import .runner_groups
+import .runner_groups { RunnerGroup, check_access }
+
+# How long a token for registration works, in milliseconds.
+var _VALID_FOR = 3600000
+
+# How long after its last request a runner counts as online, and how often the
+# time is saved, in milliseconds.
+var _ONLINE_FOR = 60000
+var _SAVED_EVERY = 15000
+
+# After how long without a request runners are deleted, in milliseconds.
+var _DAY = 86400000
+var _GONE_AFTER = 14 * _DAY
+var _SINGLE_GONE_AFTER = _DAY
+
+/**
+ * The operating systems, as they're called in `runner.os`.
+ *
+ * @type list
+ */
+var SYSTEMS = ['Linux', 'macOS', 'Windows']
+
+/**
+ * The types of processors, as they're called in `runner.arch`.
+ *
+ * @type list
+ */
+var PROCESSORS = ['X64', 'ARM64', 'X86', 'ARM']
+
+/**
+ * The label that every runner has.
+ *
+ * @type string
+ */
+var COMMON = 'self-hosted'
+
+var _MOST_LABELS = 100
+var _LONGEST_LABEL = 100
+
+/**
+ * A runner. Only the hash of its token is stored.
+ */
+class Runner < Model {
+  var id
+
+  # Without an owner and a repository, it's for the whole server.
+  var owner_id
+  var repository_id
+  var group_id
+  var name
+  var token_hash
+
+  # One of `SYSTEMS`, and one of `PROCESSORS`.
+  var os
+  var arch
+  var version
+
+  # The ones that people can change.
+  var labels
+
+  # Whether jobs run directly on the machine, without a container.
+  var is_host = false
+
+  # Whether public repositories can use it although it's a host runner.
+  var allows_public = false
+  var is_enabled = true
+  var is_busy = false
+
+  # Whether it's deleted after one job.
+  var is_single = false
+  var address
+  var seen_at
+  var created_at
+
+  /**
+   * @type ?RunnerGroup
+   */
+  var group
+
+  static define(model: Definition) {
+    model.cast('labels', 'json')
+    model.hidden(['token_hash'])
+
+    for name in [
+      'is_host',
+      'allows_public',
+      'is_enabled',
+      'is_busy',
+      'is_single',
+    ] {
+      model.cast(name, 'bool')
+    }
+
+    model.belongs_to('group', RunnerGroup, { foreign_key: 'group_id' })
+  }
+
+  /**
+   * The labels that it always has.
+   *
+   * @returns list
+   */
+  fixed_labels() {
+    return [COMMON, self.os, self.arch]
+  }
+
+  /**
+   * @returns list
+   */
+  all_labels() {
+    return self.fixed_labels() + self.labels
+  }
+
+  /**
+   * Whether it has all the labels that a job needs.
+   *
+   * @param list wanted
+   * @returns bool
+   */
+  has_labels(wanted: list) {
+    var own = self.all_labels().map(@(label) => label.lower())
+
+    return wanted.every(@(label) => own.contains(label.lower()))
+  }
+
+  /**
+   * Whether it has asked for a job or reported one lately.
+   *
+   * @returns bool
+   */
+  is_online() {
+    return self.seen_at != nil and self.seen_at > db.now_ms() - _ONLINE_FOR
+  }
+}
+
+/**
+ * A token that registers or removes runners.
+ */
+class RunnerToken < Model {
+  var id
+  var token_hash
+  var owner_id
+  var repository_id
+  var creator_id
+
+  # `register` or `remove`.
+  var kind
+  var expires_at
+
+  static define(model: Definition) {
+    model.hidden(['token_hash'])
+  }
+}
+
+def _key_of(place) {
+  return {
+    owner_id: place != nil and instance_of(place, Account) ? place.id : nil,
+    repository_id: place != nil and !instance_of(place, Account)
+        ? place.id
+        : nil,
+  }
+}
+
+/**
+ * What a place is called, such as `ada/engine`.
+ *
+ * @param ?Account|Repository place: `nil` for the server
+ * @returns string
+ */
+def title_of(place) {
+  return place == nil
+      ? 'this server'
+      : instance_of(place, Account)
+      ? place.name
+      : place.path()
+}
+
+def _record(context, action, place, runner) {
+  audit.record(
+    context,
+    action,
+    place == nil or instance_of(place, Account) ? place : place.owner,
+    { runner: runner.name, place: title_of(place) },
+  )
+}
+
+/**
+ * Creates a token that registers runners, or one that removes them. It works for
+ * an hour.
+ *
+ * @param Context context
+ * @param ?Account|Repository place: `nil` for the server
+ * @param string kind: `register` or `remove`
+ * @returns dict: the `token` and `expires_at`
+ */
+def new_token(context, place, kind: string) {
+  check_access(context, place)
+
+  # Creates the default group before several runners need it at the same time.
+  if place == nil or instance_of(place, Account) {
+    runner_groups.default_of(context.db, place == nil ? nil : place.id)
+  }
+
+  var token = access_tokens.new_token('registration')
+  var expires_at = db.now_ms() + _VALID_FOR
+  var values = _key_of(place)
+
+  values.extend({
+    token_hash: hash.sha256(token),
+    creator_id: context.actor == nil ? nil : context.actor.id,
+    kind,
+    expires_at,
+  })
+  context.db.model(RunnerToken).create(values)
+
+  return { token, expires_at }
+}
+
+# The place that a token is for, and a context with the user who created it.
+def _open(context, text, kind) {
+  var found = access_tokens.has_format(text, 'registration')
+      ? context.db.model(RunnerToken).find_by({
+          token_hash: hash.sha256(text),
+          kind,
+        })
+      : nil
+
+  if found == nil or found.expires_at <= db.now_ms() {
+    raise Forbidden(
+      'This token is invalid or has expired. Create a new one in the settings for runners.',
+    )
+  }
+
+  var creator = found.creator_id == nil
+      ? nil
+      : accounts.find(context, found.creator_id)
+  var place = found.owner_id != nil
+      ? accounts.find(context, found.owner_id)
+      : found.repository_id != nil
+      ? repositories.by_id(context, found.repository_id)
+      : nil
+
+  if found.repository_id != nil and (place == nil or place.is_deleted()) {
+    raise NotFound('Repository not found.')
+  }
+
+  return { place, context: context.acting(creator) }
+}
+
+def _labels_in(given) {
+  var labels = []
+
+  for each in given {
+    var label = is_string(each) ? each.trim() : ''
+
+    if label.is_empty() or
+        label.length() > _LONGEST_LABEL or
+        !label.match('/^[^\\s,]+$/') {
+      raise Invalid(
+        "${label.is_empty() ? 'An empty text' : label} can't be a label. Labels can have up to ${_LONGEST_LABEL} characters, without spaces and commas.",
+        'labels',
+      )
+    }
+
+    if !labels.some(@(other) => other.lower() == label.lower()) {
+      labels.append(label)
+    }
+  }
+
+  if labels.length() > _MOST_LABELS {
+    raise Invalid('A runner can have up to ${_MOST_LABELS} labels.', 'labels')
+  }
+
+  return labels
+}
+
+# Leaves out the labels that a runner always has.
+def _own_labels(given, fixed) {
+  return _labels_in(
+    given,
+  ).filter(@(label) => !fixed.some(@(other) => other.lower() == label.lower()))
+}
+
+# The group with this name, or the default one. Runners of repositories don't have
+# a group.
+def _group_for(conn, place, name) {
+  if place != nil and !instance_of(place, Account) {
+    if name != nil {
+      raise Invalid('Runners of a repository have no groups.', 'group')
+    }
+
+    return nil
+  }
+
+  var owner_id = place == nil ? nil : place.id
+
+  if name == nil {
+    return runner_groups.default_of(conn, owner_id)
+  }
+
+  var found = runner_groups.named(conn, owner_id, name)
+
+  if found == nil {
+    raise Invalid("The runner group ${name} doesn't exist.", 'group')
+  }
+
+  return found
+}
+
+/**
+ * Adds a runner.
+ *
+ * @param Context context
+ * @param dict given: `token`, from `new_token()`, `name`, `os`, `arch`, `version`,
+ *    `labels`, `group`, the name of one, `is_host`, `allows_public`, `is_single`
+ *    and `replaces`, whether it can replace one with the same name
+ * @returns dict: the `runner` and its own `token`, and the `place` it's for, such
+ *    as `ada/engine`
+ * @throws Forbidden if the token can't be used
+ * @throws Invalid
+ */
+def register(context, given: dict) {
+  var opened = _open(context, given.token, 'register')
+  var place = opened.place
+  var checks = Checks(given)
+  var name = checks.line('name', 'The name', 100, 'Enter a name.')
+  var version = checks.line('version', 'The version', 40, 'Send the version.')
+
+  if !SYSTEMS.contains(given.get('os', nil)) {
+    checks.add('os', 'The system must be one of these: ${", ".join(SYSTEMS)}')
+  }
+
+  if !PROCESSORS.contains(given.get('arch', nil)) {
+    checks.add(
+      'arch',
+      'The processor must be one of these: ${", ".join(PROCESSORS)}',
+    )
+  }
+
+  checks.done()
+
+  var labels = _own_labels(given.get('labels', []), [
+    COMMON,
+    given.os,
+    given.arch,
+  ])
+  var token = access_tokens.new_token('runner')
+  var now = db.now_ms()
+
+  return db.write(context.db, @(conn) {
+    var group = _group_for(conn, place, given.get('group', nil))
+    var other = _with_name(conn, place, name)
+
+    if other != nil {
+      if !given.get('replaces', false) {
+        raise Invalid(
+          'A runner with the name ${name} already exists. Use another name, or replace it.',
+          'name',
+        )
+      }
+
+      if other.is_busy and other.is_online() {
+        raise Conflict('The runner ${name} is running a job.')
+      }
+
+      conn.delete('runners', { id: other.id })
+    }
+
+    var values = _key_of(place)
+
+    values.extend({
+      group_id: group == nil ? nil : group.id,
+      name,
+      token_hash: hash.sha256(token),
+      os: given.os,
+      arch: given.arch,
+      version,
+      labels,
+      is_host: given.get('is_host', false),
+      allows_public: given.get('allows_public', false),
+      is_enabled: true,
+      is_busy: false,
+      is_single: given.get('is_single', false),
+      address: context.address,
+      seen_at: now,
+      created_at: now,
+    })
+
+    var runner = conn.model(Runner).create(values)
+
+    _record(opened.context, 'runner.add', place, runner)
+
+    return { runner, token, place: title_of(place) }
+  })
+}
+
+def _with_name(conn, place, name) {
+  for runner in conn.model(Runner).where(_key_of(place)).all() {
+    if runner.name.lower() == name.lower() {
+      return runner
+    }
+  }
+
+  return nil
+}
+
+/**
+ * Finds the runner of a token.
+ *
+ * @param Context context
+ * @param string text
+ * @returns ?Runner
+ */
+def by_token(context, text: string) {
+  return access_tokens.has_format(text, 'runner')
+      ? context.db.model(Runner).include('group').find_by({
+          token_hash: hash.sha256(text),
+        })
+      : nil
+}
+
+/**
+ * Remembers that a runner has sent a request.
+ *
+ * @param Context context
+ * @param Runner runner
+ * @param ?string version: of the runner, if it was updated
+ */
+def has_seen(context, runner, version: ?string) {
+  var now = db.now_ms()
+  var values = {}
+
+  if runner.seen_at == nil or runner.seen_at < now - _SAVED_EVERY {
+    values['seen_at'] = now
+  }
+
+  if context.address != runner.address {
+    values['address'] = context.address
+  }
+
+  if version != nil and
+      version != runner.version and
+      version.match('/^[\\w.+-]{1,40}$/') {
+    values['version'] = version
+  }
+
+  if !values.is_empty() {
+    db.change(context.db, runner, values)
+  }
+}
+
+/**
+ * The runners of a place.
+ *
+ * @param Context context
+ * @param ?Account|Repository place: `nil` for the server
+ * @param dict given: `name`, a part of the name, `group`, the ID of one, `page`
+ *    and `size`
+ * @returns dict: `records`, `page`, `pages` and `total`
+ */
+def of(context, place, given: dict) {
+  check_access(context, place)
+
+  var found = context.db.model(Runner).include('group').where(_key_of(place))
+  var name = given.get('name', nil)
+
+  if name != nil {
+    found = found.where("lower(name) like ? escape '!'", [
+      '%' + name.lower().replace('/[!%_]/', '!$0') + '%',
+    ])
+  }
+
+  if given.get('group', nil) != nil {
+    found = found.where({ group_id: given.group })
+  }
+
+  return found.order(['name', 'id']).page(given.page, given.size)
+}
+
+/**
+ * The runners that a repository can use: its own ones, and the ones of its
+ * organization and the server.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns list
+ */
+def available_to(context, repository) {
+  return context.db
+      .model(Runner)
+      .include('group')
+      .where({ is_enabled: true })
+      .where(
+        'repository_id = ? or (repository_id is null and ' +
+            '(owner_id = ? or owner_id is null))',
+        [repository.id, repository.owner_id],
+      )
+      .order(['name', 'id'])
+      .all()
+      .filter(@(runner) => can_use(context, runner, repository))
+}
+
+/**
+ * Whether the jobs of a repository can run on a runner.
+ *
+ * @param Context context
+ * @param Runner runner: with its `group`
+ * @param Repository repository
+ * @returns bool
+ */
+def can_use(context, runner, repository) {
+  # Everyone can open a pull request that runs its own commands.
+  if runner.is_host and
+      !runner.allows_public and
+      repository.visibility == 'public' {
+    return false
+  }
+
+  return runner.repository_id != nil
+      ? runner.repository_id == repository.id
+      : runner.group != nil and
+            runner_groups.allows(context, runner.group, repository)
+}
+
+/**
+ * @param Context context
+ * @param ?Account|Repository place
+ * @param number id
+ * @returns Runner
+ * @throws NotFound
+ */
+def find(context, place, id: number) {
+  check_access(context, place)
+
+  var key = _key_of(place)
+
+  key['id'] = id
+
+  var found = context.db.model(Runner).include('group').find_by(key)
+
+  if found == nil {
+    raise NotFound('Runner not found.')
+  }
+
+  return found
+}
+
+/**
+ * Changes a runner.
+ *
+ * @param Context context
+ * @param ?Account|Repository place
+ * @param Runner runner
+ * @param dict given: `name`, `labels`, the ones that people can change, `group`, the
+ *    ID of one, `is_enabled` and `allows_public`
+ * @throws Invalid
+ */
+def edit(context, place, runner, given: dict) {
+  check_access(context, place)
+
+  var checks = Checks(given)
+  var values = {}
+
+  if given.contains('name') {
+    values['name'] = checks.line('name', 'The name', 100, 'Enter a name.')
+  }
+
+  for name in ['is_enabled', 'allows_public'] {
+    if given.contains(name) {
+      values[name] = given[name]
+    }
+  }
+
+  checks.done()
+
+  if given.contains('labels') {
+    values['labels'] = _own_labels(given.labels, runner.fixed_labels())
+  }
+
+  db.write(context.db, @(conn) {
+    if values.contains('name') {
+      var other = _with_name(conn, place, values.name)
+
+      if other != nil and other.id != runner.id {
+        raise Invalid('A runner with this name already exists.', 'name')
+      }
+    }
+
+    if given.contains('group') {
+      if place != nil and !instance_of(place, Account) {
+        raise Invalid('Runners of a repository have no groups.', 'group')
+      }
+
+      values['group_id'] = runner_groups.find(context, place, given.group).id
+    }
+
+    db.change(conn, runner, values)
+    _record(context, 'runner.edit', place, runner)
+  })
+}
+
+/**
+ * Deletes a runner. It can't take jobs any more.
+ *
+ * @param Context context
+ * @param ?Account|Repository place
+ * @param Runner runner
+ * @throws Conflict while it's running a job
+ */
+def remove(context, place, runner) {
+  check_access(context, place)
+  _remove(context, place, runner)
+}
+
+def _remove(context, place, runner) {
+  if runner.is_busy and runner.is_online() {
+    raise Conflict(
+      '${runner.name} is running a job. Wait until the job is done, or cancel it.',
+    )
+  }
+
+  db.write(context.db, @(conn) {
+    conn.delete('runners', { id: runner.id })
+    _record(context, 'runner.remove', place, runner)
+  })
+}
+
+def _place_of(context, runner) {
+  return runner.owner_id != nil
+      ? accounts.find(context, runner.owner_id)
+      : runner.repository_id != nil
+      ? repositories.by_id(context, runner.repository_id)
+      : nil
+}
+
+/**
+ * Deletes a runner that asks for it itself.
+ *
+ * @param Context context
+ * @param Runner runner
+ * @param ?string token: from `new_token()` with `remove`, to show in the audit log
+ *    who did it
+ * @throws Forbidden if the token is for another place
+ */
+def leave(context, runner, token: ?string) {
+  var place = _place_of(context, runner)
+
+  if token == nil {
+    context.program = 'Runner ${runner.name}'
+  } else {
+    var opened = _open(context, token, 'remove')
+
+    if title_of(opened.place) != title_of(place) {
+      raise Forbidden(
+        'This token is for the runners of ${title_of(opened.place)}.',
+      )
+    }
+
+    context = opened.context
+  }
+
+  _remove(context, place, runner)
+}
+
+/**
+ * Deletes expired tokens, and runners that haven't been online for a long time.
+ *
+ * @param Connection conn
+ */
+def sweep(conn) {
+  var now = db.now_ms()
+
+  conn.model(RunnerToken).where('expires_at < ?', [now]).delete()
+  conn.model(Runner).where(
+    '(is_single = false and seen_at < ?) or (is_single = true and seen_at < ?)',
+    [now - _GONE_AFTER, now - _SINGLE_GONE_AFTER],
+  ).delete()
+}

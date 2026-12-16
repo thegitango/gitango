@@ -1,0 +1,191 @@
+/**
+ * @module app.api.job_permissions
+ *
+ * What the token of a job needs for each endpoint. Workflows list it in
+ * `permissions`.
+ *
+ * Jobs can change their own repository and read public ones. They can't use
+ * endpoints for accounts, organizations, the server and the settings of a
+ * repository.
+ */
+
+import ..domain.repositories
+import ..errors { Forbidden }
+import .sections
+
+var _REPOSITORY = '/repos/:owner/:repo'
+
+# The permission for each section of the API reference. The ones that aren't here
+# are never for jobs.
+var _SECTIONS = {
+  repositories: 'metadata',
+  collaborators: 'metadata',
+  rules: 'metadata',
+  teams: 'metadata',
+  files: 'contents',
+  commits: 'contents',
+  branches: 'contents',
+  'git-objects': 'contents',
+  releases: 'contents',
+  statuses: 'statuses',
+  issues: 'issues',
+  comments: 'issues',
+  reactions: 'issues',
+  labels: 'issues',
+  milestones: 'issues',
+  'linked-issues': 'issues',
+  timeline: 'issues',
+  texts: 'issues',
+  pulls: 'pull-requests',
+  merging: 'pull-requests',
+  reviews: 'pull-requests',
+  'review-comments': 'pull-requests',
+}
+
+# The endpoints that need something else than their section, by what follows the
+# repository in the path. `nil` if jobs can't use them. The first match counts.
+var _EXCEPTIONS = {
+  '/^GET \\/(license|languages|subscribers)$/': 'metadata',
+  '/^GET \\/assignees\\b/': 'metadata',
+  '/^POST \\/(forks|generate)$/': nil,
+  '/^POST \\/merge-upstream$/': 'contents',
+  '/^GET \\/codeowners\\/errors$/': 'contents',
+  '/^\\w+ \\/(notifications|subscription|saved-searches)\\b/': nil,
+  '/^\\w+ \\/issues\\/:number\\/subscription$/': nil,
+  '/^\\w+ \\/pulls\\/:number\\/viewed-files\\b/': nil,
+
+  # These create commits.
+  '/^(PUT|POST) \\/pulls\\/:number\\/(merge|auto-merge|merge-queue|conflicts|suggestions|revert|cherry-pick)$/': 'contents',
+  '/^\\w+ \\/pulls\\//': 'pull-requests',
+  '/^\\w+ \\/comments\\/:id\\//': 'contents',
+}
+
+# These also need `pull-requests`.
+var _BOTH = '/^\\w+ \\/pulls\\/:number\\/(auto-merge|revert|cherry-pick)$/'
+
+# These also work with only `pull-requests`, because pull requests have them too.
+var _SHARED = '/^\\w+ \\/(labels|milestones|attachments)\\b/'
+
+/**
+ * What the token of a job needs.
+ *
+ * @param Endpoint endpoint
+ * @returns ?dict: `name`, the permission, `access`, `read` or `write`, `needs_pulls`,
+ *    whether it needs the same access for `pull-requests`, and `is_shared`, whether
+ *    `pull-requests` is enough instead. `nil` if jobs can't use the endpoint.
+ */
+def of(endpoint) {
+  var scope = endpoint.scope
+  var access = endpoint.method == 'GET' ? 'read' : 'write'
+  var section = sections.of(endpoint)
+  var name = _SECTIONS.get(section, nil)
+
+  if endpoint.is_for_apps or
+      scope == 'repo:admin' or
+      (scope != nil and !scope.starts_with('repo:')) {
+    return nil
+  }
+
+  if !endpoint.path.starts_with(_REPOSITORY) {
+    return endpoint.is_open
+        ? {
+            name: name == nil ? 'metadata' : name,
+            access: 'read',
+            needs_pulls: false,
+            is_shared: false,
+          }
+        : nil
+  }
+
+  var place = '${endpoint.method} ${endpoint.path[_REPOSITORY.length(),]}'
+
+  for pattern, other in _EXCEPTIONS {
+    if place.match(pattern) {
+      name = other
+      break
+    }
+  }
+
+  return name == nil
+      ? nil
+      : {
+          name,
+          access,
+          needs_pulls: !!place.match(_BOTH),
+          is_shared: !!place.match(_SHARED),
+        }
+}
+
+# Whether the issue or the comment in the path belongs to a pull request.
+def _is_about_pull(context, call, endpoint) {
+  var path = endpoint.path
+  var column = path.starts_with('${_REPOSITORY}/issues/:number')
+      ? 'issues.number = ?'
+      : path.starts_with('${_REPOSITORY}/issues/comments/:id')
+      ? 'issues.id = (select issue_id from comments where id = ?)'
+      : nil
+
+  return column != nil and
+      context.db.fetch_value(
+            'select count(*) from pulls join issues on issues.id = pulls.issue_id ' +
+                'where issues.repository_id = ? and ${column}',
+            [
+              context.job.repository_id,
+              call.id(path.contains(':number') ? 'number' : 'id'),
+            ],
+          ) >
+          0
+}
+
+/**
+ * Gives a job the access for a request.
+ *
+ * @param Context context: with the `job`
+ * @param Call call
+ * @param Endpoint endpoint
+ * @throws Forbidden
+ */
+def check(context, call, endpoint) {
+  var needed = of(endpoint)
+
+  if needed == nil {
+    raise Forbidden("The token of a job can't do this. Use an access token.")
+  }
+
+  var job = context.job
+
+  job.use(needed.name, needed.access)
+
+  if job.level == nil and
+      needed.name == 'issues' and
+      job.allows('pull-requests', needed.access) and
+      (needed.is_shared or _is_about_pull(context, call, endpoint)) {
+    job.use('pull-requests', needed.access)
+  }
+
+  if needed.needs_pulls and !job.allows('pull-requests', needed.access) {
+    job.use('pull-requests', needed.access)
+  }
+
+  # Everyone who is signed in can write something in public repositories, such as a
+  # comment. Jobs can't.
+  if needed.access == 'write' {
+    var repository = repositories.named(
+      context,
+      call.param('owner'),
+      call.param('repo'),
+    )
+
+    if job.level == nil or repository.id != job.repository_id {
+      job.refuse(repository)
+    }
+  }
+
+  # People need write access to see these, and the workflow has allowed the job to
+  # see them.
+  if job.level != nil and
+      endpoint.method == 'GET' and
+      endpoint.scope == 'repo:write' {
+    job.level = 'write'
+  }
+}

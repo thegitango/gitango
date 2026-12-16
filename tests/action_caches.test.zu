@@ -1,0 +1,304 @@
+import test { * }
+
+import ..app.db
+import ..app.domain.action_caches
+import ..app.errors { Conflict, Forbidden, Invalid, NotFound }
+import ..app.storage
+import ._support.actions { JOB, Workbench }
+import ._support.databases { label, servers }
+
+var DAY = 86400000
+var MAIN = 'refs/heads/main'
+var FIX = 'refs/heads/fix'
+
+for each in servers() {
+  var server = each
+
+  describe('Caches on ${label(server)}', @{
+    var bench = nil
+    var by = nil
+    var id = nil
+
+    before_all(@{
+      bench = Workbench(server)
+    })
+
+    after_all(@{
+      bench.close()
+    })
+
+    before_each(@{
+      bench.reset()
+      by = bench.by
+      id = bench.engine.id
+    })
+
+    # Saves a cache.
+    def save(key, ref, content, version) {
+      var made = action_caches.reserve(
+        by.visitor,
+        id,
+        ref == nil ? MAIN : ref,
+        key,
+        version == nil ? 'v1' : version,
+      )
+      var path = storage.open(bench.settings).scratch_path()
+      var text = content == nil ? 'x' : content
+
+      file(path, 'w').write(text)
+      action_caches.finish(by.visitor, made, text.length(), path)
+
+      return made
+    }
+
+    def find(keys, refs, version) {
+      var found = action_caches.find(
+        by.visitor,
+        id,
+        refs == nil ? [MAIN] : refs,
+        keys,
+        version == nil ? 'v1' : version,
+      )
+
+      return found == nil ? nil : found.cache_key
+    }
+
+    # The scopes of the only run.
+    def scopes(name) {
+      return action_caches.scopes_of(
+        bench.engine,
+        bench.run(),
+        bench.job(name == nil ? 'build' : name),
+      )
+    }
+
+    it('belong to a branch', @{
+      bench.workflow('on: push\njobs:\n  build:\n${JOB}')
+      expect(scopes())
+          .to_equal({
+            read: [MAIN],
+            write: MAIN,
+          })
+      bench.clear()
+      bench.commit('ben', 'fix', { 'a.txt': 'a' })
+      expect(scopes())
+          .to_equal({
+            read: [FIX, MAIN],
+            write: FIX,
+          })
+    })
+
+    it('of a pull request stay there', @{
+      bench.workflow('on: pull_request\njobs:\n  build:\n${JOB}')
+      bench.commit('ada', 'next', { 'a.txt': 'a' })
+      bench.commit('ben', 'fix', { 'b.txt': 'b' })
+      bench.open('ben', 'fix', { base: 'next' })
+      expect(scopes())
+          .to_equal({
+            read: ['refs/pull/1/merge', 'refs/heads/next', MAIN],
+            write: 'refs/pull/1/merge',
+          })
+    })
+
+    it('of the default branch are only saved after trusted events', @{
+      bench.workflow(
+        'on: [pull_request_target, issues]\njobs:\n  build:\n${JOB}' +
+            '  save:\n    cache-mode: write\n${JOB}' +
+            '  read:\n    cache-mode: read\n${JOB}' +
+            '  none:\n    cache-mode: none\n${JOB}',
+      )
+      bench.commit('ben', 'fix', { 'b.txt': 'b' })
+      bench.open('ben', 'fix')
+      expect(scopes())
+          .to_equal({
+            read: [MAIN],
+            write: nil,
+          })
+      expect(scopes('save'))
+          .to_equal({
+            read: [MAIN],
+            write: MAIN,
+          })
+      expect(scopes('read'))
+          .to_equal({
+            read: [MAIN],
+            write: nil,
+          })
+      expect(scopes('none')).to_equal({ read: [], write: nil })
+    })
+
+    it('are found by their key or its start', @{
+      save('linux-npm-1')
+      save('linux-npm-2')
+      save('linux-npm-3', FIX)
+      save('linux-npm-4', nil, nil, 'v2')
+      expect(find(['linux-npm-1'])).to_be('linux-npm-1')
+      expect(find(['linux-npm-9'])).to_be_nil()
+      expect(find(['linux-npm-'])).to_be('linux-npm-2')
+      expect(find(['linux-npm-9', 'mac', 'linux-'])).to_be('linux-npm-2')
+      expect(find(['Linux-npm-1'])).to_be_nil()
+      expect(find(['linux_npm'])).to_be_nil()
+
+      # Their own branch comes first, also if another one has the exact key.
+      expect(find(['linux-npm-1', 'linux-'], [FIX, MAIN])).to_be('linux-npm-3')
+      expect(find(['linux-npm-1'], [FIX, MAIN])).to_be('linux-npm-1')
+      expect(find(['linux-npm-1'], nil, 'v2')).to_be_nil()
+      expect(find(['linux-npm-1'], [])).to_be_nil()
+      expect(
+        action_caches
+            .starting_with(by.visitor, id, 'linux-npm-', 3)
+            .map(@(each) => each.cache_key),
+      )
+          .to_equal(['linux-npm-4', 'linux-npm-3', 'linux-npm-2'])
+    })
+
+    it('check the keys', @{
+      for keys in [
+        [],
+        [''],
+        ['a,b'],
+        ['a' * 513],
+        ['a'] * 11,
+      ] {
+        expect(@{
+          find(keys)
+        }).to_raise_instance_of(Invalid)
+      }
+
+      expect(@{
+        save('a', nil, nil, '')
+      }).to_raise_instance_of(Invalid)
+    })
+
+    it("can't be changed", @{
+      save('a')
+      expect(@{
+        save('a')
+      }).to_raise_instance_of(Conflict)
+      save('a', FIX)
+
+      var made = action_caches.reserve(by.visitor, id, MAIN, 'b', 'v1')
+
+      expect(find(['b'])).to_be_nil()
+      expect(@{
+        save('b')
+      }).to_raise_instance_of(Conflict)
+      expect(action_caches.unfinished(by.visitor, id, MAIN, made.id).id)
+          .to_be(made.id)
+
+      for ref in [FIX, nil] {
+        expect(@{
+          action_caches.unfinished(by.visitor, id, ref, made.id)
+        }).to_raise_instance_of(NotFound)
+      }
+
+      # The upload was never finished.
+      bench.conn.update(
+        'action_caches',
+        { created_at: db.now_ms() - 2 * DAY },
+        { id: made.id },
+      )
+      save('b')
+      expect(find(['b'])).to_be('b')
+    })
+
+    it('make room for new ones', @{
+      var values = bench.settings.values
+      var before = values['actions.max_cache_size']
+
+      values['actions.max_cache_size'] = 100
+
+      var first = save('a', nil, 'a' * 40)
+      var path = storage.open(bench.settings).path_of(first.file_key)
+
+      save('b', nil, 'b' * 40)
+      bench.conn.update('action_caches', { used_at: 5 }, { id: first.id })
+
+      # This is a use, so the other one is older.
+      find(['a'])
+      bench.conn.update('action_caches', { used_at: 6 }, { cache_key: 'b' })
+      save('c', nil, 'c' * 40)
+      expect([
+        find(['a']),
+        find(['b']),
+        find(['c']),
+      ]).to_equal(['a', nil, 'c'])
+      expect(action_caches.usage(bench.conn, id))
+          .to_equal({ count: 2, size: 80 })
+      save('d', nil, 'd' * 99)
+      bench.work()
+      expect([
+        find(['a']),
+        find(['d']),
+      ]).to_equal([nil, 'd'])
+      expect(file(path).exists()).to_be_false()
+      values['actions.max_cache_size'] = before
+    })
+
+    it('are listed and deleted', @{
+      save('b-1', nil, 'xxx')
+      save('a-1', nil, 'x')
+      save('a-1', FIX, 'xx')
+
+      var list = @(given) {
+        var wanted = { page: 1, size: 10 }
+
+        wanted.extend(given)
+
+        return action_caches
+            .listed(by.dee, bench.engine, wanted)
+            .records
+            .map(@(each) => '${each.cache_key} ${each.size}')
+      }
+
+      expect(list({ order: 'size' })).to_equal(['b-1 3', 'a-1 2', 'a-1 1'])
+      expect(list({ order: 'created', is_ascending: true }))
+          .to_equal(['b-1 3', 'a-1 1', 'a-1 2'])
+      expect(list({ key: 'a-', ref: FIX })).to_equal(['a-1 2'])
+      expect(@{
+        action_caches.remove_key(by.cy, bench.engine, 'a-1')
+      }).to_raise_instance_of(Forbidden)
+      expect(
+        action_caches.remove_key(by.ben, bench.engine, 'a-1', FIX).length(),
+      ).to_be(1)
+      action_caches.remove_key(by.ben, bench.engine, 'a-1')
+      expect(@{
+        action_caches.remove_key(by.ben, bench.engine, 'a-1')
+      }).to_raise_instance_of(NotFound)
+
+      var last = action_caches.listed(by.ada, bench.engine, {
+        page: 1,
+        size: 10,
+      }).records[0]
+
+      action_caches.remove(by.ben, bench.engine, last.id)
+      expect(@{
+        action_caches.remove(by.ben, bench.engine, last.id)
+      }).to_raise_instance_of(NotFound)
+      expect(action_caches.usage(bench.conn, id).count).to_be(0)
+    })
+
+    it('are deleted when nothing uses them', @{
+      var now = db.now_ms()
+
+      save('old')
+      save('fresh')
+      action_caches.reserve(by.visitor, id, MAIN, 'lost', 'v1')
+      bench.conn.update(
+        'action_caches',
+        { used_at: now - 8 * DAY },
+        { cache_key: 'old' },
+      )
+      bench.run_job('care.outdated')
+      expect(bench.conn.count('action_caches')).to_be(2)
+      bench.conn.update(
+        'action_caches',
+        { created_at: now - 2 * DAY },
+        { cache_key: 'lost' },
+      )
+      bench.run_job('care.outdated')
+      expect(bench.conn.fetch_column('select cache_key from action_caches'))
+          .to_equal(['fresh'])
+    })
+  })
+}

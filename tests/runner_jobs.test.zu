@@ -1,0 +1,666 @@
+import test { * }
+
+import ..app.db
+import ..app.domain.action_settings
+import ..app.domain.action_values
+import ..app.domain.check_runs
+import ..app.domain.environments
+import ..app.domain.job_logs
+import ..app.domain.organizations
+import ..app.domain.repositories
+import ..app.domain.run_controls
+import ..app.domain.runner_groups
+import ..app.domain.runner_jobs
+import ..app.domain.runners
+import ..app.domain.workflow_runs
+import ..app.errors { Invalid, NotFound }
+import ._support.actions { JOB, Workbench }
+import ._support.databases { label, servers }
+
+# A workflow with jobs that start after a push.
+def after_push(jobs) {
+  return 'name: Test\non: push\njobs:\n${jobs}'
+}
+
+# A job with these labels.
+def job_on(name, labels) {
+  return '  ${name}:\n    runs-on: ${labels}\n    steps:\n      - run: make\n'
+}
+
+for each in servers() {
+  var server = each
+
+  describe('On ${label(server)}', @{
+    var bench = nil
+    var by = nil
+
+    before_all(@{
+      bench = Workbench(server, true)
+    })
+
+    after_all(@{
+      bench.close()
+    })
+
+    before_each(@{
+      bench.reset()
+      by = bench.by
+    })
+
+    # Saves a value of the repository, or of one of its environments.
+    def put(kind, place, name, value) {
+      action_values.put(by.ada, kind, place, {
+        name,
+        value,
+        visibility: 'all',
+      }, place == bench.engine ? nil : bench.engine)
+    }
+
+    def report(runner, order, given) {
+      var answer = runner_jobs.report(by.visitor, runner, order.id, given)
+
+      bench.work()
+
+      return answer
+    }
+
+    def finish(runner, order, given) {
+      var values = { conclusion: 'success' }
+
+      if given != nil {
+        values.extend(given)
+      }
+
+      runner_jobs.finish(by.visitor, runner, order.id, values)
+      bench.work()
+    }
+
+    describe('Asking for a job', @{
+      it('gives the oldest one that fits the labels', @{
+        bench.workflow(
+          after_push(
+            job_on('gpu', '[self-hosted, gpu]') +
+                job_on('build', 'ubuntu-latest') +
+                job_on('test', '[self-hosted, Linux, x64]'),
+          ),
+        )
+
+        var runner = bench.runner()
+        var first = bench.ask(runner)
+
+        expect(first.name).to_be('build')
+        expect(bench.states())
+            .to_equal({ gpu: 'queued', build: 'in_progress', test: 'queued' })
+        expect(bench.job('build').runner_name).to_be('mill')
+        runner.reload(bench.conn)
+        expect(runner.is_busy).to_be_true()
+
+        var second = bench.ask(runner, [first.id])
+
+        expect(second.name).to_be('test')
+        expect(bench.ask(runner, [first.id, second.id])).to_be_nil()
+        finish(runner, first)
+        runner.reload(bench.conn)
+        expect(runner.is_busy).to_be_true()
+        finish(runner, second)
+        runner.reload(bench.conn)
+        expect(runner.is_busy).to_be_false()
+
+        var gpu = bench.runner({
+          name: 'big',
+          labels: ['GPU'],
+        })
+
+        finish(gpu, bench.ask(gpu))
+        expect(bench.state()).to_be('success')
+      })
+
+      it('gives a job to one runner only', @{
+        bench.workflow(after_push('  build:\n${JOB}'))
+
+        var one = bench.runner()
+        var other = bench.runner({ name: 'other' })
+
+        expect(bench.ask(one).name).to_be('build')
+        expect(bench.ask(other)).to_be_nil()
+      })
+
+      it('gives nothing to runners that are turned off', @{
+        bench.workflow(after_push('  build:\n${JOB}'))
+
+        var runner = bench.runner()
+
+        runners.edit(by.ada, bench.engine, runner, { is_enabled: false })
+
+        var answer = runner_jobs.ask(by.visitor, runner, { version: '0.2.0' })
+
+        expect(answer).to_equal({ job: nil, wait: 15 })
+        runner.reload(bench.conn)
+        expect(runner.version).to_be('0.2.0')
+        runners.edit(by.ada, bench.engine, runner, { is_enabled: true })
+        expect(bench.ask(runner).name).to_be('build')
+      })
+
+      it('looks at the place and the group of the runner', @{
+        var acme = organizations.create(by.ada, by.ada.actor, { name: 'acme' })
+        var tool = repositories.create(by.ada, {
+          owner: acme,
+          name: 'tool',
+          readme: true,
+        })
+        var text = after_push(
+          '  build:\n    runs-on: { group: fast, labels: ubuntu-latest }\n' +
+              '    steps:\n      - run: make\n',
+        )
+        var group = runner_groups.create(by.ada, acme, {
+          name: 'Fast',
+          visibility: 'selected',
+          places: [],
+        })
+
+        var files = {}
+
+        files['.tango/workflows/test.yml'] = text
+        bench.commit('ada', 'main', files, { 'in': tool })
+        bench.workflow(after_push('  build:\n${JOB}'))
+
+        var slow = bench.runner({ place: acme, name: 'slow' })
+        var fast = bench.runner({ place: acme, name: 'fast', group: 'fast' })
+
+        expect(bench.ask(slow)).to_be_nil()
+        expect(bench.ask(fast)).to_be_nil()
+        runner_groups.edit(by.ada, acme, group, {
+          places: [tool.id],
+        })
+        expect(bench.ask(slow)).to_be_nil()
+        expect(bench.ask(fast).contexts.tango.repository).to_be('acme/tool')
+
+        var common = bench.runner({ place: 'server', name: 'common' })
+
+        expect(bench.ask(common).contexts.tango.repository).to_be('ada/engine')
+      })
+
+      it('gives a job again that has never arrived', @{
+        bench.workflow(after_push('  build:\n${JOB}'))
+
+        var runner = bench.runner()
+        var first = bench.ask(runner)
+        var second = bench.ask(runner)
+
+        expect(second.id).to_be(first.id)
+        expect(second.token).not.to_be(first.token)
+        report(runner, second, {})
+
+        # It knows the job, so this is a restart.
+        expect(bench.ask(runner)).to_be_nil()
+        expect(bench.job('build').conclusion).to_be('failure')
+        expect(bench.job('build').note).to_be('The runner mill was restarted.')
+        runner.reload(bench.conn)
+        expect(runner.is_busy).to_be_false()
+      })
+    })
+
+    describe('A runner gets', @{
+      it('everything that it needs to run a job', @{
+        var place = environments.create(by.ada, bench.engine, 'production')
+
+        put('variable', bench.engine, 'LEVEL', 'low')
+        put('variable', place, 'LEVEL', 'high')
+        put('secret', bench.engine, 'KEY', 'one')
+        put('secret', bench.engine, 'OTHER', 'other')
+        put('secret', place, 'KEY', 'two')
+        bench.workflow(
+          'name: Test\non: push\npermissions:\n  contents: read\n  issues: write\njobs:\n' +
+              '  build:\n    outputs:\n      size: \${{ steps.a.outputs.size }}\n${JOB}' +
+              '  deploy:\n    needs: build\n    environment: production\n' +
+              '    timeout-minutes: 20\n    strategy: { matrix: { os: [a, b] } }\n${JOB}',
+        )
+
+        var runner = bench.runner()
+        var first = bench.ask(runner)
+        var run = bench.run()
+
+        expect(first.key).to_be('build')
+        expect(first.run_id).to_be(run.id)
+        expect(first.workflow.path).to_be('.tango/workflows/test.yml')
+        expect(first.workflow.repository).to_be('ada/engine')
+        expect(first.workflow.ref).to_be('refs/heads/main')
+        expect(first.workflow.commit).to_be(run.commit_id)
+        expect(first.workflow.content).to_start_with('name: Test')
+        expect(first.contexts.vars).to_equal({ LEVEL: 'low' })
+        expect(first.contexts.secrets).to_equal({
+          KEY: 'one',
+          OTHER: 'other',
+          TANGO_TOKEN: first.token,
+          GITHUB_TOKEN: first.token,
+        })
+        expect(first.contexts.tango.event_name).to_be('push')
+        expect(first.contexts.tango.sha).to_be(run.commit_id)
+        expect(first.contexts.tango.event.ref).to_be('refs/heads/main')
+        expect(first.contexts.needs).to_equal({})
+        expect(first.permissions)
+            .to_equal({ contents: 'read', issues: 'write' })
+        expect(first.is_public).to_be_true()
+        expect(first.is_debug).to_be_false()
+        expect(first.time_limit).to_be(360)
+        expect(first.cancel_time).to_be(5)
+        expect(first.service.url)
+            .to_be('https://git.example.com/api/runner/service/')
+        expect(first.token).to_start_with('gtj_')
+        finish(runner, first, {
+          outputs: { size: 3 },
+        })
+
+        var second = bench.ask(runner)
+
+        expect(second.name).to_be('deploy (a)')
+        expect(second.contexts.matrix).to_equal({ os: 'a' })
+        expect(second.contexts.strategy['job-total']).to_be(2)
+        expect(second.contexts.needs)
+            .to_equal({
+              build: {
+                result: 'success',
+                outputs: { size: '3' },
+              },
+            })
+        expect(second.contexts.vars.LEVEL).to_be('high')
+        expect(second.contexts.secrets.KEY).to_be('two')
+        expect(second.contexts.secrets.OTHER).to_be('other')
+        expect(second.environment.name).to_be('production')
+        expect(second.time_limit).to_be(20)
+      })
+
+      it('no secrets for forks', @{
+        put('secret', bench.engine, 'KEY', 'one')
+        bench.workflow('on: pull_request\njobs:\n  build:\n${JOB}')
+
+        var made = repositories.fork(by.dee, bench.engine, {})
+
+        bench.work()
+
+        var fork = repositories.by_id(by.dee, made.id)
+
+        bench.commit('dee', 'fix', { 'a.txt': 'one\n' }, { 'in': fork })
+        bench.open('dee', 'dee:fix')
+        run_controls.approve(by.ada, bench.engine, bench.run())
+        bench.work()
+
+        var order = bench.ask(bench.runner())
+
+        expect(order.contexts.secrets)
+            .to_equal({ TANGO_TOKEN: order.token, GITHUB_TOKEN: order.token })
+        expect(order.permissions.values().unique()).to_equal(['read'])
+      })
+
+      it('only the secrets that a workflow was given', @{
+        put('secret', bench.engine, 'KEY', 'one')
+        put('secret', bench.engine, 'OTHER', 'two')
+
+        var files = {}
+
+        files['.tango/workflows/inner.yml'] = 'on:\n  workflow_call:\n    inputs:\n      size: { type: number }\n' +
+            '    secrets:\n      code: { required: true }\njobs:\n  build:\n${JOB}'
+        files['.tango/workflows/middle.yml'] = 'on: workflow_call\njobs:\n  inner:\n' +
+            '    uses: ./.tango/workflows/inner.yml\n    with: { size: 4 }\n' +
+            "    secrets:\n      code: \${{ secrets.KEY }}-\${{ tango.ref_name }}\n"
+        files['.tango/workflows/test.yml'] = after_push(
+          '  all:\n    uses: ./.tango/workflows/middle.yml\n    secrets: inherit\n' +
+              '  none:\n    uses: ./.tango/workflows/plain.yml\n',
+        )
+        files['.tango/workflows/plain.yml'] = 'on: workflow_call\njobs:\n  build:\n${JOB}'
+        bench.commit('ada', 'main', files)
+
+        var runner = bench.runner()
+        var found = {}
+
+        for _ in 0..2 {
+          var order = bench.ask(runner, found.values().map(@(each) => each.id))
+
+          found[order.name] = order
+        }
+
+        var inner = found['all / inner / build']
+        var plain = found['none / build']
+
+        expect(inner.contexts.inputs).to_equal({ size: 4 })
+        expect(inner.workflow.path).to_be('.tango/workflows/inner.yml')
+        expect(inner.contexts.secrets).to_equal({
+          code: 'one-main',
+          TANGO_TOKEN: inner.token,
+          GITHUB_TOKEN: inner.token,
+        })
+        expect(plain.contexts.secrets.keys().sort())
+            .to_equal(['GITHUB_TOKEN', 'TANGO_TOKEN'])
+      })
+    })
+
+    describe('Reports', @{
+      var runner = nil
+      var order = nil
+
+      before_each(@{
+        bench.workflow(
+          after_push(
+            '  build:\n    outputs:\n      size: \${{ steps.a.outputs.size }}\n${JOB}',
+          ),
+        )
+        runner = bench.runner()
+        order = bench.ask(runner)
+      })
+
+      def steps() {
+        return workflow_runs
+            .steps_of(by.ada, [bench.job('build')])[order.id]
+            .map(
+              @(step) => [step.number, step.name, step.state, step.conclusion],
+            )
+      }
+
+      it('update the steps', @{
+        report(runner, order, {
+          steps: [
+            { number: 1, name: 'Set up', state: 'in_progress', started_at: 5 },
+            { number: 2, name: 'n' * 300, state: 'pending' },
+          ],
+        })
+        expect(steps())
+            .to_equal([
+              [1, 'Set up', 'in_progress', nil],
+              [2, 'n' * 255, 'pending', nil],
+            ])
+        report(runner, order, {
+          steps: [
+            {
+              number: 1,
+              name: 'Set up',
+              state: 'completed',
+              conclusion: 'success',
+              started_at: 5,
+              finished_at: 9,
+              summary: '# Done',
+            },
+            { number: 2, name: 'Run make', state: 'in_progress' },
+            { number: 3, name: 'Clean up', state: 'pending' },
+          ],
+        })
+        expect(@{
+          report(runner, order, {
+            steps: [
+              { number: 4, name: 'x', state: 'lost' },
+            ],
+          })
+        }).to_raise_instance_of(Invalid)
+
+        # The runner says nothing about these.
+        finish(runner, order, { conclusion: 'failure', note: 'It broke.' })
+        expect(steps())
+            .to_equal([
+              [1, 'Set up', 'completed', 'success'],
+              [2, 'Run make', 'completed', 'cancelled'],
+              [3, 'Clean up', 'completed', 'skipped'],
+            ])
+        expect(bench.job('build').note).to_be('It broke.')
+        expect(
+          bench.conn.fetch_value(
+            'select summary from workflow_steps where number = 1',
+          ),
+        )
+            .to_be('# Done')
+      })
+
+      it('add annotations once', @{
+        var note = {
+          step: 2,
+          path: 'a.txt',
+          start_line: 3,
+          end_line: 3,
+          level: 'warning',
+          message: 'Unused',
+        }
+
+        report(runner, order, {
+          notes: [note],
+        })
+        report(runner, order, {
+          notes: [
+            note,
+            { step: 2, level: 'failure', message: 'm' * 70000 },
+          ],
+        })
+
+        var check = check_runs.of_job(by.ada, order.id)
+        var all = check_runs.notes(by.ada, [check.id], 1, 10).records
+
+        expect(all.map(@(each) => [each.path, each.start_line, each.level]))
+            .to_equal([
+              ['a.txt', 3, 'warning'],
+              [nil, nil, 'failure'],
+            ])
+        expect(all[1].message.length()).to_be(65535)
+        expect(@{
+          report(runner, order, {
+            notes: [
+              { level: 'bad', message: 'x' },
+            ],
+          })
+        }).to_raise_instance_of(Invalid)
+      })
+
+      it('never show secrets', @{
+        put('secret', bench.engine, 'KEY', 'hunter2')
+        put('secret', bench.engine, 'OTHER', 'line one\nline two')
+        report(runner, order, {
+          steps: [
+            {
+              number: 1,
+              name: 'Say hunter2',
+              state: 'in_progress',
+              summary: '# The hunter2',
+            },
+          ],
+          lines: [
+            {
+              step: 1,
+              line: 0,
+              content: 'key=hunter2\n${order.token}.\nline two, line three',
+            },
+          ],
+          notes: [
+            { level: 'failure', message: 'No hunter2' },
+          ],
+        })
+        finish(runner, order, {
+          conclusion: 'failure',
+          note: 'hunter2 is wrong',
+          outputs: { size: '3', key: 'a hunter2' },
+        })
+        expect(job_logs.read(by.ada, bench.job('build'), 1, 0, 10))
+            .to_equal(['key=***', '***.', '***, line three'])
+
+        var step = workflow_runs.steps_of(by.ada, [
+          bench.job('build'),
+        ])[order.id][0]
+        var check = check_runs.of_job(by.ada, order.id)
+
+        expect([step.name, step.summary]).to_equal(['Say ***', '# The ***'])
+        expect(check_runs.notes(by.ada, [check.id], 1, 10).records[0].message)
+            .to_be('No ***')
+        expect(bench.job('build').note).to_be('*** is wrong')
+        expect(bench.job('build').outputs).to_equal({ size: '3' })
+      })
+
+      it('tell the runner that the job was cancelled', @{
+        expect(report(runner, order, {}).is_cancelled).to_be_false()
+        run_controls.cancel(by.ben, bench.engine, bench.run())
+        bench.work()
+        expect(report(runner, order, {}).is_cancelled).to_be_true()
+        finish(runner, order, { conclusion: 'cancelled' })
+        expect(bench.state()).to_be('cancelled')
+        expect(@{
+          report(runner, order, {})
+        }).to_raise_instance_of(NotFound)
+      })
+
+      it('are only for the own jobs', @{
+        var other = bench.runner({ name: 'other' })
+
+        expect(@{
+          report(other, order, {})
+        }).to_raise_instance_of(NotFound)
+        expect(@{
+          finish(other, order)
+        }).to_raise_instance_of(NotFound)
+      })
+
+      it('end with a result', @{
+        expect(@{
+          finish(runner, order, { conclusion: 'neutral' })
+        }).to_raise_instance_of(Invalid)
+        finish(runner, order, {
+          outputs: { size: 12, done: true },
+          steps: [
+            {
+              number: 1,
+              name: 'Run make',
+              state: 'completed',
+              conclusion: 'success',
+            },
+          ],
+        })
+        expect(bench.job('build').outputs)
+            .to_equal({ size: '12', done: 'true' })
+        expect(steps())
+            .to_equal([
+              [1, 'Run make', 'completed', 'success'],
+            ])
+
+        # The answer didn't arrive.
+        finish(runner, order, { conclusion: 'failure' })
+        expect(bench.job('build').conclusion).to_be('success')
+        expect(bench.conn.count('job_tokens')).to_be(0)
+      })
+
+      it('fail with outputs that are too large', @{
+        finish(runner, order, {
+          outputs: { size: 'a' * 1048577 },
+        })
+        expect(bench.job('build').conclusion).to_be('failure')
+        expect(bench.job('build').note)
+            .to_be('The outputs of this job are larger than 1 MB.')
+      })
+
+      it('keep the job alive', @{
+        var first = bench.job('build').lease_until
+
+        bench.conn.update(
+          'workflow_jobs',
+          { lease_until: first - 60000 },
+          { id: order.id },
+        )
+        report(runner, order, {})
+        expect(bench.job('build').lease_until >= first).to_be_true()
+        bench.conn.update('workflow_jobs', { lease_until: 5 }, { id: order.id })
+        bench.run_job('actions.watch')
+        expect(bench.job('build').note)
+            .to_be('The runner mill stopped responding.')
+        runner.reload(bench.conn)
+        expect(runner.is_busy).to_be_false()
+      })
+
+      it('end when the job takes too long', @{
+        bench.conn.update(
+          'workflow_jobs',
+          { started_at: db.now_ms() - 369 * 60000 },
+          { id: order.id },
+        )
+        bench.run_job('actions.watch')
+        expect(bench.job('build').state).to_be('in_progress')
+        bench.conn.update(
+          'workflow_jobs',
+          { started_at: db.now_ms() - 371 * 60000 },
+          { id: order.id },
+        )
+        bench.run_job('actions.watch')
+        expect(bench.job('build').conclusion).to_be('timed_out')
+        expect(bench.job('build').note)
+            .to_be('The job took longer than 360 minutes.')
+      })
+    })
+
+    it('deletes runners that are only for one job', @{
+      bench.workflow(after_push('  build:\n${JOB}'))
+
+      var runner = bench.runner({ is_single: true })
+
+      finish(runner, bench.ask(runner))
+      expect(bench.conn.count('runners')).to_be(0)
+      expect(bench.job('build').runner_name).to_be('mill')
+      expect(bench.state()).to_be('success')
+    })
+
+    describe('Downloading an action', @{
+      var job = nil
+
+      before_each(@{
+        bench.workflow(after_push('  build:\n${JOB}'))
+
+        var order = bench.ask(bench.runner())
+
+        job = bench.job('build')
+        expect(order.id).to_be(job.id)
+      })
+
+      def find(uses) {
+        return runner_jobs.action_for(by.visitor, job, uses)
+      }
+
+      it('uses this server first', @{
+        repositories.create(by.ben, {
+          name: 'greet',
+          visibility: 'public',
+          readme: true,
+        })
+
+        var found = find('ben/greet/say/hello@main')
+
+        expect(found.source.is_here()).to_be_true()
+        expect(found.path).to_be('say/hello')
+        expect(found.url).to_be_nil()
+        expect(find('https://git.example.com/ben/greet@main').path).to_be_nil()
+      })
+
+      it('uses github.com for the other ones', @{
+        var found = find('docker/login-action@v3')
+
+        expect(found.source.is_here()).to_be_false()
+        expect(
+          found.url,
+        ).to_be('${bench.receiver.url}/docker/login-action/archive/v3.tar.gz')
+
+        # From now on the name belongs to github.com.
+        expect(bench.conn.count('remote_actions')).to_be(1)
+        expect(
+          find('${bench.receiver.url}/docker/login-action/a@feature/x').url,
+        ).to_end_with('/archive/feature/x.tar.gz')
+      })
+
+      it('refuses the others', @{
+        for uses in [
+          './local',
+          'docker',
+          'docker/login-action',
+          'https://example.com/a/b@v1',
+        ] {
+          expect(@{
+            find(uses)
+          }).to_raise_instance_of(Invalid)
+        }
+
+        action_settings.change(by.ada, bench.engine, { allowed: 'local' })
+        expect(@{
+          find('docker/login-action@v3')
+        }).to_raise_instance_of(Invalid)
+      })
+    })
+  })
+}

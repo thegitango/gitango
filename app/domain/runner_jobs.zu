@@ -1,0 +1,776 @@
+/**
+ * @module app.domain.runner_jobs
+ *
+ * Gives jobs to runners, and saves what the runners report about them.
+ *
+ * Runners ask for a job again and again. Once they have one, they report its log
+ * and steps every second, and find out whether it was cancelled.
+ */
+
+import ..actions.expressions
+import ..actions.expressions { ExpressionError }
+import ..actions.masks { Masks }
+import ..actions.values
+import ..db
+import ..errors { Invalid, NotFound }
+import .action_caches
+import .action_sources
+import .action_sources { ActionSource }
+import .action_values
+import .addresses
+import .check_runs
+import .environments
+import .job_logs
+import .job_tokens
+import .repositories
+import .run_contexts
+import .run_plans
+import .runners
+import .runners { Runner }
+import .workflow_runs
+import .workflow_runs { RunFile, WorkflowJob, WorkflowStep }
+
+# How long a runner can be silent before its job ends, and how much of this time is
+# over when it's renewed, in milliseconds.
+var _LEASE = 120000
+var _RENEWED_AFTER = 30000
+
+# How long runners wait before they ask for a job again: a second for every 50
+# runners, up to the longest time, in seconds. The number is counted once in a
+# while, in milliseconds.
+var _RUNNERS_PER_SECOND = 50
+var _LONGEST_WAIT = 5
+var _COUNTED_EVERY = 30000
+
+# How long runners wait that are turned off, in seconds.
+var _WAIT_WHEN_OFF = 15
+
+# How many queued jobs are read at once.
+var _BATCH = 100
+
+# The largest outputs of a job and the largest summary of a step, in characters.
+var _MOST_OUTPUT = 1048576
+var _LONGEST_SUMMARY = 1048576
+
+# How many steps and notes a job can have.
+var _MOST_STEPS = 2000
+var _MOST_NOTES = 100
+
+# How long the values to hide for a job are kept in memory, in milliseconds, and for
+# how many jobs.
+var _HIDDEN_FOR = 60000
+var _MOST_HIDDEN = 200
+
+# The token of a job, which the server only knows as a hash.
+var _TOKEN = '/\\bgtj_\\w+/'
+
+var _LONGEST_NAME = 255
+var _LONGEST_NOTE = 65535
+
+/**
+ * The results that runners report for a job.
+ *
+ * @type list
+ */
+var CONCLUSIONS = ['success', 'failure', 'cancelled', 'timed_out']
+
+/**
+ * The states and results of steps.
+ *
+ * @type dict
+ */
+var STEP_STATES = {
+  states: ['pending', 'in_progress', 'completed'],
+  conclusions: ['success', 'failure', 'cancelled', 'skipped'],
+}
+
+# The values to hide by the ID of the job, with the time when they were read.
+var _hidden = {}
+
+# When the runners were counted, and how many there were.
+var _count = { at: 0, number: 0 }
+
+# How long a runner waits before it asks again, so that many of them don't keep the
+# server busy.
+def _wait(conn) {
+  var now = db.now_ms()
+
+  if now - _count.at > _COUNTED_EVERY {
+    _count.number = conn.model(Runner).where('seen_at > ?', [
+      now - _LEASE,
+    ]).count()
+    _count.at = now
+  }
+
+  return (_count.number / _RUNNERS_PER_SECOND).ceil().max(1).min(_LONGEST_WAIT)
+}
+
+/**
+ * Finds a job for a runner.
+ *
+ * @param Context context
+ * @param Runner runner
+ * @param dict given: `jobs`, the IDs of the ones that it's running, and `version`
+ * @returns dict: the `job`, or `nil` if there's none, and `wait`, the number of
+ *    seconds until it can ask again
+ */
+def ask(context, runner, given: dict) {
+  runners.has_seen(context, runner, given.get('version', nil))
+
+  var order = _lost(context, runner, given.get('jobs', []))
+
+  if order == nil and runner.is_enabled {
+    order = _next(context, runner)
+  }
+
+  return {
+    job: order,
+    wait: order != nil
+        ? 0
+        : runner.is_enabled
+        ? _wait(context.db)
+        : _WAIT_WHEN_OFF,
+  }
+}
+
+# The jobs that the server has given to the runner, but that the runner doesn't
+# have. If it never got one, it gets it again. Otherwise it was restarted.
+def _lost(context, runner, known) {
+  for job in context.db
+      .model(WorkflowJob)
+      .where({ runner_id: runner.id, state: 'in_progress' })
+      .order('id')
+      .all() {
+    if known.contains(job.id) {
+      continue
+    }
+
+    var repository = repositories.by_id(context, job.repository_id)
+    var run = workflow_runs.by_id(context, job.run_id)
+
+    if job.is_received {
+      _end(context, repository, run, job, {
+        conclusion: 'failure',
+        note: 'The runner ${runner.name} was restarted.',
+      })
+    } else {
+      var order = _order(context, repository, run, job)
+
+      if order != nil {
+        return order
+      }
+    }
+  }
+
+  return nil
+}
+
+# Ends a job, unless someone else did it.
+def _end(context, repository, run, job, given) {
+  return run_plans.change(context, repository, @(changes) {
+    job.reload(context.db)
+
+    if job.state != 'in_progress' {
+      return false
+    }
+
+    run_plans.finish_job(changes, repository, run, job, given)
+    changes.look_at(run.id)
+
+    return true
+  })
+}
+
+# Whether a job that asks for a group can run in the one of the runner.
+def _is_in_group(runner, wanted) {
+  if wanted == nil {
+    return true
+  }
+
+  if runner.group == nil {
+    return false
+  }
+
+  # `org/linux` and `ent/linux` say which group is meant if both have this name.
+  var parts = wanted.lower().split('/')
+  var name = runner.group.name.lower()
+
+  if parts.length() == 2 and (parts[0] == 'org' or parts[0] == 'ent') {
+    return name == parts[1] and (parts[0] == 'org') == (runner.owner_id != nil)
+  }
+
+  return name == wanted.lower()
+}
+
+# Takes the oldest job that the runner can run.
+def _next(context, runner) {
+  var place = runner.repository_id != nil
+      ? [
+          'repository_id = ?',
+          [runner.repository_id],
+        ]
+      : runner.owner_id != nil
+      ? [
+          'repository_id in (select id from repositories where owner_id = ?)',
+          [runner.owner_id],
+        ]
+      : [
+          'id > ?',
+          [0],
+        ]
+  var found = {}
+  var after = [0, 0]
+
+  while true {
+    var jobs = context.db
+        .model(WorkflowJob)
+        .where({ state: 'queued' })
+        .where(place[0], place[1])
+        .where('queued_at > ? or (queued_at = ? and id > ?)', [
+          after[0],
+          after[0],
+          after[1],
+        ])
+        .order(['queued_at', 'id'])
+        .limit(_BATCH)
+        .all()
+
+    for job in jobs {
+      after = [job.queued_at, job.id]
+
+      if !runner.has_labels(job.labels) or
+          !_is_in_group(runner, job.runner_group) {
+        continue
+      }
+
+      var id = job.repository_id
+
+      if !found.contains(id) {
+        var repository = repositories.by_id(context, id)
+
+        found[id] = repository != nil and
+                !repository.is_deleted() and
+                runners.can_use(context, runner, repository)
+            ? repository
+            : nil
+      }
+
+      if found[id] != nil {
+        var order = _take(context, runner, found[id], job)
+
+        if order != nil {
+          return order
+        }
+      }
+    }
+
+    if jobs.length() < _BATCH {
+      return nil
+    }
+  }
+}
+
+# Gives a job to the runner, unless another one was faster.
+def _take(context, runner, repository, job) {
+  var run = run_plans.change(context, repository, @(changes) {
+    job.reload(context.db)
+
+    if job.state != 'queued' {
+      return nil
+    }
+
+    var run = workflow_runs.by_id(context, job.run_id)
+
+    run_plans.start_job(changes, repository, run, job, {
+      runner_id: runner.id,
+      runner_name: runner.name,
+      lease_until: db.now_ms() + _LEASE,
+    })
+    context.db.update('runners', { is_busy: true }, { id: runner.id })
+
+    return run
+  })
+
+  return run == nil ? nil : _order(context, repository, run, job)
+}
+
+# The secrets that the jobs of a workflow can use. A workflow that's used by a job
+# only gets the ones that the job passes on.
+def _secrets(context, repository, run, above, common) {
+  if above == nil {
+    return action_values.for_job(context, 'secret', repository, nil)
+  }
+
+  var outer = above.parent_id == nil
+      ? nil
+      : context.db.model(WorkflowJob).find(above.parent_id)
+  var found = _secrets(context, repository, run, outer, common)
+  var file = context.db.model(RunFile).find(above.file_id).read()
+  var given = file.jobs[above.job_key].secrets
+
+  if given == 'inherit' {
+    return found
+  }
+
+  var contexts = run_plans.contexts_of(context, run, above, outer, file)
+
+  contexts.extend(common)
+  found.extend(common.secrets)
+  contexts['secrets'] = found
+
+  var passed = {}
+
+  for name, value in given {
+    passed[name] = values.to_text(expressions.fill(value, contexts))
+  }
+
+  return passed
+}
+
+# Everything that a runner needs to run a job. `nil` if the job can't run.
+def _order(context, repository, run, job) {
+  catch {
+    return _described(context, repository, run, job)
+  } as problem {
+    if !instance_of(problem, ExpressionError) {
+      raise problem
+    }
+
+    _end(context, repository, run, job, {
+      conclusion: 'failure',
+      note: problem.message,
+    })
+
+    return nil
+  }
+}
+
+def _described(context, repository, run, job) {
+  var conn = context.db
+  var source = conn.model(RunFile).find(job.file_id)
+  var above = job.parent_id == nil
+      ? nil
+      : conn.model(WorkflowJob).find(job.parent_id)
+  var environment = job.environment_id == nil
+      ? nil
+      : environments.with_id(context, job.environment_id)
+  var tokens = job_tokens.make(
+    context,
+    job,
+    action_caches.scopes_of(repository, run, job),
+  )
+  var own = { TANGO_TOKEN: tokens.api, GITHUB_TOKEN: tokens.api }
+  var common = {
+    tango: run_contexts.about_run(
+      context.acting(run.actor),
+      repository,
+      run,
+      workflow_runs.payload_of(context, run),
+    ),
+    vars: run_contexts.vars(context, repository, environment),
+    secrets: own,
+  }
+  var secrets = {}
+
+  if run_contexts.has_secrets(context, repository, run) {
+    secrets = _secrets(context, repository, run, above, common)
+
+    if environment != nil {
+      secrets.extend(
+        action_values.for_environment(context, 'secret', environment),
+      )
+    }
+  }
+
+  secrets.extend(own)
+
+  var contexts = run_plans.contexts_of(context, run, job, above, source.read())
+
+  contexts.extend(common)
+  contexts['secrets'] = secrets
+
+  return {
+    id: job.id,
+    key: job.job_key,
+    name: job.name,
+    run_id: run.id,
+    workflow: {
+      path: source.path,
+      content: source.content,
+      repository: source.repository == nil
+          ? repository.path()
+          : source.repository,
+      ref: source.ref == nil ? run.ref : source.ref,
+      commit: source.commit_id,
+    },
+    contexts,
+    permissions: job.details.get('permissions', {}),
+    environment: job.details.get('environment', nil),
+    is_public: repository.visibility == 'public',
+    is_debug: run.is_debug,
+    can_fail: job.can_fail,
+    time_limit: job.details.get('timeout', nil),
+    cancel_time: job.details.get('cancel_timeout', nil),
+    log_limit: job_logs.limit_for(context.config),
+    token: tokens.api,
+    service: {
+      url: context.config.url('/api/runner/service/'),
+      token: tokens.service,
+    },
+  }
+}
+
+/**
+ * Finds a job that a runner is running.
+ *
+ * @param Context context
+ * @param Runner runner
+ * @param number id
+ * @returns WorkflowJob
+ * @throws NotFound if it was ended by someone else
+ */
+def running(context, runner, id: number) {
+  var job = context.db.model(WorkflowJob).find_by({
+    id,
+    runner_id: runner.id,
+    state: 'in_progress',
+  })
+
+  if job == nil {
+    raise NotFound('This job has ended.')
+  }
+
+  return job
+}
+
+/**
+ * Saves what a runner reports about a job.
+ *
+ * @param Context context
+ * @param Runner runner
+ * @param number id: of the job
+ * @param dict given: `steps`, each with its `number`, `name`, `state`, `conclusion`,
+ *    `started_at`, `finished_at` and `summary`, `lines`, as for `job_logs.add()`, and
+ *    `notes`, as for `check_runs.add_notes()`
+ * @returns dict: `is_cancelled`
+ * @throws NotFound if the job was ended by someone else
+ */
+def report(context, runner, id: number, given: dict) {
+  runners.has_seen(context, runner, nil)
+
+  var job = running(context, runner, id)
+
+  db.write(context.db, @(_conn) {
+    _save(context, job, given)
+  })
+
+  return { is_cancelled: job.is_cancelled }
+}
+
+# What a job must not show: the secrets that it can have. The runner hides them
+# first, but the server doesn't rely on it.
+def _masks_for(context, job) {
+  var now = db.now_ms()
+  var known = _hidden.get(job.id, nil)
+
+  if known != nil and known.at > now - _HIDDEN_FOR {
+    return known.masks
+  }
+
+  var repository = repositories.by_id(context, job.repository_id)
+  var masks = Masks()
+
+  if run_contexts.has_secrets(
+    context,
+    repository,
+    workflow_runs.by_id(context, job.run_id),
+  ) {
+    var all = action_values.for_job(context, 'secret', repository, nil)
+
+    for value in all.values() {
+      masks.add(value)
+    }
+
+    if job.environment_id != nil {
+      for value in action_values
+          .for_environment(
+            context,
+            'secret',
+            environments.with_id(context, job.environment_id),
+          )
+          .values() {
+        masks.add(value)
+      }
+    }
+  }
+
+  if _hidden.length() >= _MOST_HIDDEN {
+    _hidden.clear()
+  }
+
+  _hidden[job.id] = { at: now, masks }
+
+  return masks
+}
+
+def _without_secrets(masks, text) {
+  return text == nil ? nil : masks.apply(text).replace(_TOKEN, '***')
+}
+
+# Hides secrets in some fields of what a runner has sent.
+def _hide(masks, records, names) {
+  for record in records {
+    for name in names {
+      if record.get(name, nil) != nil {
+        record[name] = _without_secrets(masks, record[name])
+      }
+    }
+  }
+}
+
+def _save(context, job, given) {
+  var masks = _masks_for(context, job)
+
+  _hide(masks, given.get('steps', []), ['name', 'summary'])
+  _hide(masks, given.get('lines', []), ['content'])
+  _hide(masks, given.get('notes', []), ['title', 'message'])
+
+  var conn = context.db
+  var until = db.now_ms() + _LEASE
+
+  if !job.is_received or job.lease_until < until - _RENEWED_AFTER {
+    conn.update(
+      'workflow_jobs',
+      { lease_until: until, is_received: true },
+      { id: job.id, state: 'in_progress' },
+    )
+  }
+
+  _save_steps(conn, job, given.get('steps', []))
+  job_logs.add(context, job, given.get('lines', []))
+  _save_notes(conn, job, given.get('notes', []))
+}
+
+def _save_steps(conn, job, steps) {
+  if steps.is_empty() {
+    return
+  }
+
+  if steps.length() > _MOST_STEPS {
+    raise Invalid('A job can have up to ${_MOST_STEPS} steps.', 'steps')
+  }
+
+  var known = {}
+
+  for step in conn.model(WorkflowStep).where({ job_id: job.id }).all() {
+    known[step.number] = step
+  }
+
+  for each in steps {
+    var conclusion = each.get('conclusion', nil)
+    var summary = each.get('summary', nil)
+
+    if !STEP_STATES.states.contains(each.state) or
+        (conclusion != nil and !STEP_STATES.conclusions.contains(conclusion)) {
+      raise Invalid('Invalid state of a step.', 'steps')
+    }
+
+    var values = {
+      name: each.name.length() > _LONGEST_NAME
+          ? each.name[0, _LONGEST_NAME]
+          : each.name,
+      state: each.state,
+      conclusion,
+      started_at: each.get('started_at', nil),
+      finished_at: each.get('finished_at', nil),
+    }
+
+    if summary != nil {
+      values['summary'] = summary.length() > _LONGEST_SUMMARY
+          ? summary[0, _LONGEST_SUMMARY]
+          : summary
+    }
+
+    if known.contains(each.number) {
+      db.change(conn, known[each.number], values)
+    } else {
+      values.extend({ job_id: job.id, number: each.number, lines: 0 })
+      conn.model(WorkflowStep).create(values)
+    }
+  }
+}
+
+# Adds what a job says about lines of files. A runner that didn't get an answer
+# sends them again.
+def _save_notes(conn, job, notes) {
+  if notes.is_empty() {
+    return
+  }
+
+  var check = conn.model(check_runs.CheckRun).find_by({ job_id: job.id })
+
+  if check == nil {
+    return
+  }
+
+  var known = conn.model(check_runs.CheckNote).where({
+    check_run_id: check.id,
+  }).all()
+  var fresh = []
+
+  for note in notes {
+    if !check_runs.LEVELS.contains(note.level) {
+      raise Invalid('Invalid level of an annotation.', 'notes')
+    }
+
+    note['message'] = note.message.length() > _LONGEST_NOTE
+        ? note.message[0, _LONGEST_NOTE]
+        : note.message
+
+    if known.length() + fresh.length() < _MOST_NOTES and
+        !known.some(
+          @(each) => each.step == note.get('step', nil) and
+              each.path == note.get('path', nil) and
+              each.start_line == note.get('start_line', nil) and
+              each.level == note.level and
+              each.message == note.message,
+        ) {
+      fresh.append(note)
+    }
+  }
+
+  if !fresh.is_empty() {
+    check_runs.add_notes(conn, check, fresh)
+  }
+}
+
+/**
+ * Ends a job with the result that a runner reports.
+ *
+ * @param Context context
+ * @param Runner runner
+ * @param number id: of the job
+ * @param dict given: as for `report()`, with `conclusion`, one of `CONCLUSIONS`,
+ *    `outputs`, `url`, the address of the environment, and `note`, why it failed
+ * @throws NotFound if the job was ended by someone else
+ */
+def finish(context, runner, id: number, given: dict) {
+  var outputs = given.get('outputs', {})
+  var conclusion = given.conclusion
+  var note = given.get('note', nil)
+
+  if !CONCLUSIONS.contains(conclusion) {
+    raise Invalid('Invalid result of a job.', 'conclusion')
+  }
+
+  # The runner sends the result again if it didn't get an answer.
+  if context.db.count('workflow_jobs', {
+        id,
+        runner_id: runner.id,
+        state: 'completed',
+      }) >
+      0 {
+    return
+  }
+
+  report(context, runner, id, given)
+
+  var job = running(context, runner, id)
+  var size = 0
+
+  var masks = _masks_for(context, job)
+  var shown = {}
+
+  # Outputs are visible to everyone who can see the run.
+  for name, value in outputs {
+    var text = values.to_text(value)
+
+    size += name.length() + text.length()
+
+    if !masks.is_in(text) {
+      shown[name] = text
+    }
+  }
+
+  if size > _MOST_OUTPUT {
+    shown = {}
+    conclusion = 'failure'
+    note = 'The outputs of this job are larger than 1 MB.'
+  }
+
+  _end(
+    context,
+    repositories.by_id(context, job.repository_id),
+    workflow_runs.by_id(context, job.run_id),
+    job,
+    {
+      conclusion,
+      outputs: shown,
+      note: note == nil ? job.note : _without_secrets(masks, note),
+      url: _address_in(given.get('url', nil)),
+    },
+  )
+}
+
+def _address_in(url) {
+  return url != nil and
+          url.length() <= 2000 and
+          url.match('/^https?:\\/\\/\\S+$/i')
+      ? url
+      : nil
+}
+
+/**
+ * Finds out where a runner can download an action.
+ *
+ * @param Context context
+ * @param WorkflowJob job
+ * @param string uses: as in the workflow, such as `docker/login-action@v3`
+ * @returns dict: the `source`, an `ActionSource`, the `path` of the action in its
+ *    repository or `nil`, and for github.com the `url` of the archive
+ * @throws Invalid if the job can't use it
+ */
+def action_for(context, job, uses: string) {
+  var parts = uses.match(
+    '/^(?:(https?:\\/\\/[^\\s\\/]+)\\/)?([\\w.-]+\\/[\\w.-]+)(?:\\/([^\\s@]+))?@(\\S+)$/',
+  )
+
+  if !parts {
+    raise Invalid('Invalid action: ${uses}')
+  }
+
+  var repository = repositories.by_id(context, job.repository_id)
+  var run = workflow_runs.by_id(context, job.run_id)
+  var own = context.acting(run.actor)
+  var home = context.config.get('actions.github_url')
+  var host = parts[1]
+  var name = parts[2]
+  var ref = parts[4]
+  var source = nil
+
+  if host != nil and host == home {
+    source = ActionSource(name, ref, nil, nil, false)
+  } else if host != nil and host != context.config.url() {
+    raise Invalid(
+      "${uses} can't be used. Actions can only come from this server${home.is_empty() ? '' : ' and ${home}'}.",
+    )
+  } else {
+    source = action_sources.find(own, repository, name, ref)
+  }
+
+  var problem = action_sources.problem_with(own, repository, source, parts[3])
+
+  if problem != nil {
+    raise Invalid(problem)
+  }
+
+  action_sources.remember(context, source)
+
+  return {
+    source,
+    path: parts[3],
+    url: source.is_here()
+        ? nil
+        : '${home}/${name}/archive/${addresses.encoded(ref)}.tar.gz',
+  }
+}

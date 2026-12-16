@@ -81,13 +81,21 @@ See [Git over SSH](ssh.md).
 | --- | --- | --- |
 | `uploads.max_size` | `26214400` | Maximum size of a file attached to an issue or comment, in bytes. Set to `0` for no limit. |
 
-## Outgoing connections
-
-Gitango loads images in a README from other servers, sends events to webhooks and downloads actions for workflows.
+## Actions
 
 | Setting | Default | Description |
 | --- | --- | --- |
 | `actions.github_url` | `https://github.com` | Server for actions and reusable workflows that aren't on this server. Set it to an empty text to turn this off. |
+| `actions.max_log_size` | `104857600` | Maximum size of the log of a job, in bytes. The default is 100 MB. Lines after that aren't saved. |
+| `actions.max_artifact_size` | `5368709120` | Maximum size of an artifact, in bytes. The default is 5 GB. Set to `0` for no limit. |
+| `actions.max_cache_size` | `10737418240` | Maximum size of all caches of a repository, in bytes. The default is 10 GB. When a repository reaches it, the caches that weren't used for the longest time are deleted. |
+
+## Outgoing connections
+
+Gitango loads images in a README from other servers and sends events to webhooks.
+
+| Setting | Default | Description |
+| --- | --- | --- |
 | `outgoing.allowed_networks` | None | Private IP addresses or ranges that images and webhooks can use, for example `10.0.0.0/8`. Other private addresses are blocked. |
 
 ## API

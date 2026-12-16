@@ -1,0 +1,258 @@
+/**
+ * @module app.web.runner.jobs
+ *
+ * What runners use: they register, ask for jobs, report what happens and download
+ * actions.
+ */
+
+import .. ..db
+import .. ..domain.action_sources
+import .. ..domain.repositories
+import .. ..domain.runner_jobs
+import .. ..domain.runners
+import .. ..domain.workflow_runs
+import .. ..errors { GitangoError, Invalid, NotFound }
+import .. ..git
+import .. ..git.store
+import .. ..words { read_number }
+import ..client
+import .callers
+
+# How much output Git can produce before it has to wait for the runner.
+var _BUFFER = 1048576
+
+# How many actions a runner can ask for at once.
+var _MOST_ACTIONS = 100
+
+var _STEPS = {
+  type: 'object[]',
+  fields: {
+    number: { type: 'integer', needed: true },
+    name: { type: 'string', needed: true },
+    state: { type: 'string', needed: true },
+    conclusion: { type: 'string' },
+    started_at: { type: 'integer' },
+    finished_at: { type: 'integer' },
+    summary: { type: 'string' },
+  },
+}
+
+var _LINES = {
+  type: 'object[]',
+  fields: {
+    step: { type: 'integer', needed: true },
+    line: { type: 'integer', needed: true },
+    content: { type: 'string', needed: true },
+  },
+}
+
+var _NOTES = {
+  type: 'object[]',
+  fields: {
+    level: { type: 'string', needed: true },
+    message: { type: 'string', needed: true },
+    title: { type: 'string' },
+    path: { type: 'string' },
+    start_line: { type: 'integer' },
+    end_line: { type: 'integer' },
+    start_column: { type: 'integer' },
+    end_column: { type: 'integer' },
+    step: { type: 'integer' },
+  },
+}
+
+/**
+ * @param HttpServer server
+ * @param Site site
+ */
+def register(server, site) {
+  var add = @(method, path, fields, action) {
+    callers.answer(server, site, method, '/api/runner${path}', fields, action)
+  }
+
+  add('POST', '/register', {
+    token: { type: 'string', needed: true },
+    name: { type: 'string', needed: true },
+    os: { type: 'string', needed: true },
+    arch: { type: 'string', needed: true },
+    version: { type: 'string', needed: true },
+    labels: { type: 'string[]' },
+    group: { type: 'string' },
+    is_host: { type: 'boolean' },
+    allows_public: { type: 'boolean' },
+    is_single: { type: 'boolean' },
+    replaces: { type: 'boolean' },
+  }, _add_runner)
+  add('POST', '/remove', {
+    token: { type: 'string' },
+  }, _remove_runner)
+  add('POST', '/jobs', {
+    version: { type: 'string' },
+    jobs: { type: 'integer[]' },
+  }, _ask)
+  add('POST', '/jobs/:id/report', {
+    steps: _STEPS,
+    lines: _LINES,
+    notes: _NOTES,
+  }, _report)
+  add('POST', '/jobs/:id/finish', {
+    conclusion: { type: 'string', needed: true },
+    note: { type: 'string' },
+    outputs: { type: 'object' },
+    url: { type: 'string' },
+    steps: _STEPS,
+    lines: _LINES,
+    notes: _NOTES,
+  }, _finish)
+  add('POST', '/jobs/:id/actions', {
+    uses: { type: 'string[]', needed: true },
+  }, _find_actions)
+  server.transfer(
+    'GET',
+    '/api/runner/jobs/:id/archive',
+    site.transfer(_send_archive),
+  )
+}
+
+def _id_in(request) {
+  return read_number(request.param('id'), 0)
+}
+
+def _add_runner(context, _request, given) {
+  var made = runners.register(context, given)
+
+  return {
+    id: made.runner.id,
+    name: made.runner.name,
+    token: made.token,
+    labels: made.runner.all_labels(),
+    place: made.place,
+    url: context.config.url(),
+  }
+}
+
+def _remove_runner(context, request, given) {
+  runners.leave(
+    context,
+    callers.runner_of(context, request),
+    given.get('token', nil),
+  )
+}
+
+# Runners use the time of the server for logs, because their own clock can be wrong.
+def _ask(context, request, given) {
+  var found = runner_jobs.ask(
+    context,
+    callers.runner_of(context, request),
+    given,
+  )
+
+  found['now'] = db.now_ms()
+
+  return found
+}
+
+def _report(context, request, given) {
+  return runner_jobs.report(
+    context,
+    callers.runner_of(context, request),
+    _id_in(request),
+    given,
+  )
+}
+
+def _finish(context, request, given) {
+  runner_jobs.finish(
+    context,
+    callers.runner_of(context, request),
+    _id_in(request),
+    given,
+  )
+}
+
+# Where the actions of a job can be downloaded. Each one can have its own problem.
+def _find_actions(context, request, given) {
+  var job = runner_jobs.running(
+    context,
+    callers.runner_of(context, request),
+    _id_in(request),
+  )
+
+  if given.uses.length() > _MOST_ACTIONS {
+    raise Invalid('Ask for up to ${_MOST_ACTIONS} actions at once.', 'uses')
+  }
+
+  return {
+    actions: given.uses.map(@(uses) {
+      catch {
+        return _described(context, job, uses)
+      } as problem {
+        if !instance_of(problem, GitangoError) {
+          raise problem
+        }
+
+        return { uses, problem: problem.message }
+      }
+    }),
+  }
+}
+
+def _described(context, job, uses) {
+  var found = runner_jobs.action_for(context, job, uses)
+  var source = found.source
+
+  return {
+    uses,
+    name: source.name,
+    ref: source.ref,
+    commit: source.commit,
+    path: found.path,
+    is_here: source.is_here(),
+    url: source.is_here()
+        ? context.config.url(
+            '/api/runner/jobs/${job.id}/archive?name=${client.encoded(source.name)}&commit=${source.commit}',
+          )
+        : found.url,
+  }
+}
+
+# Sends the files of an action on this server.
+def _send_archive(transfer) {
+  var request = transfer.request
+  var name = request.query_param('name', '')
+  var commit = request.query_param('commit', '')
+
+  if !name.match('/^[\\w.-]+\\/[\\w.-]+$/') or
+      !commit.match('/^[0-9a-f]{40}$/') {
+    raise NotFound('Action not found.')
+  }
+
+  var folder = transfer.with_context(@(context) {
+    var job = runner_jobs.running(
+      context,
+      callers.runner_of(context, request),
+      _id_in(request),
+    )
+    var run = workflow_runs.by_id(context, job.run_id)
+    var source = action_sources.find(
+      context.acting(run.actor),
+      repositories.by_id(context, job.repository_id),
+      name,
+      commit,
+    )
+
+    if !source.is_here() {
+      raise NotFound('Action not found.')
+    }
+
+    return store.path_of(context.config, source.repository.id)
+  })
+
+  transfer.response.headers.set('Content-Type', 'application/gzip')
+  transfer.send_output(
+    git.start(
+      ['archive', '--format=tar.gz', '--prefix=action/', commit],
+      { folder, max_buffer: _BUFFER },
+    ),
+  )
+}

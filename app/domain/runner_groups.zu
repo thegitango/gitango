@@ -1,0 +1,420 @@
+/**
+ * @module app.domain.runner_groups
+ *
+ * Groups of runners, which decide who can use them. The server and each
+ * organization have their own ones. Runners of a repository don't have a group.
+ */
+
+import sql.model { Definition, Model }
+
+import ..db
+import ..errors { Conflict, Forbidden, Invalid, NotFound }
+import .access
+import .accounts { Account }
+import .audit
+import .checks { Checks }
+
+/**
+ * A group.
+ */
+class RunnerGroup < Model {
+  var id
+
+  # The organization, or `nil` for the server.
+  var owner_id
+  var name
+
+  # One of `VISIBILITIES`.
+  var visibility = 'all'
+
+  # Whether public repositories can use it.
+  var allows_public = true
+  var is_default = false
+  var created_at
+
+  static define(model: Definition) {
+    model.cast('allows_public', 'bool')
+    model.cast('is_default', 'bool')
+  }
+}
+
+/**
+ * Who can use a group of an organization.
+ *
+ * @type dict
+ */
+var VISIBILITIES = {
+  all: 'All repositories',
+  'private': 'Private and internal repositories',
+  selected: 'Selected repositories',
+}
+
+/**
+ * Who can use a group of the server.
+ *
+ * @type dict
+ */
+var SERVER_VISIBILITIES = {
+  all: 'All organizations and users',
+  selected: 'Selected organizations and users',
+}
+
+/**
+ * The name of the group that always exists.
+ *
+ * @type string
+ */
+var DEFAULT = 'Default'
+
+# How many groups a place can have, and how many places can be selected.
+var _MOST = 1000
+var _MOST_PLACES = 1000
+
+/**
+ * Raises an error unless the current user can manage the runners of a place.
+ *
+ * @param Context context
+ * @param ?Account|Repository place: `nil` for the server
+ * @throws NotFound
+ * @throws Forbidden
+ */
+def check_access(context, place) {
+  if place == nil {
+    if context.program == nil and
+        (context.actor == nil or !context.actor.is_admin) {
+      raise Forbidden('Only administrators can do this.')
+    }
+  } else if instance_of(place, Account) {
+    access.check_owner(context, place)
+  } else {
+    access.check(context, place, 'admin')
+  }
+}
+
+def _id_of(organization) {
+  return organization == nil ? nil : organization.id
+}
+
+def _title_of(organization) {
+  return organization == nil ? 'this server' : organization.name
+}
+
+/**
+ * The group for runners that have no other one. It's created the first time.
+ *
+ * @param Connection conn
+ * @param ?number owner_id: `nil` for the server
+ * @returns RunnerGroup
+ */
+def default_of(conn, owner_id: ?number) {
+  var found = conn
+      .model(RunnerGroup)
+      .where({ owner_id, is_default: true })
+      .order('id')
+      .first()
+
+  return found == nil
+      ? conn.model(RunnerGroup).create({
+          owner_id,
+          name: DEFAULT,
+          visibility: 'all',
+          allows_public: true,
+          is_default: true,
+          created_at: db.now_ms(),
+        })
+      : found
+}
+
+/**
+ * The groups of an organization or the server, with the default one first.
+ *
+ * @param Context context
+ * @param ?Account organization: `nil` for the server
+ * @returns list
+ */
+def of(context, organization) {
+  check_access(context, organization)
+  default_of(context.db, _id_of(organization))
+
+  return context.db
+      .model(RunnerGroup)
+      .where({ owner_id: _id_of(organization) })
+      .order(['is_default desc', 'name', 'id'])
+      .all()
+}
+
+/**
+ * Finds a group by its ID.
+ *
+ * @param Context context
+ * @param ?Account organization
+ * @param number id
+ * @returns RunnerGroup
+ * @throws NotFound
+ */
+def find(context, organization, id: number) {
+  check_access(context, organization)
+
+  var found = context.db.model(RunnerGroup).find_by({
+    id,
+    owner_id: _id_of(organization),
+  })
+
+  if found == nil {
+    raise NotFound('Runner group not found.')
+  }
+
+  return found
+}
+
+/**
+ * Finds a group by its name.
+ *
+ * @param Connection conn
+ * @param ?number owner_id
+ * @param string name
+ * @returns ?RunnerGroup
+ */
+def named(conn, owner_id: ?number, name: string) {
+  var wanted = name.trim().lower()
+
+  for group in conn.model(RunnerGroup).where({ owner_id }).order('id').all() {
+    if group.name.lower() == wanted {
+      return group
+    }
+  }
+
+  return nil
+}
+
+# The values in a form or a request.
+def _read(conn, organization, group, given) {
+  var checks = Checks(given)
+  var values = {}
+
+  if group == nil or given.contains('name') {
+    values['name'] = checks.line('name', 'The name', 100, 'Enter a name.')
+
+    if values.name != nil {
+      var other = named(conn, _id_of(organization), values.name)
+
+      if other != nil and (group == nil or other.id != group.id) {
+        checks.add('name', 'A runner group with this name already exists.')
+      }
+
+      if group != nil and group.is_default and values.name != group.name {
+        checks.add('name', "The default group can't be renamed.")
+      }
+    }
+  }
+
+  if given.contains('visibility') {
+    values['visibility'] = given.visibility
+
+    if !(organization == nil ? SERVER_VISIBILITIES : VISIBILITIES).contains(
+      given.visibility,
+    ) {
+      checks.add('visibility', 'Select an option.')
+    }
+  }
+
+  if given.contains('allows_public') {
+    values['allows_public'] = given.allows_public
+  }
+
+  checks.done()
+
+  return values
+}
+
+# Checks the IDs of the selected repositories, or of the selected organizations and
+# users for a group of the server.
+def _places_in(conn, organization, given) {
+  var wanted = given.unique()
+  var title = organization == nil
+      ? 'organizations and users'
+      : 'repositories of ${organization.name}'
+
+  if wanted.length() > _MOST_PLACES {
+    raise Invalid('Select up to ${_MOST_PLACES} ${title}.', 'places')
+  }
+
+  if wanted.is_empty() {
+    return wanted
+  }
+
+  var count = organization == nil
+      ? conn.count('accounts', {
+          id: wanted,
+          kind: ['user', 'organization'],
+        })
+      : conn.count('repositories', { id: wanted, owner_id: organization.id })
+
+  if count != wanted.length() {
+    raise Invalid('Select ${title}.', 'places')
+  }
+
+  return wanted
+}
+
+def _choose(conn, organization, group, places) {
+  if places == nil and group.visibility == 'selected' {
+    return
+  }
+
+  conn.delete('runner_group_places', { group_id: group.id })
+
+  if group.visibility == 'selected' and !places.is_empty() {
+    conn.insert_many(
+      'runner_group_places',
+      places.map(
+        @(id) => organization == nil
+            ? { group_id: group.id, owner_id: id, repository_id: nil }
+            : { group_id: group.id, owner_id: nil, repository_id: id },
+      ),
+    )
+  }
+}
+
+/**
+ * Creates a group.
+ *
+ * @param Context context
+ * @param ?Account organization: `nil` for the server
+ * @param dict given: `name`, `visibility`, `allows_public` and `places`, the IDs of
+ *    the selected repositories, or of the selected organizations and users for the
+ *    server
+ * @returns RunnerGroup
+ * @throws Invalid
+ */
+def create(context, organization, given: dict) {
+  check_access(context, organization)
+
+  return db.write(context.db, @(conn) {
+    var values = _read(conn, organization, nil, given)
+    var owner_id = _id_of(organization)
+
+    if conn.count('runner_groups', { owner_id }) >= _MOST {
+      raise Conflict('You can add up to ${_MOST} runner groups.')
+    }
+
+    var places = _places_in(conn, organization, given.get('places', []))
+
+    values.extend({ owner_id, created_at: db.now_ms() })
+
+    var group = conn.model(RunnerGroup).create(values)
+
+    _choose(conn, organization, group, places)
+    _record(context, 'runner_group.create', organization, group)
+
+    return group
+  })
+}
+
+/**
+ * Changes a group.
+ *
+ * @param Context context
+ * @param ?Account organization
+ * @param RunnerGroup group
+ * @param dict given: as in `create()`
+ * @throws Invalid
+ */
+def edit(context, organization, group, given: dict) {
+  check_access(context, organization)
+
+  db.write(context.db, @(conn) {
+    var values = _read(conn, organization, group, given)
+    var places = given.get('places', nil)
+
+    if places != nil {
+      places = _places_in(conn, organization, places)
+    }
+
+    if !values.is_empty() {
+      db.change(conn, group, values)
+    }
+
+    _choose(conn, organization, group, places)
+    _record(context, 'runner_group.edit', organization, group)
+  })
+}
+
+/**
+ * Deletes a group. Its runners move to the default group.
+ *
+ * @param Context context
+ * @param ?Account organization
+ * @param RunnerGroup group
+ * @throws Conflict
+ */
+def remove(context, organization, group) {
+  check_access(context, organization)
+
+  if group.is_default {
+    raise Conflict("The default group can't be deleted.")
+  }
+
+  db.write(context.db, @(conn) {
+    conn.update(
+      'runners',
+      { group_id: default_of(conn, group.owner_id).id },
+      { group_id: group.id },
+    )
+    conn.delete('runner_groups', { id: group.id })
+    _record(context, 'runner_group.delete', organization, group)
+  })
+}
+
+def _record(context, action, organization, group) {
+  audit.record(context, action, organization, {
+    group: group.name,
+    place: _title_of(organization),
+  })
+}
+
+/**
+ * What's selected for a group.
+ *
+ * @param Context context
+ * @param RunnerGroup group
+ * @returns list: the IDs of repositories, or of organizations and users for a
+ *    group of the server
+ */
+def places_of(context, group) {
+  var column = group.owner_id == nil ? 'owner_id' : 'repository_id'
+
+  return context.db.fetch_column(
+    'select ${column} from runner_group_places where group_id = ? ' +
+        'and ${column} is not null order by ${column}',
+    [group.id],
+  )
+}
+
+/**
+ * Whether a repository can use the runners of a group.
+ *
+ * @param Context context
+ * @param RunnerGroup group
+ * @param Repository repository
+ * @returns bool
+ */
+def allows(context, group, repository) {
+  if group.owner_id != nil and group.owner_id != repository.owner_id {
+    return false
+  }
+
+  if repository.visibility == 'public' and
+      (!group.allows_public or group.visibility == 'private') {
+    return false
+  }
+
+  if group.visibility != 'selected' {
+    return true
+  }
+
+  return places_of(
+    context,
+    group,
+  ).contains(group.owner_id == nil ? repository.owner_id : repository.id)
+}
