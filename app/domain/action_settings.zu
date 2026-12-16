@@ -121,17 +121,26 @@ def own(context, place) {
 
 # The settings that apply to a place, from the server down to the place itself.
 def _levels(context, place) {
-  var found = [own(context, nil)]
+  var is_owner = place != nil and instance_of(place, Account)
+  var owner_id = place == nil ? 0 : is_owner ? place.id : place.owner_id
+  var repository_id = place == nil or is_owner ? 0 : place.id
+  var found = [ActionSettings()]
 
-  if place == nil {
-    return found
+  if place != nil {
+    found.append(ActionSettings())
+
+    if !is_owner {
+      found.append(ActionSettings())
+    }
   }
 
-  if !instance_of(place, Account) {
-    found.append(own(context, place.owner))
+  for row in context.db.model(ActionSettings).where(
+    '((owner_id is null and repository_id is null) or owner_id = ? ' +
+        'or repository_id = ?)',
+    [owner_id, repository_id],
+  ).all() {
+    found[row.repository_id != nil ? 2 : row.owner_id != nil ? 1 : 0] = row
   }
-
-  found.append(own(context, place))
 
   return found
 }
@@ -260,19 +269,45 @@ def check_can_approve(context, repository) {
 }
 
 /**
- * The settings that apply without what the place itself sets. It can't allow more
- * than these.
+ * What the levels above a place decide for it.
  *
  * @param Context context
- * @param Repository|Account place
- * @returns dict: as from `of()`
+ * @param ?Repository|Account place: `nil` for the server
+ * @returns dict: `usual`, the settings that apply if the place doesn't set them, as
+ *    from `of()`, `locked`, the settings that are turned off for it, with `server`
+ *    or `owner` for who did it, `approval`, the least strict of `APPROVALS` that it
+ *    can select, or `nil` for any, `days`, the most days it can set, and
+ *    `policies`, the ones that also apply, if they limit anything
  */
 def above(context, place) {
   var levels = _levels(context, place)
+  var locked = {}
+  var last = levels.length() - 1
 
-  levels[levels.length() - 1] = ActionSettings()
+  levels[last] = ActionSettings()
 
-  return _combined(context, levels, place)
+  for name in _SWITCHES + ['permissions'] {
+    for position, level in levels {
+      var value = getprop(level, name)
+
+      if (value == false or value == 'read') and !locked.contains(name) {
+        locked[name] = position == 0 ? 'server' : 'owner'
+      }
+    }
+  }
+
+  var usual = _combined(context, levels, place)
+  var has_approval = levels.some(@(level) => level.approval != nil)
+
+  return {
+    usual,
+    locked,
+    approval: has_approval ? usual.approval : nil,
+    days: _least(levels.map(@(level) => level.days).compact(), MOST_DAYS),
+    policies: usual.policies
+        .take(last)
+        .filter(@(policy) => policy.allowed != 'all' or policy.needs_hash),
+  }
 }
 
 /**
@@ -321,11 +356,6 @@ def problem_with(policies: list, use: dict) {
   return nil
 }
 
-# How many levels are above a place.
-def _height(place) {
-  return place == nil ? 0 : instance_of(place, Account) ? 1 : 2
-}
-
 # Whether patterns such as `docker/*` or `!docker/old@v1` choose an action.
 def _is_chosen(patterns, use) {
   var is_chosen = false
@@ -370,7 +400,9 @@ def _check(context, place) {
  *
  * @param Context context
  * @param ?Repository|Account place: `nil` for the server
- * @param dict given: the columns to change. `nil` removes a value.
+ * @param dict given: the columns to change. `nil` removes a value. For an
+ *    organization, `repositories` has the IDs of the ones that can use Actions if
+ *    it selects them.
  * @returns ActionSettings
  * @throws Invalid
  */
@@ -379,6 +411,9 @@ def change(context, place, given: dict) {
 
   var is_owner = place != nil and instance_of(place, Account)
   var values = given.clone()
+  var chosen = is_owner and values.get('repositories', nil) != nil
+      ? _selection(context, place, values.repositories)
+      : nil
   var choices = {
     enabled: is_owner ? ['all', 'selected', 'none'] : ['all', 'none'],
     allowed: ALLOWED.keys(),
@@ -396,13 +431,7 @@ def change(context, place, given: dict) {
   }
 
   if values.get('days', nil) != nil {
-    var most = _least(
-      _levels(context, place)
-          .filter(@(_level, position) => position < _height(place))
-          .map(@(level) => level.days)
-          .compact(),
-      MOST_DAYS,
-    )
+    var most = above(context, place).days
 
     if !is_int(values.days) or values.days < 1 or values.days > most {
       raise Invalid('Enter a number of days from 1 to ${most}.', 'days')
@@ -411,6 +440,10 @@ def change(context, place, given: dict) {
 
   if values.get('patterns', nil) != nil {
     values['patterns'] = _patterns(values.patterns)
+  }
+
+  if values.contains('repositories') {
+    values.remove('repositories')
   }
 
   values['updated_at'] = db.now_ms()
@@ -426,6 +459,10 @@ def change(context, place, given: dict) {
       found = conn.model(ActionSettings).create(row)
     } else {
       db.change(conn, found, values)
+    }
+
+    if chosen != nil {
+      _select(conn, place, chosen)
     }
 
     audit.record(
@@ -492,6 +529,15 @@ def selected(context, organization) {
 def selects(context, organization, ids: list) {
   _check(context, organization)
 
+  var wanted = _selection(context, organization, ids)
+
+  db.write(context.db, @(conn) {
+    _select(conn, organization, wanted)
+    audit.record(context, 'actions.org_settings', organization, nil)
+  })
+}
+
+def _selection(context, organization, ids) {
   var wanted = ids.unique()
 
   if wanted.length() > _MOST_REPOSITORIES {
@@ -513,16 +559,16 @@ def selects(context, organization, ids: list) {
     )
   }
 
-  db.write(context.db, @(conn) {
-    conn.delete('action_setting_repositories', { owner_id: organization.id })
+  return wanted
+}
 
-    if !wanted.is_empty() {
-      conn.insert_many(
-        'action_setting_repositories',
-        wanted.map(@(id) => ({ owner_id: organization.id, repository_id: id })),
-      )
-    }
+def _select(conn, organization, wanted) {
+  conn.delete('action_setting_repositories', { owner_id: organization.id })
 
-    audit.record(context, 'actions.org_settings', organization, nil)
-  })
+  if !wanted.is_empty() {
+    conn.insert_many(
+      'action_setting_repositories',
+      wanted.map(@(id) => ({ owner_id: organization.id, repository_id: id })),
+    )
+  }
 }
