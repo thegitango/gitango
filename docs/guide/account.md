@@ -79,6 +79,12 @@ If you don't recognize one, sign it out and change your password.
 **Settings > Security log** shows recent activity, such as sign ins, password
 changes and new keys.
 
+## Authorized apps
+
+**Settings > Authorized apps** shows the apps that can access your account, with
+their permissions. Revoke the access of apps that you no longer use. See
+[Apps and sign in](apps.md).
+
 ## Export or delete your account
 
 In **Settings > Account**, you can export your data as a ZIP file. It has your

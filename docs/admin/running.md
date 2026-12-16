@@ -78,8 +78,8 @@ the database at the same time.
 
 Make sure your backup includes `secret.key` and the `ssh` folder. Gitango uses
 `secret.key` to encrypt the secrets of two factor authentication and webhooks, and
-they can't be recovered without it. The `ssh` folder contains the [host keys](ssh.md#host-keys)
-of the SSH server.
+the keys that sign ID tokens. They can't be recovered without it. The `ssh` folder
+contains the [host keys](ssh.md#host-keys) of the SSH server.
 
 ## Stop and upgrade
 

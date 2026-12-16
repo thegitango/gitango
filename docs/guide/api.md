@@ -34,7 +34,7 @@ Gitango. Set their API URL to `https://git.example.com/api/v3`.
 
 | Endpoint | Description |
 | --- | --- |
-| `GET /user` | Get your profile |
+| `GET /user` | Get your profile. Works with every token. |
 | `PATCH /user` | Update your profile |
 | `GET /user/emails` | List your email addresses |
 | `GET /user/keys` | List your SSH keys |
@@ -358,6 +358,41 @@ of the server, `/admin`.
 | `GET /hooks/:id/deliveries/:delivery` | Get a delivery with the request and the response |
 | `POST /hooks/:id/deliveries/:delivery/attempts` | Send a delivery again |
 
+### OAuth apps
+
+The endpoints below start with `/user`, `/orgs/:org` or, for the apps of the server,
+`/admin`. See [Apps and sign in](apps.md) for how apps work.
+
+| Endpoint | Description |
+| --- | --- |
+| `GET /oauth-apps` | List apps |
+| `POST /oauth-apps` | Create an app. The response contains the client secret. |
+| `GET /oauth-apps/:client`, `PATCH /oauth-apps/:client`, `DELETE /oauth-apps/:client` | Get, update or delete an app |
+| `PUT /oauth-apps/:client/logo`, `DELETE /oauth-apps/:client/logo` | Change or delete the logo |
+| `GET /oauth-apps/:client/secrets` | List client secrets |
+| `POST /oauth-apps/:client/secrets`, `DELETE /oauth-apps/:client/secrets/:id` | Create or delete a client secret |
+| `POST /oauth-apps/:client/transfer` | Transfer an app to another owner |
+| `DELETE /oauth-apps/:client/grants` | Revoke the access to all accounts |
+
+`GET /admin/oauth-apps/all` lists the apps of all users and organizations.
+
+To see which apps can access your account, and to revoke their access:
+
+| Endpoint | Description |
+| --- | --- |
+| `GET /user/authorized-apps` | List the apps with access to your account |
+| `DELETE /user/authorized-apps/:client` | Revoke the access of an app |
+
+Apps can manage their own tokens. For these endpoints, they send their client ID and
+client secret with Basic authentication, and the token as `access_token` in the body:
+
+| Endpoint | Description |
+| --- | --- |
+| `POST /applications/:client/token` | Check a token |
+| `PATCH /applications/:client/token` | Replace a token |
+| `DELETE /applications/:client/token` | Revoke a token |
+| `DELETE /applications/:client/grant` | Revoke the access to the account of a user |
+
 ### Notifications
 
 | Endpoint | Description |
@@ -548,7 +583,7 @@ curl "https://git.example.com/api/v1/repos/ada/engine/releases/12/assets?name=en
 | `repo:read` | View and clone your private repositories and internal ones, read issues, watch repositories and manage your notifications |
 | `repo:write` | Push to repositories, change files, branches, issues and releases, open, review and merge pull requests, report status checks, write comments, and create new repositories |
 | `repo:admin` | Full access, including settings, rules, webhooks, collaborators, deploy keys and deletion |
-| `server:admin` | Manage the server and its webhooks. Only administrators can use it. |
+| `server:admin` | Manage the server, its webhooks and OAuth apps. Only administrators can use it. |
 
 A token never has more access than you do. All tokens can read public
 repositories.
