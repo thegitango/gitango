@@ -9,7 +9,8 @@
 5. Select **Create repository**.
 
 To push an existing project, leave the files out. The page of an empty
-repository shows the commands to run. See [Clone and push](git.md).
+repository shows the commands to run. See [Clone and push](git.md), or
+[Move from GitHub](move-from-github.md).
 
 ## Visibility
 
@@ -80,6 +81,26 @@ A template lets you start new repositories with the same files. Turn on
 **Template repository** in **Settings > General**, and others can select **Use
 this template** on its main page. The new repository doesn't include the
 history.
+
+## The .tango folder
+
+Gitango reads these files from the default branch:
+
+| File or folder | Used for |
+| --- | --- |
+| `.tango/CODEOWNERS` | [Ask the right people for reviews](reviews.md#code-owners) |
+| `.tango/ISSUE_TEMPLATE` | [Templates and forms for issues](issues.md#templates) |
+| `.tango/PULL_REQUEST_TEMPLATE.md` | [The description of new pull requests](pull-requests.md#templates) |
+
+To share templates between all your repositories, add them to the folder `.tango`
+of a repository that is also named `.tango`.
+
+Attributes such as `tango-language` in `.gitattributes` change how
+[files are counted and highlighted](code.md#languages).
+
+> [!TIP]
+> Moving from GitHub? Your repository works as it is. See
+> [Move from GitHub](move-from-github.md).
 
 ## Deploy keys
 

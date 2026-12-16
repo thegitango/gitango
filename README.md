@@ -24,6 +24,12 @@ By default, Gitango uses SQLite and stores everything in a `data` folder in
 the current directory. See [Configuration](docs/admin/settings.md) to change
 this.
 
+## Moving from GitHub
+
+Push your repository as it is. Its code owners, issue and pull request templates
+and language settings work without changes. See
+[Move from GitHub](docs/guide/move-from-github.md).
+
 ## Documentation
 
 For administrators:
@@ -43,6 +49,8 @@ For administrators:
 
 For users:
 
+* [Move from GitHub](docs/guide/move-from-github.md)
+* [Clone and push](docs/guide/git.md)
 * [Your account](docs/guide/account.md)
 * [Repositories](docs/guide/repositories.md)
 * [Organizations](docs/guide/organizations.md)
@@ -54,7 +62,6 @@ For users:
 * [Reviews](docs/guide/reviews.md)
 * [Rules](docs/guide/rules.md)
 * [Notifications](docs/guide/notifications.md)
-* [Clone and push](docs/guide/git.md)
 * [Large files](docs/guide/large-files.md)
 * [Webhooks](docs/guide/webhooks.md)
 * [Apps and sign in](docs/guide/apps.md)

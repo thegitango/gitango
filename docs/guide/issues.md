@@ -149,7 +149,11 @@ To see your issues in all repositories, open the menu on your picture and select
 ## Templates
 
 Templates help people to send the information you need. Add them to the folder
-`.github/ISSUE_TEMPLATE` in the default branch.
+`.tango/ISSUE_TEMPLATE` in the default branch.
+
+> [!TIP]
+> Moving from GitHub? Your templates and forms work where they are. See
+> [Move from GitHub](move-from-github.md).
 
 A Markdown template starts with its settings:
 
@@ -199,8 +203,7 @@ body:
 ```
 
 The field types are `markdown`, `input`, `textarea`, `dropdown` and
-`checkboxes`. The format is the same as on GitHub, so you can copy existing
-templates. If a template has an error, people with write access see it on the
+`checkboxes`. If a template has an error, people with write access see it on the
 page where they choose one.
 
 Add `config.yml` to the same folder to require a template or to add links:
@@ -214,7 +217,7 @@ contact_links:
 ```
 
 To use the same templates in all your repositories, add them to a repository
-named `.github`. Repositories with their own templates don't use these.
+named `.tango`. Repositories with their own templates don't use these.
 
 ## Moderate conversations
 

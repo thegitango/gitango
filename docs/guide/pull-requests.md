@@ -36,12 +36,16 @@ original repository push to your branch.
 ### Templates
 
 To start every description with the same text, add the file
-`.github/PULL_REQUEST_TEMPLATE.md` to the default branch. If you need several
-templates, add them to the folder `.github/PULL_REQUEST_TEMPLATE`, and people can
+`.tango/PULL_REQUEST_TEMPLATE.md` to the default branch. If you need several
+templates, add them to the folder `.tango/PULL_REQUEST_TEMPLATE`, and people can
 choose one.
 
-Templates in a repository named `.github` apply to all of your repositories that
+Templates in a repository named `.tango` apply to all of your repositories that
 don't have their own.
+
+> [!TIP]
+> Moving from GitHub? Your templates work where they are. See
+> [Move from GitHub](move-from-github.md).
 
 ### Close issues
 

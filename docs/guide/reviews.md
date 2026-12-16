@@ -65,8 +65,7 @@ button next to their name.
 ### Code owners
 
 Code owners are asked for a review when a pull request changes their files. List
-them in a file named `CODEOWNERS` in the folder `.github`, the main folder or
-`docs`:
+them in the file `.tango/CODEOWNERS`:
 
 ```text
 # The last matching line counts.
@@ -76,12 +75,18 @@ them in a file named `CODEOWNERS` in the folder `.github`, the main folder or
 /src/generated/
 ```
 
+The file can also be in the main folder or in `docs`.
+
 Each line has a pattern and the owners of these files. The patterns work like in
 `.gitignore`, but can't start with `!`. Files without an owner, such as the ones in
 `/src/generated/` above, don't need a review.
 
 Owners need write access to the repository. If a line has a mistake, people with
 write access see it when they open the file.
+
+> [!TIP]
+> Moving from GitHub? Your `CODEOWNERS` file works where it is. See
+> [Move from GitHub](move-from-github.md).
 
 Code owners aren't asked while a pull request is a draft. To make their approval a
 requirement, turn on **Require review from code owners** in a

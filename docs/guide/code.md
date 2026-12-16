@@ -104,24 +104,27 @@ To change how files are counted or highlighted, add a `.gitattributes` file to
 the main folder:
 
 ```gitattributes
-*.inc                linguist-language=PHP
-lib/parser.js        linguist-vendored
-src/api/client.ts    linguist-generated
-examples/**          linguist-documentation
-config/*.json        linguist-detectable
-vendor/engine/**     -linguist-vendored
+*.inc                tango-language=PHP
+lib/parser.js        tango-vendored
+src/api/client.ts    tango-generated
+examples/**          tango-documentation
+config/*.json        tango-detectable
+vendor/engine/**     -tango-vendored
 ```
 
 | Attribute | Effect |
 | --- | --- |
-| `linguist-language` | Sets the language of the files |
-| `linguist-vendored` | Leaves out files from other projects |
-| `linguist-generated` | Leaves out generated files |
-| `linguist-documentation` | Leaves out documentation |
-| `linguist-detectable` | Includes files that aren't counted by default, such as data |
+| `tango-language` | Sets the language of the files |
+| `tango-vendored` | Leaves out files from other projects |
+| `tango-generated` | Leaves out generated files |
+| `tango-documentation` | Leaves out documentation |
+| `tango-detectable` | Includes files that aren't counted by default, such as data |
 
-A `-` in front of the name turns an attribute off. GitHub uses the same
-attributes.
+A `-` in front of the name turns an attribute off.
+
+> [!TIP]
+> Moving from GitHub? The attributes in your repository work as they are. See
+> [Move from GitHub](move-from-github.md).
 
 ## Keyboard shortcuts
 

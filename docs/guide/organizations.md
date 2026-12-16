@@ -15,7 +15,7 @@ You're the first owner. If you can't create organizations, ask your
 administrator. They can limit this to themselves.
 
 To show a README on the profile of the organization, create a public repository
-named `.github` and add the file `profile/README.md`. For your own profile,
+named `.tango` and add the file `profile/README.md`. For your own profile,
 create a public repository with the same name as your username.
 
 ## Roles
