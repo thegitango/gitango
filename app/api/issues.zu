@@ -1,0 +1,1045 @@
+/**
+ * @module app.api.issues
+ *
+ * Endpoints for issues, and for their assignees, child issues, dependencies,
+ * events and notifications.
+ */
+
+import ..db
+import ..domain.access
+import ..domain.issue_links
+import ..domain.issue_search
+import ..domain.issues
+import ..domain.milestones
+import ..domain.repositories
+import ..domain.timeline
+import ..domain.triage
+import ..domain.watches
+import ..errors { Invalid, NotFound }
+import ..words { either }
+import .endpoint { Endpoint }
+import .issue_records { of_events, of_issues, of_timeline }
+import .issue_shapes
+import .issue_shapes { ISSUE, LOCK_REASONS }
+import .organizations { organization_in }
+import .repositories { repository_in }
+import .shapes
+
+var _STATES = ['open', 'closed', 'all']
+var _SORTS = ['created', 'updated', 'comments']
+var _DIRECTIONS = ['asc', 'desc']
+var _FILTERS = [
+  'assigned',
+  'created',
+  'mentioned',
+  'subscribed',
+  'repos',
+  'all',
+]
+
+/**
+ * The repository in the path, if issues are turned on.
+ *
+ * @param Call call
+ * @returns Repository
+ * @throws NotFound
+ */
+def home_in(call) {
+  var repository = repository_in(call)
+
+  issues.check_enabled(repository)
+
+  return repository
+}
+
+/**
+ * The issue in the path. The old number of a moved issue works too.
+ *
+ * @param Call call
+ * @returns Issue
+ * @throws NotFound
+ */
+def issue_in(call) {
+  var context = call.context()
+  var repository = repository_in(call)
+  var number = call.id('number')
+  var issue = nil
+
+  catch {
+    issue = issues.numbered(context, repository, number)
+  } as problem {
+    if !instance_of(problem, NotFound) {
+      raise problem
+    }
+
+    issue = issues.moved(context, repository, number)
+
+    if issue == nil {
+      raise problem
+    }
+
+    issues.add_details(context, [issue])
+  }
+
+  if issue.kind == 'issue' {
+    issues.check_enabled(issue.repository)
+  }
+
+  return issue
+}
+
+/**
+ * Responds with a single issue in its current state.
+ *
+ * @param Call call
+ * @param Issue issue
+ * @param ?number status
+ */
+def give_issue(call, issue, status: ?number) {
+  var current = issues.with_ids(call.context(), [issue.id])[issue.id]
+
+  call.give(of_issues(call, [current])[0], status)
+}
+
+def _give_page(call, list, with_homes) {
+  list['records'] = of_issues(call, list.records, with_homes)
+  call.give_page(list)
+}
+
+# Lists.
+
+# Reads the filters that all lists have. Returns them as a search.
+def _search_in(call) {
+  var state = call.choice('state', _STATES, 'open')
+  var order = '${call.choice("sort", _SORTS, "created")}-' +
+      call.choice('direction', _DIRECTIONS, 'desc')
+  var terms = [
+    ['is', 'issue'],
+    ['sort', order],
+  ]
+
+  if state != 'all' {
+    terms.append(['state', state])
+  }
+
+  # An issue needs all of them.
+  for name in call.query('labels').split(',') {
+    if !name.trim().is_empty() {
+      terms.append(['label', name.trim()])
+    }
+  }
+
+  return terms
+}
+
+def _find(call, repository, terms, limits) {
+  limits['since'] = call.moment('since')
+
+  return issue_search.find(
+    call.context(),
+    repository,
+    {
+      terms: terms.map(@(term) {
+        return { name: term[0], value: term[1], is_not: false }
+      }),
+      words: [],
+    },
+    call.page(),
+    call.page_size(),
+    limits,
+  )
+}
+
+def _list(call) {
+  var context = call.context()
+  var repository = home_in(call)
+  var terms = _search_in(call)
+  var limits = {}
+  var milestone = call.query('milestone')
+
+  for name, term in {
+    assignee: 'assignee',
+    creator: 'author',
+    mentioned: 'mentions',
+  } {
+    if !call.query(name).is_empty() {
+      terms.append([term, call.query(name)])
+    }
+  }
+
+  if milestone == '*' or milestone == 'none' {
+    terms.append(['milestone', milestone])
+  } else if !milestone.is_empty() {
+    if !milestone.match('/^[0-9]{1,10}$/') {
+      raise Invalid('milestone must be a number, * or none.', 'milestone')
+    }
+
+    limits['milestone'] = milestones.numbered(
+      context,
+      repository,
+      milestone.to_number(),
+    )
+  }
+
+  _give_page(call, _find(call, repository, terms, limits), false)
+}
+
+# Lists issues in several repositories. `limits` is the same as in
+# `issue_search.find()`.
+def _list_many(call, limits) {
+  var terms = _search_in(call)
+
+  using call.choice('filter', _FILTERS, 'assigned') {
+    when 'assigned' {
+      terms.append(['assignee', '@me'])
+    }
+    when 'created' {
+      terms.append(['author', '@me'])
+    }
+    when 'mentioned' {
+      terms.append(['mentions', '@me'])
+    }
+    when 'subscribed' {
+      limits['is_subscribed'] = true
+    }
+    when 'repos', 'all' {
+      limits['is_mine'] = true
+    }
+  }
+
+  _give_page(call, _find(call, nil, terms, limits), true)
+}
+
+# Changes.
+
+def _create(call) {
+  var given = {}
+
+  for name, value in call.given {
+    if value != nil {
+      given[name] = value
+    }
+  }
+
+  give_issue(call, issues.create(call.context(), home_in(call), given))
+}
+
+def _check_state(given) {
+  var state = given.get('state', nil)
+  var reason = given.get('state_reason', nil)
+  var reasons = issues.REASONS.keys() + ['reopened']
+
+  if state != nil and !['open', 'closed'].contains(state) {
+    raise Invalid('state must be open or closed.', 'state')
+  }
+
+  if reason != nil and !reasons.contains(reason) {
+    raise Invalid('state_reason must be ${either(reasons)}.', 'state_reason')
+  }
+
+  if reason != nil and
+      state != nil and
+      (reason == 'reopened') != (state == 'open') {
+    raise Invalid(
+      "state_reason ${reason} doesn't match the state ${state}.",
+      'state_reason',
+    )
+  }
+}
+
+# All changes are made together or not at all.
+def _edit(call) {
+  var context = call.context()
+  var issue = issue_in(call)
+  var given = call.given
+  var state = given.get('state', nil)
+  var reason = given.get('state_reason', nil)
+  var details = {}
+
+  _check_state(given)
+
+  if given.get('title', nil) != nil {
+    details['title'] = given.title
+  }
+
+  if given.contains('body') {
+    details['body'] = given.body
+  }
+
+  db.write(context.db, @(_conn) {
+    if !details.is_empty() {
+      issues.edit(context, issue, details)
+    }
+
+    if given.get('labels', nil) != nil {
+      triage.set_labels(context, issue, given.labels)
+    }
+
+    if given.get('assignees', nil) != nil {
+      triage.set_assignees(context, issue, given.assignees)
+    }
+
+    if given.contains('milestone') {
+      triage.set_milestone(context, issue, given.milestone)
+    }
+
+    if given.contains('due_on') {
+      triage.set_due_date(context, issue, given.due_on)
+    }
+
+    var original = given.get('issue', nil) == nil
+        ? nil
+        : issue_links.written_as(context, issue.repository, given.issue)
+
+    if original != nil {
+      issue_links.mark_duplicate(context, issue, original)
+    } else if given.contains('issue') {
+      issue_links.unmark_duplicate(context, issue)
+    }
+
+    if state == 'open' {
+      issues.reopen(context, issue)
+    } else if state == 'closed' or (reason != nil and !issue.is_open()) {
+      issues.close(context, issue, reason, original)
+    }
+  })
+
+  give_issue(call, issue)
+}
+
+def _lock(call) {
+  var name = call.given.get('lock_reason', nil)
+  var reason = nil
+
+  if name != nil {
+    for id, each in LOCK_REASONS {
+      if each == name {
+        reason = id
+      }
+    }
+
+    if reason == nil {
+      raise Invalid(
+        'lock_reason must be ${either(LOCK_REASONS.values())}.',
+        'lock_reason',
+      )
+    }
+  }
+
+  issues.lock(call.context(), issue_in(call), reason)
+  call.give_nothing()
+}
+
+def _transfer(call) {
+  var context = call.context()
+  var issue = issue_in(call)
+  var parts = call.given.repository.split('/')
+
+  if parts.length() == 1 {
+    parts = [issue.repository.owner.name, parts[0]]
+  }
+
+  issues.transfer(
+    context,
+    issue,
+    repositories.named(context, parts[0], parts[parts.length() - 1]),
+  )
+  give_issue(call, issue)
+}
+
+# Assignees.
+
+def _check_assignee(call, issue) {
+  var repository = issue == nil ? repository_in(call) : issue.repository
+  var name = call.param('name').lower()
+
+  if !triage
+      .matching(call.context(), repository, issue, name, 100)
+      .some(@(account) => account.lower_name == name) {
+    raise NotFound('${call.param("name")} can\'t be assigned.')
+  }
+
+  call.give_nothing()
+}
+
+# Other issues.
+
+# An issue that the caller sends the ID of.
+def _other(call, id, field) {
+  var issue = issues.by_id(call.context(), id)
+
+  if issue == nil or
+      issue.repository.is_deleted() or
+      !access.can(call.context(), issue.repository, 'read') {
+    raise Invalid("The issue with the ID ${id} doesn't exist.", field)
+  }
+
+  return issue
+}
+
+def _give_linked(call, list) {
+  var page = call.page()
+  var size = call.page_size()
+  var records = call.part_of(list, page, size)
+
+  issues.add_details(call.context(), records)
+  _give_page(call, {
+    records,
+    page,
+    pages: (list.length() / size).ceil().max(1),
+  }, true)
+}
+
+def _show_parent(call) {
+  var above = issue_links.of(call.context(), issue_in(call)).above
+
+  if above == nil {
+    raise NotFound("This issue doesn't have a parent issue.")
+  }
+
+  give_issue(call, above)
+}
+
+def _add_child(call) {
+  var issue = issue_in(call)
+
+  issue_links.add_child(
+    call.context(),
+    issue,
+    _other(call, call.given.sub_issue_id, 'sub_issue_id'),
+    call.given.get('replace_parent', false) == true,
+  )
+  give_issue(call, issue)
+}
+
+def _remove_child(call) {
+  var issue = issue_in(call)
+  var child = _other(call, call.given.sub_issue_id, 'sub_issue_id')
+
+  if !issue_links.remove_child(call.context(), issue, child) {
+    raise NotFound('Child issue not found.')
+  }
+
+  give_issue(call, issue)
+}
+
+def _move_child(call) {
+  var context = call.context()
+  var issue = issue_in(call)
+  var given = call.given
+  var child = _other(call, given.sub_issue_id, 'sub_issue_id')
+  var after_id = given.get('after_id', nil)
+  var before_id = given.get('before_id', nil)
+
+  if (after_id == nil) == (before_id == nil) {
+    raise Invalid('Send either after_id or before_id.', 'after_id')
+  }
+
+  if before_id != nil {
+    var ids = issue_links
+        .of(context, issue)
+        .children
+        .map(@(each) => each.id)
+        .filter(@(id) => id != child.id)
+    var position = ids.index_of(before_id)
+
+    if position < 0 {
+      raise NotFound('Child issue not found.')
+    }
+
+    after_id = position == 0 ? nil : ids[position - 1]
+  }
+
+  issue_links.move_child(
+    context,
+    issue,
+    child,
+    after_id == nil ? nil : _other(call, after_id, 'after_id'),
+  )
+  give_issue(call, issue)
+}
+
+def _add_blocker(call) {
+  var issue = issue_in(call)
+
+  issue_links.add_blocker(
+    call.context(),
+    issue,
+    _other(call, call.given.issue_id, 'issue_id'),
+  )
+  give_issue(call, issue)
+}
+
+def _remove_blocker(call) {
+  var issue = issue_in(call)
+  var blocker = issues.by_id(call.context(), call.id('id'))
+
+  if blocker == nil or
+      !issue_links.remove_blocker(call.context(), issue, blocker) {
+    raise NotFound('Blocking issue not found.')
+  }
+
+  give_issue(call, issue)
+}
+
+# Events.
+
+def _list_timeline(call) {
+  var context = call.context()
+  var issue = issue_in(call)
+  var page = call.page()
+  var size = call.page_size()
+
+  call.give_page({
+    records: of_timeline(
+      call,
+      issue.repository,
+      timeline.read(context, issue.id, (page - 1) * size, size),
+    ),
+    page,
+    pages: (timeline.count(context, issue.id) / size).ceil().max(1),
+  })
+}
+
+# Notifications about an issue.
+
+/**
+ * Responds with whether the caller gets notifications about an issue.
+ *
+ * @param Call call
+ * @param Issue issue
+ * @param string url: of the subscription
+ * @param ?string thread_url
+ */
+def give_subscription(call, issue, url: string, thread_url: ?string) {
+  var record = { standing: watches.standing(call.context(), issue), issue, url }
+
+  if thread_url != nil {
+    record['thread_url'] = thread_url
+  }
+
+  call.give(record)
+}
+
+def _give_own_subscription(call, issue) {
+  give_subscription(
+    call,
+    issue,
+    call.url(
+      '/repos/${issue.repository.path()}/issues/${issue.number}/subscription',
+    ),
+  )
+}
+
+var _LIST = {
+  state: 'open, closed or all. Defaults to open.',
+  labels: 'Names separated by commas. An issue needs all of them.',
+  sort: 'created, updated or comments. Defaults to created.',
+  direction: 'asc or desc. Defaults to desc.',
+  since: 'Only issues that were changed after this date and time',
+}
+var _OWN_LIST = _LIST.clone()
+
+_OWN_LIST.extend({
+  filter: 'assigned, created, mentioned, subscribed, or all for every issue in your repositories. Defaults to assigned.',
+})
+
+var _REPOSITORY_LIST = _LIST.clone()
+
+_REPOSITORY_LIST.extend({
+  milestone: 'Number of a milestone, * for any, or none',
+  assignee: 'Username, * for anyone, or none',
+  creator: 'Username of the author',
+  mentioned: 'Username of someone who is mentioned',
+})
+
+var _BODY = { type: 'string', about: 'Description in Markdown' }
+var _LABELS = { type: 'string[]', about: 'Names of labels' }
+var _ASSIGNEES = {
+  type: 'string[]',
+  about: 'Usernames of up to ${triage.MOST_ASSIGNEES} people',
+}
+var _DUE_ON = { type: 'string', about: 'Due date, such as 2026-12-31' }
+var _SUB_ISSUE = {
+  type: 'integer',
+  about: 'ID of the child issue. This is not its number.',
+  needed: true,
+}
+
+/**
+ * The fields that change a subscription.
+ *
+ * @type dict
+ */
+var SUBSCRIBE = {
+  ignored: {
+    type: 'boolean',
+    about: 'Set to true to turn notifications off. Defaults to false.',
+  },
+}
+
+/**
+ * @type list
+ */
+var ENDPOINTS = [
+  Endpoint('GET', '/issues', {
+    about: 'List your issues in all repositories',
+    scope: 'repo:read',
+    query: _OWN_LIST,
+    gives: ISSUE,
+    is_list: true,
+    is_paged: true,
+    run: @(call) => _list_many(call, {}),
+  }),
+
+  Endpoint('GET', '/user/issues', {
+    about: 'List your issues in your own repositories and the ones you were added to',
+    scope: 'repo:read',
+    query: _OWN_LIST,
+    gives: ISSUE,
+    is_list: true,
+    is_paged: true,
+    run: @(call) => _list_many(call, { is_mine: true }),
+  }),
+
+  Endpoint('GET', '/orgs/:org/issues', {
+    about: 'List your issues in the repositories of an organization',
+    scope: 'repo:read',
+    query: _OWN_LIST,
+    gives: ISSUE,
+    is_list: true,
+    is_paged: true,
+    run: @(call) => _list_many(call, { owner: organization_in(call) }),
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/issues', {
+    about: 'List the issues of a repository',
+    is_open: true,
+    query: _REPOSITORY_LIST,
+    gives: ISSUE,
+    is_list: true,
+    is_paged: true,
+    run: _list,
+  }),
+
+  Endpoint('POST', '/repos/:owner/:repo/issues', {
+    about: 'Open an issue. Labels, assignees, the milestone and the due date are ignored without triage access.',
+    scope: 'repo:write',
+    takes: {
+      title: { type: 'string', about: 'Title', needed: true },
+      body: _BODY,
+      labels: _LABELS,
+      assignees: _ASSIGNEES,
+      milestone: { type: 'integer', about: 'Number of a milestone' },
+      due_on: _DUE_ON,
+    },
+    gives: ISSUE,
+    status: 201,
+    run: _create,
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/issues/:number', {
+    about: 'Get an issue',
+    is_open: true,
+    gives: ISSUE,
+    run: @(call) => give_issue(call, issue_in(call)),
+  }),
+
+  Endpoint('PATCH', '/repos/:owner/:repo/issues/:number', {
+    about: 'Update, close or reopen an issue',
+    scope: 'repo:write',
+    takes: {
+      title: { type: 'string', about: 'Title' },
+      body: _BODY,
+      state: { type: 'string', about: 'open or closed' },
+      state_reason: {
+        type: 'string',
+        about: 'completed, not_planned or duplicate to close it, reopened to open it. Defaults to completed.',
+      },
+      duplicate_of: {
+        type: 'string',
+        about: 'The issue that this one is a duplicate of, such as 12 or ada/engine#12, or null for none',
+        known_as: 'issue',
+      },
+      labels: {
+        type: 'string[]',
+        about: 'Names of all labels of the issue. Others are removed.',
+      },
+      assignees: {
+        type: 'string[]',
+        about: 'Usernames of all assignees. Others are removed.',
+      },
+      milestone: {
+        type: 'integer',
+        about: 'Number of a milestone, or null for none',
+      },
+      due_on: {
+        type: 'string',
+        about: 'Due date, such as 2026-12-31, or null for none',
+      },
+    },
+    gives: ISSUE,
+    run: _edit,
+  }),
+
+  Endpoint('DELETE', '/repos/:owner/:repo/issues/:number', {
+    about: 'Delete an issue with its comments',
+    scope: 'repo:admin',
+    status: 204,
+    run: @(call) {
+      issues.delete(call.context(), issue_in(call))
+      call.give_nothing()
+    },
+  }),
+
+  Endpoint('POST', '/repos/:owner/:repo/issues/:number/transfer', {
+    about: 'Move an issue to another repository of the same owner',
+    scope: 'repo:write',
+    takes: {
+      repository: {
+        type: 'string',
+        about: 'New repository, such as ada/engine',
+        needed: true,
+      },
+    },
+    gives: ISSUE,
+    run: _transfer,
+  }),
+
+  Endpoint('PUT', '/repos/:owner/:repo/issues/:number/lock', {
+    about: 'Lock a conversation. Only people with write access can comment then.',
+    scope: 'repo:write',
+    takes: {
+      lock_reason: {
+        type: 'string',
+        about: '${either(LOCK_REASONS.values())}',
+      },
+    },
+    status: 204,
+    run: _lock,
+  }),
+
+  Endpoint('DELETE', '/repos/:owner/:repo/issues/:number/lock', {
+    about: 'Unlock a conversation',
+    scope: 'repo:write',
+    status: 204,
+    run: @(call) {
+      issues.unlock(call.context(), issue_in(call))
+      call.give_nothing()
+    },
+  }),
+
+  Endpoint('PUT', '/repos/:owner/:repo/issues/:number/pin', {
+    about: 'Pin an issue above the list of issues',
+    scope: 'repo:write',
+    status: 204,
+    run: @(call) {
+      issues.pin(call.context(), issue_in(call))
+      call.give_nothing()
+    },
+  }),
+
+  Endpoint('DELETE', '/repos/:owner/:repo/issues/:number/pin', {
+    about: 'Unpin an issue',
+    scope: 'repo:write',
+    status: 204,
+    run: @(call) {
+      issues.unpin(call.context(), issue_in(call))
+      call.give_nothing()
+    },
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/assignees', {
+    about: 'List the people who can be assigned to issues',
+    scope: 'repo:read',
+    gives: shapes.PERSON_BRIEF,
+    is_list: true,
+    is_paged: true,
+    run: @(call) {
+      call.give_page(
+        triage.assignable(
+          call.context(),
+          repository_in(call),
+          nil,
+          call.page(),
+          call.page_size(),
+        ),
+      )
+    },
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/assignees/:name', {
+    about: 'Check if a user can be assigned to issues',
+    scope: 'repo:read',
+    status: 204,
+    run: @(call) => _check_assignee(call, nil),
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/issues/:number/assignees/:name', {
+    about: 'Check if a user can be assigned to an issue. The author and people who commented can always be assigned.',
+    scope: 'repo:read',
+    status: 204,
+    run: @(call) => _check_assignee(call, issue_in(call)),
+  }),
+
+  Endpoint('POST', '/repos/:owner/:repo/issues/:number/assignees', {
+    about: 'Assign people to an issue',
+    scope: 'repo:write',
+    takes: {
+      assignees: { type: 'string[]', about: 'Usernames', needed: true },
+    },
+    gives: ISSUE,
+    status: 201,
+    run: @(call) {
+      var issue = issue_in(call)
+
+      triage.change_assignees(call.context(), issue, call.given.assignees, [])
+      give_issue(call, issue)
+    },
+  }),
+
+  Endpoint('DELETE', '/repos/:owner/:repo/issues/:number/assignees', {
+    about: 'Remove people from an issue',
+    scope: 'repo:write',
+    takes: {
+      assignees: { type: 'string[]', about: 'Usernames', needed: true },
+    },
+    gives: ISSUE,
+    run: @(call) {
+      var issue = issue_in(call)
+
+      triage.change_assignees(call.context(), issue, [], call.given.assignees)
+      give_issue(call, issue)
+    },
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/issues/:number/parent', {
+    about: 'Get the parent of an issue',
+    is_open: true,
+    gives: ISSUE,
+    run: _show_parent,
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/issues/:number/sub_issues', {
+    about: 'List the child issues of an issue',
+    is_open: true,
+    gives: ISSUE,
+    is_list: true,
+    is_paged: true,
+    run: @(call) {
+      _give_linked(
+        call,
+        issue_links.of(call.context(), issue_in(call)).children,
+      )
+    },
+  }),
+
+  Endpoint('POST', '/repos/:owner/:repo/issues/:number/sub_issues', {
+    about: 'Add a child issue',
+    scope: 'repo:write',
+    takes: {
+      sub_issue_id: _SUB_ISSUE,
+      replace_parent: {
+        type: 'boolean',
+        about: 'Set to true to move the child issue if it already has a parent',
+      },
+    },
+    gives: ISSUE,
+    status: 201,
+    run: _add_child,
+  }),
+
+  Endpoint('DELETE', '/repos/:owner/:repo/issues/:number/sub_issue', {
+    about: 'Remove a child issue from its parent. The issue itself is kept.',
+    scope: 'repo:write',
+    takes: { sub_issue_id: _SUB_ISSUE },
+    gives: ISSUE,
+    run: _remove_child,
+  }),
+
+  Endpoint('PATCH', '/repos/:owner/:repo/issues/:number/sub_issues/priority', {
+    about: 'Move a child issue to another position',
+    scope: 'repo:write',
+    takes: {
+      sub_issue_id: _SUB_ISSUE,
+      after_id: {
+        type: 'integer',
+        about: 'ID of the child issue to put it after',
+      },
+      before_id: {
+        type: 'integer',
+        about: 'ID of the child issue to put it before',
+      },
+    },
+    gives: ISSUE,
+    run: _move_child,
+  }),
+
+  Endpoint(
+    'GET',
+    '/repos/:owner/:repo/issues/:number/dependencies/blocked_by',
+    {
+      about: 'List the issues that block an issue',
+      is_open: true,
+      gives: ISSUE,
+      is_list: true,
+      is_paged: true,
+      run: @(call) {
+        _give_linked(
+          call,
+          issue_links.of(call.context(), issue_in(call)).blocked_by,
+        )
+      },
+    },
+  ),
+
+  Endpoint(
+    'POST',
+    '/repos/:owner/:repo/issues/:number/dependencies/blocked_by',
+    {
+      about: 'Mark an issue as blocked by another one',
+      scope: 'repo:write',
+      takes: {
+        issue_id: {
+          type: 'integer',
+          about: 'ID of the issue that blocks it. This is not its number.',
+          needed: true,
+        },
+      },
+      gives: ISSUE,
+      status: 201,
+      run: _add_blocker,
+    },
+  ),
+
+  Endpoint(
+    'DELETE',
+    '/repos/:owner/:repo/issues/:number/dependencies/blocked_by/:id',
+    {
+      about: 'Remove a blocking issue by its ID',
+      scope: 'repo:write',
+      gives: ISSUE,
+      run: _remove_blocker,
+    },
+  ),
+
+  Endpoint('GET', '/repos/:owner/:repo/issues/:number/dependencies/blocking', {
+    about: 'List the issues that an issue blocks',
+    is_open: true,
+    gives: ISSUE,
+    is_list: true,
+    is_paged: true,
+    run: @(call) {
+      _give_linked(
+        call,
+        issue_links.of(call.context(), issue_in(call)).blocking,
+      )
+    },
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/issues/:number/duplicates', {
+    about: 'List the duplicates of an issue',
+    is_open: true,
+    gives: ISSUE,
+    is_list: true,
+    is_paged: true,
+    run: @(call) {
+      _give_linked(
+        call,
+        issue_links.of(call.context(), issue_in(call)).duplicates,
+      )
+    },
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/issues/:number/timeline', {
+    about: 'List the comments and events of an issue',
+    is_open: true,
+    gives: issue_shapes.TIMELINE_ENTRY,
+    is_list: true,
+    is_paged: true,
+    run: _list_timeline,
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/issues/:number/events', {
+    about: 'List the events of an issue',
+    is_open: true,
+    gives: issue_shapes.EVENT,
+    is_list: true,
+    is_paged: true,
+    run: @(call) {
+      var list = timeline.listed(
+        call.context(),
+        issue_in(call).id,
+        call.page(),
+        call.page_size(),
+      )
+
+      list['records'] = of_events(call, list.records)
+      call.give_page(list)
+    },
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/issues/events', {
+    about: 'List the events of all issues in a repository, with the latest first',
+    is_open: true,
+    gives: issue_shapes.EVENT,
+    is_list: true,
+    is_paged: true,
+    run: @(call) {
+      var list = timeline.in_repository(
+        call.context(),
+        home_in(call),
+        call.page(),
+        call.page_size(),
+      )
+
+      list['records'] = of_events(call, list.records, true)
+      call.give_page(list)
+    },
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/issues/events/:id', {
+    about: 'Get an event',
+    is_open: true,
+    gives: issue_shapes.EVENT,
+    run: @(call) {
+      var event = timeline.find(call.context(), home_in(call), call.id('id'))
+
+      call.give(of_events(call, [event], true)[0])
+    },
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/issues/:number/subscription', {
+    about: 'Check if you get notifications about an issue',
+    scope: 'repo:read',
+    gives: issue_shapes.SUBSCRIPTION,
+    run: @(call) => _give_own_subscription(call, issue_in(call)),
+  }),
+
+  Endpoint('PUT', '/repos/:owner/:repo/issues/:number/subscription', {
+    about: 'Turn notifications about an issue on or off',
+    scope: 'repo:read',
+    takes: SUBSCRIBE,
+    gives: issue_shapes.SUBSCRIPTION,
+    run: @(call) {
+      var issue = issue_in(call)
+
+      watches.set_subscription(
+        call.context(),
+        issue,
+        call.given.get('ignored', false) != true,
+      )
+      _give_own_subscription(call, issue)
+    },
+  }),
+
+  Endpoint('DELETE', '/repos/:owner/:repo/issues/:number/subscription', {
+    about: 'Turn notifications about an issue off until you take part or are mentioned again',
+    scope: 'repo:read',
+    status: 204,
+    run: @(call) {
+      watches.set_subscription(call.context(), issue_in(call), false)
+      call.give_nothing()
+    },
+  }),
+]

@@ -1,0 +1,462 @@
+/**
+ * @module app.api.notifications
+ *
+ * Endpoints for notifications, for watching repositories and for blocking
+ * users.
+ */
+
+import ..dates
+import ..domain.blocks
+import ..domain.notifications
+import ..domain.watches
+import ..errors { Invalid, NotFound }
+import ..words { either }
+import .endpoint { Endpoint }
+import .issue_shapes { SUBSCRIPTION, THREAD, WATCH }
+import .issues { SUBSCRIBE, give_subscription }
+import .organizations { organization_in }
+import .people { person_in }
+import .repositories { described, repository_in }
+import .shapes
+
+# The longest page of notifications, the same as on GitHub.
+var _MOST = 50
+
+def _give_threads(call, list) {
+  var homes = {}
+
+  for home in described(
+    call,
+    _unique(list.records.map(@(notification) => notification.repository)),
+  ) {
+    homes[home.repository.id] = home
+  }
+
+  list['records'] = list.records.map(@(notification) {
+    return { notification, home: homes[notification.repository_id] }
+  })
+  call.give_page(list)
+}
+
+def _unique(repositories) {
+  var found = {}
+
+  for repository in repositories {
+    found[repository.id] = repository
+  }
+
+  return found.values()
+}
+
+def _list(call, repository) {
+  var otherwise = call.query('all') == 'true' ? 'inbox' : 'unread'
+
+  _give_threads(
+    call,
+    notifications.listed(call.context(), {
+      view: call.choice('view', notifications.VIEWS.keys(), otherwise),
+      filter: call.query('participating') == 'true' ? 'participating' : nil,
+      repository,
+      since: call.moment('since'),
+      before: call.moment('before'),
+      page: call.page(),
+      size: call.page_size(_MOST),
+    }),
+  )
+}
+
+def _read_all(call, repository) {
+  var value = call.given.get('last_read_at', nil)
+  var until = dates.moment(value)
+
+  if until == nil and value != nil {
+    raise Invalid(
+      'last_read_at must be a date and time, such as 2026-01-31T09:30:00Z.',
+      'last_read_at',
+    )
+  }
+
+  notifications.change_all(call.context(), 'read', repository, until)
+  call.give_nothing(205)
+}
+
+def _thread_in(call) {
+  return notifications.find(call.context(), call.id('id'))
+}
+
+def _show(call) {
+  var notification = _thread_in(call)
+
+  call.give({
+    notification,
+    home: described(call, [notification.repository])[0],
+  })
+}
+
+# Without any fields, the notification is marked as read, like GitHub does.
+def _change(call) {
+  var context = call.context()
+  var ids = [_thread_in(call).id]
+  var given = call.given
+  var has_changed = false
+
+  for name, actions in {
+    unread: ['unread', 'read'],
+    done: ['done', 'undone'],
+    saved: ['save', 'unsave'],
+  } {
+    if given.get(name, nil) != nil {
+      notifications.change(context, ids, actions[given[name] ? 0 : 1])
+      has_changed = true
+    }
+  }
+
+  if !has_changed {
+    notifications.change(context, ids, 'read')
+  }
+
+  call.give_nothing(205)
+}
+
+# The issue of the notification in the path.
+def _subject_in(call) {
+  var notification = _thread_in(call)
+
+  if notification.issue == nil {
+    raise NotFound('Only notifications about issues have a subscription.')
+  }
+
+  notification.issue.repository = notification.repository
+
+  return notification.issue
+}
+
+def _give_thread_subscription(call, issue) {
+  var here = call.url('/notifications/threads/${call.id("id")}')
+
+  give_subscription(call, issue, '${here}/subscription', here)
+}
+
+# Watching.
+
+def _give_watch(call, repository) {
+  var watch = watches.of(call.context(), repository)
+
+  if watch.created_at == nil {
+    raise NotFound("You aren't watching this repository.")
+  }
+
+  call.give({ watch, repository })
+}
+
+def _watch(call) {
+  var given = call.given
+  var repository = repository_in(call)
+  var events = given.get('events', nil)
+  var is_ignored = given.get('ignored', false) == true
+
+  if given.get('subscribed', nil) == false and !is_ignored {
+    raise Invalid(
+      'Set ignored to true to get no notifications, or delete the subscription to stop watching.',
+      'subscribed',
+    )
+  }
+
+  watches.set(
+    call.context(),
+    repository,
+    is_ignored
+        ? 'ignore'
+        : events == nil or events.is_empty()
+        ? 'all'
+        : 'custom',
+    events,
+  )
+  _give_watch(call, repository)
+}
+
+# Responds with the repositories in a list of `Watch`.
+def _give_watched(call, list) {
+  list['records'] = described(
+    call,
+    list.records.map(@(watch) => watch.repository),
+  )
+  call.give_page(list)
+}
+
+# Blocking.
+
+def _blocks_at(path, name, scope, find) {
+  return [
+    Endpoint('GET', '${path}/blocks', {
+      about: 'List the users that ${name} blocked',
+      scope: scope[0],
+      gives: shapes.PERSON_BRIEF,
+      is_list: true,
+      is_paged: true,
+      run: @(call) {
+        var list = blocks.of(
+          call.context(),
+          find(call),
+          call.page(),
+          call.page_size(),
+        )
+
+        list['records'] = list.records.map(@(block) => block.blocked)
+        call.give_page(list)
+      },
+    }),
+
+    Endpoint('GET', '${path}/blocks/:name', {
+      about: 'Check if ${name} blocked a user',
+      scope: scope[0],
+      status: 204,
+      run: @(call) {
+        if !blocks.has(call.context(), find(call), person_in(call)) {
+          raise NotFound('${call.param("name")} isn\'t blocked.')
+        }
+
+        call.give_nothing()
+      },
+    }),
+
+    Endpoint('PUT', '${path}/blocks/:name', {
+      about: 'Block a user. They can\'t open issues or comment then.',
+      scope: scope[1],
+      status: 204,
+      run: @(call) {
+        blocks.add(call.context(), find(call), person_in(call))
+        call.give_nothing()
+      },
+    }),
+
+    Endpoint('DELETE', '${path}/blocks/:name', {
+      about: 'Unblock a user',
+      scope: scope[1],
+      status: 204,
+      run: @(call) {
+        blocks.remove(call.context(), find(call), person_in(call))
+        call.give_nothing()
+      },
+    }),
+  ]
+}
+
+var _FILTERS = {
+  all: 'Set to true to include notifications that you read',
+  view: '${either(notifications.VIEWS.keys())}. Replaces all.',
+  participating: 'Set to true for issues that you take part in or are mentioned in',
+  since: 'Only notifications that were updated after this date and time',
+  before: 'Only notifications that were updated before this date and time',
+}
+var _READ_ALL = {
+  last_read_at: {
+    type: 'string',
+    about: 'Only notifications that were updated before this date and time. Defaults to now.',
+  },
+}
+
+/**
+ * @type list
+ */
+var ENDPOINTS = [
+      Endpoint('GET', '/notifications', {
+        about: 'List your notifications',
+        scope: 'repo:read',
+        query: _FILTERS,
+        gives: THREAD,
+        is_list: true,
+        is_paged: true,
+        run: @(call) => _list(call, nil),
+      }),
+
+      Endpoint('PUT', '/notifications', {
+        about: 'Mark all notifications as read',
+        scope: 'repo:read',
+        takes: _READ_ALL,
+        status: 205,
+        run: @(call) => _read_all(call, nil),
+      }),
+
+      Endpoint('GET', '/repos/:owner/:repo/notifications', {
+        about: 'List your notifications about a repository',
+        scope: 'repo:read',
+        query: _FILTERS,
+        gives: THREAD,
+        is_list: true,
+        is_paged: true,
+        run: @(call) => _list(call, repository_in(call)),
+      }),
+
+      Endpoint('PUT', '/repos/:owner/:repo/notifications', {
+        about: 'Mark all notifications about a repository as read',
+        scope: 'repo:read',
+        takes: _READ_ALL,
+        status: 205,
+        run: @(call) => _read_all(call, repository_in(call)),
+      }),
+
+      Endpoint('GET', '/notifications/threads/:id', {
+        about: 'Get a notification',
+        scope: 'repo:read',
+        gives: THREAD,
+        run: _show,
+      }),
+
+      Endpoint('PATCH', '/notifications/threads/:id', {
+        about: 'Mark a notification as read, or change it',
+        scope: 'repo:read',
+        takes: {
+          unread: {
+            type: 'boolean',
+            about: 'Set to true to mark it as unread',
+          },
+          done: { type: 'boolean', about: 'Set to true to mark it as done' },
+          saved: { type: 'boolean', about: 'Set to true to save it' },
+        },
+        status: 205,
+        run: _change,
+      }),
+
+      Endpoint('DELETE', '/notifications/threads/:id', {
+        about: 'Mark a notification as done',
+        scope: 'repo:read',
+        status: 204,
+        run: @(call) {
+          notifications.change(call.context(), [_thread_in(call).id], 'done')
+          call.give_nothing()
+        },
+      }),
+
+      Endpoint('GET', '/notifications/threads/:id/subscription', {
+        about: 'Check if you get more notifications about an issue',
+        scope: 'repo:read',
+        gives: SUBSCRIPTION,
+        run: @(call) => _give_thread_subscription(call, _subject_in(call)),
+      }),
+
+      Endpoint('PUT', '/notifications/threads/:id/subscription', {
+        about: 'Turn notifications about an issue on or off',
+        scope: 'repo:read',
+        takes: SUBSCRIBE,
+        gives: SUBSCRIPTION,
+        run: @(call) {
+          var issue = _subject_in(call)
+
+          watches.set_subscription(
+            call.context(),
+            issue,
+            call.given.get('ignored', false) != true,
+          )
+          _give_thread_subscription(call, issue)
+        },
+      }),
+
+      Endpoint('DELETE', '/notifications/threads/:id/subscription', {
+        about: 'Turn notifications about an issue off until you take part or are mentioned again',
+        scope: 'repo:read',
+        status: 204,
+        run: @(call) {
+          watches.set_subscription(call.context(), _subject_in(call), false)
+          call.give_nothing()
+        },
+      }),
+
+      Endpoint('GET', '/repos/:owner/:repo/subscribers', {
+        about: 'List the people who watch a repository',
+        is_open: true,
+        gives: shapes.PERSON_BRIEF,
+        is_list: true,
+        is_paged: true,
+        run: @(call) {
+          var list = watches.watchers(
+            call.context(),
+            repository_in(call),
+            call.page(),
+            call.page_size(),
+          )
+
+          list['records'] = list.records.map(@(watch) => watch.account)
+          call.give_page(list)
+        },
+      }),
+
+      Endpoint('GET', '/repos/:owner/:repo/subscription', {
+        about: 'Get how you watch a repository',
+        scope: 'repo:read',
+        gives: WATCH,
+        run: @(call) => _give_watch(call, repository_in(call)),
+      }),
+
+      Endpoint('PUT', '/repos/:owner/:repo/subscription', {
+        about: 'Watch or ignore a repository',
+        scope: 'repo:read',
+        takes: {
+          subscribed: {
+            type: 'boolean',
+            about: 'Set to true to get notifications. This is the default.',
+          },
+          ignored: {
+            type: 'boolean',
+            about: 'Set to true to get no notifications, not even mentions',
+          },
+          events: {
+            type: 'string[]',
+            about: '${either(watches.EVENTS.keys())}. Defaults to everything.',
+          },
+        },
+        gives: WATCH,
+        run: _watch,
+      }),
+
+      Endpoint('DELETE', '/repos/:owner/:repo/subscription', {
+        about: 'Stop watching or ignoring a repository',
+        scope: 'repo:read',
+        status: 204,
+        run: @(call) {
+          watches.set(call.context(), repository_in(call), 'participating', nil)
+          call.give_nothing()
+        },
+      }),
+
+      Endpoint('GET', '/user/subscriptions', {
+        about: 'List the repositories you watch',
+        scope: 'repo:read',
+        gives: shapes.REPOSITORY,
+        is_list: true,
+        is_paged: true,
+        run: @(call) {
+          _give_watched(
+            call,
+            watches.watched(call.context(), call.page(), call.page_size()),
+          )
+        },
+      }),
+
+      Endpoint('GET', '/users/:name/subscriptions', {
+        about: 'List the repositories that a user watches',
+        is_open: true,
+        gives: shapes.REPOSITORY,
+        is_list: true,
+        is_paged: true,
+        run: @(call) {
+          _give_watched(
+            call,
+            watches.watched_by(
+              call.context(),
+              person_in(call),
+              call.page(),
+              call.page_size(),
+            ),
+          )
+        },
+      }),
+    ] +
+    _blocks_at('/user', 'you', [
+      'account:read',
+      'account:write',
+    ], @(call) => call.account) +
+    _blocks_at('/orgs/:org', 'an organization', [
+      'org:admin',
+      'org:admin',
+    ], organization_in)

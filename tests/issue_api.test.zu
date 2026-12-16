@@ -1,0 +1,1323 @@
+import http
+import json
+import test { * }
+
+import ..app.db
+import ..app.dates
+import ..app.domain.access_tokens
+import ..app.domain.collaborators
+import ..app.domain.comments
+import ..app.domain.commit_comments
+import ..app.domain.edits
+import ..app.domain.issues
+import ..app.domain.organizations
+import ..app.domain.releases
+import ..app.domain.repositories
+import ._support.api { check_answer }
+import ._support.databases { TestDatabase, label, servers }
+import ._support.gitango { Gitango }
+import ._support.people { make, visitor, with_mail }
+import ._support.work { finish_jobs }
+
+for each in servers() {
+  var server = each
+
+  describe('The issue API on ${label(server)}', @{
+
+    var database = nil
+    var gitango = nil
+    var conn = nil
+    var settings = nil
+    var context = nil
+    var client = nil
+    var people = {}
+    var tokens = {}
+    var engine = nil
+    var here = '/repos/ada/engine'
+
+    var token_for = @(account, scopes) {
+      return access_tokens.make(context.acting(account), account, {
+        name: 'Test',
+        scopes,
+        days: 7,
+      }).token
+    }
+
+    # Sends a request as a user, or as a visitor if `who` is nil, and checks
+    # the response against the description.
+    var ask = @(who, method, path, body) {
+      var sent = {
+        headers: who == nil ? {} : { authorization: 'Bearer ${tokens[who]}' },
+      }
+
+      if body != nil {
+        sent['json'] = body
+      }
+
+      var answer = client.request(method, '/api/v1${path}', sent)
+
+      check_answer(method, path, answer)
+
+      return answer
+    }
+
+    # Sends a request and checks the status. Returns the response.
+    var expect_status = @(status, who, method, path, body) {
+      var answer = ask(who, method, path, body)
+
+      expect([
+        method,
+        path,
+        answer.status,
+        answer.status == status ? '' : answer.as_text(),
+      ])
+          .to_equal([method, path, status, ''])
+
+      return answer
+    }
+
+    # The decoded response of a successful request.
+    var got = @(who, method, path, body) {
+      var answer = ask(who, method, path, body)
+
+      expect([method, path, answer.status < 300 ? '' : answer.as_text()])
+          .to_equal([method, path, ''])
+
+      return json.decode(answer.as_text())
+    }
+
+    # One field of each item in a list.
+    var list = @(who, path, field) {
+      return got(who, 'GET', path).map(@(each) => each[field])
+    }
+
+    # The field of a validation error.
+    var wrong_field = @(who, method, path, body) {
+      return expect_status(
+        422,
+        who,
+        method,
+        path,
+        body,
+      ).as_dict().errors[0].field
+    }
+
+    var opened = @(who, title, more) {
+      var body = { title }
+
+      if more != nil {
+        body.extend(more)
+      }
+
+      return got(who, 'POST', '${here}/issues', body)
+    }
+
+    before_all(@{
+      database = TestDatabase(server)
+      settings = with_mail(database)
+      gitango = Gitango(
+        database.settings({
+          'mail.url': 'smtp://127.0.0.1:1',
+          'api.limit': '0',
+          'api.anonymous_limit': '0',
+        }),
+      )
+      conn = db.open(database.config())
+      client = http.HttpClient(gitango.url)
+    })
+
+    after_all(@{
+      if client != nil {
+        client.close()
+      }
+
+      if conn != nil {
+        conn.close()
+      }
+
+      if gitango != nil {
+        gitango.stop()
+      }
+
+      database.remove()
+    })
+
+    # Ada owns the repository, Brook can write, Casey can triage, and Devon can
+    # only read.
+    before_each(@{
+      for table in ['mails', 'jobs', 'rate_limits', 'held_names', 'accounts'] {
+        conn.delete(table)
+      }
+
+      context = visitor(conn, settings)
+      people = {}
+      tokens = {}
+
+      for name in ['ada', 'brook', 'casey', 'devon'] {
+        people[name] = make(context, name)
+        tokens[name] = token_for(people[name], [
+          'account:write',
+          'org:admin',
+          'repo:admin',
+        ])
+      }
+
+      var as_ada = context.acting(people.ada)
+
+      engine = repositories.create(as_ada, {
+        name: 'engine',
+        visibility: 'public',
+        readme: true,
+      })
+      collaborators.put(as_ada, engine, people.brook, 'write', people.ada)
+      collaborators.put(as_ada, engine, people.casey, 'triage', people.ada)
+      conn.delete('watches')
+    })
+
+    it('opens and shows issues', @{
+      got('brook', 'POST', '${here}/milestones', { title: 'Version 2' })
+
+      var issue = expect_status(201, 'brook', 'POST', '${here}/issues', {
+        title: 'The fan is too loud',
+        body: 'It starts at 40 °C.',
+        labels: ['bug', 'Help Wanted'],
+        assignees: ['casey'],
+        milestone: 1,
+        due_on: '2030-06-30',
+      }).as_dict()
+
+      expect([issue.number, issue.title, issue.body, issue.state])
+          .to_equal([1, 'The fan is too loud', 'It starts at 40 °C.', 'open'])
+      expect([issue.user.login, issue.author_association])
+          .to_equal(['brook', 'COLLABORATOR'])
+      expect(issue.labels.map(@(each) => [each.name, each.color]))
+          .to_equal([
+            ['bug', 'd73a4a'],
+            ['help wanted', '008672'],
+          ])
+      expect(issue.labels[1]['default']).to_be_true()
+      expect(issue.labels[1].url)
+          .to_end_with('/api/v1/repos/ada/engine/labels/help%20wanted')
+      expect(issue.assignee.login).to_be('casey')
+      expect([issue.milestone.title, issue.milestone.open_issues])
+          .to_equal(['Version 2', 1])
+      expect(issue.due_on).to_be('2030-06-30T00:00:00Z')
+      expect(issue.html_url).to_end_with('/ada/engine/issues/1')
+      expect(issue.contains('repository')).to_be_false()
+      expect(got(nil, 'GET', '${here}/issues/1')).to_equal(issue)
+      expect(ask(nil, 'GET', '${here}/issues/9').status).to_be(404)
+
+      # Readers can open issues, but not organize them.
+      var other = opened('devon', 'Support dark mode', {
+        labels: ['enhancement'],
+        assignees: ['ada'],
+        milestone: 1,
+        due_on: '2030-06-30',
+      })
+
+      expect([
+        other.number,
+        other.labels,
+        other.assignees,
+        other.milestone,
+        other.due_on,
+        other.author_association,
+      ])
+          .to_equal([2, [], [], nil, nil, 'NONE'])
+      expect(opened('ada', 'x').author_association).to_be('OWNER')
+    })
+
+    it('explains invalid issues', @{
+      var path = '${here}/issues'
+
+      expect(wrong_field('ada', 'POST', path, {})).to_be('title')
+      expect(wrong_field('ada', 'POST', path, { title: ' ' })).to_be('title')
+      expect(wrong_field('ada', 'POST', path, { title: 1 })).to_be('title')
+      expect(
+        wrong_field('ada', 'POST', path, {
+          title: 'x',
+          labels: ['no'],
+        }),
+      ).to_be('labels')
+      expect(
+        wrong_field('ada', 'POST', path, {
+          title: 'x',
+          assignees: ['devon'],
+        }),
+      ).to_be('assignees')
+      expect(wrong_field('ada', 'POST', path, { title: 'x', milestone: 4 }))
+          .to_be('milestone')
+      expect(wrong_field('ada', 'POST', path, { title: 'x', due_on: 'soon' }))
+          .to_be('due_on')
+      expect(got(nil, 'GET', path)).to_equal([])
+    })
+
+    it('lists and filters issues', @{
+      got('ada', 'POST', '${here}/milestones', { title: 'Version 2' })
+      opened('ada', 'One', {
+        labels: ['bug'],
+        assignees: ['brook'],
+      })
+      opened('devon', 'Two', { body: 'Ask @casey.' })
+      opened('ada', 'Three', {
+        labels: ['bug', 'question'],
+        milestone: 1,
+      })
+      got('ada', 'PATCH', '${here}/issues/1', { state: 'closed' })
+      got('casey', 'POST', '${here}/issues/2/comments', { body: 'Sure.' })
+
+      var numbers = @(query) => list(nil, '${here}/issues?${query}', 'number')
+
+      expect(numbers('')).to_equal([3, 2])
+      expect(numbers('direction=asc')).to_equal([2, 3])
+      expect(numbers('state=closed')).to_equal([1])
+      expect(numbers('state=all')).to_equal([3, 2, 1])
+      expect(numbers('state=all&sort=comments')).to_equal([2, 3, 1])
+      expect(numbers('state=all&sort=updated&direction=asc')[0]).to_be(3)
+      expect(numbers('state=all&labels=bug')).to_equal([3, 1])
+      expect(numbers('state=all&labels=bug,question')).to_equal([3])
+      expect(numbers('state=all&assignee=brook')).to_equal([1])
+      expect(numbers('assignee=none')).to_equal([3, 2])
+      expect(numbers('state=all&assignee=*')).to_equal([1])
+      expect(numbers('creator=devon')).to_equal([2])
+      expect(numbers('creator=nobody')).to_equal([])
+      expect(numbers('mentioned=casey')).to_equal([2])
+      expect(numbers('milestone=1')).to_equal([3])
+      expect(numbers('milestone=*')).to_equal([3])
+      expect(numbers('milestone=none')).to_equal([2])
+      expect(numbers('since=2001-01-01T00:00:00Z')).to_equal([3, 2])
+      expect(numbers('since=2090-01-01T00:00:00Z')).to_equal([])
+
+      for pair in [
+        ['state=x', 'state'],
+        ['sort=x', 'sort'],
+        ['direction=x', 'direction'],
+        ['since=yesterday', 'since'],
+        ['milestone=x', 'milestone'],
+      ] {
+        expect(wrong_field(nil, 'GET', '${here}/issues?${pair[0]}'))
+            .to_be(pair[1])
+      }
+
+      expect(ask(nil, 'GET', '${here}/issues?milestone=9').status).to_be(404)
+
+      var page = ask(nil, 'GET', '${here}/issues?state=all&per_page=2')
+
+      expect(json.decode(page.as_text()).length()).to_be(2)
+      expect(page.headers.get('link')).to_contain('page=2>; rel="next"')
+      expect(numbers('state=all&per_page=2&page=2')).to_equal([1])
+    })
+
+    it('updates, closes and reopens issues', @{
+      got('ada', 'POST', '${here}/milestones', { title: 'Version 2' })
+      opened('devon', 'Typo in the guide', { body: 'See page 4.' })
+
+      var path = '${here}/issues/1'
+      var issue = got('brook', 'PATCH', path, {
+        title: 'Typo in the setup guide',
+        labels: ['documentation'],
+        assignees: ['brook', 'casey'],
+        milestone: 1,
+        due_on: '2030-01-31',
+      })
+
+      expect([issue.title, issue.body, issue.milestone.number])
+          .to_equal(['Typo in the setup guide', 'See page 4.', 1])
+      expect(issue.assignees.map(@(person) => person.login))
+          .to_equal(['brook', 'casey'])
+
+      issue = got('brook', 'PATCH', path, {
+        body: nil,
+        labels: [],
+        assignees: ['casey'],
+        milestone: nil,
+        due_on: nil,
+      })
+
+      expect([issue.body, issue.labels, issue.milestone, issue.due_on])
+          .to_equal([nil, [], nil, nil])
+      expect(issue.assignees.map(@(person) => person.login)).to_equal(['casey'])
+
+      # The author can close it without triage access.
+      issue = got('devon', 'PATCH', path, {
+        state: 'closed',
+        state_reason: 'not_planned',
+      })
+      expect([issue.state, issue.state_reason, issue.closed_by.login])
+          .to_equal(['closed', 'not_planned', 'devon'])
+      expect(issue.closed_at).not.to_be_nil()
+
+      issue = got('devon', 'PATCH', path, { state_reason: 'completed' })
+      expect([issue.state, issue.state_reason])
+          .to_equal(['closed', 'completed'])
+
+      issue = got('devon', 'PATCH', path, { state: 'open' })
+      expect([issue.state, issue.state_reason, issue.closed_at])
+          .to_equal(['open', 'reopened', nil])
+      expect(issue.closed_by).to_be_nil()
+
+      # A reason alone doesn't close an issue.
+      expect(got('devon', 'PATCH', path, { state_reason: 'completed' }).state)
+          .to_be('open')
+
+      expect(wrong_field('ada', 'PATCH', path, { state: 'done' }))
+          .to_be('state')
+      expect(wrong_field('ada', 'PATCH', path, { state_reason: 'x' }))
+          .to_be('state_reason')
+      expect(
+        wrong_field('ada', 'PATCH', path, {
+          state: 'closed',
+          state_reason: 'reopened',
+        }),
+      )
+          .to_be('state_reason')
+      expect(
+        ask('devon', 'PATCH', path, {
+          labels: ['bug'],
+        }).status,
+      ).to_be(403)
+
+      # Nothing changes if one of the fields is wrong.
+      expect(
+        wrong_field('ada', 'PATCH', path, {
+          title: 'New',
+          labels: ['no'],
+        }),
+      ).to_be('labels')
+      expect(got(nil, 'GET', path).title).to_be('Typo in the setup guide')
+    })
+
+    it('needs access and the right token', @{
+      opened('ada', 'One')
+
+      var body = { title: 'Two' }
+
+      expect(ask(nil, 'POST', '${here}/issues', body).status).to_be(401)
+      tokens['devon'] = token_for(people.devon, ['repo:read'])
+      expect(ask('devon', 'POST', '${here}/issues', body).status).to_be(403)
+      expect(ask('devon', 'GET', '${here}/issues/1').status).to_be(200)
+      tokens['ada'] = token_for(people.ada, ['repo:write'])
+      expect(ask('ada', 'DELETE', '${here}/issues/1').status).to_be(403)
+
+      repositories.set_visibility(context.acting(people.ada), engine, 'private')
+      expect(ask(nil, 'GET', '${here}/issues/1').status).to_be(404)
+      expect(ask('devon', 'GET', '${here}/issues').status).to_be(404)
+      tokens['brook'] = token_for(people.brook, ['account:read'])
+      expect(ask('brook', 'GET', '${here}/issues/1').status).to_be(404)
+      tokens['brook'] = token_for(people.brook, ['repo:read'])
+      expect(ask('brook', 'GET', '${here}/issues/1').status).to_be(200)
+    })
+
+    it('turns issues off', @{
+      opened('ada', 'One')
+
+      var repository = got('ada', 'GET', here)
+
+      expect([repository.has_issues, repository.open_issues_count])
+          .to_equal([true, 1])
+      repository = got('ada', 'PATCH', here, { has_issues: false })
+      expect(repository.has_issues).to_be_false()
+
+      for path in [
+        '/issues',
+        '/issues/1',
+        '/issues/comments',
+        '/issues/events',
+        '/milestones',
+      ] {
+        expect([path, ask('ada', 'GET', here + path).status])
+            .to_equal([path, 404])
+      }
+
+      expect(got('ada', 'PATCH', here, { has_issues: true }).has_issues)
+          .to_be_true()
+      expect(got('ada', 'GET', '${here}/issues').length()).to_be(1)
+    })
+
+    it('locks, pins, moves and deletes issues', @{
+      var path = '${here}/issues/1'
+
+      opened('devon', 'Where are the docs?')
+      expect(ask('casey', 'PUT', '${path}/lock').status).to_be(403)
+      expect_status(204, 'brook', 'PUT', '${path}/lock', {
+        lock_reason: 'too heated',
+      })
+
+      var issue = got(nil, 'GET', path)
+
+      expect([issue.locked, issue.active_lock_reason])
+          .to_equal([true, 'too heated'])
+      expect(ask('devon', 'POST', '${path}/comments', { body: 'Hm' }).status)
+          .to_be(403)
+      expect(wrong_field('ada', 'PUT', '${path}/lock', { lock_reason: 'x' }))
+          .to_be('lock_reason')
+      expect_status(204, 'brook', 'DELETE', '${path}/lock')
+      expect(got(nil, 'GET', path).locked).to_be_false()
+
+      expect_status(204, 'casey', 'PUT', '${path}/pin')
+      expect(got(nil, 'GET', path).pinned).to_be_true()
+      expect_status(204, 'casey', 'DELETE', '${path}/pin')
+      expect(got(nil, 'GET', path).pinned).to_be_false()
+
+      repositories.create(context.acting(people.ada), {
+        name: 'docs',
+        visibility: 'public',
+      })
+
+      var moved = got('ada', 'POST', '${path}/transfer', { repository: 'docs' })
+
+      expect(moved.html_url).to_end_with('/ada/docs/issues/1')
+      expect(got(nil, 'GET', path)).to_equal(moved)
+      expect(
+        ask(
+          'ada',
+          'POST',
+          '/repos/ada/docs/issues/1/transfer',
+          { repository: 'ada/nope' },
+        ).status,
+      )
+          .to_be(404)
+      expect_status(204, 'ada', 'DELETE', '/repos/ada/docs/issues/1')
+      expect(ask('ada', 'GET', path).status).to_be(404)
+    })
+
+    it('assigns people', @{
+      opened('devon', 'One')
+
+      expect(list('devon', '${here}/assignees', 'login'))
+          .to_equal(['ada', 'brook', 'casey'])
+      expect(ask(nil, 'GET', '${here}/assignees').status).to_be(401)
+      expect_status(204, 'ada', 'GET', '${here}/assignees/Brook')
+      expect_status(404, 'ada', 'GET', '${here}/assignees/devon')
+      expect_status(404, 'ada', 'GET', '${here}/assignees/bro')
+      expect_status(204, 'ada', 'GET', '${here}/issues/1/assignees/devon')
+
+      var path = '${here}/issues/1/assignees'
+      var issue = expect_status(201, 'casey', 'POST', path, {
+        assignees: ['brook', 'devon'],
+      }).as_dict()
+
+      expect(issue.assignees.map(@(person) => person.login))
+          .to_equal(['brook', 'devon'])
+      issue = got('casey', 'DELETE', path, {
+        assignees: ['brook', 'ada'],
+      })
+      expect(issue.assignees.map(@(person) => person.login)).to_equal(['devon'])
+      expect(wrong_field('casey', 'POST', path, {})).to_be('assignees')
+      expect(
+        wrong_field('casey', 'POST', path, {
+          assignees: ['nobody'],
+        }),
+      ).to_be('assignees')
+      expect(
+        ask('devon', 'POST', path, {
+          assignees: ['ada'],
+        }).status,
+      ).to_be(403)
+    })
+
+    it('manages labels', @{
+      var path = '${here}/labels'
+
+      expect(list(nil, path, 'name')).to_contain('good first issue')
+
+      var made = expect_status(
+        201,
+        'brook',
+        'POST',
+        path,
+        { name: 'area/api', color: '#1A2B3C', description: 'REST API' },
+      ).as_dict()
+
+      expect([made.name, made.color, made.description, made['default']])
+          .to_equal(['area/api', '1a2b3c', 'REST API', false])
+      expect(got(nil, 'GET', '${path}/area/api')).to_equal(made)
+      expect(got(nil, 'GET', '${path}/area%2FAPI')).to_equal(made)
+      expect(got('brook', 'POST', path, { name: 'later' }).color)
+          .to_be('ededed')
+      expect(wrong_field('brook', 'POST', path, { name: 'Bug' })).to_be('name')
+      expect(wrong_field('brook', 'POST', path, { name: 'x', color: 'red' }))
+          .to_be('color')
+      expect(ask('casey', 'POST', path, { name: 'x' }).status).to_be(403)
+
+      var changed = got('brook', 'PATCH', '${path}/area/api', {
+        new_name: 'api',
+        description: nil,
+      })
+
+      expect([changed.id, changed.name, changed.color, changed.description])
+          .to_equal([made.id, 'api', '1a2b3c', nil])
+      expect(wrong_field('brook', 'PATCH', '${path}/api', { new_name: 'bug' }))
+          .to_be('new_name')
+      expect_status(204, 'brook', 'DELETE', '${path}/api')
+      expect_status(404, 'brook', 'DELETE', '${path}/api')
+    })
+
+    it('changes the labels of issues', @{
+      opened('ada', 'One', {
+        labels: ['bug'],
+      })
+
+      var path = '${here}/issues/1/labels'
+      var names = @(method, rest, body) {
+        return got('casey', method, path + rest, body).map(@(each) => each.name)
+      }
+
+      expect(list(nil, path, 'name')).to_equal(['bug'])
+      expect(
+        names('POST', '', {
+          labels: ['question', 'bug'],
+        }),
+      ).to_equal(['bug', 'question'])
+      expect(names('DELETE', '/bug')).to_equal(['question'])
+      expect_status(404, 'casey', 'DELETE', '${path}/bug')
+      expect(
+        names('PUT', '', {
+          labels: ['help wanted'],
+        }),
+      ).to_equal(['help wanted'])
+      expect(
+        wrong_field('casey', 'POST', path, {
+          labels: ['no'],
+        }),
+      ).to_be('labels')
+      expect(
+        ask('devon', 'POST', path, {
+          labels: ['bug'],
+        }).status,
+      ).to_be(403)
+      expect_status(204, 'casey', 'DELETE', path)
+      expect(got(nil, 'GET', path)).to_equal([])
+    })
+
+    it('manages the labels of organizations', @{
+      organizations.create(context.acting(people.brook), people.brook, {
+        name: 'acme',
+      })
+
+      var path = '/orgs/acme/labels'
+
+      expect(got('brook', 'GET', path)).to_equal([])
+
+      var made = got('brook', 'POST', path, { name: 'urgent', color: 'f00' })
+
+      expect([made.name, made.color]).to_equal(['urgent', 'ff0000'])
+      expect(made.url).to_end_with('/api/v1/orgs/acme/labels/urgent')
+      expect(got('brook', 'GET', '${path}/urgent')).to_equal(made)
+      expect(got('brook', 'PATCH', '${path}/urgent', { color: '00ff00' }).color)
+          .to_be('00ff00')
+      expect(ask('devon', 'GET', path).status).to_be(404)
+
+      got('brook', 'POST', '/orgs/acme/repos', { name: 'shop' })
+      expect(list('brook', '/repos/acme/shop/labels', 'name'))
+          .to_equal(['urgent'])
+      expect_status(204, 'brook', 'DELETE', '${path}/urgent')
+    })
+
+    it('manages milestones', @{
+      var path = '${here}/milestones'
+      var made = expect_status(201, 'brook', 'POST', path, {
+        title: 'Version 2',
+        description: 'The big one',
+        due_on: '2030-06-30T23:39:01Z',
+      })
+          .as_dict()
+
+      expect([made.number, made.title, made.state, made.due_on])
+          .to_equal([1, 'Version 2', 'open', '2030-06-30T00:00:00Z'])
+      expect(made.creator.login).to_be('brook')
+      expect(made.html_url).to_end_with('/ada/engine/milestones/1')
+      expect(got(nil, 'GET', '${path}/1')).to_equal(made)
+
+      got('brook', 'POST', path, { title: 'Version 1', due_on: '2030-01-31' })
+      expect(
+        got('brook', 'POST', path, { title: 'Alpha', state: 'closed' }).state,
+      ).to_be('closed')
+
+      opened('ada', 'One', {
+        milestone: 1,
+        labels: ['bug'],
+      })
+      opened('ada', 'Two', {
+        milestone: 1,
+        labels: ['bug', 'question'],
+      })
+      got('ada', 'PATCH', '${here}/issues/1', { state: 'closed' })
+
+      expect(list(nil, path, 'number')).to_equal([2, 1])
+      expect(list(nil, '${path}?direction=desc', 'number')).to_equal([1, 2])
+      expect(list(nil, '${path}?sort=completeness&direction=desc', 'number'))
+          .to_equal([1, 2])
+      expect(list(nil, '${path}?state=closed', 'title')).to_equal(['Alpha'])
+      expect(got(nil, 'GET', '${path}?state=all').length()).to_be(3)
+      expect(wrong_field(nil, 'GET', '${path}?sort=x')).to_be('sort')
+      expect(list(nil, '${path}/1/labels', 'name'))
+          .to_equal(['bug', 'question'])
+
+      var changed = got('brook', 'PATCH', '${path}/1', {
+        state: 'closed',
+        due_on: nil,
+      })
+
+      expect([changed.title, changed.description, changed.state])
+          .to_equal(['Version 2', 'The big one', 'closed'])
+      expect([changed.due_on, changed.open_issues, changed.closed_issues])
+          .to_equal([nil, 1, 1])
+      expect(wrong_field('brook', 'PATCH', '${path}/1', { state: 'x' }))
+          .to_be('state')
+      expect(wrong_field('brook', 'POST', path, { title: 'alpha' }))
+          .to_be('title')
+      expect(ask('casey', 'POST', path, { title: 'x' }).status).to_be(403)
+
+      expect_status(204, 'brook', 'DELETE', '${path}/1')
+      expect_status(404, 'brook', 'GET', '${path}/1')
+      expect(got(nil, 'GET', '${here}/issues/2').milestone).to_be_nil()
+    })
+
+    it('manages comments', @{
+      opened('ada', 'One')
+      opened('ada', 'Two')
+
+      var first = expect_status(
+        201,
+        'devon',
+        'POST',
+        '${here}/issues/1/comments',
+        { body: 'Works for me' },
+      ).as_dict()
+
+      expect([first.body, first.user.login, first.author_association])
+          .to_equal(['Works for me', 'devon', 'NONE'])
+      expect(first.html_url)
+          .to_end_with('/ada/engine/issues/1#comment-${first.id}')
+      expect(first.issue_url).to_end_with('/repos/ada/engine/issues/1')
+      expect(conn.fetch_value('select via from comments')).to_be('api')
+
+      var second = got('brook', 'POST', '${here}/issues/2/comments', {
+        body: 'On it',
+      })
+
+      expect(list(nil, '${here}/issues/1/comments', 'id')).to_equal([first.id])
+      expect(got(nil, 'GET', '${here}/issues/1').comments).to_be(1)
+      expect(
+        got(nil, 'GET', '${here}/issues/1/comments?since=2090-01-01T00:00:00Z'),
+      ).to_equal([])
+
+      # Time passes, and the first comment is changed.
+      conn.update('comments', { created_at: 1000000 }, { id: first.id })
+      conn.update('comments', { created_at: 2000000 }, { id: second.id })
+
+      var path = '${here}/issues/comments/${first.id}'
+      var changed = got('devon', 'PATCH', path, { body: 'Not anymore' })
+
+      expect(changed.body).to_be('Not anymore')
+      expect(changed.updated_at).not.to_be(changed.created_at)
+      expect(got(nil, 'GET', path)).to_equal(changed)
+
+      var all = '${here}/issues/comments'
+
+      expect(list(nil, all, 'id')).to_equal([first.id, second.id])
+      expect(list(nil, '${all}?direction=desc', 'id'))
+          .to_equal([second.id, first.id])
+      expect(list(nil, '${all}?sort=updated', 'id'))
+          .to_equal([second.id, first.id])
+      expect(list(nil, '${all}?since=2001-01-01T00:00:00Z', 'id'))
+          .to_equal([first.id])
+
+      expect(ask('casey', 'PATCH', path, { body: 'x' }).status).to_be(403)
+      expect(wrong_field('devon', 'PATCH', path, {})).to_be('body')
+      expect(
+        wrong_field('devon', 'POST', '${here}/issues/1/comments', {
+          body: ' ',
+        }),
+      )
+          .to_be('body')
+
+      expect(
+        got(
+          'casey',
+          'PATCH',
+          path,
+          { hidden_reason: 'resolved' },
+        ).hidden_reason,
+      )
+          .to_be('resolved')
+      expect(got('casey', 'PATCH', path, { hidden_reason: nil }).hidden_reason)
+          .to_be_nil()
+      expect(wrong_field('casey', 'PATCH', path, { hidden_reason: 'x' }))
+          .to_be('hidden_reason')
+
+      expect(ask('casey', 'DELETE', path).status).to_be(403)
+      expect_status(204, 'devon', 'DELETE', path)
+      expect_status(404, 'devon', 'GET', path)
+      expect(got(nil, 'GET', '${here}/issues/1').comments).to_be(0)
+    })
+
+    it('manages reactions', @{
+      opened('ada', 'One')
+
+      var comment = got('ada', 'POST', '${here}/issues/1/comments', {
+        body: 'Ideas?',
+      })
+      var as_ada = context.acting(people.ada)
+      var commit = edits.commit(as_ada, engine, {
+        branch: 'main',
+        message: 'add notes',
+        changes: [
+          { action: 'create', path: 'notes.md', content: 'Hello\n'.to_bytes() },
+        ],
+      }).commit
+      var remark = commit_comments.add(as_ada, engine, commit, { body: 'Nice' })
+
+      for path in [
+        '${here}/issues/1',
+        '${here}/issues/comments/${comment.id}',
+        '${here}/comments/${remark.id}',
+      ] {
+        var made = expect_status(
+          201,
+          'devon',
+          'POST',
+          '${path}/reactions',
+          { content: 'heart' },
+        ).as_dict()
+
+        expect([made.content, made.user.login]).to_equal(['heart', 'devon'])
+        expect(
+          expect_status(
+            200,
+            'devon',
+            'POST',
+            '${path}/reactions',
+            { content: 'heart' },
+          ).as_dict(),
+        )
+            .to_equal(made)
+        got('brook', 'POST', '${path}/reactions', { content: '+1' })
+        got('casey', 'POST', '${path}/reactions', { content: '+1' })
+
+        var counts = got(nil, 'GET', path).reactions
+
+        expect([counts.total_count, counts.heart, counts['+1'], counts.eyes])
+            .to_equal([3, 1, 2, 0])
+        expect(counts.url).to_end_with('${path}/reactions')
+        expect(list(nil, '${path}/reactions?content=%2B1', 'content'))
+            .to_equal(['+1', '+1'])
+        expect(got(nil, 'GET', '${path}/reactions').length()).to_be(3)
+        expect(
+          wrong_field('devon', 'POST', '${path}/reactions', { content: 'x' }),
+        ).to_be('content')
+        expect(wrong_field(nil, 'GET', '${path}/reactions?content=x'))
+            .to_be('content')
+
+        # People can only remove their own ones.
+        expect_status(404, 'brook', 'DELETE', '${path}/reactions/${made.id}')
+        expect_status(204, 'devon', 'DELETE', '${path}/reactions/${made.id}')
+        expect(got(nil, 'GET', path).reactions.heart).to_be(0)
+      }
+    })
+
+    it('manages child issues', @{
+      var above = opened('ada', 'Launch')
+      var ids = [
+        'Website',
+        'Press',
+        'Party',
+      ].map(@(title) => opened('ada', title).id)
+      var path = '${here}/issues/1'
+      var order = @() => list(nil, '${path}/sub_issues', 'id')
+
+      for sub_issue_id in ids {
+        expect_status(201, 'casey', 'POST', '${path}/sub_issues', {
+          sub_issue_id,
+        })
+      }
+
+      expect(order()).to_equal(ids)
+      got('ada', 'PATCH', '${here}/issues/2', { state: 'closed' })
+      above = got(nil, 'GET', path)
+      expect(above.sub_issues_summary)
+          .to_equal({ total: 3, completed: 1, percent_completed: 33 })
+      expect(got(nil, 'GET', '${here}/issues/2').parent_issue_url)
+          .to_be(above.url)
+      expect(got(nil, 'GET', '${here}/issues/2/parent').id).to_be(above.id)
+      expect_status(404, nil, 'GET', '${path}/parent')
+
+      var move = '${path}/sub_issues/priority'
+
+      got('casey', 'PATCH', move, { sub_issue_id: ids[2], before_id: ids[0] })
+      expect(order()).to_equal([ids[2], ids[0], ids[1]])
+      got('casey', 'PATCH', move, { sub_issue_id: ids[2], after_id: ids[0] })
+      expect(order()).to_equal([ids[0], ids[2], ids[1]])
+      got('casey', 'PATCH', move, { sub_issue_id: ids[0], before_id: ids[1] })
+      expect(order()).to_equal([ids[2], ids[0], ids[1]])
+      expect(wrong_field('casey', 'PATCH', move, { sub_issue_id: ids[0] }))
+          .to_be('after_id')
+      expect_status(404, 'casey', 'PATCH', move, {
+        sub_issue_id: ids[0],
+        before_id: above.id,
+      })
+
+      # An issue only has one parent.
+      opened('ada', 'Another launch')
+      expect_status(409, 'ada', 'POST', '${here}/issues/5/sub_issues', {
+        sub_issue_id: ids[0],
+      })
+      got('ada', 'POST', '${here}/issues/5/sub_issues', {
+        sub_issue_id: ids[0],
+        replace_parent: true,
+      })
+      expect(order()).to_equal([ids[2], ids[1]])
+
+      var fewer = got('casey', 'DELETE', '${path}/sub_issue', {
+        sub_issue_id: ids[1],
+      })
+
+      expect(fewer.sub_issues_summary.total).to_be(1)
+      expect_status(404, 'casey', 'DELETE', '${path}/sub_issue', {
+        sub_issue_id: ids[1],
+      })
+      expect(
+        wrong_field('casey', 'POST', '${path}/sub_issues', { sub_issue_id: 0 }),
+      ).to_be('sub_issue_id')
+      expect(
+        ask(
+          'devon',
+          'POST',
+          '${path}/sub_issues',
+          { sub_issue_id: ids[1] },
+        ).status,
+      )
+          .to_be(403)
+    })
+
+    it('manages dependencies and duplicates', @{
+      var first = opened('ada', 'Choose a database')
+      var second = opened('ada', 'Write the migration')
+      var third = opened('ada', 'Migrations?')
+      var path = '${here}/issues/2/dependencies/blocked_by'
+      var blocked = expect_status(
+        201,
+        'casey',
+        'POST',
+        path,
+        { issue_id: first.id },
+      ).as_dict()
+
+      expect(blocked.issue_dependencies_summary).to_equal({
+        blocked_by: 1,
+        total_blocked_by: 1,
+        blocking: 0,
+        total_blocking: 0,
+      })
+      expect(list(nil, path, 'id')).to_equal([first.id])
+      expect(list(nil, '${here}/issues/1/dependencies/blocking', 'id'))
+          .to_equal([second.id])
+      got('ada', 'PATCH', '${here}/issues/1', { state: 'closed' })
+      expect(got(nil, 'GET', '${here}/issues/2').issue_dependencies_summary)
+          .to_equal({
+            blocked_by: 0,
+            total_blocked_by: 1,
+            blocking: 0,
+            total_blocking: 0,
+          })
+      got('casey', 'DELETE', '${path}/${first.id}')
+      expect(got(nil, 'GET', path)).to_equal([])
+      expect_status(404, 'casey', 'DELETE', '${path}/${first.id}')
+
+      var duplicate = got('casey', 'PATCH', '${here}/issues/3', {
+        state: 'closed',
+        duplicate_of: '2',
+      })
+
+      expect([duplicate.state, duplicate.state_reason])
+          .to_equal(['closed', 'duplicate'])
+      expect(duplicate.duplicate_of_url).to_be(second.url)
+      expect(list(nil, '${here}/issues/2/duplicates', 'id'))
+          .to_equal([third.id])
+      expect(
+        got(
+          'casey',
+          'PATCH',
+          '${here}/issues/3',
+          { duplicate_of: nil },
+        ).duplicate_of_url,
+      )
+          .to_be_nil()
+      expect(
+        wrong_field('casey', 'PATCH', '${here}/issues/3', {
+          duplicate_of: '99',
+        }),
+      )
+          .to_be('duplicate_of')
+    })
+
+    it('shows events and the timeline', @{
+      got('ada', 'POST', '${here}/milestones', { title: 'Version 2' })
+
+      var other = opened('ada', 'Roadmap')
+
+      opened('devon', 'Old title')
+
+      var path = '${here}/issues/2'
+
+      got('ada', 'PATCH', path, {
+        title: 'New title',
+        labels: ['bug'],
+        assignees: ['brook'],
+        milestone: 1,
+        due_on: '2030-01-31',
+      })
+      got('ada', 'POST', '${path}/comments', { body: 'Planned.' })
+      got('ada', 'PATCH', '${here}/issues/1', { body: 'First #2, then more.' })
+      expect_status(204, 'ada', 'PUT', '${path}/lock', {
+        lock_reason: 'off-topic',
+      })
+      got('ada', 'PATCH', path, { state: 'closed', milestone: nil })
+
+      var events = got(nil, 'GET', '${path}/events')
+      var by_kind = {}
+
+      for event in events {
+        by_kind[event.event] = event
+      }
+
+      expect(events.map(@(event) => event.event)).to_equal([
+        'renamed',
+        'labeled',
+        'assigned',
+        'milestoned',
+        'due_date_changed',
+        'cross-referenced',
+        'locked',
+        'demilestoned',
+        'closed',
+      ])
+      expect(by_kind.renamed.rename)
+          .to_equal({ from: 'Old title', to: 'New title' })
+      expect(by_kind.labeled.label).to_equal({ name: 'bug', color: 'd73a4a' })
+      expect([by_kind.assigned.assignee.login, by_kind.assigned.assigner.login])
+          .to_equal(['brook', 'ada'])
+      expect(by_kind.milestoned.milestone.title).to_be('Version 2')
+      expect(by_kind.due_date_changed.due_date)
+          .to_equal({ from: nil, to: '2030-01-31T00:00:00Z' })
+      expect(by_kind['cross-referenced'].source.issue.id).to_be(other.id)
+      expect(by_kind.locked.lock_reason).to_be('off-topic')
+      expect(by_kind.closed.state_reason).to_be('completed')
+      expect(by_kind.closed.actor.login).to_be('ada')
+
+      var entries = got(nil, 'GET', '${path}/timeline')
+
+      expect(entries.map(@(entry) => entry.event)).to_equal([
+        'renamed',
+        'labeled',
+        'assigned',
+        'milestoned',
+        'due_date_changed',
+        'commented',
+        'cross-referenced',
+        'locked',
+        'demilestoned',
+        'closed',
+      ])
+      expect([entries[5].body, entries[5].user.login])
+          .to_equal(['Planned.', 'ada'])
+      expect(list(nil, '${path}/timeline?per_page=2&page=2', 'event'))
+          .to_equal(['assigned', 'milestoned'])
+
+      var all = got(nil, 'GET', '${here}/issues/events')
+
+      expect([all[0].event, all[0].issue.number]).to_equal(['closed', 2])
+      expect(got(nil, 'GET', '${here}/issues/events/${all[0].id}'))
+          .to_equal(all[0])
+      expect_status(404, nil, 'GET', '${here}/issues/events/0')
+    })
+
+    it('shows the commit that closed an issue', @{
+      opened('ada', 'Missing notes')
+
+      var commit = edits.commit(context.acting(people.ada), engine, {
+        branch: 'main',
+        message: 'add notes, fixes #1',
+        changes: [
+          { action: 'create', path: 'notes.md', content: 'Hello\n'.to_bytes() },
+        ],
+      }).commit
+
+      finish_jobs(conn, settings)
+
+      var events = got(nil, 'GET', '${here}/issues/1/events')
+
+      expect(events.map(@(event) => event.event).sort())
+          .to_equal(['closed', 'referenced'])
+
+      for event in events {
+        expect(event.commit_id).to_be(commit)
+        expect(event.commit_url)
+            .to_end_with('/repos/ada/engine/commits/${commit}')
+      }
+    })
+
+    it('hides events about private repositories', @{
+      opened('ada', 'One')
+      repositories.create(context.acting(people.ada), { name: 'secret' })
+      got('ada', 'POST', '/repos/ada/secret/issues', {
+        title: 'Plans',
+        body: 'See ada/engine#1',
+      })
+      got('ada', 'POST', '${here}/issues/1/sub_issues', {
+        sub_issue_id: got('ada', 'GET', '/repos/ada/secret/issues/1').id,
+      })
+
+      expect(list('ada', '${here}/issues/1/events', 'event'))
+          .to_equal(['cross-referenced', 'sub_issue_added'])
+      expect(got(nil, 'GET', '${here}/issues/1/events')).to_equal([])
+      expect(got(nil, 'GET', '${here}/issues/1/timeline')).to_equal([])
+      expect(got(nil, 'GET', '${here}/issues/events')).to_equal([])
+      expect(got('ada', 'GET', '${here}/issues/1/sub_issues').length()).to_be(1)
+      expect(got(nil, 'GET', '${here}/issues/1/sub_issues')).to_equal([])
+
+      var child = '/repos/ada/secret/issues/1'
+
+      expect(got('ada', 'GET', child).parent_issue_url)
+          .to_end_with('/repos/ada/engine/issues/1')
+    })
+
+    it('lists issues of several repositories', @{
+      organizations.create(context.acting(people.brook), people.brook, {
+        name: 'acme',
+      })
+      got('brook', 'POST', '/orgs/acme/repos', {
+        name: 'shop',
+        visibility: 'public',
+      })
+      got('brook', 'POST', '/repos/acme/shop/issues', {
+        title: 'Checkout',
+        assignees: ['brook'],
+      })
+      opened('ada', 'One', {
+        assignees: ['brook'],
+      })
+      opened('brook', 'Two', { body: 'For @casey' })
+      opened('devon', 'Three')
+
+      var titles = @(who, path) => list(who, path, 'title')
+
+      expect(titles('brook', '/issues')).to_equal(['One', 'Checkout'])
+      expect(got('brook', 'GET', '/issues')[0].repository.full_name)
+          .to_be('ada/engine')
+      expect(titles('brook', '/issues?filter=created'))
+          .to_equal(['Two', 'Checkout'])
+      expect(titles('casey', '/issues?filter=mentioned')).to_equal(['Two'])
+      expect(titles('brook', '/issues?filter=all&direction=asc'))
+          .to_equal(['Checkout', 'One', 'Two', 'Three'])
+      expect(titles('devon', '/issues?filter=subscribed')).to_equal(['Three'])
+      expect(titles('devon', '/issues?filter=all')).to_equal([])
+      expect(titles('brook', '/orgs/acme/issues')).to_equal(['Checkout'])
+      expect(titles('devon', '/user/issues?filter=created')).to_equal([])
+      expect(titles('ada', '/user/issues?filter=all'))
+          .to_equal(['Three', 'Two', 'One'])
+      expect(wrong_field('ada', 'GET', '/issues?filter=x')).to_be('filter')
+      expect(ask(nil, 'GET', '/issues').status).to_be(401)
+
+      # Issues of private repositories need a token that can read them.
+      repositories.set_visibility(context.acting(people.ada), engine, 'private')
+      expect(titles('devon', '/issues?filter=created')).to_equal([])
+      expect(titles('brook', '/issues')).to_equal(['One', 'Checkout'])
+    })
+
+    it('lists and changes notifications', @{
+      opened('devon', 'One')
+      got('ada', 'POST', '${here}/issues/1/comments', {
+        body: '@brook, please look.',
+      })
+      finish_jobs(conn, settings)
+
+      var all = got('devon', 'GET', '/notifications')
+
+      expect(all.length()).to_be(1)
+
+      var thread = all[0]
+
+      expect([thread.unread, thread.reason, thread.last_read_at])
+          .to_equal([true, 'author', nil])
+      expect([thread.subject.title, thread.subject.type])
+          .to_equal(['One', 'Issue'])
+      expect(thread.subject.url).to_end_with('/repos/ada/engine/issues/1')
+      expect(thread.subject.latest_comment_url)
+          .to_contain('/repos/ada/engine/issues/comments/')
+      expect(thread.repository.full_name).to_be('ada/engine')
+      expect(list('brook', '/notifications', 'reason')).to_equal(['mention'])
+
+      var path = '/notifications/threads/${thread.id}'
+
+      expect(got('devon', 'GET', path)).to_equal(thread)
+      expect_status(404, 'brook', 'GET', path)
+      expect_status(205, 'devon', 'PATCH', path)
+      expect(got('devon', 'GET', '/notifications')).to_equal([])
+
+      var read = got('devon', 'GET', '/notifications?all=true')[0]
+
+      expect(read.unread).to_be_false()
+      expect(read.last_read_at).not.to_be_nil()
+
+      expect_status(205, 'devon', 'PATCH', path, { unread: true, saved: true })
+      expect(list('devon', '/notifications?view=saved', 'saved'))
+          .to_equal([true])
+      expect_status(204, 'devon', 'DELETE', path)
+      expect(got('devon', 'GET', '/notifications?all=true')).to_equal([])
+      expect(list('devon', '/notifications?view=done', 'done')).to_equal([true])
+      expect_status(205, 'devon', 'PATCH', path, { done: false })
+      expect(got('devon', 'GET', '/notifications?all=true').length()).to_be(1)
+
+      expect(wrong_field('devon', 'GET', '/notifications?view=x')).to_be('view')
+      expect(got('devon', 'GET', '/notifications?all=true&before=2001-01-01'))
+          .to_equal([])
+      expect(
+        got(
+          'devon',
+          'GET',
+          '/notifications?all=true&since=2001-01-01',
+        ).length(),
+      )
+          .to_be(1)
+      expect(got('brook', 'GET', '/notifications?participating=true').length())
+          .to_be(1)
+      expect(ask(nil, 'GET', '/notifications').status).to_be(401)
+    })
+
+    it('marks all notifications as read', @{
+      opened('devon', 'One')
+      got('ada', 'POST', '${here}/issues/1/comments', { body: 'Hello' })
+      finish_jobs(conn, settings)
+
+      var mine = '${here}/notifications'
+
+      expect(got('devon', 'GET', mine).length()).to_be(1)
+      expect_status(205, 'devon', 'PUT', mine, {
+        last_read_at: '2001-01-01T00:00:00Z',
+      })
+      expect(got('devon', 'GET', mine).length()).to_be(1)
+      expect(wrong_field('devon', 'PUT', mine, { last_read_at: 'now' }))
+          .to_be('last_read_at')
+      expect_status(205, 'devon', 'PUT', mine)
+      expect(got('devon', 'GET', mine)).to_equal([])
+
+      got('ada', 'POST', '${here}/issues/1/comments', { body: 'Hello again' })
+      finish_jobs(conn, settings)
+      expect(got('devon', 'GET', '/notifications').length()).to_be(1)
+      expect_status(205, 'devon', 'PUT', '/notifications')
+      expect(got('devon', 'GET', '/notifications')).to_equal([])
+    })
+
+    it('turns notifications about an issue on and off', @{
+      opened('devon', 'One')
+
+      var path = '${here}/issues/1/subscription'
+      var found = got('devon', 'GET', path)
+
+      expect([found.subscribed, found.ignored, found.reason])
+          .to_equal([true, false, 'author'])
+      expect(got('brook', 'GET', path).subscribed).to_be_false()
+      found = got('brook', 'PUT', path, {})
+      expect([found.subscribed, found.reason]).to_equal([true, 'manual'])
+      expect(got('brook', 'PUT', path, { ignored: true }).subscribed)
+          .to_be_false()
+      expect_status(204, 'devon', 'DELETE', path)
+      expect(got('devon', 'GET', path).ignored).to_be_true()
+
+      # The same through a notification.
+      got('brook', 'PUT', path, { ignored: false })
+      got('ada', 'POST', '${here}/issues/1/comments', { body: 'Hello' })
+      finish_jobs(conn, settings)
+
+      var thread = got('brook', 'GET', '/notifications')[0]
+      var other = '/notifications/threads/${thread.id}/subscription'
+
+      found = got('brook', 'GET', other)
+      expect([found.subscribed, found.url])
+          .to_equal([true, thread.subscription_url])
+      expect(found.thread_url).to_be(thread.url)
+      expect(got('brook', 'PUT', other, { ignored: true }).ignored).to_be_true()
+      got('brook', 'PUT', other, {})
+      expect_status(204, 'brook', 'DELETE', other)
+      expect(got('brook', 'GET', path).subscribed).to_be_false()
+    })
+
+    it('watches repositories', @{
+      var path = '${here}/subscription'
+      var as_ada = context.acting(people.ada)
+
+      expect_status(404, 'devon', 'GET', path)
+
+      var found = got('devon', 'PUT', path, { subscribed: true })
+
+      expect([found.subscribed, found.ignored, found.events])
+          .to_equal([true, false, []])
+      expect(list(nil, '${here}/subscribers', 'login')).to_equal(['devon'])
+      expect(list('devon', '/user/subscriptions', 'full_name'))
+          .to_equal(['ada/engine'])
+      expect(list(nil, '/users/devon/subscriptions', 'full_name'))
+          .to_equal(['ada/engine'])
+      expect(got('devon', 'GET', here).subscribers_count).to_be(1)
+
+      found = got('devon', 'PUT', path, {
+        events: ['releases'],
+      })
+      expect(found.events).to_equal(['releases'])
+      expect(got('devon', 'GET', path)).to_equal(found)
+      expect(
+        wrong_field('devon', 'PUT', path, {
+          events: ['x'],
+        }),
+      ).to_be('events')
+      expect(wrong_field('devon', 'PUT', path, { subscribed: false }))
+          .to_be('subscribed')
+
+      # A notification about a release has no issue.
+      releases.create(as_ada, engine, { tag: 'v1', target: 'main' })
+      finish_jobs(conn, settings)
+
+      var thread = got('devon', 'GET', '/notifications')[0]
+
+      expect([thread.subject.type, thread.subject.title])
+          .to_equal(['Release', 'v1'])
+      expect(thread.subject.latest_comment_url).to_be(thread.subject.url)
+      expect_status(
+        404,
+        'devon',
+        'GET',
+        '/notifications/threads/${thread.id}/subscription',
+      )
+
+      found = got('devon', 'PUT', path, { ignored: true })
+      expect([found.subscribed, found.ignored]).to_equal([false, true])
+      expect(got('devon', 'GET', '/user/subscriptions')).to_equal([])
+      expect_status(204, 'devon', 'DELETE', path)
+      expect_status(404, 'devon', 'GET', path)
+    })
+
+    it('blocks users', @{
+      expect(got('ada', 'GET', '/user/blocks')).to_equal([])
+      expect_status(404, 'ada', 'GET', '/user/blocks/devon')
+      expect_status(204, 'ada', 'PUT', '/user/blocks/devon')
+      expect_status(204, 'ada', 'GET', '/user/blocks/devon')
+      expect(list('ada', '/user/blocks', 'login')).to_equal(['devon'])
+      expect(ask('devon', 'POST', '${here}/issues', { title: 'Hello' }).status)
+          .to_be(403)
+      expect_status(409, 'ada', 'PUT', '/user/blocks/ada')
+      expect_status(404, 'ada', 'PUT', '/user/blocks/nobody')
+      expect_status(204, 'ada', 'DELETE', '/user/blocks/devon')
+      expect(got('ada', 'GET', '/user/blocks')).to_equal([])
+
+      organizations.create(context.acting(people.brook), people.brook, {
+        name: 'acme',
+      })
+      expect_status(204, 'brook', 'PUT', '/orgs/acme/blocks/devon')
+      expect_status(204, 'brook', 'GET', '/orgs/acme/blocks/devon')
+      expect(list('brook', '/orgs/acme/blocks', 'login')).to_equal(['devon'])
+      expect_status(404, 'casey', 'GET', '/orgs/acme/blocks')
+      expect_status(204, 'brook', 'DELETE', '/orgs/acme/blocks/devon')
+    })
+  })
+}
