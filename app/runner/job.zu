@@ -1,0 +1,1232 @@
+/**
+ * @module app.runner.job
+ *
+ * Runs a job: prepares the folders, the actions and the containers, runs the steps in
+ * order, and reports the result.
+ */
+
+import io
+import isolate
+import json
+import os
+
+import ..actions.expressions
+import ..actions.expressions { ExpressionError }
+import ..actions.masks { Masks }
+import ..actions.values
+import ..actions.workflow
+import ..errors { GitangoError, Invalid }
+import ..version { VERSION }
+import .actions { Actions, is_in_workspace }
+import .containers { Containers }
+import .loop { Loop }
+import .matchers { Matchers }
+import .output { Output }
+import .places
+import .places { Folders, Host }
+import .reporter { Reporter }
+import .server { Server }
+import .settings
+import .steps { Execution, Scope }
+import .variables
+import .works
+
+# How long a job can take without a limit from the server, and how long its steps have
+# after it was cancelled, in minutes.
+var _TIME_LIMIT = 360
+var _CANCEL_TIME = 5
+
+# How long the steps have when the runner is stopped, in minutes.
+var _TIME_WHEN_STOPPED = 0.5
+
+# The oldest Node.js for actions on this machine.
+var _OLDEST_NODE = 20
+
+def _now() {
+  return time() * 1000
+}
+
+# The job ended while it was still being prepared.
+class _Stopped < GitangoError {}
+
+# Whether a problem can be shown to people. Others are mistakes in the runner.
+def _is_known(problem) {
+  return instance_of(problem, GitangoError) or
+      instance_of(problem, ExpressionError)
+}
+
+# A step that has started.
+class _Active {
+  var execution
+
+  # The current process, and the step that it belongs to, which can be one in an
+  # action.
+  var running
+  var owner
+  var is_done = false
+
+  # Whether the next steps have what it changed. Only for steps in the background.
+  var is_joined = false
+
+  @new(execution) {
+    self.execution = execution
+    self.owner = execution
+  }
+}
+
+/**
+ * A job while it runs.
+ */
+class Job {
+
+  /**
+   * The settings of the runner.
+   * @type Settings
+   */
+  var settings
+
+  /**
+   * What the server has sent, as in `runner_jobs.ask()`.
+   * @type dict
+   */
+  var order
+
+  /**
+   * @type Server
+   */
+  var server
+
+  /**
+   * The name of the repository, without its owner.
+   * @type string
+   */
+  var name
+
+  /**
+   * The folders on this machine.
+   * @type Folders
+   */
+  var folders
+
+  /**
+   * Where the steps run.
+   * @type Host|Container
+   */
+  var place
+
+  /**
+   * @type Containers
+   */
+  var containers
+
+  /**
+   * @type Actions
+   */
+  var actions
+
+  /**
+   * @type Loop
+   */
+  var loop
+
+  /**
+   * @type Reporter
+   */
+  var reporter
+
+  /**
+   * @type Masks
+   */
+  var masks
+
+  /**
+   * @type Matchers
+   */
+  var matchers
+
+  /**
+   * The variables that the workflow and the steps have set.
+   * @type dict
+   */
+  var env
+
+  /**
+   * The folders that steps have added to `PATH`. The last one comes first.
+   * @type list
+   */
+  var added_folders
+
+  /**
+   * `shell` and `working_directory` for steps that don't have their own.
+   * @type dict
+   */
+  var defaults
+
+  /**
+   * `success`, or `failure` after a step has failed.
+   * @type string
+   */
+  var status = 'success'
+
+  # The job in the workflow file, and the workflow.
+  var _wanted
+  var _file
+  var _scope
+  var _active = []
+  var _background = {}
+  var _posts = []
+  var _states = {}
+  var _node
+
+  # What runs for a step or for the job itself, with its log.
+  var _helpers = []
+
+  # Why the job has to stop: `cancelled`, `timed_out` or `stopped`, and when the
+  # steps that still run are ended.
+  var _reason
+  var _give_up_at
+  var _has_given_up = false
+  var _deadline
+  var _limit
+  var _note
+
+  /**
+   * @param Settings settings
+   * @param dict order
+   * @param dict options: `slot`, a number that no other running job of this runner has,
+   *    and `ahead`, the difference between the clock of the server and the one of
+   *    this machine in milliseconds
+   */
+  @new(settings, order: dict, options: dict) {
+    self.settings = settings
+    self.order = order
+    self.server = Server(settings.url, settings.token)
+    self.name = order.contexts.tango.repository.split('/').last()
+    self.folders = Folders(
+      settings.path('work', '${options.slot}'),
+      self.name,
+      settings.is_host ? settings.path('tools') : nil,
+    )
+    self.masks = Masks(
+      [order.token, order.service.token] + order.contexts.secrets.values(),
+    )
+    self.matchers = Matchers()
+    self.reporter = Reporter(self.server, order.id, self.masks, {
+      ahead: options.get('ahead', 0),
+      log_limit: order.log_limit,
+    })
+    self.loop = Loop(@() => self._look())
+    self.actions = Actions(self)
+    self.containers = Containers(self)
+    self.env = {}
+    self.added_folders = []
+    self._active = []
+    self._background = {}
+    self._posts = []
+    self._states = {}
+    self._helpers = []
+    self._limit = order.get('time_limit', nil) == nil
+        ? _TIME_LIMIT
+        : order.time_limit
+    self._deadline = _now() + self._limit * 60000
+  }
+
+  /**
+   * Runs the job and reports its result.
+   */
+  run() {
+    var problem = nil
+
+    catch {
+      self._run()
+    } as raised {
+      problem = raised
+    }
+
+    if problem != nil {
+      self._break_off(problem)
+    }
+
+    self._clean()
+    self.server.close()
+  }
+
+  _run() {
+    var setup = self.reporter.add_step('Set up job')
+
+    setup.start(nil)
+
+    if self._attempt(setup, @() => self._prepare(setup)) {
+      self._run_all()
+    }
+
+    self._stop_containers()
+    self._complete()
+  }
+
+  # Does something for the job itself. Returns whether it worked.
+  _attempt(log, body) {
+    var problem = nil
+
+    catch {
+      body()
+    } as raised {
+      problem = raised
+    }
+
+    if problem == nil {
+      log.finish('success')
+
+      return true
+    }
+
+    if !_is_known(problem) {
+      raise problem
+    }
+
+    if self.is_stopping() or instance_of(problem, _Stopped) {
+      log.finish('cancelled')
+
+      return false
+    }
+
+    log.add('##[error]${problem.message}')
+    self.reporter.annotate(log, { level: 'error', message: problem.message })
+    log.finish('failure')
+    self._note = problem.message
+    self._set_failed()
+
+    return false
+  }
+
+  _set_failed() {
+    self.status = 'failure'
+
+    if !self.is_stopping() {
+      self._tell_status('failure')
+    }
+  }
+
+  # Sets `job.status` for the steps that follow.
+  _tell_status(status) {
+    if self._scope != nil {
+      self._scope.contexts['job']['status'] = status
+    }
+  }
+
+  # Reads the workflow, creates the folders and gets the actions.
+  _prepare(log) {
+    var order = self.order
+    var settings = self.settings
+
+    log.add('Runner: ${settings.name}, Gitango ${VERSION}')
+
+    if settings.is_host and order.is_public and !settings.allows_public {
+      raise Invalid(
+        "This runner doesn't run jobs of public repositories, because they would run directly on its machine.",
+      )
+    }
+
+    log.add('##[group]Permissions of TANGO_TOKEN')
+
+    for name, value in order.permissions {
+      log.add('${name}: ${value}')
+    }
+
+    log.add('##[endgroup]')
+
+    self._file = workflow.read(order.workflow.content, order.workflow.path)
+    self._wanted = self._file.jobs[order.key]
+    self._empty(self.folders.root)
+    self.folders.create()
+    file(
+      os.join_paths(self.folders.workflow, 'event.json'),
+      'w',
+    ).write(json.encode(order.contexts.tango.event, false))
+    self.place = Host(self.folders)
+    self.place.env.extend(settings.env)
+    self._scope = Scope(order.contexts.clone(), {
+      start: order.workflow.repository,
+      version: order.workflow.commit,
+    })
+    self._scope.contexts.extend({
+      steps: {},
+      job: {
+        status: 'success',
+        check_run_id: order.check_run_id,
+        workflow_ref: '${order.workflow.repository}/${order.workflow.path}@${order.workflow.ref}',
+        workflow_sha: order.workflow.commit,
+        workflow_repository: order.workflow.repository,
+        workflow_file_path: order.workflow.path,
+        container: {},
+        services: {},
+      },
+    })
+    self._describe_place()
+
+    for given in [self._file.env, self._wanted.env] {
+      var found = self._fill(given)
+
+      if is_dict(found) {
+        for name, value in found {
+          self.env[name] = values.to_text(value)
+        }
+      }
+    }
+
+    self.defaults = { shell: nil, working_directory: nil }
+
+    for given in [self._file.defaults, self._wanted.defaults] {
+      for name, value in given == nil ? {} : given {
+        if value != nil {
+          self.defaults[name] = value
+        }
+      }
+    }
+
+    self.actions.load(
+      self._wanted.steps.filter(@(step) => step.kind == 'uses'),
+      self._scope.base,
+      log,
+    )
+  }
+
+  # Sets the parts of the contexts that depend on where the steps run.
+  _describe_place() {
+    var contexts = self._scope.contexts
+    var place = self.place
+    var tango = contexts.tango.clone()
+
+    tango.extend({
+      token: self.order.token,
+      job: self.order.key,
+      workspace: place.folders.workspace,
+      event_path: '${place.folders.workflow}/event.json',
+    })
+
+    if place.is_container {
+      for name in ['server_url', 'api_url', 'graphql_url', 'repositoryUrl'] {
+        tango[name] = variables.reachable(tango[name])
+      }
+    }
+
+    contexts['tango'] = tango
+    contexts['runner'] = {
+      name: self.settings.name,
+      os: place.is_container ? 'Linux' : variables.system(),
+      arch: variables.processor(
+        place.is_container ? self.containers.arch : nil,
+      ),
+      environment: 'self-hosted',
+      temp: place.folders.temp,
+      tool_cache: place.folders.tools,
+      workspace: place.folders.outer,
+      debug: self.order.is_debug ? '1' : '',
+    }
+  }
+
+  # Evaluates a value for the job itself.
+  _fill(value) {
+    var contexts = self._scope.contexts.clone()
+
+    contexts['env'] = self.env
+
+    return expressions.fill(value, contexts, {
+      always: @(_given) => true,
+      cancelled: @(_given) => self.is_stopping(),
+      success: @(_given) => self.status == 'success' and !self.is_stopping(),
+      failure: @(_given) => self.status == 'failure' and !self.is_stopping(),
+    })
+  }
+
+  # Runs the containers and all steps.
+  _run_all() {
+    var steps = self._wanted.steps
+    var needs_containers = !self.settings.is_host or
+        self._wanted.container != nil or
+        !self._wanted.services.is_empty()
+    var start = needs_containers
+        ? self.reporter.add_step('Start containers')
+        : nil
+    var pre = self._find_pre()
+
+    for execution in pre {
+      execution.log = self.reporter.add_step(execution.title())
+    }
+
+    var logs = steps.map(@(step) => self.reporter.add_step(self._name_of(step)))
+
+    if start != nil {
+      start.start(nil)
+
+      if !self._attempt(start, @() => self._start_containers(start)) {
+        return
+      }
+    }
+
+    for execution in pre {
+      self._record(self._drive(self._start(execution)))
+    }
+
+    for i, step in steps {
+      self._run_step(step, i, logs[i])
+    }
+
+    # The job ends after the steps in the background.
+    for each in self._background.values() {
+      if each.is_joined {
+        continue
+      }
+
+      self._join(self._drive(each))
+
+      if each.execution.conclusion == 'failure' {
+        self._set_failed()
+      }
+    }
+
+    for execution in self._posts.reverse() {
+      execution.log = self.reporter.add_step(execution.title())
+      self._record(self._drive(self._start(execution)))
+    }
+  }
+
+  _start_containers(log) {
+    var contexts = self._scope.contexts.clone()
+
+    contexts['env'] = self.env
+    self.containers.start(self._wanted, contexts, log)
+    self.check()
+
+    if self.containers.place != nil {
+      self.place = self.containers.place
+    }
+
+    self._describe_place()
+
+    var about = self._scope.contexts.job
+
+    about['services'] = self.containers.services
+
+    if self.containers.place != nil {
+      about['container'] = {
+        id: self.containers.place.id,
+        network: self.containers.network,
+      }
+    }
+  }
+
+  # The name of a step before it starts.
+  _name_of(step) {
+    if step.kind == 'run' or step.kind == 'uses' {
+      return Execution(self, self._scope, step, nil, '').title()
+    }
+
+    if step.get('name', nil) != nil {
+      return values.to_text(step.name)
+    }
+
+    var names = step.targets.map(@(i) => self._name_of(self._wanted.steps[i]))
+
+    return '${step.kind == "cancel" ? "Stop" : "Wait for"} ${", ".join(names)}'
+  }
+
+  # The parts of actions that run before all steps, also of actions that others use.
+  _find_pre() {
+    var found = []
+
+    self._add_pre(self._scope, self._wanted.steps, '', found)
+
+    return found
+  }
+
+  _add_pre(scope, steps, start, found) {
+    for i, step in steps {
+      if step.kind != 'uses' or is_in_workspace(step.uses) {
+        continue
+      }
+
+      var execution = Execution(self, scope, step, nil, '${start}${i}')
+
+      execution.phase = 'pre'
+      execution.loaded = self.actions.find(step.uses, scope.base, nil)
+
+      if execution.loaded.action.kind == 'composite' {
+        var inside = nil
+
+        catch {
+          works.read_inputs(execution)
+          inside = works.scope_inside(execution)
+        } as problem {
+          # The step itself shows it.
+          if !_is_known(problem) {
+            raise problem
+          }
+        }
+
+        if inside != nil {
+          inside.status = nil
+          self._add_pre(
+            inside,
+            execution.loaded.action.steps,
+            '${start}${i}/',
+            found,
+          )
+        }
+      } else if execution.loaded.action.runs.get('pre', nil) != nil {
+        found.append(execution)
+      }
+    }
+  }
+
+  _run_step(step, position, log) {
+    if self._has_given_up {
+      log.finish('skipped')
+
+      return
+    }
+
+    if step.kind == 'wait' {
+      self._wait_for(step, log)
+    } else if step.kind == 'cancel' {
+      self._end_background(step, log)
+    } else {
+      var execution = Execution(self, self._scope, step, log, '${position}')
+
+      if step.get('is_background', false) {
+        execution.changes = { env: {}, folders: [] }
+        self._background['${position}'] = self._start(execution)
+      } else {
+        self._record(self._drive(self._start(execution)))
+      }
+    }
+  }
+
+  _start(execution) {
+    var each = _Active(execution)
+
+    self._active.append(each)
+    execution.log.start(execution.title())
+
+    if self._has_given_up {
+      execution.is_stopped = true
+    }
+
+    self._continue(each, nil)
+
+    return each
+  }
+
+  # Runs the next command of a step, or ends it.
+  _continue(each, code) {
+    while true {
+      var command = each.execution.advance(code)
+
+      if command == nil {
+        break
+      }
+
+      var problem = nil
+
+      each.owner = command.owner
+
+      catch {
+        each.running = self._launch(each, command)
+      } as raised {
+        problem = raised
+      }
+
+      if problem == nil {
+        return
+      }
+
+      if !_is_known(problem) {
+        raise problem
+      }
+
+      command.owner.fail(problem.message)
+      code = nil
+    }
+
+    each.is_done = true
+    self._active = self._active.filter(@(other) => other != each)
+    each.execution.log.finish(each.execution.conclusion)
+  }
+
+  _launch(each, command) {
+    var owner = command.owner
+    var output = Output(each.execution.log, self.matchers, {
+      on_command: @(found) => owner.handle(found),
+      on_problem: @(found) => owner.add_problem(found),
+      is_debug: self.order.is_debug,
+    })
+    var started = command.get('is_built_in', false)
+        ? self._start_built_in(command)
+        : command.place.start(command)
+
+    return self.loop.add(
+      started,
+      @(data, is_error) => output.write(data, is_error),
+      @(code) {
+        output.close()
+        each.running = nil
+        self._continue(each, code)
+      },
+    )
+  }
+
+  # Built in actions run on this machine, and can start commands in the container.
+  _start_built_in(command) {
+    var started = places.start_here({
+      words: command.words,
+      input: command.input,
+    })
+    var signal = started.signal
+    var prefix = command.prefix
+
+    if prefix != nil {
+      started.signal = @(name) {
+        self.place.signal_all(prefix, name)
+        signal(name)
+      }
+    }
+
+    return started
+  }
+
+  # Waits for a step. Others continue.
+  _drive(each) {
+    while !each.is_done {
+      self.loop.round()
+    }
+
+    return each
+  }
+
+  # Applies the result of a step to the job.
+  _record(each) {
+    var execution = each.execution
+
+    if execution.phase == 'main' and execution.step.id != nil {
+      self._scope.contexts.steps[execution.step.id] = {
+        outputs: execution.outputs,
+        outcome: execution.outcome,
+        conclusion: execution.conclusion,
+      }
+    }
+
+    if execution.conclusion == 'failure' and execution.changes == nil {
+      self._set_failed()
+    }
+  }
+
+  # Applies what a step in the background has changed.
+  _join(each) {
+    if each.is_joined {
+      return
+    }
+
+    var changes = each.execution.changes
+
+    each.is_joined = true
+    self.env.extend(changes.env)
+
+    for folder in changes.folders {
+      self.add_folder(folder)
+    }
+
+    self._record(each)
+  }
+
+  _wait_for(step, log) {
+    var results = []
+
+    log.start(nil)
+
+    for position in step.targets {
+      var each = self._background['${position}']
+
+      if !each.is_joined {
+        self._join(self._drive(each))
+        log.add('${each.execution.title()}: ${each.execution.conclusion}')
+        results.append(each.execution.conclusion)
+      }
+    }
+
+    if results.contains('failure') {
+      var can_fail = false
+
+      catch {
+        can_fail = values.is_true(
+          self._fill(step.get('continue_on_error', nil)),
+        )
+      } as problem {
+        if !_is_known(problem) {
+          raise problem
+        }
+
+        log.add('##[error]${problem.message}')
+      }
+
+      log.finish(can_fail ? 'success' : 'failure')
+
+      if !can_fail {
+        self._set_failed()
+      }
+    } else {
+      log.finish(
+        !results.is_empty() and results.every(@(each) => each == 'skipped')
+            ? 'skipped'
+            : self.is_stopping()
+            ? 'cancelled'
+            : 'success',
+      )
+    }
+  }
+
+  # Runs the step that stops another one.
+  _end_background(step, log) {
+    var each = self._background['${step.targets.first()}']
+
+    log.start(nil)
+
+    if each.is_done {
+      log.add('${each.execution.title()} has already ended.')
+    } else {
+      self._stop_step(each)
+      self._drive(each)
+    }
+
+    self._join(each)
+    log.finish('success')
+  }
+
+  # Stops a step and what runs for it.
+  _stop_step(each) {
+    if each.running != nil {
+      each.running.stop()
+    }
+
+    for helper in self._helpers {
+      if helper.log == each.execution.log {
+        helper.running.stop()
+      }
+    }
+
+    if !each.execution.is_timed_out {
+      each.execution.is_stopped = true
+    }
+  }
+
+  # Called several times a second.
+  _look() {
+    self.reporter.tick()
+
+    if self.reporter.is_over {
+      self._give_up()
+
+      return
+    }
+
+    var now = _now()
+
+    if self._reason == nil {
+      if self.reporter.is_cancelled {
+        var minutes = self.order.get('cancel_time', nil)
+
+        self._stop(
+          'cancelled',
+          'This job was cancelled.',
+          minutes == nil ? _CANCEL_TIME : minutes,
+        )
+      } else if isolate.is_cancelled() {
+        self._note = 'The runner was stopped.'
+        self._stop('stopped', self._note, _TIME_WHEN_STOPPED)
+      } else if now > self._deadline {
+        self._note = 'This job took longer than ${self._limit} minutes.'
+        self._stop('timed_out', self._note, _CANCEL_TIME)
+      }
+    } else if now > self._give_up_at {
+      self._give_up()
+    }
+
+    for each in self._active {
+      for execution in [each.execution, each.owner] {
+        if execution.deadline != nil and
+            now > execution.deadline and
+            !execution.is_timed_out and
+            !execution.is_stopped {
+          execution.is_timed_out = true
+
+          if each.running != nil {
+            each.running.stop()
+          }
+
+          for helper in self._helpers {
+            if helper.log == each.execution.log {
+              helper.running.stop()
+            }
+          }
+        }
+      }
+    }
+  }
+
+  # Stops the job. Steps whose condition still applies, such as `always()`, continue
+  # for a while.
+  _stop(reason, message, minutes) {
+    self._reason = reason
+    self._give_up_at = _now() + minutes * 60000
+    self._tell_status('cancelled')
+
+    var logs = []
+
+    for each in self._active {
+      var goes_on = false
+
+      logs.append(each.execution.log)
+
+      catch {
+        goes_on = each.execution.applies()
+      } as problem {
+        if !_is_known(problem) {
+          raise problem
+        }
+      }
+
+      if !goes_on {
+        each.execution.log.add('##[error]${message}')
+        self._stop_step(each)
+      }
+    }
+
+    for helper in self._helpers {
+      if !logs.contains(helper.log) {
+        helper.running.stop()
+      }
+    }
+  }
+
+  # Ends everything that runs right away. Only the containers are still stopped.
+  _give_up() {
+    if !self._has_given_up {
+      self._has_given_up = true
+      self._reason = self._reason == nil ? 'cancelled' : self._reason
+      self._give_up_at = _now()
+
+      for each in self._active {
+        each.execution.is_stopped = true
+      }
+
+      self.loop.kill()
+    }
+  }
+
+  /**
+   * Whether the job was cancelled or took too long.
+   *
+   * @returns bool
+   */
+  is_stopping() {
+    return self._reason != nil
+  }
+
+  /**
+   * Breaks off the preparation if the job was cancelled.
+   */
+  check() {
+    if self.is_stopping() {
+      raise _Stopped('This job was cancelled.')
+    }
+  }
+
+  /**
+   * Runs a command on this machine and waits for it. Steps in the background
+   * continue.
+   *
+   * @param dict command: as for `places.start_here()`
+   * @param ?LogStep log: for its output
+   * @returns number: the exit code
+   * @throws Invalid if the program doesn't exist
+   */
+  run_here(command: dict, log) {
+    var output = log == nil ? nil : Output(log, Matchers(), { is_plain: true })
+    var running = self.loop.add(places.start_here(command), @(data, is_error) {
+      if output != nil {
+        output.write(data, is_error)
+      }
+    }, nil)
+    var helper = { running, log }
+
+    self._helpers.append(helper)
+
+    var code = self.loop.wait(running)
+
+    self._helpers = self._helpers.filter(@(other) => other.running != running)
+
+    if output != nil {
+      output.close()
+    }
+
+    return code
+  }
+
+  /**
+   * Adds a folder to `PATH` for the next steps.
+   *
+   * @param string path
+   */
+  add_folder(path: string) {
+    self.added_folders = [path] +
+        self.added_folders.filter(@(each) => each != path)
+  }
+
+  /**
+   * What an action keeps for its `post` part.
+   *
+   * @param string key: of the step
+   * @returns dict
+   */
+  state_of(key: string) {
+    if !self._states.contains(key) {
+      self._states[key] = {}
+    }
+
+    return self._states[key]
+  }
+
+  /**
+   * Adds the part of an action that runs after all steps, if it has one.
+   *
+   * @param Execution execution
+   */
+  add_post(execution) {
+    if execution.loaded.action.runs.get('post', nil) == nil {
+      return
+    }
+
+    # Its condition is about the job, also for an action that another one uses.
+    var scope = Scope(execution.scope.contexts, execution.scope.base)
+    var made = Execution(self, scope, execution.step, nil, execution.key)
+
+    scope.env = execution.scope.env
+    scope.depth = execution.scope.depth
+    made.phase = 'post'
+    made.loaded = execution.loaded
+    made.inputs = execution.inputs
+    made.env = execution.env
+    self._posts.append(made)
+  }
+
+  /**
+   * The variables with which actions use caches, artifacts and ID tokens.
+   *
+   * @param bool is_action: whether the step uses an action
+   * @param Host|Container|ActionContainer place
+   * @returns dict
+   */
+  service_env(is_action: bool, place) {
+    var found = {}
+    var service = self.order.service
+    var address = place.is_container
+        ? variables.reachable(service.url)
+        : service.url
+
+    if is_action {
+      found.extend({
+        ACTIONS_RUNTIME_URL: address,
+        ACTIONS_RUNTIME_TOKEN: service.token,
+        ACTIONS_CACHE_URL: address,
+        ACTIONS_RESULTS_URL: address,
+      })
+    }
+
+    if self.order.permissions.get('id-token', nil) == 'write' {
+      found.extend({
+        ACTIONS_ID_TOKEN_REQUEST_URL: '${address}id-token?job=${self.order.id}',
+        ACTIONS_ID_TOKEN_REQUEST_TOKEN: service.token,
+      })
+    }
+
+    return found
+  }
+
+  /**
+   * How Node.js is started for actions.
+   *
+   * @param LogStep log
+   * @returns list
+   * @throws Invalid
+   */
+  node_words(log) {
+    if self.place.is_container {
+      return self.containers.node_words(log)
+    }
+
+    if self._node == nil {
+      var path = os.which('node')
+      var version = nil
+
+      if path != nil {
+        version = self._version_of(path)
+      }
+
+      if !version or version[1].to_number() < _OLDEST_NODE {
+        raise Invalid(
+          'This action needs Node.js ${_OLDEST_NODE} or newer on the machine of the runner.',
+        )
+      }
+
+      self._node = [path]
+    }
+
+    return self._node
+  }
+
+  _version_of(path) {
+    var process = os.spawn(
+      path,
+      ['--version'],
+      { stdin: 'null', stderr: 'null' },
+    )
+
+    process.wait()
+
+    return process.read_stdout().to_string().match('/^v(\\d+)\\./')
+  }
+
+  _stop_containers() {
+    if !self.containers.has_any() {
+      return
+    }
+
+    var log = self.reporter.add_step('Stop containers')
+
+    log.start(nil)
+    self._attempt(log, @() => self.containers.stop(log))
+  }
+
+  # Evaluates the outputs and the address of the environment, and reports the result.
+  _complete() {
+    var log = self.reporter.add_step('Complete job')
+    var outputs = {}
+    var url = nil
+
+    log.start(nil)
+
+    if self._scope != nil and self._wanted != nil {
+      for name, value in self._wanted.outputs {
+        var text = self._last_value(value, 'output ${name}', log)
+
+        if text != nil and self.masks.is_in(text) {
+          log.add(
+            "##[warning]The output ${name} isn't passed on, because it can contain a secret.",
+          )
+        } else if text != nil {
+          outputs[name] = text
+        }
+      }
+
+      var environment = self._wanted.environment
+
+      if environment != nil and environment.url != nil {
+        url = self._last_value(
+          environment.url,
+          'address of the environment',
+          log,
+        )
+      }
+    }
+
+    var conclusion = self._reason == 'timed_out'
+        ? 'timed_out'
+        : self._reason != nil
+        ? 'cancelled'
+        : self.status
+
+    log.add('Result: ${conclusion.replace("_", " ", false)}')
+    log.finish('success')
+    self.reporter.finish({ conclusion, note: self._note, outputs, url })
+  }
+
+  _last_value(value, what, log) {
+    catch {
+      return values.to_text(self._fill(value))
+    } as problem {
+      if !_is_known(problem) {
+        raise problem
+      }
+
+      log.add("##[warning]The ${what} can't be read: ${problem.message}")
+
+      return nil
+    }
+  }
+
+  # Ends the job after a mistake in the runner.
+  _break_off(problem) {
+    io.stderr.write(
+      'gitango: Job ${self.order.id} failed because of an error in the runner.\n${problem.message}\n${problem.stacktrace}\n',
+    )
+    self._note = 'The runner had an unexpected error: ${problem.message}'
+
+    catch {
+      self._give_up()
+
+      for step in self.reporter.steps {
+        if step.state == 'in_progress' {
+          step.add('##[error]${self._note}')
+          step.finish('failure')
+        }
+      }
+
+      self.containers.stop(self.reporter.add_step('Stop containers'))
+      self.reporter.finish({
+        conclusion: 'failure',
+        note: self._note,
+        outputs: {},
+      })
+    } as _next {
+      # The server ends the job when it doesn't hear from the runner.
+      io.stderr.write('gitango: ${_next.message}\n')
+    }
+  }
+
+  # Empties a folder. Files in it can belong to the users of containers.
+  _empty(path) {
+    if !os.dir_exists(path) {
+      return
+    }
+
+    catch {
+      os.remove_dir(path, true)
+    } as _problem {
+      self.containers.empty(path)
+
+      if os.dir_exists(path) {
+        os.remove_dir(path, true)
+      }
+    }
+  }
+
+  _clean() {
+    catch {
+      self._empty(self.folders.root)
+    } as problem {
+      io.stderr.write(
+        "gitango: ${self.folders.root} can't be deleted: ${problem.message}\n",
+      )
+    }
+  }
+}
+
+/**
+ * Runs a job in an isolate.
+ *
+ * @param string folder: of the runner
+ * @param dict order
+ * @param dict options: as for `Job`
+ */
+def run(folder: string, order: dict, options: dict) {
+  Job(settings.read(folder), order, options).run()
+}

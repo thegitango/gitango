@@ -1,0 +1,314 @@
+/**
+ * @module app.runner.loop
+ *
+ * Runs the processes of a job. Several can run at the same time, because steps can
+ * be in the background, and the log is sent to the server in between.
+ */
+
+import net
+
+# How long the loop waits for output before it looks at the rest, in milliseconds.
+var _WAIT = 200
+
+# How much output is read from a process at once, and how much is kept until it's
+# read, in bytes. A process that writes faster has to wait.
+var _PIECE = 262144
+var _BUFFER = 1048576
+
+# How long the output of a process is read after its end, in milliseconds. Programs
+# that it has started in the background can keep the output open.
+var _DRAINED_FOR = 2000
+
+# How a process is stopped: the signals, and when they're sent, in milliseconds.
+var _SIGNALS = [
+  ['INT', 0],
+  ['TERM', 7500],
+  ['KILL', 10000],
+]
+
+# After how long a process that doesn't react is given up, in milliseconds.
+var _GIVEN_UP_AFTER = 15000
+
+/**
+ * The options that a process needs for the loop.
+ *
+ * @type dict
+ */
+var OPTIONS = { notify: true, max_buffer: _BUFFER }
+
+def _now() {
+  return (time() * 1000).floor()
+}
+
+/**
+ * A running process.
+ */
+class Running {
+
+  /**
+   * The exit code. `nil` while it's running. A process that had to be given up has
+   * the code 137.
+   * @type ?number
+   */
+  var code
+
+  /**
+   * Whether it was stopped, because it took too long or wasn't needed any more.
+   * @type bool
+   */
+  var is_stopped = false
+
+  var _process
+  var _signal
+  var _on_output
+  var _on_end
+  var _is_open
+  var _ended_at
+  var _stopped_at
+  var _sent = 0
+
+  @new(started, on_output, on_end) {
+    self._process = started.process
+    self._signal = started.signal
+    self._on_output = on_output
+    self._on_end = on_end
+    self._is_open = [true, true]
+  }
+
+  /**
+   * Stops the process. It gets 10 seconds to end by itself.
+   */
+  stop() {
+    if self._stopped_at == nil and self.code == nil {
+      self.is_stopped = true
+      self._stopped_at = _now()
+      self.continue_stop()
+    }
+  }
+
+  /**
+   * Ends the process right away.
+   */
+  kill() {
+    if self.code == nil {
+      self.is_stopped = true
+
+      if self._stopped_at == nil {
+        self._stopped_at = _now()
+      }
+
+      self._sent = _SIGNALS.length()
+      self._send('KILL')
+    }
+  }
+
+  _send(signal) {
+    var send = self._signal
+
+    catch {
+      send(signal)
+    } as _gone {
+      # It has ended in the meantime.
+    }
+  }
+
+  # Sends the next signal if it's time for it.
+  continue_stop() {
+    if self._stopped_at == nil {
+      return
+    }
+
+    var passed = _now() - self._stopped_at
+
+    while self._sent < _SIGNALS.length() and passed >= _SIGNALS[self._sent][1] {
+      self._send(_SIGNALS[self._sent][0])
+      self._sent++
+    }
+
+    if passed >= _GIVEN_UP_AFTER and self._ended_at == nil {
+      self._process.kill(9)
+      self.code = 137
+    }
+  }
+
+  # Reads what has arrived, and returns whether the process has ended.
+  look() {
+    for i in 0..2 {
+      if self._is_open[i] {
+        var piece = i == 0
+            ? self._process.try_read_stdout(_PIECE)
+            : self._process.try_read_stderr(_PIECE)
+
+        if piece == nil {
+          self._is_open[i] = false
+        } else if !piece.is_empty() {
+          self._on_output(piece, i == 1)
+        }
+      }
+    }
+
+    self.continue_stop()
+
+    if self.code != nil {
+      return true
+    }
+
+    var is_closed = !self._is_open[0] and !self._is_open[1]
+
+    # The process ends right after it has closed its output.
+    var code = is_closed ? self._process.wait(_WAIT) : self._process.try_wait()
+
+    if code == nil {
+      return false
+    }
+
+    if self._ended_at == nil {
+      self._ended_at = _now()
+
+      # Ends what it has started in the background too.
+      if self._stopped_at != nil {
+        self._sent = _SIGNALS.length()
+        self._send('KILL')
+      }
+    }
+
+    if !is_closed and _now() - self._ended_at < _DRAINED_FOR {
+      return false
+    }
+
+    self.code = code
+
+    return true
+  }
+
+  # Called once at the end.
+  finish() {
+    var on_end = self._on_end
+
+    if on_end != nil {
+      on_end(self.code)
+    }
+  }
+}
+
+/**
+ * The processes of a job.
+ */
+class Loop {
+  var _poller
+  var _sockets = {}
+  var _all = {}
+  var _next = 1
+  var _on_round
+
+  /**
+   * @param function(0) on_round: called about five times a second, to send the log
+   */
+  @new(on_round) {
+    self._poller = net.Poller()
+    self._sockets = {}
+    self._all = {}
+    self._on_round = on_round
+  }
+
+  /**
+   * Adds a process.
+   *
+   * @param dict started: the `process`, started with `OPTIONS`, and `signal`, a
+   *    function that sends a signal such as `TERM` to it and its children
+   * @param function(2) on_output: receives bytes, and whether they're from the
+   *    standard error
+   * @param ?function(1) on_end: receives the exit code
+   * @returns Running
+   */
+  add(started: dict, on_output, on_end) {
+    var made = Running(started, on_output, on_end)
+    var token = self._next++
+    var socket = started.process.notifier()
+
+    self._all[token] = made
+    self._sockets[token] = socket
+    self._poller.add(socket, token, net.READABLE)
+
+    return made
+  }
+
+  /**
+   * Waits for output for a moment, and handles it.
+   */
+  round() {
+    if self._all.is_empty() {
+      self._on_round()
+
+      return
+    }
+
+    for event in self._poller.wait(_WAIT) {
+      var token = event[0]
+
+      if event[1] & (net.ERROR | net.HANGUP) != 0 {
+        self._poller.remove(token)
+      } else {
+        self._sockets[token].read(1024)
+      }
+    }
+
+    # What's called at the end of a process can wait for another one, and calls this
+    # again.
+    for token in self._all.keys() {
+      var each = self._all.get(token, nil)
+
+      if each != nil and each.look() {
+        self._all.remove(token)
+        self._poller.remove(token)
+        self._sockets[token].close()
+        self._sockets.remove(token)
+        each.finish()
+      }
+    }
+
+    self._on_round()
+  }
+
+  /**
+   * Waits until a process has ended. Others continue.
+   *
+   * @param Running running
+   * @returns number: the exit code
+   */
+  wait(running) {
+    while running.code == nil {
+      self.round()
+    }
+
+    return running.code
+  }
+
+  /**
+   * Waits for a while. Processes continue.
+   *
+   * @param number length: in milliseconds
+   */
+  pause(length: number) {
+    import os
+
+    var until = _now() + length
+
+    while _now() < until {
+      if self._all.is_empty() {
+        os.sleep((until - _now()).min(_WAIT).max(0) / 1000)
+      }
+
+      self.round()
+    }
+  }
+
+  /**
+   * Ends all processes right away. The next rounds call what waits for them.
+   */
+  kill() {
+    for each in self._all.values() {
+      each.kill()
+    }
+  }
+}

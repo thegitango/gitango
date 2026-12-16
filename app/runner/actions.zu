@@ -1,0 +1,476 @@
+/**
+ * @module app.runner.actions
+ *
+ * Gets the actions that the steps of a job use.
+ */
+
+import hash
+import os
+
+import ..actions.action
+import ..actions.action { Action }
+import ..actions.built_in
+import ..errors { GitangoError, Invalid }
+import .server { Refused, Unavailable }
+
+# How often a download is tried, and how long the runner waits in between, in
+# milliseconds.
+var _TRIES = 3
+var _PAUSE = 5000
+
+# How many actions can use each other.
+var _DEEPEST = 10
+
+# How long the archive of an action is kept after its last use, in seconds.
+var _KEPT_FOR = 7 * 86400
+
+/**
+ * What the built in actions do after the job: `post_if`, the condition. Others do
+ * nothing.
+ */
+var _BUILT_IN_POSTS = { checkout: 'always()', cache: 'success()' }
+
+/**
+ * An action that's ready to run.
+ */
+class Loaded {
+
+  /**
+   * How it's written in the step.
+   * @type string
+   */
+  var uses
+
+  /**
+   * @type Action
+   */
+  var action
+
+  /**
+   * The folder of the action on this machine. `nil` for built in ones and images.
+   * @type ?string
+   */
+  var folder
+
+  /**
+   * Its repository, such as `docker/login-action`. Empty for a folder of the job's own
+   * repository.
+   * @type string
+   */
+  var name = ''
+
+  /**
+   * The branch, the tag or the hash, as it's written.
+   * @type string
+   */
+  var ref = ''
+
+  /**
+   * Where actions with `$/` are, for the steps in this one: the start of their
+   * `uses` and the version.
+   * @type ?dict
+   */
+  var base
+
+  @new(uses: string, action, folder: ?string) {
+    self.uses = uses
+    self.action = action
+    self.folder = folder
+  }
+}
+
+/**
+ * Reads the file of an action.
+ *
+ * @param string folder: on this machine
+ * @param string uses: for messages
+ * @returns Action
+ * @throws Invalid
+ */
+def read_folder(folder: string, uses: string) {
+  for name in action.FILES {
+    var path = os.join_paths(folder, name)
+
+    if file(path).exists() {
+      return action.read(file(path).read(), uses)
+    }
+  }
+
+  # A folder with just a Dockerfile is an action too.
+  for name in ['Dockerfile', 'dockerfile'] {
+    if file(os.join_paths(folder, name)).exists() {
+      var made = Action()
+
+      made.name = uses
+      made.kind = 'docker'
+      made.runs = {
+        image: name,
+        entrypoint: nil,
+        pre: nil,
+        post: nil,
+        pre_if: nil,
+        post_if: nil,
+        args: [],
+        env: {},
+      }
+
+      return made
+    }
+  }
+
+  raise Invalid(
+    "${uses} has no action.yml. For an action in the job's own repository, check out the repository first.",
+  )
+}
+
+def _built_in(uses) {
+  var made = Action()
+  var about = built_in.find(uses)
+  var name = about.name
+
+  made.name = uses
+  made.kind = 'built_in'
+
+  for input, value in about.inputs {
+    made.inputs[input] = { 'default': value, is_required: false, warning: nil }
+  }
+
+  made.runs = {
+    main: name,
+    pre: nil,
+    post: _BUILT_IN_POSTS.contains(name) ? name : nil,
+    pre_if: nil,
+    post_if: _BUILT_IN_POSTS.get(name, nil),
+  }
+
+  return made
+}
+
+def _image(uses) {
+  var made = Action()
+
+  made.name = uses
+  made.kind = 'docker'
+  made.runs = {
+    image: uses,
+    entrypoint: nil,
+    pre: nil,
+    post: nil,
+    pre_if: nil,
+    post_if: nil,
+    args: [],
+    env: {},
+  }
+
+  return made
+}
+
+/**
+ * The full name of an action that starts with `$/`, which is in the same repository
+ * and version as the file that uses it.
+ *
+ * @param string uses
+ * @param dict base: `start`, such as `ada/engine`, and `version`
+ * @returns string
+ */
+def full_name(uses: string, base: dict) {
+  return uses.starts_with('$/')
+      ? '${"${base.start}/${uses[2,]}".rtrim("/")}@${base.version}'
+      : uses
+}
+
+/**
+ * Whether the action is in a folder of the workspace.
+ *
+ * @param string uses
+ * @returns bool
+ */
+def is_in_workspace(uses: string) {
+  return uses.starts_with('./') or uses.starts_with('../')
+}
+
+/**
+ * The actions of a job.
+ */
+class Actions {
+  var _job
+  var _all = {}
+  var _shown = {}
+
+  /**
+   * @param Job job
+   */
+  @new(job) {
+    self._job = job
+    self._all = {}
+    self._shown = {}
+  }
+
+  /**
+   * Downloads the actions of some steps, and the ones that these use.
+   *
+   * @param list steps
+   * @param dict base: for actions with `$/`
+   * @param LogStep log
+   * @throws Invalid
+   */
+  load(steps: list, base: dict, log) {
+    var wanted = [
+      [steps, base],
+    ]
+    var depth = 0
+
+    while !wanted.is_empty() {
+      if depth > _DEEPEST {
+        raise Invalid(
+          "Actions can't use each other more than ${_DEEPEST} times.",
+        )
+      }
+
+      var names = []
+
+      for each in wanted {
+        for step in each[0] {
+          if step.kind == 'uses' and !is_in_workspace(step.uses) {
+            names.append(full_name(step.uses, each[1]))
+          }
+        }
+      }
+
+      wanted = []
+
+      for loaded in self._get(
+        names.unique().filter(@(name) => !self._all.contains(name)),
+        log,
+      ) {
+        if loaded.action.kind == 'composite' {
+          wanted.append([loaded.action.steps, loaded.base])
+        }
+      }
+
+      depth++
+    }
+  }
+
+  /**
+   * Finds an action that was loaded, or reads one in the workspace.
+   *
+   * @param string uses
+   * @param dict base
+   * @param LogStep log
+   * @returns Loaded
+   * @throws Invalid
+   */
+  find(uses: string, base: dict, log) {
+    if is_in_workspace(uses) {
+      var folder = os.join_paths(self._job.folders.workspace, uses)
+      var made = Loaded(uses, read_folder(folder, uses), os.real_path(folder))
+
+      made.base = base
+
+      if made.action.kind == 'composite' {
+        self.load(made.action.steps, base, log)
+      }
+
+      return made
+    }
+
+    var name = full_name(uses, base)
+
+    if !self._all.contains(name) {
+      self.load(
+        [
+          { kind: 'uses', uses },
+        ],
+        base,
+        log,
+      )
+    }
+
+    return self._all[name]
+  }
+
+  _get(names, log) {
+    var found = []
+    var remote = []
+
+    for name in names {
+      if name.starts_with('docker://') {
+        self._all[name] = Loaded(name, _image(name), nil)
+      } else {
+        remote.append(name)
+      }
+    }
+
+    if remote.is_empty() {
+      return found
+    }
+
+    for about in self._ask(remote, log) {
+      if about.get('problem', nil) != nil {
+        raise Invalid("${about.uses} can't be used: ${about.problem}")
+      }
+
+      var made = about.get('is_built_in', false)
+          ? Loaded(about.uses, _built_in(about.uses), nil)
+          : self._download(about, log)
+
+      self._all[about.uses] = made
+      found.append(made)
+    }
+
+    return found
+  }
+
+  _ask(names, log) {
+    return self._again(
+      @() => self._job.server.find_actions(self._job.order.id, names),
+      log,
+    )
+  }
+
+  # Tries something again if the server couldn't be reached.
+  _again(body, log) {
+    var tries = 0
+
+    while true {
+      var problem = nil
+
+      catch {
+        return body()
+      } as raised {
+        problem = raised
+      }
+
+      tries++
+
+      if tries >= _TRIES or !instance_of(problem, Unavailable) {
+        raise instance_of(problem, GitangoError)
+            ? Invalid(problem.message)
+            : problem
+      }
+
+      log.add('##[warning]${problem.message} Trying again.')
+      self._job.loop.pause(_PAUSE)
+    }
+  }
+
+  _download(about, log) {
+    var is_fixed = about.commit != nil
+    var version = is_fixed ? about.commit : about.ref
+    var folder = os.join_paths(
+      self._job.folders.actions,
+      about.name.replace('/', '-', false),
+      version.replace('/[^\\w.-]/', '-'),
+    )
+
+    var title = 'Download ${about.name}@${about.ref}${is_fixed and about.ref != about.commit ? " (${about.commit})" : ""}'
+
+    # Several actions can be in one repository.
+    if !self._shown.contains(title) {
+      self._shown[title] = true
+      log.add(title)
+    }
+
+    if !os.dir_exists(folder) {
+      self._unpack(self._archive(about, is_fixed, log), folder, !is_fixed, log)
+    }
+
+    var path = about.get('path', nil)
+    var place = path == nil ? folder : os.join_paths(folder, path)
+
+    if !os.path_contains(folder, place) {
+      raise Invalid('Invalid action: ${about.uses}')
+    }
+
+    var made = Loaded(about.uses, read_folder(place, about.uses), place)
+
+    made.name = about.name
+    made.ref = about.ref
+
+    # Keeps the address if the step has one, so that it isn't looked for elsewhere.
+    var host = about.uses.match('/^https?:\\/\\/[^\\/]+\\//')
+
+    made.base = { start: (host ? host[0] : '') + about.name, version }
+
+    return made
+  }
+
+  # The archive of an action. It's kept if its content can't change.
+  _archive(about, is_fixed, log) {
+    var settings = self._job.settings
+    var name = hash.sha256('${about.url}\n${about.name}\n${about.commit}')
+    var path = is_fixed
+        ? settings.path('cache', 'actions', '${name}.tar.gz')
+        : os.join_paths(self._job.folders.temp, '${name}.tar.gz')
+
+    if is_fixed and file(path).exists() {
+      file(path).set_times(time(), time())
+
+      return path
+    }
+
+    os.create_dir(os.dir_name(path), 0c700, true)
+
+    var part = '${path}.${self._job.order.id}'
+
+    self._again(@{
+      catch {
+        self._job.server.download(about.url, part, { is_here: about.is_here })
+      } as problem {
+        if file(part).exists() {
+          file(part).delete()
+        }
+
+        if instance_of(problem, Refused) and problem.status == 404 {
+          raise Invalid("${about.uses} doesn't exist.")
+        }
+
+        raise problem
+      }
+    }, log)
+    file(part).rename(path)
+
+    return path
+  }
+
+  # The files are in a folder in the archive, whose name is different on each server.
+  _unpack(path, folder, is_temporary, log) {
+    os.create_dir(folder, 0c755, true)
+
+    var code = self._job.run_here({
+      words: ['tar', '-xzf', path, '--strip-components=1', '-C', folder],
+    }, log)
+
+    if is_temporary {
+      file(path).delete()
+    }
+
+    if code != 0 {
+      raise Invalid("The archive of an action can't be read.")
+    }
+  }
+}
+
+/**
+ * Deletes the archives that weren't used for a while.
+ *
+ * @param Settings settings
+ */
+def sweep(settings) {
+  var folder = settings.path('cache', 'actions')
+
+  if !os.dir_exists(folder) {
+    return
+  }
+
+  for name in os.read_dir(folder) {
+    var path = os.join_paths(folder, name)
+
+    if name != '.' and
+        name != '..' and
+        time() - os.stat(path).mtime > _KEPT_FOR {
+      file(path).delete()
+    }
+  }
+}

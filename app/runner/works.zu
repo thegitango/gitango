@@ -1,0 +1,551 @@
+/**
+ * @module app.runner.works
+ *
+ * What the different kinds of steps run. Each kind has `next()`, which receives the
+ * exit code of the last command and returns the next one, or `nil` at the end.
+ */
+
+import json
+import os
+import uuid
+
+import ..actions.expressions
+import ..actions.values
+import ..errors { Invalid }
+import ..paths
+import .docker
+import .places { ActionContainer }
+import .shells
+import .variables
+
+# The colors of commands in the log.
+var _COLOR = '\x1b[36;1m'
+var _PLAIN = '\x1b[0m'
+
+/**
+ * Creates the work for a step.
+ *
+ * @param Execution execution
+ * @returns Work
+ * @throws Invalid
+ */
+def make(execution) {
+  if execution.step.kind == 'run' {
+    return RunWork(execution)
+  }
+
+  if execution.loaded == nil {
+    execution.loaded = execution.job.actions.find(
+      execution.step.uses,
+      execution.scope.base,
+      execution.log,
+    )
+  }
+
+  if execution.phase != 'post' {
+    read_inputs(execution)
+  }
+
+  var kind = execution.loaded.action.kind
+
+  return kind == 'composite'
+      ? CompositeWork(execution)
+      : kind == 'docker'
+      ? DockerWork(execution)
+      : kind == 'built_in'
+      ? BuiltInWork(execution)
+      : NodeWork(execution)
+}
+
+/**
+ * Evaluates the inputs of an action. The given values aren't evaluated again, because
+ * they can have text from anyone.
+ *
+ * @param Execution execution
+ * @throws ExpressionError
+ */
+def read_inputs(execution) {
+  var action = execution.loaded.action
+  var given = execution.fill(execution.step['with'])
+  var known = {}
+
+  for name in given.keys() {
+    known[name.lower()] = true
+  }
+
+  for name, value in action.values(given) {
+    execution.inputs[name] = values.to_text(
+      known.contains(name.lower()) ? value : execution.fill(value),
+    )
+  }
+
+  # Once is enough for the warnings.
+  if action.inputs.is_empty() or execution.phase != 'main' {
+    return
+  }
+
+  var names = action.inputs.keys().map(@(name) => name.lower())
+
+  if action.kind == 'docker' {
+    names.extend(['entrypoint', 'args'])
+  }
+
+  var unknown = given.keys().filter(@(name) => !names.contains(name.lower()))
+
+  if !unknown.is_empty() {
+    execution.log.add(
+      "##[warning]${execution.step.uses} doesn't have these inputs: ${', '.join(unknown)}. It has these: ${', '.join(action.inputs.keys())}",
+    )
+  }
+
+  for name, about in action.inputs {
+    if about.warning != nil and known.contains(name.lower()) {
+      var message = 'The input ${name} of ${execution.step.uses} is deprecated: ${about.warning}'
+
+      execution.log.add('##[warning]${message}')
+      execution.annotate({ level: 'warning', message })
+    }
+  }
+}
+
+/**
+ * What a step runs.
+ */
+class Work {
+  var _execution
+
+  @new(execution) {
+    self._execution = execution
+  }
+
+  /**
+   * @returns dict: the outputs that the work itself has
+   */
+  outputs() {
+    return {}
+  }
+
+  /**
+   * Deletes temporary files.
+   */
+  clean() {}
+
+  # Ends the step after its last command. Actions usually say themselves what's wrong.
+  end(code) {
+    var execution = self._execution
+
+    if code == 0 {
+      return nil
+    }
+
+    if execution.step.kind == 'uses' and execution.has_error {
+      execution.finish('failure')
+
+      return nil
+    }
+
+    raise Invalid('The command failed with exit code ${code}.')
+  }
+
+  # Writes what the step does into a folded part of the log.
+  show(lines, more) {
+    var execution = self._execution
+    var log = execution.log
+    var env = execution.all_env()
+    var shown = ['##[group]${execution.usual_title()}'] + lines
+
+    for name, value in more {
+      shown.append('${name}: ${value}')
+    }
+
+    if execution.phase == 'main' and
+        execution.step.kind == 'uses' and
+        !execution.inputs.is_empty() {
+      shown.append('with:')
+
+      for name, value in execution.inputs {
+        if !value.is_empty() {
+          shown.append('  ${name}: ${value}')
+        }
+      }
+    }
+
+    if !env.is_empty() {
+      shown.append('env:')
+
+      for name, value in env {
+        shown.append('  ${name}: ${value}')
+      }
+    }
+
+    log.add('\n'.join(shown) + '\n##[endgroup]')
+  }
+}
+
+/**
+ * Commands in a shell.
+ */
+class RunWork < Work {
+  var _path
+
+  next(code) {
+    if code != nil {
+      return self.end(code)
+    }
+
+    var execution = self._execution
+    var job = execution.job
+    var step = execution.step
+    var place = job.place
+    # The defaults of a workflow aren't for the steps of actions.
+    var defaults = execution.scope.status == nil
+        ? job.defaults
+        : { shell: nil, working_directory: nil }
+    var text = values.to_text(execution.fill(step.run))
+    var shell = shells.find(
+      execution.fill(step.shell == nil ? defaults.shell : step.shell),
+      place,
+    )
+    var folder = execution.fill(
+      step.working_directory == nil
+          ? defaults.working_directory
+          : step.working_directory,
+    )
+    var workspace = place.folders.workspace
+
+    folder = folder == nil or folder.trim().is_empty()
+        ? workspace
+        : folder.starts_with('/')
+        ? folder
+        : '${workspace}/${folder}'
+
+    self.show(text.rtrim().split('\n').map(@(line) => _COLOR + line + _PLAIN), {
+      shell: ' '.join(shell.words),
+    })
+    self._path = os.join_paths(job.folders.temp, '${uuid.v4()}${shell.ending}')
+
+    var script = file(self._path, 'w')
+
+    script.write(shells.script_for(text, shell.name))
+    script.close()
+    file(self._path).chmod(0c755)
+
+    var path = place.inside(self._path)
+
+    return execution.prepared({
+      words: shell.words.map(@(word) => word.replace('{0}', path, false)),
+      folder,
+    })
+  }
+
+  clean() {
+    if self._path != nil and file(self._path).exists() {
+      file(self._path).delete()
+    }
+  }
+}
+
+# The variables for the inputs and the state of an action.
+def _action_env(execution) {
+  var found = {}
+
+  for name, value in execution.inputs {
+    found[variables.input_name(name)] = value
+  }
+
+  for name, value in execution.state() {
+    found['STATE_${name}'] = value
+  }
+
+  return found
+}
+
+/**
+ * A JavaScript action.
+ */
+class NodeWork < Work {
+  next(code) {
+    if code != nil {
+      return self.end(code)
+    }
+
+    var execution = self._execution
+    var loaded = execution.loaded
+    var program = loaded.action.runs[execution.phase]
+    var path = os.join_paths(loaded.folder, program)
+
+    if !os.path_contains(loaded.folder, path) or !file(path).exists() {
+      raise Invalid("${loaded.uses} has no file ${program}.")
+    }
+
+    self.show([], {})
+
+    if execution.phase == 'main' {
+      execution.job.add_post(execution)
+    }
+
+    return execution.prepared({
+      words:
+          execution.job.node_words(execution.log) +
+          [execution.job.place.inside(path)],
+      env: _action_env(execution),
+      folder: execution.job.place.folders.workspace,
+    })
+  }
+}
+
+/**
+ * An action that runs in its own container.
+ */
+class DockerWork < Work {
+  next(code) {
+    if code != nil {
+      return self.end(code)
+    }
+
+    var execution = self._execution
+    var job = execution.job
+    var runs = execution.loaded.action.runs
+    var entrypoint = runs.entrypoint
+    var args = runs.args
+
+    if execution.phase == 'main' {
+      var inputs = {}
+
+      for name, value in execution.inputs {
+        inputs[name.lower()] = value
+      }
+
+      if inputs.get('entrypoint', '') != '' {
+        entrypoint = inputs.entrypoint
+      }
+
+      if inputs.get('args', '') != '' {
+        args = docker.split_words(inputs.args)
+      }
+    } else {
+      entrypoint = runs[execution.phase]
+    }
+
+    self.show([], {})
+
+    if execution.phase == 'main' {
+      execution.job.add_post(execution)
+    }
+
+    var image = job.containers.image_for(execution)
+    var contexts = execution.contexts()
+
+    contexts['inputs'] = execution.inputs
+
+    var fill = @(value) => values.to_text(
+      expressions.fill(value, contexts, execution.functions()),
+    )
+    var env = {}
+
+    for name, value in runs.env {
+      env[name] = fill(value)
+    }
+
+    env.extend(_action_env(execution))
+
+    var place = ActionContainer(
+      image,
+      job.folders,
+      job.containers.action_options(),
+    )
+
+    return execution.prepared({
+      name: 'gitango-${job.order.id}-${uuid.v4()[0, 8]}',
+      words: args.map(@(each) => fill(each)),
+      entrypoint: entrypoint == nil ? nil : fill(entrypoint),
+      env,
+      place,
+    })
+  }
+}
+
+/**
+ * An action that's a part of the runner. It runs in a process of its own, so that the
+ * log continues during a long upload.
+ */
+class BuiltInWork < Work {
+  next(code) {
+    if code != nil {
+      return self.end(code)
+    }
+
+    var execution = self._execution
+    var job = execution.job
+    var name = execution.loaded.action.runs[execution.phase]
+
+    self.show([], {})
+
+    if execution.phase == 'main' {
+      job.add_post(execution)
+    }
+
+    var command = execution.prepared({})
+    var place = job.place.described()
+
+    command['words'] = [
+      os.exe_path,
+      'run',
+      paths.root(),
+      'runner',
+      'action',
+      name,
+    ]
+    command['input'] = json.encode({
+      phase: execution.phase,
+      inputs: execution.inputs,
+      state: execution.state(),
+      env: command.env,
+      files: execution.command_files(),
+      place,
+      root: job.folders.root,
+      tools: job.folders.tools,
+      tango: execution.contexts().tango,
+      address: job.order.contexts.tango.server_url,
+      server: job.settings.url,
+      service: job.order.service,
+      ssh: job.order.ssh,
+      job: job.order.id,
+    })
+    command['is_built_in'] = true
+    command['prefix'] = place.get('prefix', nil)
+
+    return command
+  }
+}
+
+/**
+ * The surroundings of the steps in an action.
+ *
+ * @param Execution execution: of the action, with its inputs
+ * @returns Scope
+ * @throws Invalid
+ */
+def scope_inside(execution) {
+  import .steps { Scope }
+
+  var contexts = execution.scope.contexts.clone()
+
+  contexts['inputs'] = execution.inputs
+  contexts['steps'] = {}
+
+  # The workflow decides which secrets an action gets.
+  for name in ['secrets', 'vars', 'needs'] {
+    contexts.remove(name)
+  }
+
+  var made = Scope(contexts, execution.loaded.base)
+
+  made.env = execution.scope.env.clone()
+  made.env.extend(execution.env)
+  made.status = 'success'
+  made.loaded = execution.loaded
+  made.depth = execution.scope.depth + 1
+
+  if made.depth > 10 {
+    raise Invalid("Actions can't use each other more than 10 times.")
+  }
+
+  return made
+}
+
+/**
+ * An action with steps.
+ */
+class CompositeWork < Work {
+  var _scope
+  var _child
+  var _at = -1
+
+  next(code) {
+    var execution = self._execution
+    var action = execution.loaded.action
+
+    if self._scope == nil {
+      self._scope = scope_inside(execution)
+      self.show([], {})
+    }
+
+    while true {
+      if self._child != nil {
+        # The limit of the step applies to all steps in it.
+        var command = self._child.advance(code)
+
+        if command != nil {
+          return command
+        }
+
+        self._record()
+      }
+
+      code = nil
+      self._at++
+
+      if self._at >= action.steps.length() {
+        self._child = nil
+
+        if self._scope.status == 'failure' {
+          raise Invalid('A step of ${execution.step.uses} failed.')
+        }
+
+        return nil
+      }
+
+      self._child = self._make_child(action.steps[self._at])
+    }
+  }
+
+  _make_child(step) {
+    import .steps { Execution }
+
+    var above = self._execution
+    var made = Execution(
+      above.job,
+      self._scope,
+      step,
+      above.log,
+      '${above.key}/${self._at}',
+    )
+
+    made.changes = above.changes
+
+    return made
+  }
+
+  _record() {
+    var child = self._child
+
+    if child.step.id != nil {
+      self._scope.contexts.steps[child.step.id] = {
+        outputs: child.outputs,
+        outcome: child.outcome,
+        conclusion: child.conclusion,
+      }
+    }
+
+    if child.conclusion == 'failure' {
+      self._scope.status = 'failure'
+    }
+  }
+
+  outputs() {
+    var found = {}
+    var execution = self._execution
+    var contexts = self._scope.contexts.clone()
+
+    contexts['env'] = execution.all_env()
+
+    for name, value in execution.loaded.action.outputs {
+      found[name] = values.to_text(
+        expressions.fill(value, contexts, execution.functions()),
+      )
+    }
+
+    return found
+  }
+}

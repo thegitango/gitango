@@ -1,0 +1,722 @@
+/**
+ * @module app.runner.built_in.checkout
+ *
+ * `actions/checkout`: gets the repository with Git.
+ *
+ * Git runs in the container of the job if its image has it, and on the machine of the
+ * runner otherwise. The folder is the same.
+ */
+
+import base64
+import os
+import uuid
+
+import .. ..errors { Invalid }
+import ..variables
+
+# How often a fetch is tried, and how long it waits in between, in seconds.
+var _TRIES = 3
+var _PAUSE = 10
+
+var _HASH = '/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i'
+
+/**
+ * @param Task task
+ */
+def run(task) {
+  var work = _Checkout(task)
+
+  if task.phase == 'post' {
+    work.clean_up()
+  } else {
+    work.check_out()
+  }
+}
+
+class _Checkout {
+  var _task
+
+  # The folder of the repository, for Git and on this machine.
+  var _folder
+  var _outside
+
+  # Whether Git runs on this machine although the job has a container.
+  var _is_outside
+  var _env = {}
+
+  # The address of the server with the repository, for Git, and whether it's the one
+  # of this job.
+  var _server
+  var _is_own = false
+
+  # The header that signs in with the token.
+  var _header
+
+  @new(task) {
+    self._task = task
+    self._env = { GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' }
+    self._is_outside = task.place.is_container and !task.place.has('git')
+
+    if self._is_outside and os.which('git') == nil {
+      raise Invalid(
+        "Git isn't installed in the image of this job, and not on the machine of the runner.",
+      )
+    }
+
+    if !task.place.is_container and !task.place.has('git') {
+      raise Invalid("Git isn't installed on the machine of the runner.")
+    }
+  }
+
+  # Runs Git. Raises an error if it fails, unless the caller looks at the code.
+  _git(words, options) {
+    var given = options == nil ? {} : options
+    var env = self._env.clone()
+
+    env.extend(given.get('env', {}))
+
+    # The folder can belong to another user than the one who runs Git.
+    var always = ['-c', 'safe.directory=*', '-c', 'protocol.version=2']
+    var done = self._task.run(['git'] + always + words, {
+      is_here: self._is_outside,
+      folder: given.get('folder', self._folder),
+      input: given.get('input', nil),
+      is_quiet: given.get('is_quiet', false),
+      env,
+    })
+
+    if done.code != 0 and !given.get('can_fail', false) {
+      var reason = given.get('is_quiet', false) ? ' ${done.error}' : ''
+
+      raise Invalid(
+        'git ${words[0]} failed with exit code ${done.code}.${reason}',
+      )
+    }
+
+    return done
+  }
+
+  _reads(words) {
+    return self._git(words, { is_quiet: true }).output
+  }
+
+  # Runs Git for a request to the server, and tries again if it fails.
+  _request(words, options) {
+    for i in 1.._TRIES {
+      var given = { can_fail: true }
+
+      given.extend(options)
+
+      var done = self._git(words, given)
+
+      if done.code == 0 {
+        return done
+      }
+
+      if options.get('is_quiet', false) and !done.error.is_empty() {
+        self._task.say(done.error)
+      }
+
+      self._task.say('Trying again in ${_PAUSE} seconds.')
+      os.sleep(_PAUSE)
+    }
+
+    return self._git(words, options)
+  }
+
+  # Sets where the repository belongs.
+  _find_folder(path) {
+    var task = self._task
+    var inside = task.full(path)
+
+    self._outside = task.place.outside(inside)
+
+    if self._outside == nil or
+        !os.path_contains(task.folders.workspace, self._outside) {
+      raise Invalid('The input path must be a folder in the workspace.')
+    }
+
+    self._folder = self._is_outside ? self._outside : inside
+  }
+
+  # The address of a repository for Git, and how it signs in.
+  _find_address(repository) {
+    var task = self._task
+    var own = task.tango.server_url.rtrim('/')
+    var wanted = task.input('github-server-url').rtrim('/')
+    var server = wanted.is_empty() ? own : wanted
+
+    self._is_own = server == own
+
+    # On this machine, the server has another address than in the container.
+    self._server = self._is_outside and self._is_own ? task.server.url : server
+
+    var key = task.input('ssh-key')
+    var token = task.input('token')
+
+    # The token of the job is only for this server.
+    if !token.is_empty() and (self._is_own or token != task.tango.token) {
+      var header = base64.encode('x-access-token:${token}'.to_bytes())
+
+      task.hide(header)
+      self._header = 'AUTHORIZATION: basic ${header}'
+    }
+
+    if !key.is_empty() {
+      self._prepare_ssh(key)
+
+      return self._ssh_address(repository)
+    }
+
+    return variables.clone_url(self._server, repository)
+  }
+
+  # The start of the addresses of this server for SSH. `nil` if it's turned off.
+  _ssh_home() {
+    var home = self._task.ssh.home
+
+    return home == nil or self._is_outside or !self._task.place.is_container
+        ? home
+        : variables.reachable(home)
+  }
+
+  # The lines for `known_hosts` with the keys of this server.
+  _own_hosts() {
+    var found = self._ssh_home().match(
+      '/@(?:\\[([^\\]]*)\\]|([^\\/:]*)):(?:(\\d+)\\/)?$/',
+    )
+    var host = found[1] == nil ? found[2] : found[1]
+    var name = found[3] == nil or found[3] == '22'
+        ? host
+        : '[${host}]:${found[3]}'
+
+    return self._task.ssh.keys.map(@(key) => '${name} ${key}')
+  }
+
+  _ssh_address(repository) {
+    if self._is_own {
+      return '${self._ssh_home()}${repository}.git'
+    }
+
+    var user = self._task.input('ssh-user')
+    var host = self._server.replace('/^https?:\\/\\//i', '').split(':').first()
+
+    return '${user.is_empty() ? "git" : user}@${host}:${repository}.git'
+  }
+
+  # Saves the key for SSH and the keys of the servers in the folder for temporary
+  # files.
+  _prepare_ssh(key) {
+    var task = self._task
+    var name = uuid.v4()
+    var place = self._is_outside ? task.folders.temp : task.place.folders.temp
+    var start = '${place}/${name}'
+    var more = task.input('ssh-known-hosts')
+
+    if self._is_own and task.ssh.home == nil {
+      raise Invalid(
+        'SSH is turned off on this server. Remove the input ssh-key to use HTTPS.',
+      )
+    }
+
+    var hosts = self._is_own ? self._own_hosts() : []
+
+    if !more.is_empty() {
+      hosts.append(more)
+    }
+
+    # Both files have to be deleted at the end.
+    task.keep('ssh', start)
+    self._save('${start}-key', '${key.trim()}\n')
+    self._save('${start}-hosts', '\n'.join(hosts + ['']))
+
+    var strict = task.input('ssh-strict') == 'false'
+        ? 'no'
+        : hosts.is_empty()
+        ? 'accept-new'
+        : 'yes'
+
+    self._env['GIT_SSH_COMMAND'] = ' '.join([
+      'ssh',
+      '-i',
+      '"${start}-key"',
+      '-o',
+      'IdentitiesOnly=yes',
+      '-o',
+      'CheckHostIP=no',
+      '-o',
+      'StrictHostKeyChecking=${strict}',
+      '-o',
+      '"UserKnownHostsFile=${start}-hosts ~/.ssh/known_hosts"',
+    ])
+  }
+
+  # Writes a file that only its user can read, where Git runs.
+  _save(path, content) {
+    var done = self._task.run(
+      ['sh', '-c', 'umask 077; cat > "$0"', path],
+      { is_here: self._is_outside, input: content, is_quiet: true },
+    )
+
+    if done.code != 0 {
+      raise Invalid("A file for Git can't be saved: ${done.error}")
+    }
+  }
+
+  # Adds the way to sign in to the settings of the repository. The token isn't in the
+  # arguments, because everyone on the machine can see them.
+  _sign_in() {
+    if self._header == nil {
+      return
+    }
+
+    var config = self._reads(['rev-parse', '--git-path', 'config'])
+    var done = self._task.run(
+      ['sh', '-c', 'cat >> "$0"', config],
+      {
+        is_here: self._is_outside,
+        folder: self._folder,
+        input: '[http "${self._server}/"]\n\textraheader = ${self._header}\n',
+        is_quiet: true,
+      },
+    )
+
+    if done.code != 0 {
+      raise Invalid("The settings of Git can't be saved: ${done.error}")
+    }
+
+    self._task.keep('server', self._server)
+  }
+
+  _sign_out(server) {
+    self._git(
+      ['config', '--local', '--unset-all', 'http.${server}/.extraheader'],
+      { can_fail: true, is_quiet: true },
+    )
+  }
+
+  # Empties the folder, unless it already has this repository.
+  _prepare_folder(address) {
+    var task = self._task
+
+    if os.dir_exists(os.join_paths(self._outside, '.git')) {
+      var known = self._git(
+        ['config', '--local', '--get', 'remote.origin.url'],
+        { can_fail: true, is_quiet: true },
+      )
+
+      if known.code == 0 and known.output == address {
+        for lock in ['index.lock', 'shallow.lock'] {
+          var path = os.join_paths(self._outside, '.git', lock)
+
+          if file(path).exists() {
+            file(path).delete()
+          }
+        }
+
+        if task.input('clean') != 'false' {
+          self._git(['clean', '-ffdx'])
+          self._git(['reset', '--hard', 'HEAD'], { can_fail: true })
+        }
+
+        return
+      }
+    }
+
+    self._run_here_or_there([
+      'sh',
+      '-c',
+      'mkdir -p "$0" && cd "$0" && find . -mindepth 1 -maxdepth 1 -exec rm -rf {} +',
+      self._folder,
+    ])
+    self._git(['init', '--quiet', '.'])
+    self._git(['remote', 'add', 'origin', address])
+    self._git(['config', '--local', 'gc.auto', '0'])
+  }
+
+  _run_here_or_there(words) {
+    var done = self._task.run(words, {
+      is_here: self._is_outside,
+      is_quiet: true,
+    })
+
+    if done.code != 0 {
+      raise Invalid("The folder can't be prepared: ${done.error}")
+    }
+  }
+
+  # The full name of a branch or a tag. A branch comes first if both exist.
+  _full_name(ref) {
+    var names = ['refs/heads/${ref}', 'refs/tags/${ref}']
+    var found = self
+        ._request(['ls-remote', 'origin'] + names, { is_quiet: true })
+        .output
+        .split('\n')
+        .map(@(line) => line.split('\t').last())
+
+    for name in names {
+      if found.contains(name) {
+        return name
+      }
+    }
+
+    raise Invalid("There's no branch or tag with the name ${ref}.")
+  }
+
+  # What to check out: `ref`, the full name, and `commit`, if it's known.
+  _wanted(repository) {
+    var task = self._task
+    var ref = task.input('ref')
+
+    if !ref.is_empty() {
+      return ref.match(_HASH)
+          ? { ref: nil, commit: ref }
+          : {
+              ref: ref.starts_with('refs/') ? ref : self._full_name(ref),
+              commit: nil,
+            }
+    }
+
+    if repository.lower() == task.tango.repository.lower() {
+      return { ref: task.tango.ref, commit: task.tango.sha }
+    }
+
+    # The default branch of another repository.
+    var found = self
+        ._request(
+          ['ls-remote', '--symref', 'origin', 'HEAD'],
+          { is_quiet: true },
+        )
+        .output
+        .match('/ref: (refs\\/heads\\/\\S+)\\s+HEAD/')
+
+    if !found {
+      raise Invalid('${repository} has no default branch.')
+    }
+
+    task.say('The default branch is ${found[1][11,]}')
+
+    return { ref: found[1], commit: nil }
+  }
+
+  # The names that a fetch gets, for a limited number of commits.
+  _refs_for(wanted) {
+    var ref = wanted.ref
+    var commit = wanted.commit
+
+    if ref == nil {
+      return [commit]
+    }
+
+    if ref.starts_with('refs/heads/') {
+      return [
+        '+${commit == nil ? ref : commit}:refs/remotes/origin/${ref[11,]}',
+      ]
+    }
+
+    if ref.starts_with('refs/pull/') {
+      return ['+${commit == nil ? ref : commit}:refs/remotes/pull/${ref[10,]}']
+    }
+
+    return ['+${commit == nil ? ref : commit}:${ref}']
+  }
+
+  _fetch(refs, depth) {
+    var task = self._task
+    var words = ['fetch', '--prune', '--force']
+    var filter = task.input('filter')
+
+    if !task.flag('fetch-tags') {
+      words.append('--no-tags')
+    }
+
+    if task.input('show-progress') != 'false' {
+      words.append('--progress')
+    }
+
+    words.append('--no-recurse-submodules')
+
+    if !filter.is_empty() {
+      words.append('--filter=${filter}')
+    } else if !self._sparse().is_empty() {
+      words.append('--filter=blob:none')
+    }
+
+    if depth > 0 {
+      words.append('--depth=${depth}')
+    } else if file(os.join_paths(self._outside, '.git', 'shallow')).exists() {
+      words.append('--unshallow')
+    }
+
+    words.extend(['origin'] + refs)
+    self._request(words, {})
+  }
+
+  _sparse() {
+    return self._task.lines('sparse-checkout')
+  }
+
+  _exists(ref) {
+    return self
+            ._git(
+              ['rev-parse', '--verify', '--quiet', '${ref}^{object}'],
+              { can_fail: true, is_quiet: true },
+            )
+            .code ==
+        0
+  }
+
+  # The arguments of `git checkout` for what was fetched.
+  _target(wanted) {
+    var ref = wanted.ref
+
+    if ref == nil {
+      return [wanted.commit]
+    }
+
+    if ref.starts_with('refs/heads/') {
+      var branch = ref[11,]
+
+      return ['-B', branch, 'refs/remotes/origin/${branch}']
+    }
+
+    if ref.starts_with('refs/pull/') {
+      return ['refs/remotes/pull/${ref[10,]}']
+    }
+
+    return [ref]
+  }
+
+  _choose_folders() {
+    var wanted = self._sparse()
+
+    if wanted.is_empty() {
+      return
+    }
+
+    if self._task.input('sparse-checkout-cone-mode') != 'false' {
+      self._git(['sparse-checkout', 'set'] + wanted)
+
+      return
+    }
+
+    self._git(
+      ['sparse-checkout', 'set', '--no-cone', '--stdin'],
+      { input: '\n'.join(wanted) + '\n' },
+    )
+  }
+
+  # The starts of other addresses of the server: the ones for SSH unless there's a key,
+  # and the one for people if it's different here.
+  _other_homes() {
+    var address = self._is_own ? self._task.address.rtrim('/') : self._server
+    var host = address.replace('/^https?:\\/\\//i', '').split(':').first()
+    var homes = []
+
+    if !self._env.contains('GIT_SSH_COMMAND') {
+      homes.extend(['git@${host}:', 'ssh://git@${host}/'])
+
+      if self._is_own and self._task.ssh.home != nil {
+        homes.append(self._task.ssh.home)
+      }
+    }
+
+    if address != self._server {
+      homes.append('${address}/')
+    }
+
+    return homes
+  }
+
+  _get_submodules(depth, is_recursive) {
+    var more = is_recursive ? ['--recursive'] : []
+    var env = {}
+
+    # Submodules of this server use the same token.
+    if self._header != nil {
+      var pairs = [
+            ['http.${self._server}/.extraheader', self._header],
+          ] +
+          self._other_homes().map(
+            @(home) => ['url.${self._server}/.insteadOf', home],
+          )
+
+      for i, pair in pairs {
+        env['GIT_CONFIG_KEY_${i}'] = pair[0]
+        env['GIT_CONFIG_VALUE_${i}'] = pair[1]
+      }
+
+      env['GIT_CONFIG_COUNT'] = '${pairs.length()}'
+    }
+
+    self._git(['submodule', 'sync'] + more, { env })
+    self._git(
+      ['submodule', 'update', '--init', '--force'] +
+          (depth > 0 ? ['--depth=${depth}'] : []) +
+          more,
+      { env },
+    )
+  }
+
+  check_out() {
+    var task = self._task
+    var repository = task.input('repository')
+    var depth = task.number('fetch-depth', 0, 1000000000)
+    var submodules = task.input('submodules').lower()
+
+    depth = depth == nil ? 1 : depth
+
+    if repository.is_empty() {
+      repository = task.tango.repository
+    }
+
+    if !repository.match('/^[\\w.-]+\\/[\\w.-]+$/') {
+      raise Invalid(
+        'The input repository must be the name of an owner and a repository, such as ada/engine.',
+      )
+    }
+
+    if !['', 'true', 'false', 'recursive'].contains(submodules) {
+      raise Invalid('The input submodules must be true, false or recursive.')
+    }
+
+    self._find_folder(task.input('path'))
+
+    if self._is_outside {
+      task.say(
+        "The image of this job doesn't have Git, so it runs on the machine of the runner.",
+      )
+    }
+
+    var address = self._find_address(repository)
+
+    task.keep('folder', task.input('path'))
+    task.group('Prepare the folder', @{
+      self._prepare_folder(address)
+      self._sign_in()
+    })
+
+    var wanted = self._wanted(repository)
+    var has_lfs = task.flag('lfs')
+
+    if has_lfs {
+      self._git(['lfs', 'install', '--local'])
+    }
+
+    task.group('Fetch ${repository}', @{
+      if depth > 0 {
+        self._fetch(
+          self._refs_for(wanted) +
+              (task.flag('fetch-tags') ? ['+refs/tags/*:refs/tags/*'] : []),
+          depth,
+        )
+      } else {
+        var refs = [
+          '+refs/heads/*:refs/remotes/origin/*',
+          '+refs/tags/*:refs/tags/*',
+        ]
+
+        if wanted.ref != nil and wanted.ref.starts_with('refs/pull/') {
+          refs.append(
+            '+${wanted.commit == nil ? wanted.ref : wanted.commit}:refs/remotes/pull/${wanted.ref[10,]}',
+          )
+        }
+
+        self._fetch(refs, 0)
+
+        # The commit isn't in a branch any more after a push with force.
+        if wanted.commit != nil and !self._exists(wanted.commit) {
+          self._fetch(self._refs_for(wanted), 0)
+        } else if wanted.commit != nil and
+            wanted.ref != nil and
+            wanted.ref.starts_with('refs/heads/') {
+          self._git([
+            'update-ref',
+            'refs/remotes/origin/${wanted.ref[11,]}',
+            wanted.commit,
+          ])
+        }
+      }
+    })
+
+    self._choose_folders()
+
+    var target = self._target(wanted)
+
+    if has_lfs and self._sparse().is_empty() {
+      self._git(['lfs', 'fetch', 'origin', target.last()])
+    }
+
+    task.group('Check out ${wanted.ref == nil ? wanted.commit : wanted.ref}', @{
+      self._git(
+        ['checkout', '--force'] +
+            (task.input('show-progress') == 'false' ? [] : ['--progress']) +
+            target,
+      )
+    })
+
+    if submodules == 'true' or submodules == 'recursive' {
+      task.group('Fetch the submodules', @{
+        self._get_submodules(depth, submodules == 'recursive')
+      })
+    }
+
+    if task.input('persist-credentials') == 'false' {
+      self._sign_out(self._server)
+      self._delete_keys()
+    } else if self._env.contains('GIT_SSH_COMMAND') {
+      self._git([
+        'config',
+        '--local',
+        'core.sshCommand',
+        self._env.GIT_SSH_COMMAND,
+      ])
+    }
+
+    var commit = self._reads(['log', '-1', '--format=%H'])
+
+    task.say('${repository} is at ${commit}')
+    task.set_output('commit', commit)
+    task.set_output(
+      'ref',
+      task.input('ref').is_empty() ? wanted.ref : task.input('ref'),
+    )
+  }
+
+  _delete_keys() {
+    var start = self._task.state.get('ssh', nil)
+
+    if start != nil {
+      self._task.run(
+        ['rm', '-f', '${start}-key', '${start}-hosts'],
+        { is_here: self._is_outside, is_quiet: true },
+      )
+    }
+  }
+
+  # Removes what's needed to sign in, so that it isn't in a cache or an artifact.
+  clean_up() {
+    var state = self._task.state
+
+    self._delete_keys()
+
+    if !state.contains('folder') {
+      return
+    }
+
+    self._find_folder(state.folder)
+
+    if !os.dir_exists(os.join_paths(self._outside, '.git')) {
+      return
+    }
+
+    if state.contains('server') {
+      self._sign_out(state.server)
+    }
+
+    self._git(
+      ['config', '--local', '--unset-all', 'core.sshCommand'],
+      { can_fail: true, is_quiet: true },
+    )
+  }
+}

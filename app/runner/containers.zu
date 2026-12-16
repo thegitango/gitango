@@ -1,0 +1,1066 @@
+/**
+ * @module app.runner.containers
+ *
+ * The containers of a job: the one that its steps run in, its services, and the
+ * images of actions.
+ */
+
+import hash
+import json
+import os
+
+import ..actions.expressions
+import ..actions.values
+import ..errors { Invalid }
+import .docker
+import .images
+import .places { Container, mounts_for }
+import .variables { MACHINE }
+
+# How often an image is pulled, and how long the runner waits in between, in
+# milliseconds.
+var _TRIES = 3
+var _PAUSE = 5000
+
+# How old images can get before they're pulled, built or copied again, in seconds.
+var _PULLED_AFTER = 86400
+var _BUILT_AFTER = 7 * 86400
+var _NODE_AFTER = 30 * 86400
+
+# How long services can take until they're ready, in milliseconds.
+var _READY_WITHIN = 600000
+
+# The Node.js for actions, which comes from these images.
+var _NODE = { glibc: 'node:24-bookworm-slim', musl: 'node:24-alpine' }
+var _LIBRARIES = ['libstdc++.so.6', 'libgcc_s.so.1']
+var _NODE_PLACE = '/opt/gitango/node'
+
+# The oldest version for actions, and the one that the runner brings.
+var _OLDEST_NODE = 20
+var _USUAL_NODE = 24
+
+var _ARCHES = { x86_64: 'amd64', aarch64: 'arm64' }
+
+# Finds out what an image has.
+var _QUESTIONS = 'echo "path=$PATH"
+echo "arch=$(uname -m)"
+for f in /lib/ld-musl-*; do [ -e "$f" ] && echo "musl=1"; done
+for p in sh bash python python3 pwsh powershell git git-lfs tar zstd find node; do
+  f=$(command -v "$p" 2> /dev/null) && echo "program=$p $f"
+done
+command -v node > /dev/null 2>&1 && echo "node=$(node --version 2> /dev/null)"
+exit 0'
+
+# Makes the ports of services available as localhost in the container of the job.
+var _FORWARDER = "const net = require('net')
+const dgram = require('dgram')
+
+for (const text of process.argv.slice(2)) {
+  const [protocol, outside, host, port] = text.split(',')
+
+  for (const address of ['127.0.0.1', '::1']) {
+    if (protocol === 'udp') {
+      const type = address === '::1' ? 'udp6' : 'udp4'
+      const server = dgram.createSocket(type)
+      const clients = new Map()
+
+      server.on('error', () => {})
+      server.on('message', (data, from) => {
+        const key = from.address + ' ' + from.port
+        let client = clients.get(key)
+
+        if (!client) {
+          client = dgram.createSocket('udp4')
+          client.on('error', () => {})
+          client.on('message', (answer) => {
+            server.send(answer, from.port, from.address)
+          })
+          clients.set(key, client)
+        }
+
+        client.send(data, Number(port), host)
+      })
+      server.bind(Number(outside), address)
+      continue
+    }
+
+    const server = net.createServer({ allowHalfOpen: true }, (client) => {
+      const service = net.connect({
+        host,
+        port: Number(port),
+        allowHalfOpen: true,
+      })
+
+      client.on('error', () => service.destroy())
+      service.on('error', () => client.destroy())
+      client.pipe(service)
+      service.pipe(client)
+    })
+
+    server.on('error', () => {})
+    server.listen(Number(outside), address)
+  }
+}
+"
+
+# The files of the repository can belong to another user than the one in the container.
+# Git would refuse to work with them.
+var _GIT_SETTINGS = '[safe]
+	directory = *
+'
+
+# Deletes everything in a folder.
+var _EMPTY = 'rm -rf "$0"/* "$0"/.[!.]* "$0"/..?*'
+
+# Whether a file was changed within a number of seconds.
+def _is_fresh(path, length) {
+  return file(path).exists() and time() - os.stat(path).mtime < length
+}
+
+def _touch(path) {
+  os.create_dir(os.dir_name(path), 0c700, true)
+  file(path, 'w').write('')
+}
+
+/**
+ * The containers of a job.
+ */
+class Containers {
+
+  /**
+   * The container of the job. `nil` if its steps run on this machine.
+   * @type ?Container
+   */
+  var place
+
+  /**
+   * The services for the `job` context: each one with `id`, `network` and `ports`.
+   * @type dict
+   */
+  var services
+
+  /**
+   * The name of the network, if there's one.
+   * @type ?string
+   */
+  var network
+
+  var _job
+  var _rules
+  var _image
+  var _made = []
+  var _pulled = {}
+  var _node
+
+  /**
+   * The processor of the container, as Docker calls it.
+   * @type string
+   */
+  var arch = 'amd64'
+  var _has_own_image = false
+
+  /**
+   * @param Job job
+   */
+  @new(job) {
+    var settings = job.settings
+
+    self._job = job
+    self._made = []
+    self._pulled = {}
+    self.services = {}
+
+    # Jobs that run on this machine can do everything there anyway.
+    self._rules = settings.is_host
+        ? { all_options: true, volumes: [] }
+        : settings.docker
+  }
+
+  _name(name) {
+    return 'gitango-${self._job.settings.id}-${self._job.order.id}${name}'
+  }
+
+  _labels() {
+    return ['--label', 'gitango.runner=${self._job.settings.id}']
+  }
+
+  # The folder with the passwords for a registry. It's only used for pulls.
+  _config_for(image, credentials) {
+    if credentials == nil {
+      return nil
+    }
+
+    var user = values.to_text(credentials.get('username', nil))
+    var password = values.to_text(credentials.get('password', nil))
+
+    if user.is_empty() or password.is_empty() {
+      return nil
+    }
+
+    var registry = docker.registry_of(image)
+    var folder = os.join_paths(
+      self._job.folders.temp,
+      '_docker-${hash.sha256("${registry} ${user}")[0, 8]}',
+    )
+
+    os.create_dir(folder, 0c700, true)
+
+    var done = docker.run(
+      ['login', '--username', user, '--password-stdin'] +
+          (registry.is_empty() ? [] : [registry]),
+      { input: password, config: folder },
+    )
+
+    if done.code != 0 {
+      raise Invalid(
+        "The login to ${registry.is_empty() ? 'Docker Hub' : registry} failed: ${done.error}",
+      )
+    }
+
+    return folder
+  }
+
+  # Runs a Docker command whose output belongs into the log.
+  _show(words, log, options) {
+    var given = options == nil ? {} : options
+
+    return self._job.run_here({
+      words: docker.words_for(given.get('config', nil)) + words,
+      env: docker.client_env(),
+      input: given.get('input', nil),
+    }, log)
+  }
+
+  _exists(image) {
+    return docker.run(['image', 'inspect', '--format', '.', image]).code == 0
+  }
+
+  # Pulls an image from a workflow, once for each job.
+  _pull(image, credentials, log, platform) {
+    var key = '${image} ${platform}'
+
+    if self._pulled.contains(key) {
+      return
+    }
+
+    self._pulled[key] = true
+
+    if self._job.settings.docker.pull == 'missing' and self._exists(image) {
+      return
+    }
+
+    var config = self._config_for(image, credentials)
+
+    if !self._try_to_pull(image, config, log, platform) {
+      raise Invalid("The image ${image} can't be pulled.")
+    }
+  }
+
+  _try_to_pull(image, config, log, platform) {
+    var words = ['pull']
+
+    if platform != nil {
+      words.extend(['--platform', platform])
+    }
+
+    for i in 0.._TRIES {
+      log.add('##[group]Pull ${image}')
+
+      var code = self._show(words + [image], log, { config })
+
+      log.add('##[endgroup]')
+
+      if code == 0 {
+        return true
+      }
+
+      if i < _TRIES - 1 {
+        self._job.loop.pause(_PAUSE)
+      }
+    }
+
+    return false
+  }
+
+  # Prepares the image of a label. One that's a bit old is better than none.
+  _prepare(image, log) {
+    var is_daily = self._job.settings.docker.pull == 'daily'
+    var marker = self._job.settings.path(
+      'cache',
+      'images',
+      hash.sha256(image)[0, 16],
+    )
+    var exists = self._exists(image)
+
+    if images.is_own(image) {
+      var version = exists
+          ? docker.run([
+              'image',
+              'inspect',
+              '--format',
+              '{{index .Config.Labels "gitango.recipe"}}',
+              image,
+            ]).output
+          : nil
+      var is_current = version == images.version_of(image)
+
+      if is_current and (!is_daily or _is_fresh(marker, _BUILT_AFTER)) {
+        return
+      }
+
+      log.add('##[group]Build ${image}')
+
+      var code = self._show(
+        [
+              'build',
+              '--tag',
+              image,
+              '--label',
+              'gitango.recipe=${images.version_of(image)}',
+            ] +
+            (is_current ? ['--pull', '--no-cache'] : []) +
+            ['-'],
+        log,
+        { input: images.recipe(image) },
+      )
+
+      log.add('##[endgroup]')
+
+      if code != 0 and !exists {
+        raise Invalid("The image ${image} can't be built.")
+      }
+
+      if code != 0 {
+        log.add("##[warning]The image ${image} can't be built again.")
+      }
+    } else {
+      if exists and (!is_daily or _is_fresh(marker, _PULLED_AFTER)) {
+        return
+      }
+
+      if !self._try_to_pull(image, nil, log, nil) {
+        if !exists {
+          raise Invalid("The image ${image} can't be pulled.")
+        }
+
+        log.add("##[warning]The image ${image} can't be updated.")
+      }
+    }
+
+    # Also after a problem, so that the next jobs don't have to wait for it again.
+    _touch(marker)
+  }
+
+  # The network for the containers of this job.
+  _connect() {
+    if self.network == nil {
+      var name = self._name('')
+      var done = docker.run(['network', 'create'] + self._labels() + [name])
+
+      if done.code != 0 {
+        raise Invalid("The network can't be created: ${done.error}")
+      }
+
+      self.network = name
+    }
+
+    return self.network
+  }
+
+  # The image for the labels of a job.
+  _usual_image() {
+    var settings = self._job.settings
+    var all = {}
+
+    for label, image in settings.images {
+      all[label.lower()] = image
+    }
+
+    for label in self._job.order.get('labels', []) {
+      if all.contains(label.lower()) {
+        return all[label.lower()]
+      }
+    }
+
+    return images.USUAL
+  }
+
+  # The container from the workflow file, with its values.
+  _filled(about, contexts) {
+    if about == nil {
+      return nil
+    }
+
+    var found = expressions.fill(about, contexts, {})
+
+    found['image'] = values
+        .to_text(found.image)
+        .trim()
+        .replace('/^docker:\\/\\//', '')
+
+    if found.image.is_empty() {
+      return nil
+    }
+
+    for name in ['ports', 'volumes'] {
+      if found.get(name, nil) != nil {
+        found[name] = found[name].map(@(each) => values.to_text(each))
+      }
+    }
+
+    return found
+  }
+
+  /**
+   * Starts the containers of the job.
+   *
+   * @param dict wanted: `container` and `services` from the workflow file
+   * @param dict contexts: for their expressions
+   * @param LogStep log
+   * @throws Invalid
+   * @throws ExpressionError
+   */
+  start(wanted: dict, contexts: dict, log) {
+    var settings = self._job.settings
+    var own = self._filled(wanted.container, contexts)
+    var services = {}
+
+    for name, about in wanted.services {
+      var found = self._filled(about, contexts)
+
+      # An expression can turn a service off.
+      if found != nil {
+        services[name] = found
+      }
+    }
+
+    if settings.is_host and own == nil and services.is_empty() {
+      return
+    }
+
+    self._has_own_image = own != nil
+
+    if own != nil {
+      self._pull(own.image, own.get('credentials', nil), log, nil)
+    } else if !settings.is_host {
+      own = { image: self._usual_image() }
+      self._prepare(own.image, log)
+    }
+
+    for about in services.values() {
+      self._pull(about.image, about.get('credentials', nil), log, nil)
+    }
+
+    self._connect()
+
+    for name, about in services {
+      self._start_service(name, about, log)
+    }
+
+    if own != nil {
+      self._start_own(own, log)
+    }
+
+    self._wait_for_services(log)
+    self._forward(log)
+  }
+
+  _env_of(about) {
+    var found = {}
+
+    if is_dict(about.get('env', nil)) {
+      for name, value in about.env {
+        found[name] = values.to_text(value)
+      }
+    }
+
+    return found
+  }
+
+  # Runs a container in the background and returns its ID.
+  _run(about, name, words, env, command) {
+    var given = docker.env_words(env)
+    var done = docker.run(
+      [
+            'run',
+            '--detach',
+            '--pull',
+            'never',
+            '--name',
+            self._name(name),
+            '--network',
+            self.network,
+            '--add-host',
+            '${MACHINE}:host-gateway',
+          ] +
+          self._labels() +
+          given.words +
+          docker.read_options(about.get('options', nil), self._rules) +
+          docker.read_volumes(about.get('volumes', nil), self._rules) +
+          words +
+          [about.image] +
+          command,
+      { env: given.env },
+    )
+
+    if done.code != 0 {
+      raise Invalid(
+        "The container for ${about.image} can't be started: ${done.error}",
+      )
+    }
+
+    # Docker can show warnings above the ID.
+    return done.output.split('\n').last().trim()
+  }
+
+  _start_service(name, about, log) {
+    var words = ['--network-alias', name]
+    var ports = docker.read_ports(about.get('ports', nil))
+    var command = docker.split_words(about.get('command', nil))
+    var entrypoint = about.get('entrypoint', nil)
+
+    log.add('Start the service ${name} with ${about.image}')
+
+    # On this machine, other computers can't use the ports.
+    if self._job.settings.is_host {
+      for each in ports {
+        words.extend([
+          '--publish',
+          '127.0.0.1:${each.outside == nil ? "" : each.outside}:${each.port}/${each.protocol}',
+        ])
+      }
+    }
+
+    if entrypoint != nil and !entrypoint.trim().is_empty() {
+      words.extend(['--entrypoint', entrypoint.trim()])
+    }
+
+    var id = self._run(about, '-${name}', words, self._env_of(about), command)
+
+    self._made.append({ name, id, ports })
+    self.services[name] = { id, network: self.network, ports: {} }
+
+    if self._job.settings.is_host {
+      self._read_ports(id, ports, self.services[name].ports)
+    }
+  }
+
+  # The ports that Docker has chosen.
+  _read_ports(id, ports, found) {
+    for each in ports {
+      var answer = docker
+          .run(['port', id, '${each.port}/${each.protocol}'])
+          .output
+          .split('\n')
+          .first()
+
+      found['${each.port}'] = answer.split(':').last().trim()
+    }
+  }
+
+  # The variables that all containers of the job have.
+  _usual_env() {
+    var found = self._job.settings.env.clone()
+
+    found.extend({
+      CI: 'true',
+      HOME: '/github/home',
+      TANGO_ACTIONS: 'true',
+      GITHUB_ACTIONS: 'true',
+    })
+
+    return found
+  }
+
+  # The limits and the access to Docker from the settings of the runner.
+  _usual_words() {
+    var settings = self._job.settings
+    var words = []
+
+    for name in ['memory', 'cpus'] {
+      if !settings.docker[name].is_empty() {
+        words.extend(['--${name}', settings.docker[name]])
+      }
+    }
+
+    if settings.is_host or settings.docker.socket {
+      words.extend(['--volume', '${docker.socket()}:/var/run/docker.sock'])
+    }
+
+    return words
+  }
+
+  _start_own(about, log) {
+    var job = self._job
+    var env = self._usual_env()
+    var words = ['--init', '--entrypoint', 'tail']
+
+    log.add('Start the container of the job with ${about.image}')
+    env.extend(self._env_of(about))
+
+    # The node folder can get files later.
+    os.create_dir(job.settings.path('cache', 'node'), 0c755, true)
+
+    for pair in mounts_for(job.folders) +
+        [
+          [job.settings.path('cache', 'node'), '${_NODE_PLACE}:ro'],
+        ] {
+      words.extend(['--volume', '${pair[0]}:${pair[1]}'])
+    }
+
+    var settings = os.join_paths(job.folders.home, '.gitconfig')
+
+    file(settings, 'w').write(_GIT_SETTINGS)
+    file(settings).chmod(0c666)
+
+    var place = Container('', job.folders, job.name, nil)
+
+    words.extend(['--workdir', place.folders.workspace])
+    words.extend(self._usual_words())
+    place.id = self._run(about, '', words, env, ['-f', '/dev/null'])
+    place.about = self._look_into(place.id, about.image)
+    self._image = about.image
+    self.place = place
+  }
+
+  # Finds out what the container has.
+  _look_into(id, image) {
+    var done = docker.run(['exec', id, 'sh', '-c', _QUESTIONS])
+    var found = { path: '', programs: [], is_musl: false, node: nil }
+
+    if done.code != 0 {
+      raise Invalid("The image ${image} can't run jobs: ${done.error}")
+    }
+
+    var paths = {}
+
+    for line in done.output.split('\n') {
+      var mark = line.index_of('=')
+      var name = mark == -1 ? '' : line[0, mark]
+      var value = mark == -1 ? '' : line[mark + 1,].trim()
+
+      if name == 'path' {
+        found.path = value
+      } else if name == 'arch' {
+        self.arch = _ARCHES.get(value, value)
+      } else if name == 'musl' {
+        found.is_musl = true
+      } else if name == 'program' {
+        var program = value.split(' ').first()
+
+        found.programs.append(program)
+        paths[program] = value[program.length() + 1,]
+      } else if name == 'node' {
+        var version = value.match('/^v(\\d+)\\./')
+
+        if version {
+          found.node = { path: paths.node, version: version[1].to_number() }
+        }
+      }
+    }
+
+    return found
+  }
+
+  # Waits until the services with a health check are ready.
+  _wait_for_services(log) {
+    var until = time() * 1000 + _READY_WITHIN
+
+    for service in self._made {
+      var is_first = true
+
+      while true {
+        var answer = docker.run([
+          'inspect',
+          '--format',
+          '{{json .State}}',
+          service.id,
+        ])
+        var state = answer.code == 0
+            ? json.decode(answer.output)
+            : { Status: 'removed' }
+        var health = state.get('Health', nil)
+        var status = health == nil ? state.Status : health.Status
+
+        if status == 'healthy' or (health == nil and status == 'running') {
+          break
+        }
+
+        if status != 'starting' and status != 'created' {
+          self._show_logs(service, log)
+
+          raise Invalid(
+            "The service ${service.name} couldn't be started. Its state is ${status}.",
+          )
+        }
+
+        if time() * 1000 > until {
+          self._show_logs(service, log)
+
+          raise Invalid("The service ${service.name} isn't ready.")
+        }
+
+        if is_first {
+          log.add('Wait until ${service.name} is ready')
+          is_first = false
+        }
+
+        self._job.loop.pause(1000)
+        self._job.check()
+      }
+    }
+  }
+
+  # Workflows without a container use the ports of services as localhost.
+  _forward(log) {
+    if self.place == nil {
+      return
+    }
+
+    var taken = {}
+    var words = []
+
+    for service in self._made {
+      for each in service.ports {
+        if each.outside != nil {
+          taken['${each.protocol} ${each.outside}'] = true
+        }
+      }
+    }
+
+    for service in self._made {
+      for each in service.ports {
+        var outside = each.outside
+
+        if self._has_own_image {
+          outside = each.port
+        } else if outside == nil {
+          outside = each.port
+
+          while taken.contains('${each.protocol} ${outside}') {
+            outside++
+          }
+
+          taken['${each.protocol} ${outside}'] = true
+        }
+
+        self.services[service.name].ports['${each.port}'] = '${outside}'
+        words.append('${each.protocol},${outside},${service.name},${each.port}')
+      }
+    }
+
+    if words.is_empty() or self._has_own_image {
+      return
+    }
+
+    var path = os.join_paths(self._job.folders.temp, '_forwarder.js')
+
+    file(path, 'w').write(_FORWARDER)
+    log.add('Make the ports of the services available as localhost')
+
+    var done = docker.run(
+      ['exec', '--detach', self.place.id] +
+          self.node_words(log) +
+          [self.place.inside(path)] +
+          words,
+    )
+
+    if done.code != 0 {
+      raise Invalid("The ports of the services can't be used: ${done.error}")
+    }
+  }
+
+  /**
+   * How Node.js is started for actions in the container of the job.
+   *
+   * @param LogStep log
+   * @returns list
+   * @throws Invalid
+   */
+  node_words(log) {
+    if self._node == nil {
+      var own = self.place.about.node
+
+      if own != nil and own.version >= _USUAL_NODE {
+        self._node = [own.path]
+      } else {
+        catch {
+          self._node = self._bring_node(log)
+        } as problem
+
+        if problem != nil {
+          if own == nil or own.version < _OLDEST_NODE {
+            raise problem
+          }
+
+          self._node = [own.path]
+        }
+      }
+    }
+
+    return self._node
+  }
+
+  # Copies Node.js from its official image into a folder that all containers can read.
+  _bring_node(log) {
+    var kind = self.place.about.is_musl ? 'musl' : 'glibc'
+    var name = '${kind}-${self.arch}'
+    var folder = self._job.settings.path('cache', 'node', name)
+    var program = os.join_paths(folder, 'node')
+    var exists = file(program).exists()
+
+    if !exists or
+        (self._job.settings.docker.pull == 'daily' and
+            !_is_fresh(os.join_paths(folder, 'copied'), _NODE_AFTER)) {
+      catch {
+        self._copy_node(kind, folder, log)
+      } as problem
+
+      if problem != nil and !exists {
+        raise problem
+      }
+    }
+
+    var place = '${_NODE_PLACE}/${name}'
+    var words = kind == 'musl'
+        ? ['env', 'LD_LIBRARY_PATH=${place}', '${place}/node']
+        : ['${place}/node']
+    var done = docker.run(['exec', self.place.id] + words + ['--version'])
+
+    if done.code != 0 {
+      raise Invalid(
+        "Node.js ${_USUAL_NODE} can't run in the image ${self._image}: ${done.error}",
+      )
+    }
+
+    return words
+  }
+
+  _copy_node(kind, folder, log) {
+    var image = _NODE[kind]
+    var platform = 'linux/${self.arch}'
+
+    log.add("Get Node.js ${_USUAL_NODE}, because the image doesn't have it")
+    self._pull(image, nil, log, platform)
+
+    var made = docker.run(
+      ['create', '--platform', platform] + self._labels() + [image],
+    )
+
+    if made.code != 0 {
+      raise Invalid("Node.js can't be copied: ${made.error}")
+    }
+
+    var id = made.output.split('\n').last().trim()
+    var part = '${folder}.${self._job.order.id}'
+    var paths = ['/usr/local/bin/node']
+
+    if kind == 'musl' {
+      paths.extend(_LIBRARIES.map(@(each) => '/usr/lib/${each}'))
+    }
+
+    os.create_dir(part, 0c755, true)
+
+    var problem = nil
+
+    for path in paths {
+      var done = docker.run([
+        'cp',
+        '--follow-link',
+        '${id}:${path}',
+        os.join_paths(part, path.split('/').last()),
+      ])
+
+      if done.code != 0 {
+        problem = done.error
+      }
+    }
+
+    docker.run(['rm', '--force', id])
+
+    if problem != nil {
+      os.remove_dir(part, true)
+
+      raise Invalid("Node.js can't be copied: ${problem}")
+    }
+
+    _touch(os.join_paths(part, 'copied'))
+
+    if os.dir_exists(folder) {
+      os.remove_dir(folder, true)
+    }
+
+    file(part).rename(folder)
+  }
+
+  /**
+   * The image of an action. It's built or pulled when it's needed first.
+   *
+   * @param Execution execution
+   * @returns string
+   * @throws Invalid
+   */
+  image_for(execution) {
+    var loaded = execution.loaded
+    var image = values.to_text(loaded.action.runs.image)
+
+    if image.starts_with('docker://') {
+      var name = image[9,]
+
+      self._pull(name, nil, execution.log, nil)
+
+      return name
+    }
+
+    var path = os.join_paths(loaded.folder, image)
+
+    if !os.path_contains(loaded.folder, path) or !file(path).exists() {
+      raise Invalid("${loaded.uses} has no file ${image}.")
+    }
+
+    var tag = 'gitango-action-${self._job.settings.id}:${hash.sha256(path)[0, 16]}'
+
+    if !self._pulled.contains(tag) {
+      execution.log.add('##[group]Build ${loaded.uses}')
+
+      var code = self._show(
+        ['build', '--tag', tag, '--file', path, os.dir_name(path)],
+        execution.log,
+        nil,
+      )
+
+      execution.log.add('##[endgroup]')
+
+      if code != 0 {
+        raise Invalid("The image of ${loaded.uses} can't be built.")
+      }
+
+      self._pulled[tag] = true
+    }
+
+    return tag
+  }
+
+  /**
+   * The arguments for the containers of actions.
+   *
+   * @returns list
+   */
+  action_options() {
+    return [
+          '--network',
+          self._connect(),
+          '--add-host',
+          '${MACHINE}:host-gateway',
+        ] +
+        self._labels() +
+        self._usual_words()
+  }
+
+  _show_logs(service, log) {
+    log.add('##[group]Log of the service ${service.name}')
+    self._show(['logs', '--tail', '10000', service.id], log, nil)
+    log.add('##[endgroup]')
+  }
+
+  /**
+   * Whether there's something to stop.
+   *
+   * @returns bool
+   */
+  has_any() {
+    return self.place != nil or !self._made.is_empty() or self.network != nil
+  }
+
+  /**
+   * Stops the containers of the job and deletes the network.
+   *
+   * @param LogStep log
+   */
+  stop(log) {
+    for service in self._made {
+      self._show_logs(service, log)
+    }
+
+    var ids = self._made.map(@(service) => service.id)
+
+    if self.place != nil {
+      # This machine can't delete the files of other users.
+      docker.run([
+        'exec',
+        '--user',
+        '0',
+        self.place.id,
+        'sh',
+        '-c',
+        _EMPTY,
+        '/__w',
+      ])
+      ids.append(self.place.id)
+    }
+
+    if !ids.is_empty() {
+      log.add('Stop ${ids.length()} container${ids.length() == 1 ? "" : "s"}')
+      docker.run(['rm', '--force', '--volumes'] + ids)
+    }
+
+    if self.network != nil {
+      docker.run(['network', 'rm', self.network])
+      self.network = nil
+    }
+
+    for tag in self._pulled.keys() {
+      if tag.starts_with('gitango-action-') {
+        docker.run(['image', 'rm', '--force', tag])
+      }
+    }
+  }
+
+  /**
+   * Empties a folder whose files can belong to the users of containers.
+   *
+   * @param string path
+   */
+  empty(path: string) {
+    if self._image == nil {
+      return
+    }
+
+    docker.run([
+      'run',
+      '--rm',
+      '--pull',
+      'never',
+      '--user',
+      '0',
+      '--volume',
+      '${path}:/work',
+      '--entrypoint',
+      'sh',
+      self._image,
+      '-c',
+      _EMPTY,
+      '/work',
+    ])
+  }
+}
+
+/**
+ * Removes the containers and networks that a runner has left behind.
+ *
+ * @param Settings settings
+ */
+def sweep(settings) {
+  var filter = ['--quiet', '--filter', 'label=gitango.runner=${settings.id}']
+  var all = docker.run(['ps', '--all'] + filter)
+
+  if all.code == 0 and !all.output.is_empty() {
+    docker.run(['rm', '--force', '--volumes'] + all.output.split('\n'))
+  }
+
+  var networks = docker.run(['network', 'ls'] + filter)
+
+  if networks.code == 0 and !networks.output.is_empty() {
+    docker.run(['network', 'rm'] + networks.output.split('\n'))
+  }
+}

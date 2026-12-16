@@ -1,0 +1,686 @@
+/**
+ * @module app.runner.places
+ *
+ * Where the commands of a job run: directly on this machine, in the container of the
+ * job, or in a container for one action.
+ *
+ * Each place has its own paths for the same folders. `inside()` and `outside()`
+ * convert between them and the ones of this machine.
+ */
+
+import os
+
+import ..errors { Invalid }
+import .docker
+import .loop { OPTIONS }
+
+# Saves the ID of a process in a container, so that it can be stopped. The process is
+# the first one of its group.
+var _STARTER = 'echo $$ > "$0" 2> /dev/null
+if [ -n "$1" ] && ! cd -- "$1" > /dev/null 2>&1; then
+  echo "##[error]The folder $1 doesn\'t exist." >&2
+  exit 1
+fi
+shift
+exec "$@"'
+
+# Sends a signal to the groups whose IDs are in some files.
+var _STOPPER = 'for f in "$@"; do [ -f "$f" ] && kill "-$0" "-$(cat "$f")"; done'
+
+/**
+ * The folders of a job on this machine.
+ */
+class Folders {
+
+  /**
+   * @type string
+   */
+  var root
+
+  /**
+   * The folder around the workspace.
+   * @type string
+   */
+  var outer
+
+  /**
+   * Where the repository is checked out.
+   * @type string
+   */
+  var workspace
+
+  /**
+   * @type string
+   */
+  var temp
+
+  /**
+   * The home folder of containers.
+   * @type string
+   */
+  var home
+
+  /**
+   * Has the event in `event.json`.
+   * @type string
+   */
+  var workflow
+
+  /**
+   * The files that steps write for the runner.
+   * @type string
+   */
+  var commands
+
+  /**
+   * The IDs of processes in the container.
+   * @type string
+   */
+  var processes
+
+  /**
+   * The actions that were downloaded.
+   * @type string
+   */
+  var actions
+
+  /**
+   * Where actions keep tools, such as Node.js.
+   * @type string
+   */
+  var tools
+
+  /**
+   * @param string root
+   * @param string name: of the repository, without its owner
+   * @param ?string tools: if they're kept for other jobs
+   */
+  @new(root: string, name: string, tools: ?string) {
+    self.root = root
+    self.outer = os.join_paths(root, name)
+    self.workspace = os.join_paths(self.outer, name)
+    self.temp = os.join_paths(root, '_temp')
+    self.home = os.join_paths(self.temp, '_home')
+    self.workflow = os.join_paths(self.temp, '_workflow')
+    self.commands = os.join_paths(self.temp, '_commands')
+    self.processes = os.join_paths(self.temp, '_processes')
+    self.actions = os.join_paths(root, '_actions')
+    self.tools = tools == nil ? os.join_paths(root, '_tools') : tools
+  }
+
+  /**
+   * Creates the folders. Containers can have users with any ID, so everyone can
+   * write into them. Other users of this machine can't open the folder around them.
+   */
+  create() {
+    for path in [
+      self.root,
+      self.outer,
+      self.workspace,
+      self.temp,
+      self.home,
+      self.workflow,
+      self.commands,
+      self.processes,
+      self.actions,
+      self.tools,
+    ] {
+      os.create_dir(path, 0c777, true)
+      os.chmod(path, 0c777)
+    }
+  }
+}
+
+# The processes and everything they have started, from the list of all processes.
+def _family(pids) {
+  var process = os.spawn(
+    'ps',
+    ['-A', '-o', 'pid=,ppid='],
+    { stdin: 'null', stderr: 'null' },
+  )
+
+  process.wait(5000)
+
+  var children = {}
+
+  for line in process.read_stdout().to_string().split('\n') {
+    var parts = line.trim().split('/\\s+/')
+
+    if parts.length() == 2 {
+      var above = parts[1].to_number()
+
+      if !children.contains(above) {
+        children[above] = []
+      }
+
+      children[above].append(parts[0].to_number())
+    }
+  }
+
+  var found = pids
+  var at = 0
+
+  while at < found.length() {
+    found.extend(
+      children.get(found[at], []).filter(@(pid) => !found.contains(pid)),
+    )
+    at++
+  }
+
+  return found
+}
+
+var _NUMBERS = { INT: 2, TERM: 15, KILL: 9 }
+
+# Returns a function that sends signals to a process and everything it has started.
+# The ones that it already knows also get the next signals after the process has
+# ended.
+def _signals_for(process) {
+  var known = [process.pid()]
+
+  return @(name) {
+    known = _family(known)
+
+    for pid in known {
+      catch {
+        os.kill(pid, _NUMBERS[name])
+      } as _gone {
+        # It has ended in the meantime.
+      }
+    }
+  }
+}
+
+# Starts a process. With `true` as the input, the caller writes it.
+def _spawn(program, words, options, input) {
+  options.extend(OPTIONS)
+  options['stdin'] = input == nil ? 'null' : 'pipe'
+
+  var process = os.spawn(program, words, options)
+
+  if input != nil and input != true {
+    process.write_stdin(input)
+    process.close_stdin()
+  }
+
+  return process
+}
+
+/**
+ * Runs a command on this machine.
+ *
+ * @param dict command: the list `words`, and if needed `env`, all variables,
+ *    `folder` and `input`, text or bytes, or `true` if the caller writes it
+ * @returns dict: for `Loop.add()`
+ * @throws Invalid if the program doesn't exist
+ */
+def start_here(command: dict) {
+  var options = {}
+  var folder = command.get('folder', nil)
+  var process = nil
+
+  if command.get('env', nil) != nil {
+    options['env'] = command.env
+    options['env_replace'] = true
+  }
+
+  if folder != nil {
+    if !os.dir_exists(folder) {
+      raise Invalid("The folder ${folder} doesn't exist.")
+    }
+
+    options['cwd'] = folder
+  }
+
+  catch {
+    process = _spawn(
+      command.words[0],
+      command.words[1,],
+      options,
+      command.get('input', nil),
+    )
+  } as problem
+
+  if problem != nil {
+    raise Invalid("${command.words[0]} can't be started: ${problem.message}")
+  }
+
+  return { process, signal: _signals_for(process) }
+}
+
+/**
+ * This machine.
+ */
+class Host {
+
+  /**
+   * The folders of the job, as commands see them.
+   * @type Folders
+   */
+  var folders
+
+  /**
+   * The home folder.
+   * @type string
+   */
+  var home
+
+  /**
+   * @type bool
+   */
+  var is_container = false
+
+  /**
+   * The variables that commands have anyway.
+   * @type dict
+   */
+  var env
+
+  /**
+   * @param Folders folders
+   */
+  @new(folders) {
+    self.folders = folders
+    self.home = os.home_dir()
+    self.env = {}
+
+    for name, value in os.environ() {
+      if !name.starts_with('GITANGO_') {
+        self.env[name] = value
+      }
+    }
+  }
+
+  /**
+   * @returns string: the variable `PATH`
+   */
+  search_path() {
+    return self.env.get('PATH', '/usr/local/bin:/usr/bin:/bin')
+  }
+
+  /**
+   * Whether a program is installed.
+   *
+   * @param string name
+   * @returns bool
+   */
+  has(name: string) {
+    return os.which(name) != nil
+  }
+
+  /**
+   * The path of a file or folder here, for one on this machine.
+   *
+   * @param string path
+   * @returns string
+   */
+  inside(path: string) {
+    return path
+  }
+
+  /**
+   * The path on this machine, for one here.
+   *
+   * @param string path
+   * @returns ?string: `nil` if this machine can't see it
+   */
+  outside(path: string) {
+    return path
+  }
+
+  /**
+   * Runs a command.
+   *
+   * @param dict command: the list `words`, and if needed `env`, the variables to add,
+   *    `folder` and `input`
+   * @returns dict: for `Loop.add()`
+   * @throws Invalid
+   */
+  start(command: dict) {
+    var env = self.env.clone()
+
+    env.extend(command.get('env', {}))
+
+    return start_here({
+      words: command.words,
+      env,
+      folder: command.get('folder', nil),
+      input: command.get('input', nil),
+    })
+  }
+
+  /**
+   * What another process needs to use this place, for `open()`.
+   *
+   * @returns dict
+   */
+  described() {
+    return { kind: 'host', home: self.home }
+  }
+}
+
+# Converts paths between two sets of folders.
+def _moved(path, pairs) {
+  for pair in pairs {
+    if path == pair[0] {
+      return pair[1]
+    }
+
+    if path.starts_with('${pair[0]}/') {
+      return pair[1] + path[pair[0].length(),]
+    }
+  }
+
+  return nil
+}
+
+/**
+ * The container of a job.
+ */
+class Container {
+
+  /**
+   * @type string
+   */
+  var id
+
+  /**
+   * The folders of the job, as commands see them.
+   * @type Folders
+   */
+  var folders
+
+  /**
+   * The home folder.
+   * @type string
+   */
+  var home = '/github/home'
+
+  /**
+   * @type bool
+   */
+  var is_container = true
+
+  /**
+   * The folders of this machine in the container: pairs of the path here and the one
+   * in the container.
+   * @type list
+   */
+  var mounts
+
+  /**
+   * What's known about the image: `path`, the list `programs`, `is_musl`, and
+   * `node`, its version or `nil`.
+   * @type dict
+   */
+  var about
+
+  var _outside
+
+  # The start of the names for the files with the IDs of processes.
+  var _prefix
+  var _count = 0
+
+  /**
+   * @param string id
+   * @param Folders outside: the ones on this machine
+   * @param string name: of the repository, without its owner
+   * @param ?string prefix: for the IDs of processes
+   */
+  @new(id: string, outside, name: string, prefix: ?string) {
+    self.id = id
+    self._outside = outside
+    self._prefix = prefix == nil ? 'step' : prefix
+    self.folders = Folders('/__w', name, '/opt/hostedtoolcache')
+    self.mounts = mounts_for(outside)
+    self.about = { path: '', programs: [], is_musl: false, node: nil }
+  }
+
+  search_path() {
+    return self.about.path
+  }
+
+  has(name: string) {
+    return self.about.programs.contains(name)
+  }
+
+  inside(path: string) {
+    var found = _moved(path, self.mounts)
+
+    if found == nil {
+      raise Invalid("${path} isn't available in the container.")
+    }
+
+    return found
+  }
+
+  outside(path: string) {
+    return _moved(path, self.mounts.map(@(pair) => [pair[1], pair[0]]))
+  }
+
+  # The path of a new file for the ID of a process.
+  _next_file() {
+    self._count++
+
+    return '${self.folders.processes}/${self._prefix}-${self._count}'
+  }
+
+  start(command: dict) {
+    var given = docker.env_words(command.get('env', {}))
+    var input = command.get('input', nil)
+    var place = self._next_file()
+    var words = ['exec'] + (input == nil ? [] : ['-i'])
+
+    words.extend(given.words)
+    words.extend([
+      self.id,
+      'sh',
+      '-c',
+      _STARTER,
+      place,
+      command.get('folder', nil) == nil ? '' : command.folder,
+    ])
+    words.extend(command.words)
+
+    var process = nil
+
+    catch {
+      process = _spawn('docker', words, {
+        env: given.env,
+        env_replace: true,
+      }, input)
+    } as problem
+
+    if problem != nil {
+      raise Invalid("Docker can't be started: ${problem.message}")
+    }
+
+    return {
+      process,
+      signal: @(name) => self.signal([place], name),
+    }
+  }
+
+  /**
+   * Sends a signal to processes in the container.
+   *
+   * @param list files: with their IDs
+   * @param string name
+   */
+  signal(files: list, name: string) {
+    docker.run(['exec', self.id, 'sh', '-c', _STOPPER, name] + files)
+  }
+
+  /**
+   * Sends a signal to the processes that another process has started here, after it
+   * has opened this place.
+   *
+   * @param string prefix: the one from `described()`
+   * @param string name
+   */
+  signal_all(prefix: string, name: string) {
+    var files = os
+        .read_dir(self._outside.processes)
+        .filter(@(file) => file.starts_with('${prefix}-'))
+
+    if !files.is_empty() {
+      self.signal(
+        files.map(@(file) => '${self.folders.processes}/${file}'),
+        name,
+      )
+    }
+  }
+
+  described() {
+    self._count++
+
+    return {
+      kind: 'container',
+      id: self.id,
+      about: self.about,
+      prefix: '${self._prefix}-${self._count}',
+    }
+  }
+}
+
+/**
+ * The folders of a job that its container has: pairs of the path on this machine and
+ * the one in the container. The more specific ones come first.
+ *
+ * @param Folders folders
+ * @returns list
+ */
+def mounts_for(folders) {
+  return [
+    [folders.home, '/github/home'],
+    [folders.workflow, '/github/workflow'],
+    [folders.root, '/__w'],
+  ]
+}
+
+/**
+ * Opens the place of a job in another process.
+ *
+ * @param dict about: from `described()`
+ * @param Folders folders: the ones on this machine
+ * @param string name: of the repository, without its owner
+ * @returns Host|Container
+ */
+def open(about: dict, folders, name: string) {
+  if about.kind == 'host' {
+    return Host(folders)
+  }
+
+  var found = Container(about.id, folders, name, about.prefix)
+
+  found.about = about.about
+
+  return found
+}
+
+/**
+ * A container for one action. Each command runs in a new one.
+ */
+class ActionContainer {
+
+  /**
+   * @type bool
+   */
+  var is_container = true
+
+  /**
+   * The folders of the job, as the action sees them.
+   * @type Folders
+   */
+  var folders
+
+  /**
+   * The home folder.
+   * @type string
+   */
+  var home = '/github/home'
+
+  var _image
+  var _options
+  var _mounts
+
+  /**
+   * @param string image
+   * @param Folders outside: the ones on this machine
+   * @param list options: more arguments for `docker run`
+   */
+  @new(image: string, outside, options: list) {
+    self._image = image
+    self._options = options
+    self._mounts = [
+      [outside.workspace, '/github/workspace'],
+      [outside.home, '/github/home'],
+      [outside.workflow, '/github/workflow'],
+      [outside.commands, '/github/file_commands'],
+      [outside.temp, '/github/runner_temp'],
+    ]
+
+    var seen = Folders('/github', 'workspace', '/opt/hostedtoolcache')
+
+    seen.outer = '/github'
+    seen.workspace = '/github/workspace'
+    seen.home = '/github/home'
+    seen.workflow = '/github/workflow'
+    seen.commands = '/github/file_commands'
+    seen.temp = '/github/runner_temp'
+    self.folders = seen
+  }
+
+  search_path() {
+    return ''
+  }
+
+  inside(path: string) {
+    var found = _moved(path, self._mounts)
+
+    if found == nil {
+      raise Invalid("${path} isn't available in the container.")
+    }
+
+    return found
+  }
+
+  outside(path: string) {
+    return _moved(path, self._mounts.map(@(pair) => [pair[1], pair[0]]))
+  }
+
+  /**
+   * Runs the image.
+   *
+   * @param dict command: `name`, the one of the container, `words`, the arguments,
+   *    and if needed `entrypoint` and `env`
+   * @returns dict: for `Loop.add()`
+   */
+  start(command: dict) {
+    var given = docker.env_words(command.get('env', {}))
+    var words = ['run', '--rm', '--name', command.name]
+
+    words.extend(['--workdir', '/github/workspace'])
+    words.extend(self._options)
+
+    for pair in self._mounts {
+      words.extend(['-v', '${pair[0]}:${pair[1]}'])
+    }
+
+    if command.get('entrypoint', nil) != nil {
+      words.extend(['--entrypoint', command.entrypoint])
+    }
+
+    words.extend(given.words)
+    words.append(self._image)
+    words.extend(command.words)
+
+    return {
+      process: _spawn('docker', words, {
+        env: given.env,
+        env_replace: true,
+      }, nil),
+      signal: @(name) => docker.run(['kill', '-s', name, command.name]),
+    }
+  }
+}

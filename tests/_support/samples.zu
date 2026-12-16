@@ -1,0 +1,548 @@
+/**
+ * Runs the workflows in `tests/workflows` with a real runner.
+ */
+
+import json
+import os
+import ssh.keys
+import test { * }
+
+import .. ..app.domain.action_values
+import .. ..app.domain.addresses
+import .. ..app.domain.check_runs
+import .. ..app.domain.deploy_keys
+import .. ..app.domain.edits
+import .. ..app.domain.git_objects
+import .. ..app.domain.repositories
+import .. ..app.runner.files { hash_of }
+import .. ..app.runner.variables { reachable }
+import .actions { Workbench }
+import .gitango { free_port }
+import .machine { Machine, files_in, sample }
+
+/**
+ * The tests for what is the same on the machine of a runner and in a container.
+ *
+ * @param string title
+ * @param dict place: `words`, the options of `gitango runner register`, and for
+ *    containers `settings` for `runner.toml`
+ */
+def test_samples(title: string, place: dict) {
+  var is_container = place.contains('settings')
+  describe(title, @{
+    var bench = nil
+    var by = nil
+    var machine = nil
+    var tools = nil
+
+    before_all(@{
+      bench = Workbench(nil, true)
+      bench.serve({ 'ssh.port': '${free_port()}' })
+      bench.reset({ visibility: 'private' })
+      by = bench.by
+      tools = repositories.create(by.ada, {
+        name: 'tools',
+        visibility: 'public',
+        readme: true,
+      })
+      bench.work()
+      tools = repositories.by_id(by.ada, tools.id)
+      bench.commit('ada', 'main', files_in('tools', ''), { 'in': tools })
+      edits.create_tag(by.ada, tools, { name: 'v1', from: 'main' })
+      machine = Machine(
+        bench,
+        os.join_paths(bench.database.folder(), 'runner'),
+        ['--name', 'mill', '--jobs', '3'] + place.words,
+        place.get('settings', nil),
+      )
+      machine.start()
+    })
+
+    after_all(@{
+      machine.stop()
+      bench.close()
+    })
+
+    before_each(@{
+      bench.clear()
+    })
+
+    def put(kind, name, value) {
+      action_values.put(by.ada, kind, bench.engine, { name, value })
+    }
+
+    # Starts a workflow.
+    def start(name) {
+      return bench.workflow(sample('${name}.yml'))
+    }
+
+    # Runs a workflow until its end.
+    def run(name, result) {
+      var commit = start(name)
+
+      expect(machine.finish()).to_be(result == nil ? 'success' : result)
+
+      return commit
+    }
+
+    # The log of a step without the part that shows the commands.
+    def said(step, job) {
+      return machine.said(job == nil ? 'build' : job, step)
+    }
+
+    # The results of the steps of a job that don't belong to its containers.
+    def steps_of(job) {
+      var found = machine.steps(job)
+
+      found.remove('Start containers')
+      found.remove('Stop containers')
+
+      return found
+    }
+
+    it('have the variables and the folders of the workflow', @{
+      var commit = run('variables')
+
+      expect(said('Show')).to_equal([
+        'values red main2 main2-x',
+        'tango ada/engine main ${commit} build',
+        'github ada/engine refs/heads/main ${commit} Test',
+        'ci true true true',
+        'runner mill mill self-hosted',
+        'in the workspace',
+        'has temp',
+        'has tools',
+        '1',
+      ])
+      expect(said('Folder')).to_equal(['_temp'])
+      expect(said('Missing folder')[0]).to_match(
+        "/^##\\[error\\]The folder .+\\/engine\\/nowhere doesn't exist\\.$/",
+      )
+    })
+
+    it('pass values on to the next steps and jobs', @{
+      put('secret', 'KEY', 'hunter2')
+      run('outputs')
+      expect(said('Use', 'first'))
+          .to_equal(['large large still works', 'the tool runs'])
+      expect(
+        said('Refused', 'first'),
+      ).to_equal(["##[warning]NODE_OPTIONS can't be changed with TANGO_ENV."])
+      expect(said('Not set', 'first')).to_equal([
+        "options ''",
+        "##[error]The command set-env can't be used any more. Write to the file in TANGO_ENV instead.",
+        "color ''",
+      ])
+      expect(said('Read', 'second')).to_equal(["green ''", '"one\\ntwo"'])
+      expect(said('Complete job', 'first')).to_equal([
+        "##[warning]The output hidden isn't passed on, because it can contain a secret.",
+        'Result: success',
+      ])
+      expect(
+        bench.conn.fetch_value(
+          "select summary from workflow_steps where name = 'Pick'",
+        ),
+      )
+          .to_be('# Report\n')
+    })
+
+    it('continue after a failure if a step wants it', @{
+      run('results', 'failure')
+
+      expect(steps_of('build')).to_equal({
+        'Set up job': 'success',
+        'Soft': 'success',
+        'After soft': 'success',
+        'Broken': 'failure',
+        'Skipped': 'skipped',
+        'On success': 'skipped',
+        'On failure': 'success',
+        'Always': 'success',
+        'Not cancelled': 'success',
+        'Wrong': 'failure',
+        'Complete job': 'success',
+      })
+      expect(said('Soft'))
+          .to_equal(['##[error]The command failed with exit code 3.'])
+      expect(said('After soft')).to_equal(['failure success'])
+      expect(said('On failure')).to_equal(['failure'])
+      expect(said('Wrong')[0]).to_contain('fromJSON')
+    })
+
+    it('end at their time limits', @{
+      run('limits', 'failure')
+      expect(said('Slow', 'step'))
+          .to_equal(['##[error]This step took longer than 0.01 minutes.'])
+      expect(said('Ended', 'step'))
+          .to_equal(['failure', 'its processes are gone'])
+      expect(bench.states()).to_equal({ step: 'success', job: 'timed_out' })
+      expect(bench.job('job').note)
+          .to_be('This job took longer than 0.02 minutes.')
+      expect(steps_of('job')).to_equal({
+        'Set up job': 'success',
+        'Slow': 'cancelled',
+        'Next': 'skipped',
+        'Always': 'success',
+        'Complete job': 'success',
+      })
+    })
+
+    it('run steps in the background', @{
+      run('background')
+      expect(said('During')).to_equal(["during '' ''"])
+      expect(said('Wait for Server')).to_equal(['Server: success'])
+      expect(said('After')).to_equal(["after 'yes' '80'"])
+      expect(said('Wait for Left, Right'))
+          .to_equal(['Left: success', 'Right: success'])
+      expect(said('Results')).to_equal(['cancelled failure success'])
+
+      var steps = steps_of('build')
+
+      expect(
+        [
+          'Endless',
+          'Broken',
+          'Stop it',
+          'Wait for all',
+        ].map(@(name) => steps[name]),
+      )
+          .to_equal(['cancelled', 'failure', 'success', 'success'])
+    })
+
+    it('run commands in different shells', @{
+      run('shells')
+      expect(said('Usual')).to_equal(['usual'])
+      expect(said('Bash'))
+          .to_equal(['##[error]The command failed with exit code 1.'])
+      expect(said('Sh')).to_equal(['sh '])
+      expect(said('Python')).to_equal(['python main'])
+      expect(said('Own')).to_equal(['awk 2'])
+      expect(said('Unknown')[0]).to_match('/fish-and-chips/')
+    })
+
+    it('hide secrets', @{
+      put('secret', 'KEY', 'hunter2')
+      put('variable', 'COLOR', 'green')
+      run('secrets')
+      expect(said('Show')).to_equal([
+        'plain ***',
+        'encoded ***',
+        'part hunt',
+        "variable green ''",
+        'own ***',
+        'token *** ***',
+      ])
+      expect(said('Later')).to_equal(['later ***'])
+      expect(machine.log_of('build')).not.to_contain('hunter2')
+    })
+
+    it('report problems', @{
+      run('problems')
+      expect(said('Commands')).to_equal([
+        '##[error]It',
+        'fails',
+        '##[warning]Be careful',
+        '##[notice]Read this',
+        '##[group]Details',
+        'inside',
+        '##[endgroup]',
+        '::stop-commands::pause',
+        '::error::just text',
+        '::pause::',
+      ])
+      expect(said('Compile')).to_equal([
+        '##[warning]src/a.c:10:5: warning: unused variable x',
+        'src/a.c:11:5: error: not found any more',
+      ])
+
+      var check = check_runs.of_job(by.ada, bench.job('build').id)
+      var notes = check_runs.notes(by.ada, [check.id], 1, 10).records
+
+      expect(
+        notes.map(
+          @(note) => [
+            note.level,
+            note.path,
+            note.start_line,
+            note.end_line,
+            note.title,
+            note.message,
+          ],
+        ),
+      )
+          .to_equal([
+            ['failure', 'src/main.c', 3, 4, 'Broken', 'It\nfails'],
+            ['warning', nil, nil, nil, nil, 'Be careful'],
+            ['notice', 'docs/a.md', nil, nil, nil, 'Read this'],
+            ['warning', 'src/a.c', 10, nil, nil, 'unused variable x'],
+          ])
+    })
+
+    it('use actions', @{
+      bench.commit('ada', 'main', files_in('actions', '.tango/actions/'))
+
+      # An archive as github.com makes it.
+      var folder = os.join_paths(bench.database.folder(), 'shout')
+
+      os.create_dir(os.join_paths(folder, 'shout-2.0'), 0c700, true)
+      file(os.join_paths(folder, 'shout-2.0', 'action.yml'), 'w').write(
+        'inputs: { text: {} }\nruns:\n  using: composite\n  steps:\n' +
+            '    - { shell: sh, run: "echo \${{ inputs.text }}!" }\n',
+      )
+
+      os.spawn('tar', [
+        '-czf',
+        '${folder}.tar.gz',
+        '-C',
+        folder,
+        'shout-2.0',
+      ]).wait()
+      bench.receiver.offer(
+        '/octo/shout/archive/v2.tar.gz',
+        file('${folder}.tar.gz', 'rb').read(),
+      )
+      bench.clear()
+      run('actions')
+
+      var commit = bench.tip('main', tools)
+
+      expect(said('Set up job').filter(@(line) => line.starts_with('Download')))
+          .to_equal([
+            'Download ada/engine@${bench.tip("main")}',
+            'Download ada/tools@v1 (${commit})',
+            'Download ada/tools@main (${commit})',
+            'Download octo/shout@v2',
+            'Download ada/tools@${commit}',
+          ])
+      expect(steps_of('build').keys()).to_equal([
+        'Set up job',
+        'Pre Count',
+        'Pre Run ada/tools',
+        'Run actions/checkout@v4',
+        'Greet',
+        'Greeting',
+        'Same repository',
+        'Count',
+        'Counted',
+        'Nested',
+        'Nested result',
+        'Broken',
+        'Elsewhere',
+        'Post Run ada/tools',
+        'Post Count',
+        'Post Run actions/checkout@v4',
+        'Complete job',
+      ])
+      expect(said('Pre Count')).to_equal(['before all steps one'])
+      expect(machine.log_of('build', 'Greet').split('\n')[0]).to_be(
+        "##[warning]./.tango/actions/greet doesn't have these inputs: unknown. It has these: name, greeting",
+      )
+      expect(said('Greet')).to_contain('script a note in engine')
+      expect(said('Greeting')).to_equal(['Hello Ada'])
+      expect(said('Same repository')).to_contain('only for Ben')
+      expect(said('Count'))
+          .to_equal(['main one main more', 'from ada/tools v1'])
+      expect(said('Counted')).to_equal(['3 yes'])
+      expect(said('Nested')).to_contain('main well main nested')
+      expect(said('Nested result')).to_equal(['3 failure'])
+      expect(
+        said('Broken').filter(
+          @(line) => !line.match('/^(##\\[(end)?group|\\x1b|shell|env|  )/'),
+        ),
+      )
+          .to_equal([
+            '##[error]The command failed with exit code 7.',
+            'the action failed',
+            "##[error]It doesn't work",
+            '##[error]A step of ada/tools/broken@main failed.',
+          ])
+      expect(said('Elsewhere').last()).to_be('hello!')
+      expect(said('Post Run ada/tools'))
+          .to_equal(['after all steps well nested'])
+      expect(said('Post Count')).to_equal(['after all steps one more'])
+    })
+
+    it('check out branches, tags and other repositories', @{
+      var key = keys.generate('ed25519', nil, 'runner')
+
+      deploy_keys.add(by.ada, bench.engine, {
+        title: 'Runner',
+        content: key.public().to_openssh(),
+      })
+      put('secret', 'DEPLOY_KEY', key.to_openssh(nil))
+      bench.commit('ada', 'main', { 'old.md': 'Old' })
+      edits.create_tag(by.ada, bench.engine, { name: 'v1', from: 'main' })
+
+      var tip = bench.tip('main')
+      var home = addresses.ssh_home(bench.settings)
+      var tree = git_objects.create_tree(by.ada, bench.engine, tip, [
+        {
+          path: '.gitmodules',
+          mode: '100644',
+          content: '[submodule "lib"]\n\tpath = lib\n\turl = ${home}ada/tools.git\n',
+        },
+        { path: 'lib', mode: '160000', sha: bench.tip('main', tools) },
+      ])
+      var commit = git_objects.create_commit(by.ada, bench.engine, {
+        message: 'Add a submodule',
+        tree,
+        parents: [tip],
+      })
+
+      edits.create_ref(by.ada, bench.engine, 'refs/heads/with-module', commit)
+      bench.work()
+      bench.clear()
+
+      var current = run('checkout')
+
+      expect(said('All')).to_equal([
+        'refs/heads/main ${current}',
+        'shallow false',
+        'parents 1',
+        'tags v1',
+        'branch main',
+      ])
+      expect(said('Tag')).to_equal(['v1'])
+      expect(said('Other'))
+          .to_equal(['README.md', 'action.yml', 'nested', 'steps.js', '0'])
+      expect(said('Over SSH')).to_equal([
+        '${is_container ? reachable(home) : home}ada/engine.git',
+        'fetched',
+      ])
+      expect(said('Module')).to_equal(['modules/lib/action.yml'])
+      expect(
+        said('Missing').last(),
+      ).to_be("##[error]There's no branch or tag with the name no-such-branch.")
+      expect(said('Outside').last())
+          .to_be('##[error]The input path must be a folder in the workspace.')
+
+      expect(said('Post Check')).to_equal([
+        '. signed out',
+        'old signed out',
+        'tools signed out',
+        'ssh signed out',
+        'modules signed out',
+      ])
+      bench.commit('ada', 'other', { 'new.md': 'New' })
+      bench.clear()
+      bench.open('ada', 'other')
+      expect(machine.finish()).to_be('success')
+      expect(said('All')).to_equal([
+        'refs/pull/1/merge ${bench.run().commit_id}',
+        'shallow false',
+        'parents 2',
+        'tags v1',
+        'branch ',
+      ])
+    })
+
+    it('install Zuri', @{
+      var folder = os.join_paths(bench.database.folder(), 'zuri')
+      var releases = []
+
+      for version in ['0.0.9', '0.1.0', '0.1.1', '0.2.0', '0.3.0-beta.1'] {
+        var assets = []
+
+        os.create_dir(os.join_paths(folder, version), 0c700, true)
+
+        var program = file(os.join_paths(folder, version, 'zuri'), 'w')
+
+        program.write('#!/bin/sh\necho "Zuri ${version}"\n')
+        program.close()
+        os.chmod(os.join_paths(folder, version, 'zuri'), 0c755)
+        os
+            .spawn(
+              'tar',
+              ['-czf', '${version}.tar.gz', version],
+              { cwd: folder },
+            )
+            .wait()
+
+        var path = os.join_paths(folder, '${version}.tar.gz')
+
+        bench.receiver.offer('/${version}', file(path, 'rb').read())
+        bench.receiver.offer(
+          '/${version}.sha256',
+          '${version == "0.0.9" ? "0" : hash_of(path)}  zuri.tar.gz\n',
+        )
+
+        for processor in ['aarch64', 'x86_64'] {
+          for system in ['apple-darwin', 'unknown-linux-gnu'] {
+            var name = 'zuri-${version}-${processor}-${system}.tar.gz'
+            var address = '${bench.receiver.url}/${version}'
+
+            assets.append({ name, browser_download_url: address })
+            assets.append({
+              name: '${name}.sha256',
+              browser_download_url: '${address}.sha256',
+            })
+          }
+        }
+
+        releases.append({ prerelease: version.contains('-'), assets })
+      }
+
+      bench.receiver.offer('/releases', json.encode(releases))
+      put('variable', 'RELEASES', '${bench.receiver.url}/releases')
+      run('setup_zuri')
+      expect(said('Old')).to_equal(['Zuri 0.1.1', '0.1.1 .zuri'])
+      expect(said('Latest')).to_equal(['Zuri 0.2.0'])
+      expect(said('Again')).to_equal(['Zuri 0.2.0'])
+      expect(said('Early')).to_equal(['Zuri 0.3.0-beta.1'])
+      expect(said('Damaged').last())
+          .to_be('##[error]The download of Zuri 0.0.9 is damaged.')
+      expect(said('Missing').last())
+          .to_match("/^##\\[error\\]There's no release of Zuri 7 for /")
+    })
+
+    it('get the repository, caches and artifacts', @{
+      bench.commit('ada', 'main', { 'README.md': '# Engine' })
+      bench.clear()
+
+      var commit = run('built_in')
+
+      expect(said('Checked out', 'first')).to_equal([
+        'refs/heads/main ${commit}',
+        'commits 1',
+        '\trefs/heads/main',
+        '1',
+      ])
+      expect(said('Make files', 'first')).to_equal(["hit ''"])
+
+      var steps = steps_of('first')
+
+      expect(['Twice', 'Again', 'Nothing'].map(@(name) => steps[name]))
+          .to_equal(['success', 'success', 'success'])
+      expect(said('Twice', 'first').last()).to_contain('single')
+      expect(said('Nothing', 'first').last()).to_contain('nowhere')
+      expect(bench.job('first').outputs.url).to_be(
+        '${bench.server.url}/ada/engine/actions/runs/${bench.run().id}/artifacts/${bench.job("first").outputs.id}',
+      )
+      expect(said('Restored', 'second'))
+          .to_equal(["hit 'false'", 'a', 'out', 'lib'])
+      expect(said('Downloaded', 'second')).to_equal([
+        './link.txt',
+        './one.txt',
+        './sub/zwölf.txt',
+        'can run',
+        'two',
+        'one',
+      ])
+      expect(said('All', 'second')).to_equal([
+        'all/output/link.txt',
+        'all/output/one.txt',
+        'all/output/sub/zwölf.txt',
+        'all/single/one.txt',
+      ])
+      expect(said('Merged', 'second')).to_equal([
+        'merged/output/link.txt',
+        'merged/output/one.txt',
+        'merged/output/sub/zwölf.txt',
+        'merged/single/one.txt',
+      ])
+      expect(said('Deleted', 'second')).to_equal([
+        "##[error]There's no artifact with the name output. This run has these: merged",
+      ])
+    })
+  })
+}

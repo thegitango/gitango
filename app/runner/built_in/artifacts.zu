@@ -1,0 +1,543 @@
+/**
+ * @module app.runner.built_in.artifacts
+ *
+ * `actions/upload-artifact`, `actions/upload-artifact/merge` and
+ * `actions/download-artifact`.
+ */
+
+import compress.tar
+import compress.zip
+import os
+import uuid
+
+import .. ..errors { Invalid }
+import .. ..words { file_size }
+import ..files { Patterns, hash_of }
+import ..server { Server }
+import .folders
+import .upload { Upload }
+
+# What happens without any files.
+var _WITHOUT_FILES = ['warn', 'error', 'ignore']
+
+# How long artifacts can be kept, in days.
+var _MOST_DAYS = 400
+
+# The folder for paths that have nothing else in common.
+def _common_folder(roots) {
+  var parts = roots.first().split('/')
+
+  for root in roots[1,] {
+    var other = root.split('/')
+    var i = 0
+
+    while i < parts.length() and i < other.length() and parts[i] == other[i] {
+      i++
+    }
+
+    parts = parts[0, i]
+  }
+
+  var found = '/'.join(parts)
+
+  return found.is_empty() ? '/' : found
+}
+
+def _is_hidden(path, root) {
+  return path[root.length(),].split('/').some(@(part) => part.starts_with('.'))
+}
+
+/**
+ * @param Task task
+ */
+def upload(task) {
+  var wish = task.input('if-no-files-found')
+
+  if !_WITHOUT_FILES.contains(wish) {
+    raise Invalid(
+      'The input if-no-files-found must be one of these: ${", ".join(_WITHOUT_FILES)}',
+    )
+  }
+
+  var about = _about_new(task, task.needed('name'))
+  var patterns = Patterns(
+    task.needed('path'),
+    task.place.folders.workspace,
+    task.place.home,
+  )
+
+  if patterns.is_empty() {
+    raise Invalid('The input path has no files.')
+  }
+
+  var found = folders.find(task, patterns)
+  var root = _common_folder(patterns.roots)
+
+  # A single file is at the top of the artifact.
+  if found.length() == 1 and found[0] == root {
+    root = os.dir_name(root)
+  }
+
+  if !task.flag('include-hidden-files') {
+    found = found.filter(@(path) => !_is_hidden(path, root))
+  }
+
+  if found.is_empty() {
+    var message = 'No files were found with this path: ${", ".join(task.lines("path"))}. No artifact is uploaded.'
+
+    if wish == 'error' {
+      raise Invalid(message)
+    }
+
+    if wish == 'warn' {
+      task.warn(message)
+    }
+
+    return
+  }
+
+  var start = root == '/' ? 1 : root.length() + 1
+  var names = found.map(@(path) => path[start,])
+
+  task.say(
+    'Uploading ${names.length()} file${names.length() == 1 ? "" : "s"} from ${root}',
+  )
+
+  var made = _send(
+    task,
+    about,
+    @(writer) => _add_files(task, root, names, writer),
+  )
+
+  _describe(task, made)
+}
+
+# What the server has to know about a new artifact.
+def _about_new(task, name) {
+  var days = task.number('retention-days', 0, _MOST_DAYS)
+  var about = {
+    name,
+    replaces: task.phase == 'main' and task.flag('overwrite'),
+  }
+
+  if days != nil and days > 0 {
+    about['days'] = days
+  }
+
+  return about
+}
+
+# Uploads a ZIP file while `fill` writes it. Returns what the server says about it.
+def _send(task, about, fill) {
+  var level = task.number('compression-level', 0, 9)
+  var id = task
+      .again(@() => task.server.call('POST', '/service/artifacts', about))
+      .id
+  var path = '/service/artifacts/${id}'
+  var sent = Upload(task, path)
+  var writer = zip.ZipWriter(
+    @(data) {
+      sent.write(data)
+    },
+    zip.ZIP_DEFLATE,
+    level,
+  )
+
+  fill(writer)
+  writer.close()
+  sent.finish()
+
+  return task.again(
+    @() => task.server.call('POST', '${path}?size=${sent.size}', nil),
+  )
+}
+
+# Copies files from where the job runs into a ZIP file.
+def _add_files(task, root, names, writer) {
+  var links = _add_some(task, root, names, writer)
+
+  # A second name for a file that was copied already has no content. Alone it does.
+  for name in links {
+    _add_some(task, root, [name], writer)
+  }
+}
+
+# Returns the names of files that had no content.
+def _add_some(task, root, names, writer) {
+  var links = []
+  var is_file = false
+  var reader = tar.TarReader({
+    on_entry: @(entry) {
+      var name = entry.filename.replace('/^\\.\\//', '')
+
+      is_file = entry.typeflag == 0 or entry.typeflag == 7
+
+      if entry.typeflag == 1 {
+        links.append(name)
+      }
+
+      if is_file {
+        writer.start_file(name, {
+          size: entry.size,
+          mode: entry.perm & 0c777,
+          mtime: entry.mtime,
+        })
+      }
+    },
+    on_data: @(data) {
+      if is_file {
+        writer.write(data)
+      }
+    },
+    on_end: @(_) {
+      if is_file {
+        writer.end_file()
+      }
+    },
+  })
+
+  folders.read(task, root, names, true, @(data) {
+    reader.feed(data)
+  })
+
+  return links
+}
+
+def _describe(task, artifact) {
+  var tango = task.tango
+
+  task.say('Uploaded ${artifact.name}: ${file_size(artifact.size)}')
+  task.set_output('artifact-id', artifact.id)
+  task.set_output(
+    'artifact-url',
+    '${task.address}/${tango.repository}/actions/runs/${tango.run_id}/artifacts/${artifact.id}',
+  )
+  task.set_output('artifact-digest', artifact.digest)
+}
+
+# Where artifacts come from: the run of this job, or another one, which needs a token.
+class _Source {
+  var _task
+
+  # The REST API, and the paths of the repository and the run in it.
+  var _other
+  var _start
+  var _run
+
+  @new(task) {
+    var token = task.input('github-token')
+
+    self._task = task
+
+    if token.is_empty() {
+      return
+    }
+
+    var repository = task.needed('repository')
+    var run = task.needed('run-id')
+
+    if !repository.match('/^[\\w.-]+\\/[\\w.-]+$/') or !run.match('/^\\d+$/') {
+      raise Invalid('The inputs repository and run-id are invalid.')
+    }
+
+    self._other = Server(task.server.url, token, '/api/v3')
+    self._start = '/repos/${repository}/actions'
+    self._run = run
+  }
+
+  # The artifacts of the run. Of several with the same name, the last one counts.
+  all() {
+    var task = self._task
+    var found = {}
+
+    if self._other == nil {
+      for artifact in task
+          .again(@() => task.server.call('GET', '/service/artifacts', nil))
+          .artifacts {
+        found[artifact.name] = artifact
+      }
+
+      return found.values()
+    }
+
+    var page = 1
+
+    while true {
+      var answer = task.again(
+        @() => self._other.call(
+          'GET',
+          '${self._start}/runs/${self._run}/artifacts?per_page=100&page=${page}',
+          nil,
+        ),
+      )
+
+      for artifact in answer.artifacts {
+        if !artifact.expired {
+          found[artifact.name] = {
+            id: artifact.id,
+            name: artifact.name,
+            size: artifact.size_in_bytes,
+            digest: artifact.digest,
+          }
+        }
+      }
+
+      if page * 100 >= answer.total_count {
+        return found.values()
+      }
+
+      page++
+    }
+  }
+
+  # Downloads the ZIP file of an artifact, and checks it.
+  get(artifact) {
+    var task = self._task
+    var path = os.join_paths(task.folders.temp, '${uuid.v4()}.zip')
+
+    task.again(@{
+      if self._other == nil {
+        task.server.download(
+          '${task.server.url}/api/runner/service/artifacts/${artifact.id}',
+          path,
+          { is_here: true },
+        )
+      } else {
+        self._other.download(
+          '${task.server.url}/api/v3${self._start}/artifacts/${artifact.id}/zip',
+          path,
+          { is_here: true },
+        )
+      }
+    })
+
+    var digest = artifact.get('digest', nil)
+
+    if digest != nil and hash_of(path) != digest.replace('sha256:', '', false) {
+      raise Invalid('The artifact ${artifact.name} was damaged on the way.')
+    }
+
+    return path
+  }
+}
+
+# The list of what's in a ZIP file.
+def _open_zip(path) {
+  catch {
+    return zip.ZipArchive(path).entries()
+  } as problem {
+    raise instance_of(problem, zip.ZipCorruptedError)
+        ? Invalid("The artifact's ZIP file can't be read.")
+        : problem
+  }
+}
+
+# Calls `on_piece` with the content of a file in a ZIP file.
+def _read_entry(entry, on_piece) {
+  if entry.error {
+    raise Invalid("${entry.path} can't be read: ${entry.error}")
+  }
+
+  catch {
+    entry.each(on_piece)
+  } as problem {
+    raise instance_of(problem, zip.ZipCorruptedError)
+        ? Invalid('${entry.path} is damaged in the artifact.')
+        : problem
+  }
+}
+
+# The permissions of a file in a ZIP file, which can come from a system without any.
+def _mode_of(entry) {
+  var mode = entry.permission & 0c777
+
+  return mode == 0 ? 0c644 : mode
+}
+
+# Whether a name fits to a pattern with `*` and `?`.
+def _fits(name, pattern) {
+  return Patterns(pattern, '', '').choose('/${name}')
+}
+
+def _check_entry(path) {
+  if path.starts_with('/') or path.split('/').contains('..') {
+    raise Invalid("The artifact has a file outside of its folder: ${path}")
+  }
+}
+
+/**
+ * @param Task task
+ */
+def download(task) {
+  var name = task.input('name')
+  var pattern = task.input('pattern')
+  var ids = task
+      .input('artifact-ids')
+      .split(',')
+      .map(@(id) => id.trim())
+      .filter(@(id) => !id.is_empty())
+  var source = _Source(task)
+  var all = source.all()
+  var target = task.full(task.input('path'))
+  var chosen = all
+
+  if !name.is_empty() and !ids.is_empty() {
+    raise Invalid("The inputs name and artifact-ids can't be used together.")
+  }
+
+  if !name.is_empty() {
+    chosen = all.filter(@(artifact) => artifact.name == name)
+
+    if chosen.is_empty() {
+      raise Invalid(
+        all.is_empty()
+            ? "This run has no artifacts, so there's none with the name ${name}."
+            : "There's no artifact with the name ${name}. This run has these: ${", ".join(all.map(@(artifact) => artifact.name))}",
+      )
+    }
+  } else if !ids.is_empty() {
+    chosen = all.filter(@(artifact) => ids.contains('${artifact.id}'))
+
+    if chosen.length() < ids.unique().length() {
+      raise Invalid(
+        "This run doesn't have all of these artifacts: ${", ".join(ids)}",
+      )
+    }
+  } else if !pattern.is_empty() {
+    chosen = all.filter(@(artifact) => _fits(artifact.name, pattern))
+  }
+
+  if chosen.is_empty() {
+    task.say('There are no artifacts to download.')
+  }
+
+  # Several artifacts get a folder each.
+  var has_folders = name.is_empty() and
+      ids.length() != 1 and
+      !task.flag('merge-multiple')
+
+  for artifact in chosen {
+    var folder = has_folders ? '${target}/${artifact.name}' : target
+
+    task.say(
+      'Downloading ${artifact.name} (${file_size(artifact.size)}) into ${folder}',
+    )
+
+    var path = source.get(artifact)
+
+    catch {
+      var entries = _open_zip(path)
+
+      folders.write(task, folder, @(write) => _unpack(entries, write))
+    } as problem
+
+    file(path).delete()
+
+    if problem != nil {
+      raise problem
+    }
+  }
+
+  task.set_output('download-path', target)
+}
+
+# Writes the files of a ZIP file as a tar stream.
+def _unpack(entries, write) {
+  var writer = tar.TarWriter(write)
+
+  for path in entries.directories {
+    _check_entry(path)
+    writer.start({ filename: '${path}/', typeflag: 5 })
+  }
+
+  for entry in entries.files {
+    _check_entry(entry.path)
+    writer.start({
+      filename: entry.path,
+      size: entry.uncompressed_size,
+      perm: _mode_of(entry),
+      mtime: entry.last_modified.to_time(),
+    })
+    _read_entry(entry, @(piece) {
+      writer.write(piece)
+    })
+  }
+
+  writer.close()
+}
+
+/**
+ * Makes one artifact of several.
+ *
+ * @param Task task
+ */
+def merge(task) {
+  var about = _about_new(task, task.needed('name'))
+  var pattern = task.needed('pattern')
+  var has_folders = task.flag('separate-directories')
+  var with_hidden = task.flag('include-hidden-files')
+  var source = _Source(task)
+  var chosen = source.all().filter(@(artifact) => _fits(artifact.name, pattern))
+
+  if chosen.is_empty() {
+    raise Invalid("No artifact has a name like ${pattern}.")
+  }
+
+  task.say(
+    'Merging ${chosen.length()} artifacts: ${", ".join(chosen.map(@(artifact) => artifact.name))}',
+  )
+
+  var archives = chosen.map(@(artifact) {
+    var path = source.get(artifact)
+
+    return { name: artifact.name, path, files: _open_zip(path).files }
+  })
+  var last = {}
+
+  # Of several files with the same name, the last one stays.
+  for i, each in archives {
+    for entry in each.files {
+      last[has_folders ? '${each.name}/${entry.path}' : entry.path] = i
+    }
+  }
+
+  var made = _send(task, about, @(writer) {
+    for i, each in archives {
+      for entry in each.files {
+        var path = has_folders ? '${each.name}/${entry.path}' : entry.path
+
+        if last[path] != i or (!with_hidden and _is_hidden(path, '')) {
+          continue
+        }
+
+        writer.start_file(path, {
+          size: entry.uncompressed_size,
+          mode: _mode_of(entry),
+          mtime: entry.last_modified.to_time(),
+        })
+        _read_entry(entry, @(piece) {
+          writer.write(piece)
+        })
+        writer.end_file()
+      }
+    }
+  })
+
+  for each in archives {
+    file(each.path).delete()
+  }
+
+  _describe(task, made)
+
+  if task.flag('delete-merged') {
+    for artifact in chosen {
+      task.again(
+        @() => task.server.call(
+          'DELETE',
+          '/service/artifacts/${artifact.id}',
+          nil,
+        ),
+      )
+    }
+  }
+}

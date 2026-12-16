@@ -1,0 +1,260 @@
+/**
+ * @module app.runner
+ *
+ * The program that runs the jobs of workflows. It asks the server for jobs, and runs
+ * each one in an isolate.
+ */
+
+import date
+import io
+import isolate
+import os
+
+import ..errors { ConfigError }
+import .actions
+import .containers
+import .job
+import .server { Refused, Server, Unavailable }
+import .settings
+
+# How long the loop waits before it looks at the jobs and the signals again, in
+# seconds.
+var _WAIT = 0.2
+
+# The longest time until a server that can't be reached is asked again, in seconds.
+var _LONGEST_WAIT = 60
+
+# How often old files are deleted, in seconds.
+var _SWEPT_EVERY = 86400
+
+/**
+ * Asks for jobs and runs them.
+ */
+class Runner {
+  var _settings
+  var _server
+
+  # The jobs that are running, each with its `id`, `name`, `slot` and `task`.
+  var _jobs = []
+  var _has_run = false
+
+  # Whether no new jobs are taken, and whether the running ones are stopped too.
+  var _is_leaving = false
+  var _is_stopping = false
+  var _ask_at = 0
+  var _sweep_at = 0
+  var _failures = 0
+
+  /**
+   * @param Settings settings
+   */
+  @new(settings) {
+    self._settings = settings
+    self._server = Server(settings.url, settings.token)
+    self._jobs = []
+  }
+
+  # Writes a line with the time.
+  _say(text) {
+    echo '${date.date().format("Y-m-d H:i:s")}  ${text}'
+    io.stdout.flush()
+  }
+
+  /**
+   * Runs until the runner is stopped or removed. A runner for a single job ends after
+   * it.
+   *
+   * @returns number: the exit code
+   */
+  run() {
+    isolate.configure(self._settings.jobs + 1)
+    os.on_signal('TERM', @() {
+      self._leave(self._is_leaving)
+
+      return true
+    })
+    os.on_signal('INT', @() {
+      self._leave(true)
+
+      return true
+    })
+    self._tidy()
+    self._say(
+      '${self._settings.name} is ready to run jobs of ${self._settings.place}.',
+    )
+
+    while true {
+      self._look_at_jobs()
+
+      if self._jobs.is_empty() and
+          (self._is_leaving or (self._has_run and self._settings.is_single)) {
+        break
+      }
+
+      if self._can_ask() and !self._ask() {
+        return 1
+      }
+
+      os.sleep(_WAIT)
+    }
+
+    self._server.close()
+
+    # The server has removed it.
+    if self._has_run and self._settings.is_single {
+      settings.forget(self._settings.folder)
+    }
+
+    self._say('Stopped.')
+
+    return 0
+  }
+
+  # Ends the runner after the running jobs, or cancels them.
+  _leave(now) {
+    self._is_leaving = true
+
+    if self._jobs.is_empty() {
+      return
+    }
+
+    if !now {
+      self._say('Stopping after the running jobs.')
+
+      return
+    }
+
+    if !self._is_stopping {
+      self._is_stopping = true
+      self._say('Cancelling the running jobs.')
+
+      for each in self._jobs {
+        each.task.cancel()
+      }
+    }
+  }
+
+  # Deletes what an earlier process has left behind.
+  _tidy() {
+    if os.which('docker') != nil {
+      containers.sweep(self._settings)
+    } else if !self._settings.is_host {
+      raise ConfigError(
+        "Docker isn't installed. Runners without Docker have to be registered with --host.",
+      )
+    }
+
+    actions.sweep(self._settings)
+    self._sweep_at = time() + _SWEPT_EVERY
+  }
+
+  _look_at_jobs() {
+    for each in self._jobs.filter(@(job) => job.task.is_done()) {
+      var problem = nil
+
+      catch {
+        each.task.join()
+      } as raised {
+        problem = raised
+      }
+
+      self._jobs = self._jobs.filter(@(other) => other.slot != each.slot)
+      self._has_run = true
+      self._say(
+        problem == nil
+            ? 'Finished ${each.name}.'
+            : '${each.name} failed: ${problem.message}',
+      )
+
+      # Another job can be waiting.
+      self._ask_at = 0
+    }
+
+    if self._jobs.is_empty() and time() > self._sweep_at {
+      self._tidy()
+    }
+  }
+
+  _can_ask() {
+    return !self._is_leaving and
+        self._jobs.length() < self._settings.jobs and
+        !(self._settings.is_single and self._has_run) and
+        time() >= self._ask_at
+  }
+
+  # Asks for a job and starts it. Returns whether the runner can continue.
+  _ask() {
+    var answer = nil
+    var problem = nil
+    var before = time() * 1000
+
+    catch {
+      answer = self._server.ask(self._jobs.map(@(each) => each.id))
+    } as raised {
+      problem = raised
+    }
+
+    if problem == nil {
+      if self._failures > 0 {
+        self._say('Connected again.')
+      }
+
+      self._failures = 0
+      self._ask_at = time() + answer.wait
+
+      if answer.job != nil {
+        # The answer took as long as the question.
+        var now = (before + time() * 1000) / 2
+
+        self._start(answer.job, (answer.now - now).round())
+      }
+
+      return true
+    }
+
+    if instance_of(problem, Unavailable) {
+      if self._failures == 0 {
+        self._say('${problem.message} Trying again.')
+      }
+
+      self._failures++
+      self._ask_at = time() + (2 ** self._failures.min(6)).min(_LONGEST_WAIT)
+
+      return true
+    }
+
+    if !instance_of(problem, Refused) {
+      raise problem
+    }
+
+    self._say(
+      problem.status == 401
+          ? 'This runner was removed from ${self._settings.url}.'
+          : problem.message,
+    )
+
+    return false
+  }
+
+  _start(order, ahead) {
+    var taken = self._jobs.map(@(each) => each.slot)
+    var slot = 1
+
+    while taken.contains(slot) {
+      slot++
+    }
+
+    var name = '${order.name} of ${order.contexts.tango.repository}'
+
+    self._say('Started ${name}.')
+    self._jobs.append({
+      id: order.id,
+      name,
+      slot,
+      task: isolate.spawn(job.run, self._settings.folder, order, {
+        slot,
+        ahead,
+      }),
+    })
+  }
+}

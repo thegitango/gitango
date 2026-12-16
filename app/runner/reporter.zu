@@ -1,0 +1,518 @@
+/**
+ * @module app.runner.reporter
+ *
+ * Sends the log, the steps and the annotations of a job to the server, and finds
+ * out whether the job was cancelled.
+ */
+
+import date
+import os
+
+import .server { Refused, Unavailable }
+
+# How often reports are sent, in milliseconds. Without anything new, they only find
+# out whether the job was cancelled.
+var _EVERY = 1000
+var _EVERY_WITHOUT_NEWS = 3000
+
+# The shortest and longest time until a failed report is sent again, in milliseconds.
+var _AGAIN_AFTER = 1000
+var _LONGEST_WAIT = 15000
+
+# How large the log in one report and in one piece can be, in characters.
+var _REPORT = 1048576
+var _PIECE = 262144
+
+# The longest line, in characters. The server cuts longer ones too.
+var _LONGEST_LINE = 65536
+
+# What stays free below the limit of the log for the last line, in bytes.
+var _RESERVED = 4096
+
+# How many annotations of each level a step can have.
+var _MOST_NOTES = 10
+
+# The largest summary of a step, in characters.
+var _LONGEST_SUMMARY = 1048576
+
+/**
+ * A step in the log.
+ */
+class LogStep {
+
+  /**
+   * The position in the job, which starts at 1.
+   * @type number
+   */
+  var number
+
+  /**
+   * @type string
+   */
+  var name
+
+  /**
+   * `pending`, `in_progress` or `completed`.
+   * @type string
+   */
+  var state = 'pending'
+
+  /**
+   * `success`, `failure`, `cancelled` or `skipped` at the end.
+   * @type ?string
+   */
+  var conclusion
+  var started_at
+  var finished_at
+
+  /**
+   * Markdown for the page of the run.
+   * @type string
+   */
+  var summary = ''
+
+  # The lines that weren't sent, and the number of the first one.
+  var _lines = []
+  var _first = 0
+  var _size = 0
+  var _counts = {}
+
+  var _reporter
+
+  @new(reporter, number: number, name: string) {
+    self._reporter = reporter
+    self.number = number
+    self.name = name
+    self._lines = []
+    self._counts = {}
+  }
+
+  /**
+   * Starts the step.
+   *
+   * @param ?string name: if it's only known now
+   */
+  start(name: ?string) {
+    if name != nil {
+      self.name = name
+    }
+
+    self.state = 'in_progress'
+    self.started_at = self._reporter.now()
+    self._reporter.changed(self)
+  }
+
+  /**
+   * Ends the step.
+   *
+   * @param string conclusion
+   */
+  finish(conclusion: string) {
+    self.state = 'completed'
+    self.conclusion = conclusion
+    self.finished_at = self._reporter.now()
+    self._reporter.changed(self)
+  }
+
+  /**
+   * Adds Markdown to the summary.
+   *
+   * @param string text
+   * @returns bool: `false` if it's too large
+   */
+  add_summary(text: string) {
+    if self.summary.length() + text.length() > _LONGEST_SUMMARY {
+      return false
+    }
+
+    self.summary += text
+    self._reporter.changed(self)
+
+    return true
+  }
+
+  /**
+   * Adds text to the log, with one or more lines. Secrets are hidden.
+   *
+   * @param string text
+   */
+  add(text: string) {
+    self._reporter.write(self, text)
+  }
+
+  # Adds lines that are ready to be sent.
+  take(lines, size) {
+    self._lines.extend(lines)
+    self._size += size
+  }
+
+  # How many characters wait.
+  size() {
+    return self._size
+  }
+
+  # Removes up to a number of characters from the lines that wait, and returns them
+  # as a piece of a report.
+  next_piece(most) {
+    var count = 0
+    var size = 0
+
+    while count < self._lines.length() and
+        (count == 0 or size + self._lines[count].length() < most) {
+      size += self._lines[count].length() + 1
+      count++
+    }
+
+    var piece = {
+      step: self.number,
+      line: self._first,
+      content: '\n'.join(self._lines[0, count]),
+    }
+
+    self._lines = self._lines[count,]
+    self._first += count
+    self._size = self._lines.is_empty() ? 0 : (self._size - size).max(0)
+
+    return piece
+  }
+
+  # Counts an annotation. Returns whether the step can have it.
+  count(level) {
+    self._counts[level] = self._counts.get(level, 0) + 1
+
+    return self._counts[level] <= _MOST_NOTES
+  }
+
+  # What the server saves.
+  described() {
+    var found = { number: self.number, name: self.name, state: self.state }
+
+    for name in ['conclusion', 'started_at', 'finished_at'] {
+      var value = getprop(self, name)
+
+      if value != nil {
+        found[name] = value
+      }
+    }
+
+    if !self.summary.is_empty() {
+      found['summary'] = self._reporter.hide(self.summary)
+    }
+
+    return found
+  }
+}
+
+/**
+ * Collects what happens in a job, and sends it.
+ */
+class Reporter {
+
+  /**
+   * The steps of the job.
+   * @type list
+   */
+  var steps
+
+  /**
+   * Whether someone has cancelled the job.
+   * @type bool
+   */
+  var is_cancelled = false
+
+  /**
+   * Whether the server has ended the job. Nothing else can be reported then.
+   * @type bool
+   */
+  var is_over = false
+
+  var _server
+  var _job
+  var _masks
+  var _ahead
+  var _left
+  var _changed
+  var _notes
+  var _sent
+  var _next_at = 0
+  var _failures = 0
+
+  /**
+   * @param Server server
+   * @param number job: its ID
+   * @param Masks masks: the values to hide
+   * @param dict options: `ahead`, the difference between the clock of the server and
+   *    the one of this machine in milliseconds, and `log_limit` in bytes
+   */
+  @new(server, job: number, masks, options: dict) {
+    self._server = server
+    self._job = job
+    self._masks = masks
+    self._ahead = options.get('ahead', 0)
+    self._left = options.log_limit - _RESERVED
+    self.steps = []
+    self._changed = {}
+    self._notes = []
+  }
+
+  /**
+   * The time of the server.
+   *
+   * @returns number: in milliseconds
+   */
+  now() {
+    return (time() * 1000).floor() + self._ahead
+  }
+
+  /**
+   * Adds a step at the end.
+   *
+   * @param string name
+   * @returns LogStep
+   */
+  add_step(name: string) {
+    var made = LogStep(self, self.steps.length() + 1, name)
+
+    self.steps.append(made)
+    self.changed(made)
+
+    return made
+  }
+
+  /**
+   * Hides secrets.
+   *
+   * @param string text
+   * @returns string
+   */
+  hide(text: string) {
+    return self._masks.apply(text)
+  }
+
+  # Called by steps that have changed.
+  changed(step) {
+    self._changed[step.number] = true
+  }
+
+  # Called by steps.
+  write(step, text) {
+    if self._left <= 0 {
+      return
+    }
+
+    var now = self.now()
+    var start = date
+            .from_time((now / 1000).floor())
+            .to_offset(0)
+            .format('Y-m-d\\TH:i:s') +
+        '.${"${now % 1000}".lpad(3, "0")}Z '
+    var size = 0
+    var lines = self.hide(text).split('\n').map(@(line) {
+      var full = line.length() > _LONGEST_LINE
+          ? '${start}${line[0, _LONGEST_LINE]}...'
+          : start + line
+
+      size += full.length() + 1
+
+      return full
+    })
+
+    step.take(lines, size)
+    self._left -= size
+
+    if self._left <= 0 {
+      step.take([
+        start + '##[warning]This log is too large. The rest isn\'t saved.',
+      ], 100)
+    }
+
+    # Waits until the server has received the log of a step that writes a lot.
+    while self._waiting() > 4 * _REPORT and !self.is_over {
+      if !self.send() {
+        os.sleep((self._next_at - (time() * 1000)).max(50).min(1000) / 1000)
+      }
+    }
+  }
+
+  _waiting() {
+    var total = 0
+
+    for step in self.steps {
+      total += step.size()
+    }
+
+    return total
+  }
+
+  /**
+   * Adds an annotation for a file or for the whole job.
+   *
+   * @param LogStep step
+   * @param dict note: `level`, `message`, and if known `title`, `path`, `start_line`,
+   *    `end_line`, `start_column` and `end_column`
+   */
+  annotate(step, note: dict) {
+    if note.message.trim().is_empty() or !step.count(note.level) {
+      return
+    }
+
+    var found = { step: step.number }
+
+    # The server has the names of check runs.
+    if note.level == 'error' {
+      note = note.clone()
+      note['level'] = 'failure'
+    }
+
+    for name, value in note {
+      if value != nil {
+        found[name] = is_string(value) ? self.hide(value) : value
+      }
+    }
+
+    self._notes.append(found)
+  }
+
+  # Everything that's new, up to the size of a report.
+  _next_report() {
+    var found = { steps: [], lines: [], notes: self._notes }
+    var left = _REPORT
+
+    for step in self.steps {
+      if self._changed.contains(step.number) {
+        found.steps.append(step.described())
+      }
+
+      while left > 0 and step.size() > 0 {
+        var piece = step.next_piece(left.min(_PIECE))
+
+        left -= piece.content.length() + 1
+        found.lines.append(piece)
+      }
+    }
+
+    self._changed = {}
+    self._notes = []
+
+    return found
+  }
+
+  _has_news() {
+    return self._sent != nil or
+        !self._changed.is_empty() or
+        !self._notes.is_empty() or
+        self._waiting() > 0
+  }
+
+  /**
+   * Sends a report if it's time for one. A report that didn't arrive is sent again
+   * without changes, because the server can have saved it.
+   */
+  tick() {
+    var now = time() * 1000
+
+    if self.is_over or now < self._next_at {
+      return
+    }
+
+    # A log that was too large for the last report is sent right away.
+    while self.send() and self._waiting() > _PIECE {}
+  }
+
+  /**
+   * Sends the next report.
+   *
+   * @returns bool: whether it arrived
+   */
+  send() {
+    if self.is_over {
+      return false
+    }
+
+    var has_news = self._has_news()
+
+    if self._sent == nil {
+      self._sent = self._next_report()
+    }
+
+    var answer = self._try(@() => self._server.report(self._job, self._sent))
+
+    if answer == nil {
+      return false
+    }
+
+    self._sent = nil
+    self.is_cancelled = self.is_cancelled or answer.is_cancelled
+    self._next_at = time() * 1000 + (has_news ? _EVERY : _EVERY_WITHOUT_NEWS)
+
+    return true
+  }
+
+  # Calls the server. Returns `nil` if it couldn't be reached or the job has ended.
+  _try(body) {
+    var answer = nil
+
+    catch {
+      answer = body()
+      self._failures = 0
+    } as problem
+
+    if problem == nil {
+      return answer == nil ? {} : answer
+    }
+
+    if instance_of(problem, Unavailable) {
+      self._next_at = time() * 1000 +
+          (_AGAIN_AFTER * 2 ** self._failures.min(6)).min(_LONGEST_WAIT)
+      self._failures++
+
+      return nil
+    }
+
+    if !instance_of(problem, Refused) {
+      raise problem
+    }
+
+    # 401 means that the runner was removed, 404 that the job has ended.
+    if problem.status == 401 or problem.status == 404 {
+      self.is_over = true
+
+      return nil
+    }
+
+    raise problem
+  }
+
+  /**
+   * Sends the rest of the log and the result. Tries again until it has arrived or the
+   * server has ended the job.
+   *
+   * @param dict given: `conclusion`, `note`, `outputs` and `url`
+   */
+  finish(given: dict) {
+    while self._has_news() and !self.is_over {
+      if !self.send() {
+        self._sleep()
+      }
+    }
+
+    while !self.is_over {
+      if self._try(@{
+            self._server.finish(self._job, given)
+
+            return {}
+          }) !=
+          nil {
+        return
+      }
+
+      self._sleep()
+    }
+  }
+
+  _sleep() {
+    if !self.is_over {
+      os.sleep((self._next_at - time() * 1000).max(50) / 1000)
+    }
+  }
+}

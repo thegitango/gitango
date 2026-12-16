@@ -86,6 +86,10 @@ drops it when it's done.
 export GITANGO_TEST_DATABASES="postgresql://user:password@localhost:5432,mysql://root:password@localhost:3306"
 ```
 
+The tests for jobs in containers run if Docker has the images `alpine:latest` and
+`gitango/ubuntu:24.04`. The runner builds the second one for its first job. Set
+`GITANGO_TEST_IMAGE` to use another image with Git, Node.js and Python.
+
 The examples in the API reference come from the tests. After you add or change
 an endpoint, update them with:
 

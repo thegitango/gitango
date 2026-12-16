@@ -1,0 +1,393 @@
+/**
+ * @module app.runner.built_in.caches
+ *
+ * `actions/cache`, `actions/cache/restore` and `actions/cache/save`.
+ *
+ * A cache has a tar stream for each folder that its paths start from: the workspace,
+ * the home folder and everything else. It's cut into pieces that are compressed by
+ * themselves, so that neither the machine nor the container needs a program for it.
+ */
+
+import compress.zstd
+import hash
+import os
+import struct
+import url
+import uuid
+
+import .. ..errors { Invalid }
+import .. ..words { file_size }
+import ..files { Patterns }
+import ..server { Refused }
+import ..variables
+import .folders
+import .upload { Upload }
+
+# A part of the version of each cache. Caches with another format aren't found.
+var _FORMAT = 'gitango-1'
+
+# How much is compressed at once, in bytes, and the level.
+var _PIECE = 4194304
+var _LEVEL = 3
+
+# The head of each piece: the number of the folder, and the size of the compressed
+# and of the original data.
+var _HEAD = 'C/V/V'
+var _HEAD_SIZE = 9
+
+# How much of a download is read at once, in bytes.
+var _READ = 1048576
+
+# What the paths can start from.
+def _roots(task) {
+  return [task.place.folders.workspace, task.place.home, '/']
+}
+
+# The text that decides which caches fit together, besides the key.
+def _version(task) {
+  var parts = task.lines('path') + [_FORMAT]
+
+  # The files of one system don't work on another, and not with another C library.
+  if !task.flag('enablecrossosarchive') {
+    parts.append(
+      task.place.is_container
+          ? 'Linux ${task.place.about.is_musl}'
+          : variables.system(),
+    )
+    parts.append(task.env.get('RUNNER_ARCH', ''))
+  }
+
+  return hash.sha256('|'.join(parts))
+}
+
+def _check_key(key) {
+  if key.length() > 512 {
+    raise Invalid("A cache key can't be longer than 512 characters.")
+  }
+
+  if key.contains(',') {
+    raise Invalid("A cache key can't have a comma: ${key}")
+  }
+}
+
+/**
+ * `actions/cache`: restores a cache, and saves it after the job if there was none with
+ * this key.
+ *
+ * @param Task task
+ */
+def run(task) {
+  if task.phase == 'main' {
+    restore(task)
+
+    return
+  }
+
+  var key = task.state.get('key', '')
+
+  if key.is_empty() {
+    return
+  }
+
+  if task.state.get('found', '') == key {
+    task.say(
+      'The cache with the key ${key} exists already, so nothing is saved.',
+    )
+
+    return
+  }
+
+  # A cache that can't be saved doesn't make the job fail.
+  catch {
+    _save(task, key)
+  } as problem {
+    if !instance_of(problem, Invalid) and !instance_of(problem, Refused) {
+      raise problem
+    }
+
+    task.warn("The cache isn't saved: ${problem.message}")
+  }
+}
+
+/**
+ * @param Task task
+ */
+def save(task) {
+  var key = task.needed('key')
+
+  _check_key(key)
+
+  catch {
+    _save(task, key)
+  } as problem {
+    if !instance_of(problem, Refused) {
+      raise problem
+    }
+
+    task.warn("The cache isn't saved: ${problem.message}")
+  }
+}
+
+/**
+ * @param Task task
+ */
+def restore(task) {
+  var key = task.needed('key')
+  var others = task.lines('restore-keys')
+
+  task.needed('path')
+
+  for each in [key] + others {
+    _check_key(each)
+  }
+
+  task.keep('key', key)
+
+  var wanted = ','.join([key] + others)
+  var found = task.again(
+    @() => task.server.call(
+      'GET',
+      '/service/_apis/artifactcache/cache?keys=${url.encode(wanted, true, false)}&version=${_version(task)}',
+      nil,
+    ),
+  )
+
+  task.set_output('cache-primary-key', key)
+  task.set_output(
+    'cache-hit',
+    found == nil ? '' : found.cacheKey.lower() == key.lower(),
+  )
+
+  if found == nil {
+    if task.flag('fail-on-cache-miss') {
+      raise Invalid("There's no cache with the key ${key}.")
+    }
+
+    task.say(
+      "There's no cache with ${others.is_empty() ? 'the key' : 'one of the keys'} ${", ".join([key] + others)}",
+    )
+
+    return
+  }
+
+  task.keep('found', found.cacheKey)
+  task.set_output('cache-matched-key', found.cacheKey)
+
+  if task.flag('lookup-only') {
+    task.say(
+      'There is a cache with the key ${found.cacheKey}. It is not restored.',
+    )
+
+    return
+  }
+
+  var path = os.join_paths(task.folders.temp, '${uuid.v4()}.cache')
+
+  task.say(
+    'Restoring the cache with the key ${found.cacheKey} (${file_size(found.cacheSize)})',
+  )
+  task.again(@{
+    # The address has its own token. Its host is the one for other machines.
+    task.server.download(
+      task.server.url +
+          found.archiveLocation.replace('/^https?:\\/\\/[^\\/]+/i', ''),
+      path,
+      {},
+    )
+  })
+
+  var problem = nil
+
+  catch {
+    _unpack(task, path)
+  } as raised {
+    problem = raised
+  }
+
+  file(path).delete()
+
+  if problem != nil {
+    raise problem
+  }
+
+  task.say('The cache is restored.')
+}
+
+def _save(task, key) {
+  var patterns = Patterns(
+    task.needed('path'),
+    task.place.folders.workspace,
+    task.place.home,
+  )
+  var found = folders.find_outermost(task, patterns)
+
+  if found.is_empty() {
+    raise Invalid(
+      "there are no files with this path: ${", ".join(task.lines('path'))}",
+    )
+  }
+
+  var id = task
+      .again(
+        @() => task.server.call('POST', '/service/_apis/artifactcache/caches', {
+          key,
+          version: _version(task),
+        }),
+      )
+      .cacheId
+  var path = '/service/_apis/artifactcache/caches/${id}'
+  var sent = Upload(task, path)
+
+  task.say('Saving a cache with the key ${key}')
+
+  for number, root in _roots(task) {
+    var start = root == '/' ? '/' : '${root}/'
+    var names = []
+
+    for each in found {
+      # Each path belongs to the first folder that has it.
+      var place = _root_of(task, each)
+
+      if place == number {
+        names.append(each == root ? '.' : each[start.length(),])
+      }
+    }
+
+    if !names.is_empty() {
+      var rest = bytes(0)
+
+      folders.read(task, root, names, false, @(data) {
+        rest.extend(data)
+
+        while rest.length() >= _PIECE {
+          _send_piece(sent, number, rest[0, _PIECE])
+          rest = rest[_PIECE, rest.length()]
+        }
+      })
+
+      if !rest.is_empty() {
+        _send_piece(sent, number, rest)
+      }
+    }
+  }
+
+  sent.finish()
+  task.again(@() => task.server.call('POST', path, { size: sent.size }))
+  task.say('The cache is saved (${file_size(sent.size)}).')
+}
+
+def _root_of(task, path) {
+  for number, root in _roots(task) {
+    if root == '/' or path == root or path.starts_with('${root}/') {
+      return number
+    }
+  }
+}
+
+def _send_piece(sent, number, data) {
+  var packed = zstd.compress(data, _LEVEL)
+
+  sent.write(struct.pack(_HEAD, number, packed.length(), data.length()))
+  sent.write(packed)
+}
+
+# Reads the pieces of a cache.
+class _Pieces {
+  var _source
+  var _rest
+  var _is_at_end = false
+
+  # The folder of the next piece, or `nil` at the end.
+  var root
+
+  var _packed
+
+  @new(source) {
+    self._source = source
+    self._rest = bytes(0)
+    self.next()
+  }
+
+  _take(length) {
+    while self._rest.length() < length and !self._is_at_end {
+      var piece = self._source.read(_READ)
+
+      if piece.is_empty() {
+        self._is_at_end = true
+      } else {
+        self._rest.extend(piece)
+      }
+    }
+
+    if self._rest.length() < length {
+      raise Invalid('The cache is damaged.')
+    }
+
+    var found = self._rest[0, length]
+
+    self._rest = self._rest[length, self._rest.length()]
+
+    return found
+  }
+
+  # Reads the next piece, and returns the content of the one before it.
+  next() {
+    var found = self._packed == nil ? nil : zstd.decompress(self._packed)
+
+    self._packed = nil
+    self.root = nil
+
+    if self._rest.is_empty() and !self._is_at_end {
+      var piece = self._source.read(_READ)
+
+      if piece.is_empty() {
+        self._is_at_end = true
+      } else {
+        self._rest = piece
+      }
+    }
+
+    if !self._rest.is_empty() {
+      var head = struct.unpack('C:root/V:packed/V:size', self._take(_HEAD_SIZE))
+
+      self.root = head.root
+      self._packed = self._take(head.packed)
+    }
+
+    return found
+  }
+}
+
+def _unpack(task, path) {
+  var source = file(path, 'rb')
+  var roots = _roots(task)
+  var problem = nil
+
+  source.open()
+
+  catch {
+    var pieces = _Pieces(source)
+
+    while pieces.root != nil {
+      var number = pieces.root
+
+      if number >= roots.length() {
+        raise Invalid('The cache is damaged.')
+      }
+
+      folders.write(task, roots[number], @(write) {
+        while pieces.root == number {
+          write(pieces.next())
+        }
+      })
+    }
+  } as raised {
+    problem = raised
+  }
+
+  source.close()
+
+  if problem != nil {
+    raise problem
+  }
+}

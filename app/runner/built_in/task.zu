@@ -1,0 +1,427 @@
+/**
+ * @module app.runner.built_in.task
+ *
+ * What the built in actions have in common: their inputs and outputs, and how they
+ * run commands where the job runs.
+ */
+
+import io
+import os
+import uuid
+
+import .. ..errors { Invalid }
+import ..commands
+import ..loop { Loop }
+import ..places
+import ..places { Folders }
+import ..server { Server, Unavailable }
+
+# How often a request is sent if the server can't be reached.
+var _TRIES = 5
+
+/**
+ * A step that uses a built in action.
+ */
+class Task {
+
+  /**
+   * `main` or `post`.
+   * @type string
+   */
+  var phase
+
+  /**
+   * What the main part has kept for the `post` part.
+   * @type dict
+   */
+  var state
+
+  /**
+   * The folders of the job on this machine.
+   * @type Folders
+   */
+  var folders
+
+  /**
+   * Where the steps of the job run.
+   * @type Host|Container
+   */
+  var place
+
+  /**
+   * The `tango` context.
+   * @type dict
+   */
+  var tango
+
+  /**
+   * The address of the server for people. The one in the context can be different in
+   * a container.
+   * @type string
+   */
+  var address
+
+  /**
+   * How to get repositories over SSH: `home`, the address before the path of a
+   * repository or `nil` if SSH is turned off, and `keys`, the public keys of the
+   * server.
+   * @type dict
+   */
+  var ssh
+
+  /**
+   * Sends requests with the token for the services, whose paths start with
+   * `/service/`.
+   * @type Server
+   */
+  var server
+
+  /**
+   * The variables of the step.
+   * @type dict
+   */
+  var env
+
+  var _inputs
+  var _files
+  var _loop
+
+  /**
+   * @param dict given: what the runner has sent
+   */
+  @new(given: dict) {
+    var name = given.tango.repository.split('/').last()
+
+    self.phase = given.phase
+    self.state = given.state
+    self.env = given.env
+    self.tango = given.tango
+    self.address = given.address
+    self.ssh = given.ssh
+    self.server = Server(given.server, given.service.token)
+    self.folders = Folders(given.root, name, given.tools)
+    self.place = places.open(given.place, self.folders, name)
+    self._inputs = {}
+
+    for name, value in given.inputs {
+      self._inputs[name.lower()] = value
+    }
+
+    self._files = given.files
+    self._loop = Loop(@() => nil)
+  }
+
+  /**
+   * An input without spaces around it.
+   *
+   * @param string name
+   * @returns string: empty if it isn't set
+   */
+  input(name: string) {
+    return self._inputs.get(name, '').trim()
+  }
+
+  /**
+   * An input that has to be set.
+   *
+   * @param string name
+   * @returns string
+   * @throws Invalid
+   */
+  needed(name: string) {
+    var value = self.input(name)
+
+    if value.is_empty() {
+      raise Invalid('The input ${name} is missing.')
+    }
+
+    return value
+  }
+
+  /**
+   * An input that's `true` or `false`.
+   *
+   * @param string name
+   * @returns bool
+   * @throws Invalid
+   */
+  flag(name: string) {
+    var value = self.input(name).lower()
+
+    if !['', 'true', 'false'].contains(value) {
+      raise Invalid('The input ${name} must be true or false.')
+    }
+
+    return value == 'true'
+  }
+
+  /**
+   * An input that's a whole number.
+   *
+   * @param string name
+   * @param number least
+   * @param number most
+   * @returns ?number: `nil` if it isn't set
+   * @throws Invalid
+   */
+  number(name: string, least: number, most: number) {
+    var value = self.input(name)
+
+    if value.is_empty() {
+      return nil
+    }
+
+    if !value.match('/^\\d+$/') or
+        value.to_number() < least or
+        value.to_number() > most {
+      raise Invalid(
+        'The input ${name} must be a number from ${least} to ${most}.',
+      )
+    }
+
+    return value.to_number()
+  }
+
+  /**
+   * The lines of an input that aren't empty.
+   *
+   * @param string name
+   * @returns list
+   */
+  lines(name: string) {
+    return self
+        .input(name)
+        .split('\n')
+        .map(@(line) => line.trim())
+        .filter(@(line) => !line.is_empty())
+  }
+
+  _append(kind, text) {
+    var target = file(self._files[kind], 'a')
+
+    target.write(text)
+    target.close()
+  }
+
+  # Adds a value to a file for the runner.
+  _write(kind, name, value) {
+    var mark = 'end-${uuid.v4()}'
+
+    self._append(kind, '${name}<<${mark}\n${value}\n${mark}\n')
+  }
+
+  /**
+   * @param string name
+   * @param any value
+   */
+  set_output(name: string, value) {
+    self._write('output', name, value)
+  }
+
+  /**
+   * Keeps a value for the `post` part.
+   *
+   * @param string name
+   * @param any value
+   */
+  keep(name: string, value) {
+    self._write('state', name, value)
+    self.state[name] = '${value}'
+  }
+
+  /**
+   * Adds a folder to `PATH` for the next steps.
+   *
+   * @param string path: where the job runs
+   */
+  add_folder(path: string) {
+    self._append('path', '${path}\n')
+  }
+
+  /**
+   * Sets a variable for the next steps.
+   *
+   * @param string name
+   * @param string value
+   */
+  set_variable(name: string, value: string) {
+    self._write('env', name, value)
+  }
+
+  /**
+   * Writes a line into the log.
+   *
+   * @param string text
+   */
+  say(text: string) {
+    echo text
+    io.stdout.flush()
+  }
+
+  /**
+   * Shows a warning in the log and as an annotation.
+   *
+   * @param string text
+   */
+  warn(text: string) {
+    self.say('::warning::${commands.escaped(text)}')
+  }
+
+  /**
+   * Hides a value in the log.
+   *
+   * @param string value
+   */
+  hide(value: string) {
+    self.say('::add-mask::${commands.escaped(value)}')
+  }
+
+  /**
+   * Puts what `body` writes into a folded part of the log.
+   *
+   * @param string title
+   * @param function(0) body
+   * @returns any: what `body` returns
+   */
+  group(title: string, body: function) {
+    var found = nil
+    var problem = nil
+
+    self.say('##[group]${title}')
+
+    catch {
+      found = body()
+    } as raised {
+      problem = raised
+    }
+
+    self.say('##[endgroup]')
+
+    if problem != nil {
+      raise problem
+    }
+
+    return found
+  }
+
+  /**
+   * Starts a command.
+   *
+   * @param list words
+   * @param ?dict options: `is_here`, whether it runs on this machine also if the job
+   *    has a container, `env`, variables to add, `folder`, and `input`, text or
+   *    bytes, or `true` if the caller writes it
+   * @returns dict: `process` and `signal`
+   * @throws Invalid if the program doesn't exist
+   */
+  start(words: list, options: ?dict) {
+    var given = options == nil ? {} : options
+    var env = given.get('env', {})
+    var command = {
+      words,
+      folder: given.get('folder', nil),
+      input: given.get('input', nil),
+    }
+
+    if given.get('is_here', false) {
+      command['env'] = os.environ()
+      command.env.extend(env)
+
+      return places.start_here(command)
+    }
+
+    command['env'] = self.env.clone()
+    command.env.extend(env)
+
+    return self.place.start(command)
+  }
+
+  /**
+   * Receives the output of a command until its end.
+   *
+   * @param dict started: from `start()`
+   * @param function(2) on_output: receives bytes, and whether they're from the
+   *    standard error
+   * @returns number: the exit code
+   */
+  follow(started: dict, on_output: function) {
+    return self._loop.wait(self._loop.add(started, on_output, nil))
+  }
+
+  /**
+   * Runs a command and waits for it.
+   *
+   * @param list words
+   * @param ?dict options: as for `start()`, and `is_quiet`, whether the output stays
+   *    out of the log
+   * @returns dict: the exit `code`, and the texts `output` and `error`
+   */
+  run(words: list, options: ?dict) {
+    var is_quiet = options != nil and options.get('is_quiet', false)
+    var texts = [bytes(0), bytes(0)]
+    var code = self.follow(self.start(words, options), @(data, is_error) {
+      if is_quiet {
+        texts[is_error ? 1 : 0].extend(data)
+      } else {
+        io.stdout.write(data)
+        io.stdout.flush()
+        texts[is_error ? 1 : 0].extend(data)
+      }
+    })
+
+    return {
+      code,
+      output: texts[0].to_string().trim(),
+      error: texts[1].to_string().trim(),
+    }
+  }
+
+  /**
+   * A path where the job runs, for one that can start from the workspace or from `~`.
+   *
+   * @param string path
+   * @returns string
+   */
+  full(path: string) {
+    if path == '~' or path.starts_with('~/') {
+      return self.place.home + path[1,]
+    }
+
+    if path.starts_with('/') {
+      return path
+    }
+
+    return os.abs_path('${self.place.folders.workspace}/${path}')
+  }
+
+  /**
+   * Does something with the server, again if it can't be reached.
+   *
+   * @param function(0) body
+   * @returns any: what `body` returns
+   * @throws Refused
+   * @throws Unavailable after several tries
+   */
+  again(body: function) {
+    var tries = 0
+
+    while true {
+      var problem = nil
+
+      catch {
+        return body()
+      } as raised {
+        problem = raised
+      }
+
+      tries++
+
+      if tries >= _TRIES or !instance_of(problem, Unavailable) {
+        raise problem
+      }
+
+      self.say('${problem.message} Trying again.')
+      os.sleep(2 ** tries)
+    }
+  }
+}

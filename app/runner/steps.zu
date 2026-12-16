@@ -1,0 +1,799 @@
+/**
+ * @module app.runner.steps
+ *
+ * Runs steps. Nothing here waits for a process, because several steps can run at the
+ * same time. `advance()` returns the next command, and it's called again when that has
+ * ended.
+ */
+
+import os
+import uuid
+
+import ..actions.expressions
+import ..actions.expressions { ExpressionError }
+import ..actions.values
+import ..errors { GitangoError, Invalid }
+import .commands
+import .files
+import .variables
+import .works
+
+# The files that a step can write, as they're called in the `tango` context, and
+# whether its variable has the same name.
+var _FILES = ['env', 'path', 'output', 'state', 'step_summary']
+
+# Commands in the output that changed the environment once. Anyone who could write
+# into the output could use them.
+var _REMOVED = { 'set-env': 'TANGO_ENV', 'add-path': 'TANGO_PATH' }
+
+var _LEVELS = ['error', 'warning', 'notice']
+
+/**
+ * The surroundings of steps: the ones of the job, or of an action with steps.
+ */
+class Scope {
+
+  /**
+   * The values for expressions. The `env` context is different for each step.
+   * @type dict
+   */
+  var contexts
+
+  /**
+   * The variables of the step that uses the action. Empty for the job.
+   * @type dict
+   */
+  var env
+
+  /**
+   * The result so far in an action. `nil` for the job.
+   * @type ?string
+   */
+  var status
+
+  /**
+   * Where actions with `$/` are.
+   * @type dict
+   */
+  var base
+
+  /**
+   * The action. `nil` for the job.
+   * @type ?Loaded
+   */
+  var loaded
+
+  /**
+   * How many actions are around it.
+   * @type number
+   */
+  var depth = 0
+
+  @new(contexts: dict, base: dict) {
+    self.contexts = contexts
+    self.env = {}
+    self.base = base
+  }
+}
+
+# Why an error is shown as it is. Others are mistakes in the runner.
+def _is_known(problem) {
+  return instance_of(problem, GitangoError) or
+      instance_of(problem, ExpressionError)
+}
+
+# What a step is called if it has no name.
+def _usual_name(step, scope) {
+  if step.kind == 'run' {
+    for line in step.run.split('\n') {
+      if !line.trim().is_empty() {
+        return 'Run ${line.trim()}'
+      }
+    }
+  }
+
+  if step.kind == 'run' {
+    return 'Run'
+  }
+
+  # Inside an action, it isn't clear which repository `$/` is.
+  return 'Run ${scope.depth == 0 or !step.uses.starts_with("$/") ? step.uses : "${scope.base.start}/${step.uses[2,]}".rtrim("/")}'
+}
+
+/**
+ * A step while it runs.
+ */
+class Execution {
+
+  /**
+   * As in the workflow file.
+   * @type dict
+   */
+  var step
+
+  /**
+   * @type Job
+   */
+  var job
+
+  /**
+   * @type Scope
+   */
+  var scope
+
+  /**
+   * @type LogStep
+   */
+  var log
+
+  /**
+   * `pre`, `main` or `post`.
+   * @type string
+   */
+  var phase
+
+  /**
+   * The position, which is different for each step of the job and its actions.
+   * @type string
+   */
+  var key
+
+  /**
+   * The result without `continue-on-error`, and with it: `success`, `failure`,
+   * `cancelled` or `skipped`. `nil` until the end.
+   * @type ?string
+   */
+  var outcome
+  var conclusion
+
+  /**
+   * @type dict
+   */
+  var outputs
+
+  /**
+   * The variables of the step itself.
+   * @type dict
+   */
+  var env
+
+  /**
+   * The action, for steps with `uses`.
+   * @type ?Loaded
+   */
+  var loaded
+
+  /**
+   * The inputs of the action.
+   * @type dict
+   */
+  var inputs
+
+  /**
+   * When the time limit of the step is over, in milliseconds.
+   * @type ?number
+   */
+  var deadline
+
+  /**
+   * Whether the time limit is over.
+   * @type bool
+   */
+  var is_timed_out = false
+
+  /**
+   * Whether the step was stopped by someone.
+   * @type bool
+   */
+  var is_stopped = false
+
+  /**
+   * Whether its output has an error.
+   * @type bool
+   */
+  var has_error = false
+
+  /**
+   * What a step in the background has changed for the next ones: `env` and `folders`.
+   * `nil` for other steps, whose changes apply right away.
+   * @type ?dict
+   */
+  var changes
+
+  var _work
+  var _files
+
+  /**
+   * @param Job job
+   * @param Scope scope
+   * @param dict step
+   * @param LogStep log
+   * @param string key
+   */
+  @new(job, scope, step: dict, log, key: string) {
+    self.job = job
+    self.scope = scope
+    self.step = step
+    self.log = log
+    self.key = key
+    self.phase = 'main'
+    self.outputs = {}
+    self.env = {}
+    self.inputs = {}
+  }
+
+  /**
+   * Whether it has ended.
+   *
+   * @returns bool
+   */
+  is_done() {
+    return self.conclusion != nil
+  }
+
+  /**
+   * The variables that the workflow and the steps have set.
+   *
+   * @returns dict
+   */
+  all_env() {
+    var found = self.job.env.clone()
+
+    found.extend(self.scope.env)
+    found.extend(self.env)
+
+    return found
+  }
+
+  /**
+   * What expressions in this step can read.
+   *
+   * @returns dict
+   */
+  contexts() {
+    var found = self.scope.contexts.clone()
+
+    found['env'] = self.all_env()
+    found['tango'] = self._about()
+
+    return found
+  }
+
+  /**
+   * The functions for expressions.
+   *
+   * @returns dict
+   */
+  functions() {
+    var job = self.job
+    var scope = self.scope
+
+    return {
+      always: @(_given) => true,
+      cancelled: @(_given) => job.is_stopping(),
+      success: @(_given) => !job.is_stopping() and
+          (scope.status == nil ? job.status : scope.status) == 'success',
+      failure: @(_given) => !job.is_stopping() and
+          (scope.status == nil ? job.status : scope.status) == 'failure',
+      hashfiles: @(given) => files.hash_files(
+        given.map(@(each) => values.to_text(each)),
+        job.folders.workspace,
+        job.place.outside(job.place.home),
+      ),
+    }
+  }
+
+  /**
+   * Evaluates the expressions in a value.
+   *
+   * @param any value
+   * @returns any
+   * @throws ExpressionError
+   */
+  fill(value) {
+    return expressions.fill(value, self.contexts(), self.functions())
+  }
+
+  # The `tango` context of this step.
+  _about() {
+    var found = self.scope.contexts.tango.clone()
+    var loaded = self.loaded == nil ? self.scope.loaded : self.loaded
+
+    found['action'] = self.step.get('id', nil) != nil
+        ? self.step.id
+        : self.step.kind == 'run'
+        ? '__run'
+        : '__${self.step.get("uses", "").split("@").first().replace("/[^\\w]+/", "_")}'
+
+    if loaded != nil {
+      found['action_repository'] = loaded.name
+      found['action_ref'] = loaded.ref
+
+      if loaded.folder != nil and loaded.action.kind == 'composite' {
+        found['action_path'] = self.job.place.inside(loaded.folder)
+      }
+    }
+
+    if self.scope.status != nil {
+      found['action_status'] = self.scope.status
+    }
+
+    if self._files != nil {
+      for name, path in self._files {
+        found[name] = self.job.place.inside(path)
+      }
+    }
+
+    return found
+  }
+
+  /**
+   * The name for the log.
+   *
+   * @returns string
+   */
+  title() {
+    var name = self.step.get('name', nil)
+
+    if name != nil {
+      catch {
+        name = values.to_text(self.fill(name))
+      } as _unknown
+    }
+
+    if name == nil or name.trim().is_empty() {
+      name = _usual_name(self.step, self.scope)
+    }
+
+    return self.phase == 'main' ? name : '${self.phase.capitalize()} ${name}'
+  }
+
+  /**
+   * The name that the step has without `name`.
+   *
+   * @returns string
+   */
+  usual_title() {
+    var start = self.phase == 'main' ? '' : '${self.phase.capitalize()} '
+
+    return start + _usual_name(self.step, self.scope)
+  }
+
+  /**
+   * Whether the condition of the step applies now.
+   *
+   * @returns bool
+   * @throws ExpressionError
+   */
+  applies() {
+    var text = self.phase == 'main'
+        ? self.step.get('if', nil)
+        : self.loaded.action.runs.get('${self.phase}_if', nil)
+
+    if text == nil and self.phase != 'main' {
+      return true
+    }
+
+    return expressions
+        .condition(text)
+        .applies(self.contexts(), self.functions())
+  }
+
+  /**
+   * Continues the step.
+   *
+   * @param ?number code: the exit code of the last command, or `nil` at the start
+   * @returns ?dict: the next command, or `nil` if the step has ended
+   */
+  advance(code: ?number) {
+    # Its command couldn't be started.
+    if self.is_done() {
+      return nil
+    }
+
+    var command = nil
+
+    catch {
+      if self._work == nil {
+        if !self._begin() {
+          return nil
+        }
+      } else {
+        self._collect()
+      }
+
+      if self._check() {
+        command = self._work.next(code)
+      }
+    } as problem
+
+    if problem != nil {
+      if !_is_known(problem) {
+        raise problem
+      }
+
+      self._check()
+
+      if !self.is_done() {
+        self.fail(problem.message)
+      }
+
+      return nil
+    }
+
+    if command != nil {
+      return command
+    }
+
+    if !self.is_done() {
+      self.outputs.extend(self._work.outputs())
+      self.finish('success')
+    }
+
+    return nil
+  }
+
+  # Ends the step if it was stopped. Returns whether it can continue.
+  _check() {
+    if self.is_timed_out {
+      self.fail(
+        'This step took longer than ${self.fill(self.step.timeout_minutes)} minutes.',
+      )
+
+      return false
+    }
+
+    if self.is_stopped {
+      self.finish('cancelled')
+
+      return false
+    }
+
+    return true
+  }
+
+  # Prepares the step. Returns `false` if its condition doesn't apply.
+  _begin() {
+    if self.phase == 'main' {
+      var env = self.fill(self.step.get('env', nil))
+
+      if is_dict(env) {
+        for name, value in env {
+          self.env[name] = values.to_text(value)
+        }
+      }
+    }
+
+    if !self.applies() {
+      self.finish('skipped')
+
+      return false
+    }
+
+    if self.phase == 'main' {
+      var minutes = values.to_number(
+        self.fill(self.step.get('timeout_minutes', nil)),
+      )
+
+      if minutes > 0 {
+        self.deadline = time() * 1000 + minutes * 60000
+      }
+    }
+
+    self._work = works.make(self)
+
+    return true
+  }
+
+  /**
+   * Ends the step because of a problem.
+   *
+   * @param string message
+   */
+  fail(message: string) {
+    self.log.add('##[error]${message}')
+    self.annotate({ level: 'error', message })
+    self.finish('failure')
+  }
+
+  /**
+   * Ends the step.
+   *
+   * @param string outcome
+   */
+  finish(outcome: string) {
+    var conclusion = outcome
+
+    if outcome == 'failure' and self.phase == 'main' {
+      catch {
+        if values.is_true(self.fill(self.step.get('continue_on_error', nil))) {
+          conclusion = 'success'
+        }
+      } as problem
+
+      if problem != nil and !_is_known(problem) {
+        raise problem
+      }
+    }
+
+    self.outcome = outcome
+    self.conclusion = conclusion
+
+    if self._work != nil {
+      self._work.clean()
+    }
+  }
+
+  /**
+   * Adds an annotation.
+   *
+   * @param dict note
+   */
+  annotate(note: dict) {
+    self.job.reporter.annotate(self.log, note)
+  }
+
+  /**
+   * Prepares a command: the variables, and the files that it can write.
+   *
+   * @param dict command: the list `words`, `place`, and if needed `env`, `folder`,
+   *    `input`, `name` and `entrypoint`
+   * @returns dict
+   */
+  prepared(command: dict) {
+    var job = self.job
+    var place = command.get('place', job.place)
+
+    self._files = {}
+
+    for name in _FILES {
+      var path = os.join_paths(
+        job.folders.commands,
+        '${name.replace("step_", "")}-${uuid.v4()}',
+      )
+
+      file(path, 'w').write('')
+      file(path).chmod(0c666)
+      self._files[name] = path
+    }
+
+    var env = place == job.place ? {} : job.settings.env.clone()
+
+    env.extend(self.all_env())
+    env.extend(command.get('env', {}))
+    env.extend(
+      variables.for_process(
+        self._about(),
+        self.scope.contexts.runner,
+        place,
+        job.place,
+      ),
+    )
+    env.extend(job.service_env(self.step.kind == 'uses', place))
+
+    # The folders that were added last come first.
+    if place == job.place and !job.added_folders.is_empty() {
+      env['PATH'] = ':'.join(
+        job.added_folders + [env.get('PATH', place.search_path())],
+      )
+    }
+
+    command['place'] = place
+    command['env'] = env
+    command['owner'] = self
+
+    return command
+  }
+
+  /**
+   * The files that the running command can write, on this machine.
+   *
+   * @returns dict
+   */
+  command_files() {
+    return self._files
+  }
+
+  /**
+   * What an action keeps for its `post` part.
+   *
+   * @returns dict
+   */
+  state() {
+    return self.job.state_of(self.key)
+  }
+
+  _set_env(name, value) {
+    if !variables.can_set(name) {
+      self.log.add("##[warning]${name} can't be changed with TANGO_ENV.")
+
+      return
+    }
+
+    if self.changes == nil {
+      self.job.env[name] = value
+    } else {
+      self.changes.env[name] = value
+    }
+  }
+
+  _add_folder(path) {
+    if self.changes == nil {
+      self.job.add_folder(path)
+    } else {
+      self.changes.folders.append(path)
+    }
+  }
+
+  # Reads what the last command has written into its files.
+  _collect() {
+    var paths = self._files
+
+    if paths == nil {
+      return
+    }
+
+    self._files = nil
+
+    var texts = {}
+
+    for name, path in paths {
+      texts[name] = ''
+
+      catch {
+        texts[name] = file(path).read()
+        file(path).delete()
+      } as _gone {
+        self.log.add(
+          "##[warning]The file in TANGO_${name.upper()} can't be read.",
+        )
+      }
+    }
+
+    for pair in commands.read_values(texts.env, 'TANGO_ENV') {
+      self._set_env(pair[0], pair[1])
+    }
+
+    for folder in commands.read_folders(texts.path) {
+      self._add_folder(folder)
+    }
+
+    for pair in commands.read_values(texts.output, 'TANGO_OUTPUT') {
+      self.outputs[pair[0]] = pair[1]
+    }
+
+    for pair in commands.read_values(texts.state, 'TANGO_STATE') {
+      self.state()[pair[0]] = pair[1]
+    }
+
+    if !texts.step_summary.is_empty() and
+        !self.log.add_summary(texts.step_summary) {
+      self.log.add(
+        "##[error]The summary is larger than 1 MB, so it isn't saved.",
+      )
+    }
+  }
+
+  /**
+   * Handles a command in the output.
+   *
+   * @param dict command: from `commands.read_line()`
+   * @returns bool: whether it exists
+   */
+  handle(command: dict) {
+    var name = command.name
+    var properties = command.properties
+
+    if name == 'add-mask' {
+      if command.text.trim().is_empty() {
+        self.log.add("##[warning]An empty value can't be hidden.")
+      } else {
+        self.job.masks.add(command.text)
+      }
+    } else if name == 'set-output' {
+      self.outputs[properties.get('name', '')] = command.text
+    } else if name == 'save-state' {
+      self.state()[properties.get('name', '')] = command.text
+    } else if _REMOVED.contains(name) {
+      var message = "The command ${name} can't be used any more. Write to the file in ${_REMOVED[name]} instead."
+
+      self.log.add('##[error]${message}')
+      self.annotate({ level: 'error', message })
+    } else if _LEVELS.contains(name) {
+      self.has_error = self.has_error or name == 'error'
+      self.annotate({
+        level: name,
+        message: command.text,
+        title: properties.get('title', nil),
+        path: self._path_of(properties.get('file', nil), nil),
+        start_line: _number(properties.get('line', nil)),
+        end_line: _number(properties.get('endline', nil)),
+        start_column: _number(properties.get('col', nil)),
+        end_column: _number(properties.get('endcolumn', nil)),
+      })
+    } else if name == 'add-matcher' {
+      self._add_matcher(command.text.trim())
+    } else if name == 'remove-matcher' {
+      if properties.get('owner', nil) != nil {
+        self.job.matchers.remove(properties.owner)
+      }
+    } else {
+      return false
+    }
+
+    return true
+  }
+
+  _add_matcher(path) {
+    var full = path.starts_with('/')
+        ? path
+        : '${self.job.place.folders.workspace}/${path}'
+    var outside = self.job.place.outside(full)
+
+    catch {
+      if outside == nil or !file(outside).exists() {
+        raise Invalid("The problem matcher ${path} doesn't exist.")
+      }
+
+      self.job.matchers.add(file(outside).read())
+    } as problem {
+      self.log.add('##[warning]${problem.message}')
+    }
+  }
+
+  # The path in the repository for a path in the log. `project` is a file whose folder
+  # the path can start from.
+  _path_of(path, project) {
+    if path == nil or path.is_empty() {
+      return nil
+    }
+
+    var workspace = self.job.place.folders.workspace
+    var full = path
+
+    if !path.starts_with('/') {
+      full = project == nil or project.is_empty()
+          ? '${workspace}/${path}'
+          : '${project.starts_with("/") ? "" : workspace + "/"}${project.contains("/") ? project[0, project.last_index_of("/")] : ""}/${path}'
+    }
+
+    var parts = []
+
+    for part in full.split('/') {
+      if part == '..' and !parts.is_empty() {
+        parts.pop()
+      } else if !part.is_empty() and part != '.' {
+        parts.append(part)
+      }
+    }
+
+    full = '/${"/".join(parts)}'
+
+    return full.starts_with('${workspace}/')
+        ? full[workspace.length() + 1,]
+        : nil
+  }
+
+  /**
+   * Adds an annotation for a problem in the output of a tool.
+   *
+   * @param dict found: from `Matchers.check()`
+   */
+  add_problem(found: dict) {
+    self.annotate({
+      level: found.level,
+      message: found.message,
+      title: found.title,
+      path: self._path_of(found.path, found['from']),
+      start_line: _number(found.line),
+      start_column: _number(found.column),
+    })
+  }
+}
+
+# A line or a column for an annotation. `nil` if it isn't a positive number.
+def _number(value) {
+  var number = values.to_number(value)
+
+  return number == number and number >= 1 ? number.floor() : nil
+}
