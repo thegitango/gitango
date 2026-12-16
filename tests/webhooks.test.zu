@@ -1,0 +1,668 @@
+import hash
+import json
+import test { * }
+
+import ..app.config
+import ..app.db
+import ..app.domain.collaborators
+import ..app.domain.keychain
+import ..app.domain.organizations
+import ..app.domain.repositories
+import ..app.domain.webhooks
+import ..app.domain.webhooks { Webhook }
+import ..app.errors { Conflict, Forbidden, NotFound }
+import ._support.databases { TestDatabase, label, servers }
+import ._support.people { make, problems_of, sent_mail, visitor, with_mail }
+import ._support.receiver { Receiver }
+import ._support.work { finish_jobs }
+
+var _DAY = 86400000
+
+for each in servers() {
+  var server = each
+
+  describe('Webhooks on ${label(server)}', @{
+    var database = nil
+    var receiver = nil
+    var conn = nil
+    var settings = nil
+    var by = nil
+    var acme = nil
+    var engine = nil
+
+    before_all(@{
+      database = TestDatabase(server)
+      conn = database.open()
+      receiver = Receiver(database.folder())
+      settings = with_mail(database, {
+        url: 'https://git.example.com',
+        'outgoing.allowed_networks': ['127.0.0.0/8'],
+      })
+    })
+
+    after_all(@{
+      if receiver != nil {
+        receiver.stop()
+      }
+
+      if conn != nil {
+        conn.close()
+      }
+
+      database.remove()
+    })
+
+    # Ada owns the organization and the repository. Ben has nothing to do with
+    # them.
+    before_each(@{
+      for table in [
+        'mails',
+        'jobs',
+        'rate_limits',
+        'held_names',
+        'webhooks',
+        'repositories',
+        'accounts',
+        'audit_log',
+      ] {
+        conn.delete(table)
+      }
+
+      # The first account becomes an administrator again.
+      conn.delete('settings', { name: 'first.account' })
+      receiver.clear()
+
+      var as_visitor = visitor(conn, settings)
+
+      by = { visitor: as_visitor }
+
+      for name in ['ada', 'ben'] {
+        by[name] = as_visitor.acting(make(as_visitor, name))
+      }
+
+      acme = organizations.create(by.ada, by.ada.actor, { name: 'acme' })
+      engine = repositories.create(by.ada, {
+        owner: acme,
+        name: 'engine',
+        readme: true,
+      })
+      work()
+    })
+
+    def work() {
+      finish_jobs(conn, settings)
+    }
+
+    # Runs the jobs that are due within the next hours, too.
+    def work_later() {
+      conn.exec("update jobs set run_at = 0 where state = 'ready'")
+      work()
+    }
+
+    def add(more, place) {
+      var given = { url: receiver.url + '/hook' }
+
+      if more != nil {
+        given.extend(more)
+      }
+
+      return webhooks.create(by.ada, place == nil ? engine : place, given)
+    }
+
+    # The same without the `ping` event.
+    def quiet(more, place) {
+      var hook = add(more, place)
+
+      work()
+      conn.delete('webhook_deliveries')
+      receiver.clear()
+
+      return again(hook)
+    }
+
+    def again(hook) {
+      return conn.model(Webhook).find(hook.id)
+    }
+
+    def deliveries(hook) {
+      return webhooks.deliveries(by.ada, hook, {}).records
+    }
+
+    describe('Settings', @{
+      it('creates a webhook and sends a ping', @{
+        var hook = add({ secret: 'open sesame' })
+
+        work()
+        expect([hook.url, hook.events, hook.format, hook.content_type])
+            .to_equal([
+              receiver.url + '/hook',
+              ['push'],
+              'github',
+              'json',
+            ])
+        expect(hook.is_active).to_be_truthy()
+        expect(hook.secret).not.to_contain('sesame')
+
+        var sent = receiver.received()
+        var body = json.decode(sent[0].body)
+
+        expect(sent.length()).to_be(1)
+        expect(sent[0].headers['x-github-event']).to_be('ping')
+        expect(body.hook_id).to_be(hook.id)
+        expect(body.hook.config).to_equal({
+          url: receiver.url + '/hook',
+          content_type: 'json',
+          insecure_ssl: '0',
+          format: 'github',
+          secret: '********',
+        })
+        expect(body.repository.full_name).to_be('acme/engine')
+        expect(body.organization.login).to_be('acme')
+        expect(body.sender.login).to_be('ada')
+      })
+
+      it('can be created for later', @{
+        var hook = add({ is_active: false })
+
+        work()
+        expect(hook.is_active).to_be_falsy()
+        expect(receiver.received()).to_be_empty()
+      })
+
+      it('checks the fields', @{
+        var tried = @(given) => problems_of(@{
+          webhooks.create(by.ada, engine, given)
+        })
+
+        for address in [
+          nil,
+          '',
+          'example.com',
+          'ftp://example.com',
+          'https://',
+        ] {
+          expect(tried({ url: address }).contains('url')).to_be_truthy()
+        }
+
+        var url = 'https://example.com/hook'
+
+        expect(tried({ url, events: [] }).events)
+            .to_be('Select at least one event.')
+        expect(
+          tried({
+            url,
+            events: ['pushes'],
+          }).events,
+        ).to_be("There's no event named pushes.")
+
+        # Only organizations and the server have these.
+        expect(
+          tried({
+            url,
+            events: ['team'],
+          }).events,
+        ).to_be("There's no event named team.")
+        expect(tried({ url, format: 'telegram' }).format)
+            .to_be('Select a format from the list.')
+        expect(tried({ url, content_type: 'xml' }).content_type)
+            .to_be('Select a content type from the list.')
+        expect(tried({ url, secret: 'x' * 256 }).secret)
+            .to_be("The secret can't be longer than 255 characters.")
+        expect(conn.count('webhooks')).to_be(0)
+      })
+
+      it('changes and deletes a webhook', @{
+        var hook = quiet({
+          secret: 'one',
+          events: ['*'],
+        })
+
+        webhooks.edit(by.ada, engine, hook, {
+          events: ['issues', 'push'],
+          is_active: false,
+        })
+        hook = webhooks.find(by.ada, engine, hook.id)
+        expect([hook.events, hook.is_active])
+            .to_equal([
+              ['push', 'issues'],
+              false,
+            ])
+        expect(hook.secret).to_be_defined()
+
+        webhooks.edit(by.ada, engine, hook, { secret: '' })
+        expect(again(hook).secret).to_be_nil()
+
+        webhooks.delete(by.ada, engine, hook)
+        expect(webhooks.of(by.ada, engine)).to_be_empty()
+        work()
+
+        # It was turned off.
+        expect(receiver.received()).to_be_empty()
+      })
+
+      it('keeps the password of a URL when it shows the URL', @{
+        var address = receiver.url.replace(
+          'http://',
+          'http://ci:pa%20ss@',
+          false,
+        )
+        var hook = quiet({ url: address + '/in' })
+
+        expect(hook.address()).to_be(receiver.url + '/in')
+        webhooks.edit(by.ada, engine, hook, { url: hook.address() })
+        expect(again(hook).url).to_be(address + '/in')
+        webhooks.ping(by.ada, again(hook))
+        work()
+        expect(receiver.received()[0].headers.authorization)
+            .to_be('Basic Y2k6cGEgc3M=')
+        webhooks.edit(by.ada, engine, hook, { url: receiver.url + '/other' })
+        expect(again(hook).url).to_be(receiver.url + '/other')
+      })
+
+      it('says goodbye with a meta event', @{
+        var hook = quiet({
+          events: ['meta'],
+          secret: 'abc',
+        })
+
+        webhooks.delete(by.ada, engine, hook)
+        work()
+
+        var sent = receiver.received()
+        var body = json.decode(sent[0].body)
+
+        expect(sent[0].headers['x-github-event']).to_be('meta')
+        expect([body.action, body.hook_id]).to_equal(['deleted', hook.id])
+        expect(sent[0].headers.contains('x-hub-signature-256')).to_be_truthy()
+      })
+
+      it('is for administrators', @{
+        var hook = quiet()
+
+        for action in [
+          @{
+            webhooks.of(by.ben, acme)
+          },
+          @{
+            webhooks.create(by.ben, acme, { url: receiver.url })
+          },
+          @{
+            webhooks.of(by.ben, engine)
+          },
+          @{
+            webhooks.find(by.ben, engine, hook.id)
+          },
+          @{
+            webhooks.edit(by.ben, engine, hook, { is_active: false })
+          },
+          @{
+            webhooks.delete(by.ben, engine, hook)
+          },
+        ] {
+          expect(action).to_raise()
+        }
+
+        expect(@{
+          webhooks.of(by.ben, nil)
+        }).to_raise_instance_of(Forbidden)
+
+        # The first user is an administrator of the server.
+        expect(webhooks.of(by.ada, nil)).to_be_empty()
+      })
+
+      it('belongs to one place', @{
+        var of_engine = quiet()
+        var of_acme = quiet(nil, acme)
+
+        expect(webhooks.of(by.ada, engine).map(@(hook) => hook.id))
+            .to_equal([of_engine.id])
+        expect(webhooks.of(by.ada, acme).map(@(hook) => hook.id))
+            .to_equal([of_acme.id])
+        expect(@{
+          webhooks.find(by.ada, engine, of_acme.id)
+        }).to_raise_instance_of(NotFound)
+        expect(webhooks.events_for(engine).contains('team')).to_be_falsy()
+        expect(webhooks.events_for(acme).contains('team')).to_be_truthy()
+        expect(webhooks.events_for(acme).contains('user')).to_be_falsy()
+        expect(webhooks.events_for(nil).contains('user')).to_be_truthy()
+      })
+
+      it('has a limit', @{
+        for count in 0..50 {
+          conn.model(Webhook).create({
+            repository_id: engine.id,
+            url: 'https://example.com/${count}',
+            events: ['push'],
+            created_at: db.now_ms(),
+            updated_at: db.now_ms(),
+          })
+        }
+
+        expect(@{
+          add()
+        }).to_raise_instance_of(Conflict)
+      })
+
+      it('is in the audit log without the path of the URL', @{
+        var hook = add({ url: receiver.url + '/secret-token' })
+
+        webhooks.edit(by.ada, engine, hook, {
+          events: ['issues'],
+        })
+        webhooks.delete(by.ada, engine, hook)
+
+        var found = conn.fetch_all(
+          "select action, details, account_name from audit_log where action like 'webhook.%' order by id",
+        )
+
+        expect(found.map(@(row) => row.action))
+            .to_equal(['webhook.create', 'webhook.edit', 'webhook.delete'])
+        expect('${found[0].details}').not.to_contain('secret-token')
+        expect('${found[0].details}').to_contain('127.0.0.1')
+        expect(found[0].account_name).to_be('acme')
+      })
+    })
+
+    describe('Deliveries', @{
+      it('sign the body and have the headers of GitHub', @{
+        var hook = quiet({ secret: 'open sesame' })
+
+        webhooks.ping(by.ada, hook)
+        work()
+
+        var sent = receiver.received()[0]
+        var found = deliveries(hook)[0]
+        var signature = hash.hmac_sha256('open sesame', sent.body)
+
+        expect(sent.method).to_be('POST')
+        expect(sent.path).to_be('/hook')
+        expect(sent.headers['content-type']).to_be('application/json')
+        expect(sent.headers['user-agent'].starts_with('Gitango-Hookshot/'))
+            .to_be_truthy()
+        expect(sent.headers['x-github-delivery']).to_be(found.guid)
+        expect(sent.headers['x-github-hook-id']).to_be('${hook.id}')
+        expect(sent.headers['x-github-hook-installation-target-type'])
+            .to_be('repository')
+        expect(sent.headers['x-github-hook-installation-target-id'])
+            .to_be('${engine.id}')
+        expect(sent.headers['x-hub-signature-256']).to_be('sha256=${signature}')
+        expect(sent.headers['x-gitango-signature-256'])
+            .to_be('sha256=${signature}')
+        expect(sent.headers['x-hub-signature'])
+            .to_be('sha1=${hash.hmac_sha1("open sesame", sent.body)}')
+        expect(sent.headers['x-gitango-event']).to_be('ping')
+      })
+
+      it('are kept with the request and the response', @{
+        var hook = quiet()
+
+        webhooks.ping(by.ada, hook)
+        work()
+
+        var found = webhooks.delivery(by.ada, hook, deliveries(hook)[0].id)
+
+        expect([found.state, found.status, found.attempts, found.response])
+            .to_equal(['delivered', 200, 1, 'Thanks'])
+        expect(found.summary()).to_be('200 OK')
+        expect(found.request_headers['X-GitHub-Event']).to_be('ping')
+        expect(found.response_headers['X-Served-By']).to_be('receiver')
+        expect(found.payload).to_be(receiver.received()[0].body)
+        expect(found.sent_at).to_be_greater_than(0)
+        expect([again(hook).last_state, again(hook).last_status])
+            .to_equal(['delivered', 200])
+      })
+
+      it('are still signed after the encryption key has changed', @{
+        var hook = quiet({ secret: 'open sesame' })
+
+        # Without a secret, there's nothing to encrypt.
+        quiet({})
+        expect(keychain.change(by.ada)).to_equal({ done: 1, lost: 0 })
+        webhooks.ping(by.ada, again(hook))
+        work()
+
+        var request = receiver.received()[0]
+
+        expect(request.headers['x-hub-signature-256']).to_be(
+          'sha256=${hash.hmac_sha256("open sesame", request.body.to_bytes())}',
+        )
+      })
+
+      it('can be sent as a form', @{
+        var hook = quiet({ content_type: 'form', secret: 'abc' })
+
+        webhooks.ping(by.ada, hook)
+        work()
+
+        var sent = receiver.received()[0]
+
+        expect(sent.headers['content-type'])
+            .to_be('application/x-www-form-urlencoded')
+        expect(sent.body.starts_with('payload=%7B')).to_be_truthy()
+        expect(sent.body).not.to_contain('&')
+        expect(sent.headers['x-hub-signature-256'])
+            .to_be('sha256=${hash.hmac_sha256("abc", sent.body)}')
+      })
+
+      it('are tried again when the server has a problem', @{
+        var hook = quiet({ url: receiver.url + '/status/503' })
+
+        webhooks.ping(by.ada, hook)
+        work()
+
+        var found = deliveries(hook)[0]
+
+        expect([found.state, found.status, found.attempts])
+            .to_equal(['waiting', 503, 1])
+
+        # The delays get longer.
+        for delay in [30, 300, 900, 3600] {
+          var left = conn.fetch_value(
+                "select run_at from jobs where kind = 'hooks.deliver'",
+              ) -
+              db.now_ms()
+
+          expect(left).to_be_less_than(delay * 1000 + 1)
+          expect(left).to_be_greater_than(delay * 1000 - 30000)
+          work_later()
+        }
+
+        found = deliveries(hook)[0]
+        expect([found.state, found.attempts]).to_equal(['failed', 5])
+        expect(found.summary()).to_be('503 Service Unavailable')
+        expect(conn.count('jobs', { kind: 'hooks.deliver' })).to_be(0)
+        expect(receiver.received().length()).to_be(5)
+        expect(again(hook).failing_since).to_be_greater_than(0)
+      })
+
+      it('fail when trying again makes no sense', @{
+        for path, status in { '/status/404': 404, '/moved': 302 } {
+          var hook = quiet({ url: receiver.url + path })
+
+          webhooks.ping(by.ada, hook)
+          work()
+
+          var found = deliveries(hook)[0]
+
+          expect([found.state, found.status, found.attempts])
+              .to_equal(['failed', status, 1])
+          expect(receiver.received().length()).to_be(1)
+        }
+      })
+
+      it('say when a server does not answer', @{
+        var hook = quiet({ url: 'http://127.0.0.1:1/hook' })
+
+        webhooks.ping(by.ada, hook)
+        work()
+
+        var found = deliveries(hook)[0]
+
+        expect([found.state, found.status]).to_equal(['waiting', nil])
+        expect(found.summary()).to_be("Couldn't connect to 127.0.0.1.")
+      })
+
+      it('keep a part of a long response', @{
+        var hook = quiet({ url: receiver.url + '/large' })
+
+        webhooks.ping(by.ada, hook)
+        work()
+        expect(deliveries(hook)[0].response.length()).to_be(65536)
+      })
+
+      it('never go to a private network that is not allowed', @{
+        var hook = quiet()
+        var strict = with_mail(database, { url: 'https://git.example.com' })
+
+        webhooks.ping(by.ada, hook)
+        finish_jobs(conn, strict)
+        expect(receiver.received()).to_be_empty()
+        expect(deliveries(hook)[0].problem).to_be(
+          '127.0.0.1 is on a private network. Your administrator has to allow it first.',
+        )
+      })
+
+      it('can be sent again', @{
+        var hook = quiet({ url: receiver.url + '/status/404' })
+
+        webhooks.ping(by.ada, hook)
+        work()
+        webhooks.edit(by.ada, engine, hook, { url: receiver.url + '/fixed' })
+        webhooks.again(by.ada, hook, deliveries(hook)[0])
+        work()
+
+        var found = deliveries(hook)
+
+        expect(found.length()).to_be(2)
+        expect([found[0].state, found[0].is_again])
+            .to_equal(['delivered', true])
+        expect(found[0].guid).to_be(found[1].guid)
+        expect(found[0].payload).to_be(found[1].payload)
+        expect(webhooks.deliveries(by.ada, hook, { state: 'failed' }).total)
+            .to_be(1)
+      })
+
+      it('send the latest push as a test', @{
+        var hook = quiet()
+
+        expect(webhooks.test(by.ada, engine, hook)).to_be_nil()
+
+        import ..app.domain.edits
+
+        edits.commit(by.ada, engine, {
+          branch: 'main',
+          message: 'Add a note',
+          changes: [
+            { path: 'note.txt', content: 'Hello'.to_bytes() },
+          ],
+        })
+        work()
+        receiver.clear()
+        webhooks.test(by.ada, engine, hook)
+        work()
+
+        var body = json.decode(receiver.received()[0].body)
+
+        expect(body.ref).to_be('refs/heads/main')
+        expect(body.head_commit.message.trim()).to_be('Add a note')
+        webhooks.edit(by.ada, engine, hook, {
+          events: ['issues'],
+        })
+        expect(webhooks.test(by.ada, engine, hook)).to_be_nil()
+      })
+
+      it('turn off a webhook that has failed for a week', @{
+        var hook = quiet({ url: receiver.url + '/status/404' })
+
+        conn.update(
+          'webhooks',
+          { failing_since: db.now_ms() - 6 * _DAY },
+          { id: hook.id },
+        )
+        webhooks.ping(by.ada, hook)
+        work()
+        expect(again(hook).is_active).to_be_truthy()
+
+        conn.update(
+          'webhooks',
+          { failing_since: db.now_ms() - 8 * _DAY },
+          { id: hook.id },
+        )
+        webhooks.ping(by.ada, hook)
+        work()
+        expect(again(hook).is_active).to_be_falsy()
+
+        var message = sent_mail(conn, 'webhook_off')[0]
+
+        expect(message.subject).to_be('Webhook of acme/engine turned off')
+        expect(message.body_text).to_contain(
+          'https://git.example.com/acme/engine/settings/hooks/${hook.id}',
+        )
+        expect(conn.count('audit_log', { action: 'webhook.off' })).to_be(1)
+
+        # Turning it on again starts another week.
+        webhooks.edit(by.ada, engine, again(hook), { is_active: true })
+        expect([again(hook).is_active, again(hook).failing_since])
+            .to_equal([true, nil])
+      })
+
+      it('only write to people who can still change the webhook', @{
+        var fail = @(hook) {
+          conn.update(
+            'webhooks',
+            { failing_since: db.now_ms() - 8 * _DAY },
+            { id: hook.id },
+          )
+          webhooks.ping(by.ada, hook)
+        }
+
+        collaborators.put(by.ada, engine, by.ben.actor, 'admin', by.ada.actor)
+
+        var hook = webhooks.create(by.ben, engine, {
+          url: receiver.url + '/status/404',
+        })
+
+        work()
+        collaborators.remove(by.ada, engine, by.ben.actor)
+        fail(hook)
+        work()
+        expect(again(hook).is_active).to_be_falsy()
+        expect(sent_mail(conn, 'webhook_off')).to_be_empty()
+        expect(conn.count('audit_log', { action: 'webhook.off' })).to_be(1)
+      })
+
+      it('forget earlier failures after a success', @{
+        var hook = quiet()
+
+        conn.update(
+          'webhooks',
+          { failing_since: db.now_ms() - 8 * _DAY, last_state: 'failed' },
+          { id: hook.id },
+        )
+        webhooks.ping(by.ada, hook)
+        work()
+        expect([
+          again(hook).is_active,
+          again(hook).failing_since,
+          again(hook).last_state,
+        ])
+            .to_equal([true, nil, 'delivered'])
+      })
+
+      it('are deleted after 30 days', @{
+        var hook = quiet()
+
+        webhooks.ping(by.ada, hook)
+        webhooks.ping(by.ada, hook)
+        work()
+        conn.update(
+          'webhook_deliveries',
+          { created_at: db.now_ms() - 31 * _DAY },
+          { id: deliveries(hook)[1].id },
+        )
+        expect(webhooks.sweep(conn)).to_be(1)
+        expect(deliveries(hook).length()).to_be(1)
+      })
+    })
+  })
+}

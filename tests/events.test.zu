@@ -1,0 +1,1372 @@
+import json
+import test { * }
+
+import ..app.domain.accounts
+import ..app.domain.auto_merge
+import ..app.domain.collaborators
+import ..app.domain.comments
+import ..app.domain.commit_comments
+import ..app.domain.deploy_keys
+import ..app.domain.edits
+import ..app.domain.issue_links
+import ..app.domain.issues
+import ..app.domain.labels
+import ..app.domain.members
+import ..app.domain.merge_queue
+import ..app.domain.merging
+import ..app.domain.milestones
+import ..app.domain.org_invitations
+import ..app.domain.organizations
+import ..app.domain.people
+import ..app.domain.pulls
+import ..app.domain.pushes
+import ..app.domain.releases
+import ..app.domain.repo_transfers
+import ..app.domain.repositories
+import ..app.domain.review_threads
+import ..app.domain.reviews
+import ..app.domain.rulesets
+import ..app.domain.statuses
+import ..app.domain.teams
+import ..app.domain.triage
+import ..app.domain.webhooks
+import ..app.git.refs
+import ..app.git.store
+import ._support.databases { TestDatabase, label, servers }
+import ._support.people { make, visitor, with_mail }
+import ._support.receiver { Receiver }
+import ._support.work { finish_jobs }
+
+var _KEY = 'ssh-ed25519 ' +
+    'AAAAC3NzaC1lZDI1NTE5AAAAIG4rT3vTt99Ox5kndS4HmgTrKBT8SKzhK4rhGkEVGlCI'
+
+for each in servers() {
+  var server = each
+
+  describe('Events on ${label(server)}', @{
+    var database = nil
+    var receiver = nil
+    var conn = nil
+    var settings = nil
+    var by = nil
+    var acme = nil
+    var engine = nil
+    var hook = nil
+
+    before_all(@{
+      database = TestDatabase(server)
+      conn = database.open()
+      receiver = Receiver(database.folder())
+      settings = with_mail(database, {
+        url: 'https://git.example.com',
+        'outgoing.allowed_networks': ['127.0.0.0/8'],
+      })
+    })
+
+    after_all(@{
+      if receiver != nil {
+        receiver.stop()
+      }
+
+      if conn != nil {
+        conn.close()
+      }
+
+      database.remove()
+    })
+
+    # Ada owns the organization and Ben can write. A webhook of the server gets
+    # all events.
+    before_each(@{
+      for table in [
+        'mails',
+        'jobs',
+        'rate_limits',
+        'held_names',
+        'webhooks',
+        'repositories',
+        'accounts',
+      ] {
+        conn.delete(table)
+      }
+
+      conn.delete('settings', { name: 'first.account' })
+
+      var as_visitor = visitor(conn, settings)
+
+      by = { visitor: as_visitor }
+
+      for name in ['ada', 'ben', 'cy'] {
+        by[name] = as_visitor.acting(make(as_visitor, name))
+      }
+
+      acme = organizations.create(by.ada, by.ada.actor, { name: 'acme' })
+      engine = repositories.create(by.ada, {
+        owner: acme,
+        name: 'engine',
+        description: 'Small and fast',
+        readme: true,
+      })
+      collaborators.put(by.ada, engine, by.ben.actor, 'write', by.ada.actor)
+      engine = repositories.by_id(by.ada, engine.id)
+      hook = listen(nil, ['*'])
+      work()
+      forget()
+    })
+
+    def work() {
+      finish_jobs(conn, settings)
+    }
+
+    def forget() {
+      conn.delete('webhook_deliveries')
+    }
+
+    def listen(place, events, more) {
+      var given = { url: receiver.url + '/hook', events }
+
+      if more != nil {
+        given.extend(more)
+      }
+
+      return webhooks.create(by.ada, place, given)
+    }
+
+    # What a webhook got, by the event and its action.
+    def got(which) {
+      var found = {}
+
+      work()
+
+      for row in conn.fetch_all(
+        'select event, action, payload, state from webhook_deliveries ' +
+            'where webhook_id = ? order by id',
+        [which == nil ? hook.id : which.id],
+      ) {
+        expect(row.state).to_be('delivered')
+        found[row.action == nil
+            ? row.event
+            : '${row.event} ${row.action}'] = json.decode(row.payload)
+      }
+
+      forget()
+
+      return found
+    }
+
+    def names(found) {
+      return found.keys().sort()
+    }
+
+    def commit(name, branch, path, content) {
+      var folder = store.path_of(settings, engine.id)
+      var is_new = refs.branch(folder, branch) == nil
+      var given = {
+        branch: is_new ? 'main' : branch,
+        message: 'Change ${path}',
+        changes: [
+          { path, content: content.to_bytes() },
+        ],
+      }
+
+      if is_new {
+        given['new_branch'] = branch
+      }
+
+      return edits.commit(by[name], engine, given).commit
+    }
+
+    def open() {
+      commit('ben', 'fix', 'a.txt', 'one\ntwo\nthree\n')
+
+      var pull = pulls.create(by.ben, engine, { title: 'Fix it', head: 'fix' })
+
+      got()
+
+      return pulls.numbered(by.ada, engine, pull.issue.number)
+    }
+
+    def again(pull) {
+      return pulls.numbered(by.ada, engine, pull.issue.number)
+    }
+
+    it('tell about issues', @{
+      milestones.create(by.ada, engine, { title: 'One' })
+      got()
+
+      var issue = issues.create(by.ada, engine, {
+        title: 'It leaks',
+        body: 'Look',
+        labels: ['bug'],
+        assignees: ['ben'],
+        milestone: 1,
+      })
+      var found = got()
+
+      expect(names(found)).to_equal([
+        'issues assigned',
+        'issues labeled',
+        'issues milestoned',
+        'issues opened',
+      ])
+
+      var opened = found['issues opened']
+
+      expect(opened.keys())
+          .to_equal(['action', 'issue', 'repository', 'organization', 'sender'])
+      expect([opened.issue.number, opened.issue.title, opened.issue.state])
+          .to_equal([1, 'It leaks', 'open'])
+      expect(opened.issue.url)
+          .to_be('https://git.example.com/api/v1/repos/acme/engine/issues/1')
+      expect(opened.repository.full_name).to_be('acme/engine')
+      expect(opened.repository.contains('permissions')).to_be_falsy()
+      expect([opened.organization.login, opened.sender.login])
+          .to_equal(['acme', 'ada'])
+      expect(found['issues labeled']['label'].name).to_be('bug')
+      expect(found['issues assigned'].assignee.login).to_be('ben')
+      expect(found['issues milestoned'].milestone.title).to_be('One')
+
+      issues.edit(by.ada, issue, { title: 'It drips' })
+      issues.lock(by.ada, issue, 'resolved')
+      issues.pin(by.ada, issue)
+      issues.close(by.ada, issue, 'not_planned')
+      found = got()
+      expect(names(found)).to_equal([
+        'issues closed',
+        'issues edited',
+        'issues locked',
+        'issues pinned',
+      ])
+      expect(found['issues edited'].changes)
+          .to_equal({
+            title: { from: 'It leaks' },
+          })
+      expect(found['issues closed'].issue.state_reason).to_be('not_planned')
+
+      issues.reopen(by.ada, issue)
+      issues.unlock(by.ada, issue)
+      triage.set_labels(by.ada, issue, [])
+      triage.set_assignees(by.ada, issue, [])
+      triage.set_milestone(by.ada, issue, nil)
+      triage.set_due_date(by.ada, issue, '2030-05-01')
+      found = got()
+      expect(names(found)).to_equal([
+        'issues demilestoned',
+        'issues edited',
+        'issues reopened',
+        'issues unassigned',
+        'issues unlabeled',
+        'issues unlocked',
+      ])
+      expect(found['issues edited'].changes)
+          .to_equal({
+            due_on: { from: nil },
+          })
+      expect(found['issues edited'].issue.due_on).to_be('2030-05-01T00:00:00Z')
+
+      issues.delete(by.ada, issue)
+      found = got()
+      expect(names(found)).to_equal(['issues deleted'])
+      expect(found['issues deleted'].issue.title).to_be('It drips')
+    })
+
+    it('tell both repositories when an issue is transferred', @{
+      var tools = repositories.create(by.ada, { owner: acme, name: 'tools' })
+      var of_engine = listen(engine, ['issues'])
+      var of_tools = listen(tools, ['issues'])
+      var issue = issues.create(by.ada, engine, { title: 'It leaks' })
+
+      got()
+      issues.transfer(by.ada, issue, tools)
+      work()
+
+      var rows = conn.fetch_all(
+        'select webhook_id, action, payload from webhook_deliveries order by id',
+      )
+      var of = @(which) => rows
+          .filter(@(row) => row.webhook_id == which.id)
+          .map(@(row) => json.decode(row.payload))
+
+      expect(rows.length()).to_be(4)
+
+      var left = of(of_engine)[0]
+      var came = of(of_tools)[0]
+
+      expect([left.action, left.issue.number, left.repository.name])
+          .to_equal(['transferred', 1, 'engine'])
+
+      # Both are private, so neither learns about the other one.
+      expect(left.changes).to_equal({ new_issue: nil, new_repository: nil })
+      expect([came.action, came.issue.title, came.repository.name])
+          .to_equal(['opened', 'It leaks', 'tools'])
+      expect(came.changes).to_equal({ old_issue: nil, old_repository: nil })
+      forget()
+
+      var open_one = repositories.create(by.ada, {
+        owner: acme,
+        name: 'open-one',
+        visibility: 'public',
+      })
+      var open_two = repositories.create(by.ada, {
+        owner: acme,
+        name: 'open-two',
+        visibility: 'public',
+      })
+
+      issue = issues.create(by.ada, open_one, { title: 'It squeaks' })
+      got()
+      issues.transfer(by.ada, issue, open_two)
+
+      var found = got()
+
+      expect(found['issues transferred'].changes.new_issue.html_url)
+          .to_be('https://git.example.com/acme/open-two/issues/1')
+      expect(found['issues opened'].changes.old_repository.name)
+          .to_be('open-one')
+    })
+
+    it('tell about comments', @{
+      var issue = issues.create(by.ada, engine, { title: 'It leaks' })
+
+      got()
+
+      var comment = comments.add(by.ben, issue, { body: '- [ ] Check' })
+      var found = got()
+
+      expect(names(found)).to_equal(['issue_comment created'])
+
+      var body = found['issue_comment created']
+
+      expect([body.comment.body, body.comment.user.login, body.issue.number])
+          .to_equal(['- [ ] Check', 'ben', 1])
+      expect(body.issue.comments).to_be(1)
+
+      comments.set_task(by.ben, issue, comment, 0, true)
+      found = got()
+      expect(found['issue_comment edited'].changes)
+          .to_equal({
+            body: { from: '- [ ] Check' },
+          })
+      expect(found['issue_comment edited'].comment.body).to_be('- [x] Check')
+
+      comments.delete(by.ben, issue, comment)
+      found = got()
+      expect(names(found)).to_equal(['issue_comment deleted'])
+      expect(found['issue_comment deleted'].comment.id).to_be(comment.id)
+
+      # With a comment and a change of the state, there are two events.
+      comments.add(by.ada, issue, { body: 'Done', then: 'close' })
+      expect(names(got())).to_equal(['issue_comment created', 'issues closed'])
+    })
+
+    it('tell about linked issues', @{
+      var one = issues.create(by.ada, engine, { title: 'One' })
+      var two = issues.create(by.ada, engine, { title: 'Two' })
+
+      got()
+      issue_links.add_child(by.ada, one, two)
+      issue_links.add_blocker(by.ada, one, two)
+
+      var found = got()
+
+      expect(names(found)).to_equal([
+        'issue_dependencies blocked_by_added',
+        'issue_dependencies blocking_added',
+        'sub_issues parent_issue_added',
+        'sub_issues sub_issue_added',
+      ])
+
+      for name in [
+        'sub_issues sub_issue_added',
+        'sub_issues parent_issue_added',
+      ] {
+        expect([found[name].parent_issue.title, found[name].sub_issue.title])
+            .to_equal(['One', 'Two'])
+      }
+
+      var blocked = found['issue_dependencies blocked_by_added']
+
+      expect([blocked.blocked_issue.title, blocked.blocking_issue.title])
+          .to_equal(['One', 'Two'])
+      expect(blocked.blocking_issue_repo.name).to_be('engine')
+
+      issue_links.remove_child(by.ada, one, two)
+      expect(names(got())).to_equal([
+        'sub_issues parent_issue_removed',
+        'sub_issues sub_issue_removed',
+      ])
+
+      # An issue of another private repository isn't described.
+      var tools = repositories.create(by.ada, { owner: acme, name: 'tools' })
+      var far = issues.create(by.ada, tools, { title: 'Secret' })
+
+      got()
+      issue_links.add_child(by.ada, one, far)
+
+      var added = got()['sub_issues sub_issue_added']
+
+      expect([added.sub_issue_id, added.sub_issue, added.sub_issue_repo])
+          .to_equal([far.id, nil, nil])
+    })
+
+    it('tell about labels and milestones', @{
+      var label = labels.create(by.ada, engine, {
+        name: 'urgent',
+        color: 'ff0000',
+      })
+
+      labels.edit(by.ada, engine, label, { name: 'now', color: 'ff0000' })
+      labels.delete(by.ada, engine, label)
+
+      var found = got()
+
+      expect(names(found)).to_equal(['label deleted'])
+
+      # The others were about a label that's gone.
+      expect(found['label deleted']['label'].name).to_be('now')
+
+      label = labels.create(by.ada, engine, { name: 'later', color: 'ff0000' })
+      expect(names(got())).to_equal(['label created'])
+      labels.edit(by.ada, engine, label, { name: 'never', color: 'ff0000' })
+      expect(got()['label edited'].changes)
+          .to_equal({
+            name: { from: 'later' },
+          })
+      labels.edit(by.ada, engine, label, { name: 'never' })
+      expect(got()).to_be_empty()
+
+      # The labels of an organization are only for new repositories.
+      labels.create(by.ada, acme, { name: 'shared', color: 'ff0000' })
+      expect(got()).to_be_empty()
+
+      var milestone = milestones.create(by.ada, engine, { title: 'One' })
+
+      expect(names(got())).to_equal(['milestone created'])
+      milestones.edit(by.ada, engine, milestone, {
+        title: 'First',
+        state: 'closed',
+      })
+      found = got()
+      expect(names(found)).to_equal(['milestone closed', 'milestone edited'])
+      expect(found['milestone edited'].changes)
+          .to_equal({
+            title: { from: 'One' },
+          })
+      expect(found['milestone closed'].milestone.state).to_be('closed')
+      milestones.edit(by.ada, engine, milestone, { state: 'open' })
+      milestones.delete(by.ada, engine, milestone)
+      expect(names(got())).to_equal(['milestone deleted'])
+    })
+
+    it('tell about pull requests', @{
+      commit('ben', 'fix', 'a.txt', 'one\n')
+      got()
+
+      var pull = pulls.create(by.ben, engine, {
+        title: 'Fix it',
+        head: 'fix',
+        is_draft: true,
+      })
+      var found = got()
+      var opened = found['pull_request opened']
+
+      expect(names(found)).to_equal(['pull_request opened'])
+      expect([opened.number, opened.pull_request.title, opened.sender.login])
+          .to_equal([1, 'Fix it', 'ben'])
+      expect(opened.pull_request.head.ref).to_be('fix')
+      expect(opened.pull_request.base.repo.contains('permissions'))
+          .to_be_falsy()
+      expect([opened.pull_request.draft, opened.pull_request.changed_files])
+          .to_equal([true, 1])
+
+      pull = again(pull)
+      pulls.set_draft(by.ben, pull, false)
+      issues.edit(by.ben, pull.issue, { body: 'More' })
+      triage.set_labels(by.ada, pull.issue, ['bug'])
+      reviews.request(by.ada, pull, ['ada'])
+      found = got()
+      expect(names(found)).to_equal([
+        'pull_request edited',
+        'pull_request labeled',
+        'pull_request ready_for_review',
+        'pull_request review_requested',
+      ])
+      expect(found['pull_request edited'].changes)
+          .to_equal({
+            body: { from: nil },
+          })
+      expect(found['pull_request review_requested'].requested_reviewer.login)
+          .to_be('ada')
+
+      var before = again(pull).head_commit
+      var after = commit('ben', 'fix', 'b.txt', 'two\n')
+
+      found = got()
+      expect(names(found)).to_equal(['pull_request synchronize', 'push'])
+
+      var synced = found['pull_request synchronize']
+
+      expect([synced.before, synced.after]).to_equal([before, after])
+      expect(synced.pull_request.head.sha).to_be(after)
+
+      commit('ada', 'next', 'c.txt', 'three\n')
+      got()
+      pulls.set_base(by.ben, again(pull), 'next')
+      expect(got()['pull_request edited'].changes)
+          .to_equal({
+            base: {
+              ref: { from: 'main' },
+            },
+          })
+      pulls.set_base(by.ben, again(pull), 'main')
+      got()
+      merging.merge(by.ada, again(pull), { method: 'squash' })
+      found = got()
+
+      var closed = found['pull_request closed']
+
+      expect(names(found)).to_equal(['pull_request closed', 'push'])
+      expect([closed.pull_request.merged, closed.pull_request.merged_by.login])
+          .to_equal([true, 'ada'])
+      expect(closed.pull_request.merge_commit_sha).to_be(found.push.after)
+    })
+
+    it('tell about auto merge', @{
+      rulesets.create(by.ada, engine, {
+        name: 'Main',
+        include: [rulesets.DEFAULT],
+        rules: {
+          checks: {
+            names: ['build'],
+          },
+        },
+      })
+      repositories.edit(by.ada, engine, { allows_auto_merge: true })
+
+      var pull = open()
+
+      auto_merge.start(by.ben, pull, { method: 'squash' })
+
+      var body = got()['pull_request auto_merge_enabled']
+
+      expect(body.pull_request.auto_merge.merge_method).to_be('squash')
+      auto_merge.stop(by.ben, again(pull))
+      expect(names(got())).to_equal(['pull_request auto_merge_disabled'])
+    })
+
+    it('tell about reviews', @{
+      var pull = open()
+      var given = { path: 'a.txt', line: 2, body: 'Why?' }
+      var pending = given.clone()
+
+      pending['in_review'] = true
+
+      # Nobody else can see this yet.
+      var comment = review_threads.start(by.ada, pull, pending)
+
+      review_threads.edit(by.ada, pull, comment, { body: 'Why not?' })
+      expect(got()).to_be_empty()
+
+      var review = reviews.submit(by.ada, again(pull), {
+        state: 'changes_requested',
+        body: 'Please change this',
+      })
+      var found = got()
+
+      expect(names(found)).to_equal([
+        'pull_request_review submitted',
+        'pull_request_review_comment created',
+      ])
+      expect(found['pull_request_review submitted'].review.state)
+          .to_be('CHANGES_REQUESTED')
+      expect(found['pull_request_review_comment created'].comment.body)
+          .to_be('Why not?')
+      expect(found['pull_request_review_comment created'].pull_request.number)
+          .to_be(1)
+
+      var thread = review_threads.of(by.ada, pull)[0]
+      var reply = review_threads.reply(by.ben, pull, thread, {
+        body: 'Because',
+      })
+
+      reviews.edit(by.ada, pull, review, { body: 'Please' })
+      review_threads.set_resolved(by.ben, pull, thread, true)
+      found = got()
+      expect(names(found)).to_equal([
+        'pull_request_review edited',
+        'pull_request_review_comment created',
+        'pull_request_review_thread resolved',
+      ])
+      expect(found['pull_request_review edited'].changes)
+          .to_equal({
+            body: { from: 'Please change this' },
+          })
+      expect(
+        found['pull_request_review_thread resolved'].thread.comments.map(
+          @(each) => each.body,
+        ),
+      )
+          .to_equal(['Why not?', 'Because'])
+
+      review_threads.edit(by.ben, pull, reply, { body: 'So' })
+      expect(got()['pull_request_review_comment edited'].changes)
+          .to_equal({
+            body: { from: 'Because' },
+          })
+      review_threads.delete(by.ben, pull, reply)
+      review_threads.set_resolved(by.ben, pull, thread, false)
+      reviews.dismiss(by.ada, pull, review, 'Done')
+      found = got()
+      expect(names(found)).to_equal([
+        'pull_request_review dismissed',
+        'pull_request_review_comment deleted',
+        'pull_request_review_thread unresolved',
+      ])
+      expect(found['pull_request_review dismissed'].review.state)
+          .to_be('DISMISSED')
+    })
+
+    it('tell about the merge queue', @{
+      rulesets.create(by.ada, engine, {
+        name: 'Main',
+        include: [rulesets.DEFAULT],
+        rules: {
+          merge_queue: { method: 'merge' },
+          checks: {
+            names: ['build'],
+          },
+        },
+      })
+
+      var pull = open()
+
+      statuses.add(by.ben, engine, pull.head_commit, {
+        context: 'build',
+        state: 'success',
+      })
+
+      var found = got()
+
+      expect(names(found)).to_equal(['status'])
+      expect([
+        found.status['context'],
+        found.status.state,
+        found.status.sha,
+        found.status.branches[0].name,
+        found.status.commit.sha,
+      ])
+          .to_equal([
+            'build',
+            'success',
+            pull.head_commit,
+            'fix',
+            pull.head_commit,
+          ])
+
+      merge_queue.add(by.ada, again(pull), false)
+      found = got()
+      expect(names(found))
+          .to_equal(['merge_group checks_requested', 'pull_request enqueued'])
+
+      var group = found['merge_group checks_requested'].merge_group
+      var entry = merge_queue.entry_of(by.ada, again(pull))
+
+      expect([group.head_sha, group.base_sha, group.base_ref, group.head_ref])
+          .to_equal([
+            entry.commit_id,
+            entry.onto,
+            'refs/heads/main',
+            'refs/queue/1/main',
+          ])
+      expect(group.head_commit.sha).to_be(entry.commit_id)
+
+      merge_queue.remove(by.ada, again(pull))
+      found = got()
+      expect(names(found))
+          .to_equal(['merge_group destroyed', 'pull_request dequeued'])
+      expect(found['merge_group destroyed'].reason).to_be('dequeued')
+
+      merge_queue.add(by.ada, again(pull), false)
+      work()
+      entry = merge_queue.entry_of(by.ada, again(pull))
+      forget()
+      statuses.add(by.ben, engine, entry.commit_id, {
+        context: 'build',
+        state: 'success',
+      })
+      found = got()
+      expect(found['merge_group destroyed'].reason).to_be('merged')
+      expect(found['pull_request closed'].pull_request.merged).to_be_truthy()
+    })
+
+    it('tell about pushes', @{
+      var id = commit('ben', 'fix', 'docs/a.txt', 'one\n')
+      var found = got()
+
+      expect(names(found)).to_equal(['create', 'push'])
+      expect([
+        found.create.ref,
+        found.create.ref_type,
+        found.create.master_branch,
+        found.create.description,
+      ])
+          .to_equal(['fix', 'branch', 'main', 'Small and fast'])
+
+      var push = found.push
+
+      expect([push.ref, push.after, push.created, push.deleted, push.forced])
+          .to_equal(['refs/heads/fix', id, true, false, false])
+      expect(push.commits.length()).to_be(1)
+      expect([push.commits[0].id, push.head_commit.id]).to_equal([id, id])
+      expect([
+        push.commits[0].added,
+        push.commits[0].removed,
+        push.commits[0].modified,
+      ])
+          .to_equal([
+            ['docs/a.txt'],
+            [],
+            [],
+          ])
+      expect(push.commits[0].author.username).to_be('ben')
+      expect(push.commits[0].url)
+          .to_be('https://git.example.com/acme/engine/commit/${id}')
+      expect(push.pusher.name).to_be('ben')
+
+      var first = id
+
+      id = commit('ben', 'fix', 'docs/a.txt', 'two\n')
+      push = got().push
+      expect([push.before, push.after, push.created])
+          .to_equal([first, id, false])
+      expect(push.commits[0].modified).to_equal(['docs/a.txt'])
+      expect(push.compare).to_contain('/acme/engine/compare/')
+
+      edits.update_ref(by.ben, engine, 'refs/heads/fix', first, true)
+      push = got().push
+      expect([push.forced, push.commits]).to_equal([true, []])
+      expect(push.head_commit.id).to_be(first)
+
+      edits.create_tag(by.ben, engine, { name: 'v1', from: 'main' })
+      found = got()
+      expect([found.create.ref, found.create.ref_type]).to_equal(['v1', 'tag'])
+      expect(found.push.ref).to_be('refs/tags/v1')
+
+      edits.delete_branch(by.ben, engine, 'fix')
+      found = got()
+      expect(names(found)).to_equal(['delete', 'push'])
+      expect([found.push.deleted, found.push.head_commit, found.push.commits])
+          .to_equal([true, nil, []])
+      expect(found['delete'].ref).to_be('fix')
+    })
+
+    it('tell about releases', @{
+      var release = releases.create(by.ada, engine, {
+        tag: 'v1',
+        target: 'main',
+        title: 'First',
+        is_draft: true,
+      })
+
+      expect(names(got())).to_equal(['release created'])
+      releases.edit(by.ada, engine, release, {
+        is_draft: false,
+        title: 'The first',
+      })
+
+      var found = got()
+
+      expect(names(found)).to_equal([
+        'create',
+        'push',
+        'release edited',
+        'release published',
+        'release released',
+      ])
+      expect(found['release edited'].changes)
+          .to_equal({
+            name: { from: 'First' },
+          })
+      expect(found['release published'].release.tag_name).to_be('v1')
+      releases.delete(by.ada, engine, release)
+      expect(got()['release deleted'].release.name).to_be('The first')
+      releases.create(by.ada, engine, {
+        tag: 'v2',
+        target: 'main',
+        is_prerelease: true,
+      })
+      expect(names(got()).filter(@(name) => name.starts_with('release')))
+          .to_equal([
+            'release created',
+            'release prereleased',
+            'release published',
+          ])
+    })
+
+    it('tell about repositories', @{
+      var made = repositories.create(by.ben, { name: 'lab', readme: true })
+      var found = got()
+
+      expect(names(found)).to_equal(['repository created'])
+      expect(found['repository created'].contains('organization')).to_be_falsy()
+      expect(found['repository created'].repository.full_name).to_be('ben/lab')
+
+      repositories.edit(by.ben, made, { description: 'Tests' })
+      expect(got()['repository edited'].changes)
+          .to_equal({
+            description: { from: nil },
+          })
+      repositories.rename(by.ben, made, 'bench')
+      expect(got()['repository renamed'].changes)
+          .to_equal({
+            repository: {
+              name: { from: 'lab' },
+            },
+          })
+      repositories.set_visibility(by.ben, made, 'public')
+      found = got()
+      expect(names(found)).to_equal(['public', 'repository publicized'])
+      expect(found['repository publicized'].changes.visibility.from)
+          .to_be('private')
+
+      var fork = repositories.fork(by.ada, made, {})
+
+      found = got()
+      expect(names(found)).to_equal(['fork', 'repository created'])
+      expect([found.fork.repository.full_name, found.fork.forkee.full_name])
+          .to_equal(['ben/bench', 'ada/bench'])
+
+      repositories.set_visibility(by.ben, made, 'private')
+      repositories.set_archived(by.ben, made, true)
+      found = got()
+      expect(names(found))
+          .to_equal(['repository archived', 'repository privatized'])
+      repositories.set_archived(by.ben, made, false)
+      repositories.delete(by.ben, made)
+      found = got()
+
+      # The first event was about a repository that's gone by now.
+      expect(names(found)).to_equal(['repository deleted'])
+      expect(found['repository deleted'].repository.full_name)
+          .to_be('ben/bench')
+      repositories.restore(by.ben, made.id)
+      expect(names(got())).to_equal(['repository created'])
+      repo_transfers.start(by.ada, repositories.by_id(by.ada, fork.id), 'acme')
+      found = got()
+      expect(names(found)).to_equal(['repository transferred'])
+      expect(found['repository transferred'].changes.owner.from.user.login)
+          .to_be('ada')
+      expect(found['repository transferred'].repository.full_name)
+          .to_be('acme/bench')
+    })
+
+    it('tell about the access to a repository', @{
+      collaborators.add(by.ada, engine, 'cy', 'read')
+
+      var found = got()
+
+      expect(names(found)).to_equal(['member added'])
+      expect(
+        [found['member added'].member.login, found['member added'].changes],
+      ).to_equal([
+        'cy',
+        {
+          permission: { to: 'read' },
+        },
+      ])
+      collaborators.change(by.ada, engine, by.cy.actor, 'admin')
+      expect(got()['member edited'].changes)
+          .to_equal({
+            permission: { from: 'read', to: 'admin' },
+          })
+      collaborators.remove(by.ada, engine, by.cy.actor)
+      expect(names(got())).to_equal(['member removed'])
+
+      var key = deploy_keys.add(by.ada, engine, { title: 'CI', content: _KEY })
+
+      expect(got()['deploy_key created'].key.title).to_be('CI')
+      deploy_keys.remove(by.ada, engine, key.id)
+      expect(got()['deploy_key deleted'].key.read_only).to_be_truthy()
+    })
+
+    it('tell about rules', @{
+      var ruleset = rulesets.create(by.ada, engine, {
+        name: 'Main',
+        include: ['main'],
+        rules: {
+          deletion: {},
+          pull_request: { approvals: 1 },
+        },
+      })
+      var found = got()
+
+      expect(found['repository_ruleset created'].repository_ruleset.name)
+          .to_be('Main')
+      rulesets.edit(by.ada, engine, ruleset, {
+        name: 'The main branch',
+        rules: {
+          force_push: {},
+          pull_request: { approvals: 2 },
+        },
+      })
+
+      var changes = got()['repository_ruleset edited'].changes
+
+      expect(changes.keys()).to_equal(['name', 'rules'])
+      expect(changes.name).to_equal({ from: 'Main' })
+      expect(changes.rules.added.map(@(rule) => rule.type))
+          .to_equal(['non_fast_forward'])
+      expect(changes.rules.deleted.map(@(rule) => rule.type))
+          .to_equal(['deletion'])
+      expect(
+        changes
+            .rules
+            .updated[0]
+            .changes
+            .configuration
+            .from
+            .required_approving_review_count,
+      )
+          .to_be(1)
+      rulesets.delete(by.ada, engine, ruleset)
+      expect(names(got())).to_equal(['repository_ruleset deleted'])
+    })
+
+    it('tell about organizations and teams', @{
+      var other = organizations.create(by.ada, by.ada.actor, { name: 'other' })
+
+      expect(got()['organization created'].organization.login).to_be('other')
+
+      var sent = org_invitations.invite(by.ada, other, 'ben', 'member')
+      var found = got()
+
+      expect(found['organization member_invited'].user.login).to_be('ben')
+      org_invitations.accept(
+        by.ben,
+        org_invitations.find_mine(by.ben, sent.invitation.id),
+      )
+      expect(got()['organization member_added'].membership.user.login)
+          .to_be('ben')
+
+      var team = teams.create(by.ada, other, { name: 'Core' })
+      var tools = repositories.create(by.ada, { owner: other, name: 'tools' })
+
+      expect(names(got())).to_equal(['repository created', 'team created'])
+      teams.edit(by.ada, team, { description: 'Makes it work' })
+      teams.add_member(by.ada, team, by.ben.actor, 'member')
+      teams.set_repository(by.ada, team, tools, 'write')
+      found = got()
+      expect(names(found)).to_equal([
+        'membership added',
+        'team added_to_repository',
+        'team edited',
+        'team_add',
+      ])
+      expect(found['team edited'].changes)
+          .to_equal({
+            description: { from: nil },
+          })
+      expect([
+        found['membership added'].member.login,
+        found['membership added'].team.slug,
+      ])
+          .to_equal(['ben', 'core'])
+      expect(found['team added_to_repository'].repository.name).to_be('tools')
+      teams.set_repository(by.ada, team, tools, 'admin')
+      expect(got()['team edited'].changes.permission.from).to_be('write')
+      teams.remove_repository(by.ada, team, tools)
+      expect(names(got())).to_equal(['team removed_from_repository'])
+      collaborators.put(by.ada, tools, by.ben.actor, 'admin', by.ada.actor)
+      got()
+      members.remove(by.ada, other, by.ben.actor)
+      found = got()
+      expect(names(found)).to_equal([
+        'member removed',
+        'membership removed',
+        'organization member_removed',
+      ])
+      expect(found['organization member_removed'].membership.state)
+          .to_be('inactive')
+      teams.delete(by.ada, team)
+      organizations.rename(by.ada, other, 'another')
+      found = got()
+      expect(names(found)).to_equal(['organization renamed', 'team deleted'])
+      expect(found['organization renamed'].changes.login.from).to_be('other')
+
+      # Its own webhook is deleted with it, but still gets the event.
+      listen(other, ['organization'], { url: receiver.url + '/own' })
+      got()
+      receiver.clear()
+      organizations.delete(by.ada, other)
+      found = got()
+      expect(names(found)).to_equal(['organization deleted'])
+      expect(found['organization deleted'].organization.login).to_be('another')
+      expect(
+        receiver
+            .received()
+            .filter(@(request) => request.path == '/own')
+            .length(),
+      )
+          .to_be(1)
+    })
+
+    it('tell about users', @{
+      var dee = make(by.ada, 'dee')
+      var found = got()
+
+      expect(
+        [found['user created'].user.login, found['user created'].sender.login],
+      ).to_equal(['dee', 'ada'])
+      people.delete(by.ada, dee)
+      found = got()
+      expect(names(found)).to_equal(['user deleted'])
+      expect(found['user deleted'].user.login).to_be('dee')
+    })
+
+    it('tell about comments on commits', @{
+      var id = commit('ben', 'fix', 'a.txt', 'one\n')
+
+      got()
+      commit_comments.add(by.ada, engine, id, { body: 'Nice' })
+
+      var found = got()
+
+      expect(names(found)).to_equal(['commit_comment created'])
+      expect([
+        found['commit_comment created'].comment.body,
+        found['commit_comment created'].comment.commit_id,
+      ])
+          .to_equal(['Nice', id])
+    })
+
+    it('only go to the webhooks that want them', @{
+      var of_engine = listen(engine, ['issues'])
+      var of_acme = listen(acme, ['issues', 'label'])
+      var is_off = listen(engine, ['issues'], { is_active: false })
+      var lab = repositories.create(by.ben, { name: 'lab' })
+
+      work()
+      forget()
+      issues.create(by.ada, engine, { title: 'It leaks' })
+      labels.create(by.ada, engine, { name: 'urgent', color: 'ff0000' })
+      issues.create(by.ben, lab, { title: 'It glows' })
+      work()
+
+      var counts = @(which) => conn.count('webhook_deliveries', {
+        webhook_id: which.id,
+      })
+
+      expect([counts(of_engine), counts(of_acme), counts(is_off), counts(hook)])
+          .to_equal([1, 2, 0, 3])
+
+      # Nothing is prepared if nobody listens.
+      conn.delete('webhooks')
+      issues.create(by.ada, engine, { title: 'It drips' })
+      expect(conn.count('jobs', { kind: 'events.prepare' })).to_be(0)
+    })
+
+    it('say who pushed with a deploy key', @{
+      var key = deploy_keys.add(by.ada, engine, {
+        title: 'CI',
+        content: _KEY,
+        can_write: true,
+      })
+      var with_key = by.visitor.acting(nil)
+
+      got()
+      with_key.deploy_key = key
+
+      var tip = refs.branch(store.path_of(settings, engine.id), 'main').commit
+
+      edits.create_branch(by.ada, engine, { name: 'fix' })
+      got()
+      pushes.apply(with_key, engine, [
+        { ref: 'refs/heads/next', before: store.NOTHING, after: tip },
+      ])
+
+      var found = got()
+
+      expect(found.create.pusher_type).to_be('deploy_key')
+      expect(found.push.pusher.name).to_be('acme')
+      expect(found.push.sender.login).to_be('acme')
+    })
+
+    it('skip pushes that change very many branches', @{
+      var tip = refs.branch(store.path_of(settings, engine.id), 'main').commit
+      var change = @(from, to) => (from..to).to_list().map(@(number) {
+        return {
+          ref: 'refs/heads/b${number}',
+          before: store.NOTHING,
+          after: tip,
+        }
+      })
+
+      pushes.apply(by.ben, engine, change(0, 51))
+      work()
+      expect(conn.count('webhook_deliveries')).to_be(0)
+      pushes.apply(by.ben, engine, change(100, 150))
+      work()
+      expect(conn.count('webhook_deliveries', { event: 'push' })).to_be(50)
+    })
+
+    it('tell about comments on pull requests', @{
+      var pull = open()
+
+      comments.add(by.ada, pull.issue, { body: 'Nice' })
+
+      var body = got()['issue_comment created']
+
+      expect([body.issue.number, body.issue.pull_request.html_url])
+          .to_equal([1, 'https://git.example.com/acme/engine/pull/1'])
+      issues.close(by.ada, pull.issue)
+      expect(names(got())).to_equal(['pull_request closed'])
+      issues.reopen(by.ada, pull.issue)
+      expect(names(got())).to_equal(['pull_request reopened'])
+      issues.lock(by.ada, pull.issue, 'spam')
+      expect(names(got())).to_equal(['pull_request locked'])
+    })
+
+    describe('In chat apps', @{
+      # What Slack shows, without the color.
+      def said(body) {
+        var more = body.get('attachments', [])
+
+        return more.is_empty() ? [body.text] : [body.text, more[0].text]
+      }
+
+      def chat(format) {
+        return listen(nil, webhooks.EVENTS.keys(), { format })
+      }
+
+      it('say what happened', @{
+        var slack = chat('slack')
+        var site = 'https://git.example.com'
+        var ada = '<${site}/ada|ada>'
+        var ben = '<${site}/ben|ben>'
+        var place = '<${site}/acme/engine|acme/engine>'
+
+        got(slack)
+
+        var issue = issues.create(by.ada, engine, {
+          title: 'A < B & C',
+          body: 'Look <!here>',
+        })
+
+        labels.create(by.ada, engine, { name: 'urgent', color: 'ff0000' })
+
+        var found = got(slack)
+        var named = '<${site}/acme/engine/issues/1|#1 A &lt; B &amp; C>'
+
+        # A new label isn't worth a message.
+        expect(names(found)).to_equal(['issues opened'])
+        expect(said(found['issues opened'])).to_equal([
+          '${ada} opened the issue ${named} in ${place}',
+          'Look &lt;!here&gt;',
+        ])
+
+        var comment = comments.add(by.ben, issue, { body: 'Why?' })
+
+        issues.lock(by.ada, issue, 'resolved')
+        issues.close(by.ada, issue)
+        found = got(slack)
+        expect(names(found))
+            .to_equal(['issue_comment created', 'issues closed'])
+        expect(said(found['issue_comment created'])).to_equal([
+          '${ben} <${site}/acme/engine/issues/1#comment-${comment.id}|commented> on ${named} in ${place}',
+          'Why?',
+        ])
+        expect(said(found['issues closed']))
+            .to_equal(['${ada} closed the issue ${named} in ${place}'])
+
+        var id = commit('ben', 'fix', 'a.txt', 'one\ntwo\n')
+
+        found = got(slack)
+        expect(names(found)).to_equal(['create', 'push'])
+        expect(said(found.create))
+            .to_equal(['${ben} created the branch fix in ${place}'])
+        expect(said(found.push)).to_equal([
+          '${ben} pushed <${site}/acme/engine/commits/fix|1 commit> to <${site}/acme/engine/tree/fix|fix> in ${place}',
+          '<${site}/acme/engine/commit/${id}|${id[0, 7]}> Change a.txt (ben)',
+        ])
+
+        var pull = pulls.create(by.ben, engine, {
+          title: 'Fix it',
+          head: 'fix',
+          body: 'Short',
+        })
+
+        named = '<${site}/acme/engine/pull/2|#2 Fix it>'
+        found = got(slack)
+        expect(said(found['pull_request opened'])).to_equal([
+          '${ben} opened the pull request ${named} in ${place}',
+          'Short',
+        ])
+        pull = again(pull)
+        review_threads.start(by.ada, pull, {
+          path: 'a.txt',
+          line: 2,
+          body: 'Why?',
+        })
+        reviews.submit(by.ada, again(pull), { state: 'approved' })
+        statuses.add(by.ben, engine, id, { context: 'build', state: 'failure' })
+        found = got(slack)
+        expect(names(found)).to_equal([
+          'pull_request_review submitted',
+          'pull_request_review_comment created',
+          'status',
+        ])
+        expect(said(found['pull_request_review submitted'])[0])
+            .to_contain('|approved> ${named} in ${place}')
+        expect(said(found['pull_request_review_comment created'])[0])
+            .to_contain('|commented> on a.txt in ${named} in ${place}')
+        expect(said(found.status)).to_equal([
+          'build failed for the commit <${site}/acme/engine/commit/${id}|${id[0, 7]}> in ${place}',
+        ])
+        merging.merge(by.ada, again(pull), { method: 'merge' })
+        found = got(slack)
+        expect(names(found)).to_equal(['pull_request closed', 'push'])
+        expect(said(found['pull_request closed']))
+            .to_equal(['${ada} merged the pull request ${named} in ${place}'])
+      })
+
+      it('tell about the rest', @{
+        var slack = chat('slack')
+        var site = 'https://git.example.com'
+        var ada = '<${site}/ada|ada>'
+        var place = '<${site}/acme/engine|acme/engine>'
+        var tip = refs.branch(store.path_of(settings, engine.id), 'main').commit
+
+        got(slack)
+        releases.create(by.ada, engine, {
+          tag: 'v1',
+          target: 'main',
+          title: 'First',
+          notes: 'Hello',
+        })
+        commit_comments.add(by.ada, engine, tip, { body: 'Nice' })
+        milestones.create(by.ada, engine, { title: 'One' })
+        deploy_keys.add(by.ada, engine, { title: 'CI', content: _KEY })
+        collaborators.add(by.ada, engine, 'cy', 'read')
+        rulesets.create(by.ada, engine, {
+          name: 'Main',
+          include: ['main'],
+          rules: { deletion: {} },
+        })
+        repositories.set_visibility(by.ada, engine, 'public')
+        repositories.fork(by.ben, engine, { name: 'motor' })
+
+        var found = got(slack)
+
+        expect(found.keys().sort()).to_equal([
+          'commit_comment created',
+          'create',
+          'deploy_key created',
+          'fork',
+          'member added',
+          'milestone created',
+          'release published',
+          'repository created',
+          'repository publicized',
+          'repository_ruleset created',
+        ])
+        expect(said(found['release published'])).to_equal([
+          '${ada} published the release <${site}/acme/engine/releases/tag/v1|First> in ${place}',
+          'Hello',
+        ])
+        expect(said(found['commit_comment created'])[0])
+            .to_contain('|commented> on the commit ${tip[0, 7]} in ${place}')
+        expect(said(found['milestone created'])).to_equal([
+          '${ada} created the milestone <${site}/acme/engine/milestones/1|One> in ${place}',
+        ])
+        expect(said(found['deploy_key created']))
+            .to_equal(['${ada} added the deploy key CI in ${place}'])
+        expect(said(found['member added'])).to_equal([
+          '${ada} added <${site}/cy|cy> as a collaborator in ${place}',
+        ])
+        expect(said(found['repository_ruleset created']))
+            .to_equal(['${ada} created the ruleset Main in ${place}'])
+        expect(said(found['repository publicized'])).to_equal([
+          '${ada} changed the visibility of the repository ${place} to public',
+        ])
+        expect(said(found.fork)).to_equal([
+          '<${site}/ben|ben> created the fork <${site}/ben/motor|ben/motor> in ${place}',
+        ])
+        repositories.rename(by.ada, engine, 'turbine')
+        expect(said(got(slack)['repository renamed'])).to_equal([
+          '${ada} renamed the repository <${site}/acme/turbine|acme/turbine>, which was named engine',
+        ])
+
+        var team = teams.create(by.ada, acme, { name: 'Core' })
+
+        members.put(by.ada, acme, by.cy.actor, 'member')
+        found = got(slack)
+        expect(names(found))
+            .to_equal(['organization member_added', 'team created'])
+        expect(said(found['organization member_added']))
+            .to_equal(['<${site}/cy|cy> joined <${site}/acme|acme>'])
+        expect(said(found['team created'])).to_equal([
+          '${ada} created the team <${site}/orgs/acme/teams/core|Core> in <${site}/acme|acme>',
+        ])
+        members.remove(by.ada, acme, by.cy.actor)
+        teams.delete(by.ada, team)
+        organizations.rename(by.ada, acme, 'summit')
+        found = got(slack)
+        expect(said(found['organization member_removed']))
+            .to_equal(['<${site}/cy|cy> left <${site}/summit|summit>'])
+        expect(said(found['organization renamed'])).to_equal([
+          '${ada} renamed the organization acme to <${site}/summit|summit>',
+        ])
+        make(by.ada, 'dee')
+        expect(said(got(slack)['user created']))
+            .to_equal(['The account <${site}/dee|dee> was created'])
+      })
+
+      it('have the format of Discord', @{
+        var discord = chat('discord')
+
+        got(discord)
+        issues.create(by.ada, engine, {
+          title: 'Use *args* [now]',
+          body: '@everyone look_at_this',
+        })
+
+        var body = got(discord)['issues opened']
+
+        expect(body.allowed_mentions).to_equal({ parse: [] })
+        expect(body.embeds).to_equal([
+          {
+            description:
+                '[ada](https://git.example.com/ada) opened the issue ' +
+                '[#1 Use \\*args\\* \\[now\\]](https://git.example.com/acme/engine/issues/1) in ' +
+                '[acme/engine](https://git.example.com/acme/engine)\n\n' +
+                '@everyone look\\_at\\_this',
+            color: 0x1a7f37,
+          },
+        ])
+      })
+
+      it('have the format of Teams', @{
+        var for_teams = chat('teams')
+
+        got(for_teams)
+        issues.create(by.ada, engine, { title: 'It leaks', body: 'Look' })
+
+        var body = got(for_teams)['issues opened']
+        var card = body.attachments[0].content
+
+        expect([body.type, body.attachments[0].contentType, card.type])
+            .to_equal([
+              'message',
+              'application/vnd.microsoft.card.adaptive',
+              'AdaptiveCard',
+            ])
+        expect(card.body.map(@(block) => block.text)).to_equal([
+          '[ada](https://git.example.com/ada) opened the issue ' +
+              '[#1 It leaks](https://git.example.com/acme/engine/issues/1) in ' +
+              '[acme/engine](https://git.example.com/acme/engine)',
+          'Look',
+        ])
+      })
+    })
+  })
+}

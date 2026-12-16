@@ -1,0 +1,1158 @@
+/**
+ * @module app.domain.webhooks
+ *
+ * Webhooks, which tell other servers about events in a repository, in an
+ * organization or on the whole server.
+ */
+
+import hash
+import http.status
+import json
+import sql.model { Definition, Model }
+import url
+import uuid
+
+import ..db
+import ..errors { Conflict, Forbidden, NotFound }
+import ..jobs.queue
+import ..mail
+import ..mail.messages
+import ..outgoing
+import ..version { VERSION }
+import .access
+import .accounts { Account }
+import .audit
+import .checks { Checks }
+import .emails
+
+/**
+ * The formats of the messages.
+ *
+ * @type dict
+ */
+var FORMATS = {
+  github: 'JSON',
+  slack: 'Slack',
+  discord: 'Discord',
+  teams: 'Microsoft Teams',
+}
+
+/**
+ * The content types.
+ *
+ * @type dict
+ */
+var CONTENT_TYPES = {
+  json: 'application/json',
+  form: 'application/x-www-form-urlencoded',
+}
+
+/**
+ * The events, each with a `title`, a description in `about`, and `needs`, if only
+ * webhooks of an `organization` or of the `server` get it.
+ *
+ * @type dict
+ */
+var EVENTS = {
+  push: {
+    title: 'Pushes',
+    about: 'Commits are pushed, or a branch or tag is created or deleted.',
+  },
+  pull_request: {
+    title: 'Pull requests',
+    about: 'A pull request is opened, closed, merged, edited, assigned, labeled or updated with new commits.',
+  },
+  pull_request_review: {
+    title: 'Pull request reviews',
+    about: 'A review is submitted, edited or dismissed.',
+  },
+  pull_request_review_comment: {
+    title: 'Pull request review comments',
+    about: 'A comment on the changes of a pull request is created, edited or deleted.',
+  },
+  pull_request_review_thread: {
+    title: 'Pull request review conversations',
+    about: 'A conversation is resolved or reopened.',
+  },
+  issues: {
+    title: 'Issues',
+    about: 'An issue is opened, closed, edited, assigned, labeled, pinned, locked, transferred or deleted.',
+  },
+  issue_comment: {
+    title: 'Comments',
+    about: 'A comment on an issue or pull request is created, edited or deleted.',
+  },
+  sub_issues: {
+    title: 'Child issues',
+    about: 'A child issue is added or removed.',
+  },
+  issue_dependencies: {
+    title: 'Issue dependencies',
+    about: 'An issue is marked as blocked by another one, or no longer is.',
+  },
+  commit_comment: {
+    title: 'Commit comments',
+    about: 'Someone comments on a commit.',
+  },
+  status: {
+    title: 'Status checks',
+    about: 'A result is reported for a commit.',
+  },
+  merge_group: {
+    title: 'Merge queue',
+    about: 'A commit of the merge queue needs to be tested, or no longer does.',
+  },
+  create: {
+    title: 'Branch or tag creation',
+    about: 'A branch or tag is created.',
+  },
+  delete: {
+    title: 'Branch or tag deletion',
+    about: 'A branch or tag is deleted.',
+  },
+  release: {
+    title: 'Releases',
+    about: 'A release is created, published, edited or deleted.',
+  },
+  fork: { title: 'Forks', about: 'The repository is forked.' },
+  label: { title: 'Labels', about: 'A label is created, edited or deleted.' },
+  milestone: {
+    title: 'Milestones',
+    about: 'A milestone is created, closed, opened, edited or deleted.',
+  },
+  repository: {
+    title: 'Repositories',
+    about: 'A repository is created, edited, renamed, transferred, archived or deleted, or its visibility changes.',
+  },
+  public: {
+    title: 'Visibility changes',
+    about: 'A repository becomes public.',
+  },
+  member: {
+    title: 'Collaborators',
+    about: 'Someone is added to a repository or removed, or their access changes.',
+  },
+  team_add: {
+    title: 'Team access',
+    about: 'A team gets access to a repository.',
+  },
+  deploy_key: {
+    title: 'Deploy keys',
+    about: 'A deploy key is added or removed.',
+  },
+  repository_ruleset: {
+    title: 'Rules',
+    about: 'A ruleset is created, edited or deleted.',
+  },
+  meta: { title: 'Webhook deletion', about: 'This webhook is deleted.' },
+  organization: {
+    title: 'Organization members',
+    about: 'An organization is created, renamed or deleted, or someone is invited, joins or leaves.',
+    needs: 'organization',
+  },
+  team: {
+    title: 'Teams',
+    about: 'A team is created, edited or deleted, or its repositories change.',
+    needs: 'organization',
+  },
+  membership: {
+    title: 'Team members',
+    about: 'Someone is added to a team or removed.',
+    needs: 'organization',
+  },
+  user: {
+    title: 'Users',
+    about: 'An account is created or deleted.',
+    needs: 'server',
+  },
+}
+
+# The highest number of webhooks in one place.
+var _MOST = 50
+
+# How long a server has to answer, in milliseconds.
+var _TIMEOUT = 10000
+
+# How much of a response is kept, in bytes.
+var _LONGEST_RESPONSE = 65536
+
+# The delays before the next attempts, in seconds.
+var _DELAYS = [30, 300, 900, 3600]
+
+# Statuses that can be different the next time.
+var _TEMPORARY = [408, 425, 429]
+
+# How long a webhook can fail before it's turned off, in milliseconds.
+var _PATIENCE = 7 * 86400000
+
+# How long deliveries are kept, in milliseconds.
+var _KEPT_FOR = 30 * 86400000
+
+# How many old deliveries are deleted at once.
+var _BATCH = 500
+
+/**
+ * A webhook.
+ */
+class Webhook < Model {
+  var id
+  var repository_id
+  var owner_id
+  var url
+  var format = 'github'
+  var content_type = 'json'
+  var secret
+  var checks_certificate = true
+  var events
+  var is_active = true
+  var created_by
+  var created_at
+  var updated_at
+  var last_state
+  var last_status
+  var last_at
+  var failing_since
+
+  static define(model: Definition) {
+    model.cast('events', 'json')
+    model.cast('checks_certificate', 'bool')
+    model.cast('is_active', 'bool')
+    model.hidden(['secret'])
+  }
+
+  /**
+   * Whether it gets an event.
+   *
+   * @param string name
+   * @returns bool
+   */
+  wants(name: string) {
+    return self.events.contains('*') or self.events.contains(name)
+  }
+
+  /**
+   * Where it belongs: `repository`, `organization` or `server`.
+   *
+   * @returns string
+   */
+  level() {
+    return self.repository_id != nil
+        ? 'repository'
+        : self.owner_id != nil
+        ? 'organization'
+        : 'server'
+  }
+
+  /**
+   * The URL without the username and password.
+   *
+   * @returns string
+   */
+  address() {
+    return self.url.replace('/^(https?:\\/\\/)[^\\/?#@]*@/i', '$1')
+  }
+
+  /**
+   * The server and port in the URL. The rest of it can be secret.
+   *
+   * @returns string
+   */
+  host() {
+    var found = self.address().match('/^https?:\\/\\/([^\\/?#]+)/i')
+
+    return found ? found[1] : self.address()
+  }
+}
+
+/**
+ * An event that was sent, or waits to be sent.
+ */
+class Delivery < Model {
+  var id
+  var webhook_id
+  var guid
+  var event
+  var action
+  var once
+  var is_again = false
+  var state = 'waiting'
+  var attempts = 0
+  var url
+  var request_headers
+  var payload
+  var status
+  var problem
+  var response_headers
+  var response
+  var duration
+  var created_at
+  var sent_at
+
+  static define(model: Definition) {
+    model.table('webhook_deliveries')
+    model.cast('is_again', 'bool')
+    model.cast('request_headers', 'json')
+    model.cast('response_headers', 'json')
+  }
+
+  /**
+   * The result in a few words.
+   *
+   * @returns string
+   */
+  summary() {
+    if self.problem != nil {
+      return self.problem
+    }
+
+    return self.status == nil
+        ? 'Not sent yet'
+        : '${self.status} ${status.reason(self.status)}'
+  }
+}
+
+# The columns that say where the webhooks of a repository, an organization or
+# the server belong.
+def _key_of(place) {
+  return {
+    repository_id: place == nil or instance_of(place, Account) ? nil : place.id,
+    owner_id: place != nil and instance_of(place, Account) ? place.id : nil,
+  }
+}
+
+def _check(context, place) {
+  if place == nil {
+    if context.actor == nil or !context.actor.is_admin {
+      raise Forbidden('Only administrators can do this.')
+    }
+  } else if instance_of(place, Account) {
+    access.check_owner(context, place)
+  } else {
+    access.check(context, place, 'admin')
+  }
+}
+
+/**
+ * The events that a webhook can get.
+ *
+ * @param ?Repository|Account place: the repository or organization, or `nil` for
+ *    the server
+ * @returns dict: as in `EVENTS`
+ */
+def events_for(place) {
+  var found = {}
+  var levels = place == nil
+      ? ['organization', 'server']
+      : instance_of(place, Account)
+      ? ['organization']
+      : []
+
+  for name, event in EVENTS {
+    if !event.contains('needs') or levels.contains(event.needs) {
+      found[name] = event
+    }
+  }
+
+  return found
+}
+
+/**
+ * Lists the webhooks of a repository, an organization or the server.
+ *
+ * @param Context context
+ * @param ?Repository|Account place: `nil` for the server
+ * @returns list
+ */
+def of(context, place) {
+  _check(context, place)
+
+  return context.db.model(Webhook).where(_key_of(place)).order('id').all()
+}
+
+/**
+ * @param Context context
+ * @param ?Repository|Account place
+ * @param number id
+ * @returns Webhook
+ * @throws NotFound
+ */
+def find(context, place, id: number) {
+  _check(context, place)
+
+  var key = _key_of(place)
+
+  key['id'] = id
+
+  var hook = context.db.model(Webhook).find_by(key)
+
+  if hook == nil {
+    raise NotFound('Webhook not found.')
+  }
+
+  return hook
+}
+
+def _url_in(checks) {
+  var address = checks.line('url', 'The URL', 2000, 'Enter a URL.')
+
+  if address == nil {
+    return nil
+  }
+
+  var parsed = nil
+
+  catch {
+    parsed = url.parse(address)
+  } as _invalid
+
+  if !address.match('/^https?:\\/\\/[^\\s\\/?#]+\\S*$/i') or
+      parsed == nil or
+      parsed.host == nil or
+      parsed.host.is_empty() {
+    checks.add('url', 'Enter a URL that starts with https:// or http://.')
+  }
+
+  return address
+}
+
+def _events_in(checks, place, value) {
+  var known = events_for(place)
+
+  if !is_list(value) or !value.every(@(name) => is_string(name)) {
+    checks.add('events', 'Select at least one event.')
+
+    return []
+  }
+
+  if value.contains('*') {
+    return ['*']
+  }
+
+  var unknown = value.find(@(name) => !known.contains(name))
+
+  if unknown != nil {
+    checks.add('events', "There's no event named ${unknown}.")
+  } else if value.is_empty() {
+    checks.add('events', 'Select at least one event.')
+  }
+
+  # In the order of the list, without the ones that were sent twice.
+  return known.keys().filter(@(name) => value.contains(name))
+}
+
+# The columns for the submitted fields. Without a webhook, missing fields get
+# their default.
+def _read(context, place, given, hook) {
+  var checks = Checks(given)
+  var values = {}
+  var is_new = hook == nil
+
+  if is_new or given.contains('url') {
+    var address = _url_in(checks)
+
+    # The URL is shown without its password, so this one wasn't changed.
+    if is_new or address != hook.address() {
+      values['url'] = address
+    }
+  }
+
+  for field, names in { format: FORMATS, content_type: CONTENT_TYPES } {
+    if given.get(field, nil) != nil {
+      if !names.contains(given[field]) {
+        checks.add(
+          field,
+          field == 'format'
+              ? 'Select a format from the list.'
+              : 'Select a content type from the list.',
+        )
+      }
+
+      values[field] = given[field]
+    }
+  }
+
+  if is_new or given.contains('events') {
+    values['events'] = _events_in(
+      checks,
+      place,
+      given.get('events', is_new ? ['push'] : nil),
+    )
+  }
+
+  if given.contains('secret') {
+    var secret = given.secret
+
+    if secret != nil and (!is_string(secret) or secret.length() > 255) {
+      checks.add('secret', "The secret can't be longer than 255 characters.")
+    } else {
+      values['secret'] = secret == nil or secret.is_empty()
+          ? nil
+          : context.secrets().seal(secret)
+    }
+  }
+
+  for field in ['checks_certificate', 'is_active'] {
+    if given.get(field, nil) != nil {
+      values[field] = given[field]
+    }
+  }
+
+  checks.done()
+
+  return values
+}
+
+# The name of the place in the audit log.
+def _name_of(place) {
+  return place == nil
+      ? 'this server'
+      : instance_of(place, Account)
+      ? place.name
+      : place.path()
+}
+
+def _record(context, action, place, hook) {
+  audit.record(
+    context,
+    action,
+    place == nil or instance_of(place, Account) ? place : place.owner,
+    { host: hook.host(), place: _name_of(place) },
+  )
+}
+
+/**
+ * Creates a webhook, and sends it a `ping` event if it's active.
+ *
+ * @param Context context
+ * @param ?Repository|Account place: `nil` for the server
+ * @param dict given: `url`, `format`, `content_type`, `secret`, `events`, a list
+ *    of names or `*` for all, `checks_certificate` and `is_active`
+ * @returns Webhook
+ * @throws Invalid
+ * @throws Conflict if there are too many
+ */
+def create(context, place, given: dict) {
+  _check(context, place)
+
+  var key = _key_of(place)
+  var values = _read(context, place, given, nil)
+
+  if context.db.count('webhooks', key) >= _MOST {
+    raise Conflict('You can create up to ${_MOST} webhooks here.')
+  }
+
+  var now = db.now_ms()
+
+  values.extend(key)
+  values.extend({
+    created_by: context.actor == nil ? nil : context.actor.id,
+    created_at: now,
+    updated_at: now,
+  })
+
+  return db.write(context.db, @(conn) {
+    var hook = conn.model(Webhook).create(values)
+
+    _record(context, 'webhook.create', place, hook)
+
+    if hook.is_active {
+      ping(context, hook)
+    }
+
+    return hook
+  })
+}
+
+/**
+ * Changes a webhook.
+ *
+ * @param Context context
+ * @param ?Repository|Account place
+ * @param Webhook hook
+ * @param dict given: as in `create()`. Missing fields stay unchanged, and `nil`
+ *    or an empty text removes the secret.
+ * @throws Invalid
+ */
+def edit(context, place, hook, given: dict) {
+  _check(context, place)
+
+  var values = _read(context, place, given, hook)
+
+  values['updated_at'] = db.now_ms()
+
+  # It gets another week after someone has turned it on again.
+  if values.get('is_active', false) and !hook.is_active {
+    values['failing_since'] = nil
+  }
+
+  db.write(context.db, @(conn) {
+    db.change(conn, hook, values)
+    _record(context, 'webhook.edit', place, hook)
+  })
+}
+
+/**
+ * Deletes a webhook with its deliveries. If it gets the `meta` event, it's told
+ * about this first.
+ *
+ * @param Context context
+ * @param ?Repository|Account place
+ * @param Webhook hook
+ */
+def delete(context, place, hook) {
+  _check(context, place)
+
+  import ..payloads
+
+  db.write(context.db, @(conn) {
+    if hook.is_active and hook.wants('meta') {
+      send_last(
+        context,
+        hook,
+        'meta',
+        'deleted',
+        payloads.about_hook(context, hook, 'deleted'),
+      )
+    }
+
+    _record(context, 'webhook.delete', place, hook)
+    hook.delete(conn)
+  })
+}
+
+/**
+ * Sends an event to a webhook that's about to be deleted. Its deliveries are
+ * deleted with it, so this one isn't recorded.
+ *
+ * @param Context context
+ * @param Webhook hook
+ * @param string event
+ * @param ?string action
+ * @param dict body
+ */
+def send_last(context, hook, event: string, action: ?string, body: dict) {
+  var text = _text_for(hook.format, event, body)
+
+  if text == nil {
+    return
+  }
+
+  var request = _request(context, hook, event, uuid.v4(), text)
+
+  # The webhook is gone when the job runs.
+  queue.enqueue(
+    context.db,
+    'hooks.send_last',
+    {
+      event,
+      action,
+      url: hook.url,
+      checks_certificate: hook.checks_certificate,
+      headers: request.headers,
+      body: request.body.to_string(),
+    },
+    { priority: 7, max_attempts: 3 },
+  )
+}
+
+/**
+ * Finds the active webhooks that get an event.
+ *
+ * @param Context context
+ * @param string name
+ * @param ?number repository_id
+ * @param ?number owner_id: the owner of the repository, or the organization
+ * @returns list
+ */
+def listening(
+  context,
+  name: string,
+  repository_id: ?number,
+  owner_id: ?number,
+) {
+  var found = []
+
+  for row in context.db
+      .model(Webhook)
+      .where({ is_active: true })
+      .where(
+        '(repository_id is null and owner_id is null) or repository_id = ? or owner_id = ?',
+        [
+          repository_id == nil ? 0 : repository_id,
+          owner_id == nil ? 0 : owner_id,
+        ],
+      )
+      .order('id')
+      .all() {
+    if row.wants(name) {
+      found.append(row)
+    }
+  }
+
+  return found
+}
+
+# The body in the format of the webhook, or `nil` if a chat app wouldn't show
+# anything for this event.
+def _text_for(format, name, body) {
+  import ..payloads.chat
+
+  if format == 'github' {
+    return json.encode(body)
+  }
+
+  var message = chat.message(format, name, body)
+
+  return message == nil ? nil : json.encode(message)
+}
+
+/**
+ * Adds a delivery for a webhook. Call this in a `db.write()`.
+ *
+ * @param Connection conn
+ * @param Webhook hook
+ * @param dict event: `name`, `action` and `body`, and `once`, a key that prevents
+ *    adding the same event twice
+ * @returns ?Delivery: `nil` if there's nothing to send
+ */
+def add(conn, hook, event: dict) {
+  var text = _text_for(hook.format, event.name, event.body)
+
+  if text == nil {
+    return nil
+  }
+
+  var once = event.get('once', nil)
+  var guid = uuid.v4()
+  var row = {
+    webhook_id: hook.id,
+    guid,
+    event: event.name,
+    action: event.get('action', nil),
+    once,
+    is_again: false,
+    state: 'waiting',
+    attempts: 0,
+    url: hook.address(),
+    payload: text,
+    created_at: db.now_ms(),
+  }
+
+  if once == nil {
+    conn.insert_many('webhook_deliveries', [row])
+  } else if !db.add_if_missing(conn, 'webhook_deliveries', row) {
+    return nil
+  }
+
+  var delivery = conn.model(Delivery).find_by({ webhook_id: hook.id, guid })
+
+  _deliver_later(conn, delivery, 0)
+
+  return delivery
+}
+
+def _deliver_later(conn, delivery, delay) {
+  queue.enqueue(
+    conn,
+    'hooks.deliver',
+    { id: delivery.id },
+    { delay, priority: 7, max_attempts: 3 },
+  )
+}
+
+/**
+ * Sends a `ping` event, to check that the webhook works.
+ *
+ * @param Context context
+ * @param Webhook hook
+ * @returns Delivery
+ */
+def ping(context, hook) {
+  import ..payloads
+
+  return db.write(context.db, @(conn) {
+    return add(conn, hook, {
+      name: 'ping',
+      body: payloads.about_hook(context, hook, nil),
+    })
+  })
+}
+
+/**
+ * Sends the latest push to the repository again, as a test.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param Webhook hook
+ * @returns ?Delivery: `nil` if the webhook doesn't get pushes or there's no push
+ */
+def test(context, repository, hook) {
+  import ..payloads
+
+  if !hook.wants('push') {
+    return nil
+  }
+
+  var body = payloads.last_push(context, repository)
+
+  return body == nil
+      ? nil
+      : db.write(context.db, @(conn) => add(conn, hook, { name: 'push', body }))
+}
+
+/**
+ * The deliveries of a webhook, with the latest first.
+ *
+ * @param Context context
+ * @param Webhook hook
+ * @param dict given: `page`, `size` and `state`, to only list the ones with this
+ *    state
+ * @returns dict: `records`, `page`, `pages` and `total`
+ */
+def deliveries(context, hook, given: dict) {
+  var found = context.db.model(Delivery).where({ webhook_id: hook.id })
+
+  if given.get('state', nil) != nil {
+    found = found.where({ state: given.state })
+  }
+
+  return found
+      .order('id desc')
+      .page(given.get('page', 1), given.get('size', 30))
+}
+
+/**
+ * @param Context context
+ * @param Webhook hook
+ * @param number id
+ * @returns Delivery
+ * @throws NotFound
+ */
+def delivery(context, hook, id: number) {
+  var found = context.db.model(Delivery).find_by({ id, webhook_id: hook.id })
+
+  if found == nil {
+    raise NotFound('Delivery not found.')
+  }
+
+  return found
+}
+
+/**
+ * Sends an event again, with the current URL and secret of the webhook.
+ *
+ * @param Context context
+ * @param Webhook hook
+ * @param Delivery delivery
+ * @returns Delivery: the new one, with the same `guid`
+ */
+def again(context, hook, delivery) {
+  return db.write(context.db, @(conn) {
+    var made = conn.model(Delivery).create({
+      webhook_id: hook.id,
+      guid: delivery.guid,
+      event: delivery.event,
+      action: delivery.action,
+      is_again: true,
+      state: 'waiting',
+      attempts: 0,
+      url: hook.address(),
+      payload: delivery.payload,
+      created_at: db.now_ms(),
+    })
+
+    _deliver_later(conn, made, 0)
+
+    return made
+  })
+}
+
+# The body and headers of a request.
+def _request(context, hook, event, guid, payload) {
+  var is_form = hook.format == 'github' and hook.content_type == 'form'
+  var body = (is_form ? 'payload=${url.encode(payload, true, false)}' : payload)
+      .to_bytes()
+  var headers = {
+    Accept: '*/*',
+    'Content-Type': CONTENT_TYPES[is_form ? 'form' : 'json'],
+    'User-Agent': 'Gitango-Hookshot/${VERSION}',
+  }
+
+  # Chat apps don't use the rest.
+  if hook.format != 'github' {
+    return { body, headers }
+  }
+
+  var target = hook.repository_id != nil
+      ? ['repository', hook.repository_id]
+      : hook.owner_id != nil
+      ? ['organization', hook.owner_id]
+      : ['business', 1]
+  var sealed = hook.secret
+  var signed = nil
+
+  if sealed != nil {
+    var secret = context.secrets().open(sealed)
+
+    signed = {
+      Signature: 'sha1=${hash.hmac_sha1(secret, body)}',
+      'Signature-256': 'sha256=${hash.hmac_sha256(secret, body)}',
+    }
+  }
+
+  # Tools for GitHub look for its names.
+  for prefix in ['X-GitHub', 'X-Gitango'] {
+    headers['${prefix}-Event'] = event
+    headers['${prefix}-Delivery'] = guid
+    headers['${prefix}-Hook-ID'] = '${hook.id}'
+    headers['${prefix}-Hook-Installation-Target-Type'] = target[0]
+    headers['${prefix}-Hook-Installation-Target-ID'] = '${target[1]}'
+  }
+
+  if signed != nil {
+    for name, value in signed {
+      headers['X-Hub-${name}'] = value
+    }
+
+    headers['X-Gitango-Signature-256'] = signed['Signature-256']
+  }
+
+  return { body, headers }
+}
+
+# Sends a request. `target` has the `url` and `checks_certificate` of the webhook.
+# Returns `status`, `response`, `response_headers`, `problem` and `duration`.
+def _post(context, target, request) {
+  var started = time()
+  var result = {
+    status: nil,
+    response: nil,
+    response_headers: nil,
+    problem: nil,
+  }
+
+  catch {
+    var response = outgoing.send(context.config, 'POST', target.url, {
+      body: request.body,
+      headers: request.headers,
+      limit: _LONGEST_RESPONSE,
+      timeout: _TIMEOUT,
+      is_insecure: !target.checks_certificate,
+    })
+    var headers = {}
+
+    for name, value in response.headers.to_dict() {
+      headers[name] = is_list(value) ? ', '.join(value) : '${value}'
+    }
+
+    result.status = response.status
+    result.response_headers = headers
+    result.response = _readable(response.body)
+  } as problem
+
+  if problem != nil {
+    if !instance_of(problem, outgoing.Unreachable) {
+      raise problem
+    }
+
+    result.problem = problem.message
+  }
+
+  result['duration'] = ((time() - started) * 1000).round()
+
+  return result
+}
+
+# Databases can't keep every byte in a text.
+def _readable(body) {
+  return body.to_string().replace('\x00', '', false)
+}
+
+/**
+ * The job that sends a delivery.
+ *
+ * @param JobContext context
+ * @param dict payload: the `id` of the delivery
+ */
+def deliver(context, payload: dict) {
+  var found = context.db.model(Delivery).find_by({ id: payload.id })
+
+  if found == nil or found.state != 'waiting' {
+    return
+  }
+
+  var hook = context.db.model(Webhook).find_by({ id: found.webhook_id })
+
+  if hook == nil {
+    return
+  }
+
+  var request = _request(context, hook, found.event, found.guid, found.payload)
+  var result = _post(context, hook, request)
+  var is_fine = result.status != nil and
+      result.status >= 200 and
+      result.status < 300
+  var is_temporary = result.status == nil or
+      result.status >= 500 or
+      _TEMPORARY.contains(result.status)
+  var attempts = found.attempts + 1
+  var goes_on = !is_fine and
+      is_temporary and
+      hook.is_active and
+      !found.is_again and
+      attempts <= _DELAYS.length()
+  var now = db.now_ms()
+
+  result.extend({
+    state: is_fine ? 'delivered' : goes_on ? 'waiting' : 'failed',
+    attempts,
+    url: hook.address(),
+    request_headers: request.headers,
+    sent_at: now,
+  })
+
+  db.write(context.db, @(conn) {
+    db.change(conn, found, result)
+
+    if goes_on {
+      _deliver_later(conn, found, _DELAYS[attempts - 1])
+    }
+
+    _note(context, hook, is_fine, result.status, now)
+  })
+}
+
+# Keeps the last result, and turns the webhook off if nothing has worked for a
+# week.
+def _note(context, hook, is_fine, status, now) {
+  var since = is_fine
+      ? nil
+      : hook.failing_since == nil
+      ? now
+      : hook.failing_since
+  var is_lost = since != nil and now - since > _PATIENCE and hook.is_active
+
+  db.change(context.db, hook, {
+    last_state: is_fine ? 'delivered' : 'failed',
+    last_status: status,
+    last_at: now,
+    failing_since: since,
+    is_active: hook.is_active and !is_lost,
+  })
+
+  if is_lost {
+    _tell_about(context, hook)
+  }
+}
+
+# The repository or organization of a webhook, or `nil` for the server.
+def _place_of(context, hook) {
+  import .accounts
+  import .repositories
+
+  return hook.repository_id != nil
+      ? repositories.by_id(context, hook.repository_id)
+      : hook.owner_id != nil
+      ? accounts.find(context, hook.owner_id)
+      : nil
+}
+
+/**
+ * The address of the page of a webhook.
+ *
+ * @param ?Repository|Account place: `nil` for the server
+ * @param Webhook hook
+ * @returns string
+ */
+def path_of(place, hook) {
+  var home = place == nil
+      ? '/admin/hooks'
+      : instance_of(place, Account)
+      ? '/orgs/${place.name}/settings/hooks'
+      : '/${place.path()}/settings/hooks'
+
+  return '${home}/${hook.id}'
+}
+
+def _can_manage(context, place) {
+  catch {
+    _check(context, place)
+  } as problem
+
+  return problem == nil
+}
+
+# Tells the person who created the webhook that it was turned off.
+def _tell_about(context, hook) {
+  var place = _place_of(context, hook)
+
+  # It was deleted in the meantime.
+  if place == nil and (hook.repository_id != nil or hook.owner_id != nil) {
+    return
+  }
+
+  var creator = hook.created_by == nil
+      ? nil
+      : context.db.model(Account).find_by({
+          id: hook.created_by,
+          suspended_at: nil,
+        })
+
+  _record(context, 'webhook.off', place, hook)
+
+  if creator == nil or !_can_manage(context.acting(creator), place) {
+    return
+  }
+
+  var address = emails.primary(context, creator)
+
+  if address != nil and address.confirmed_address != nil {
+    mail.post(
+      context,
+      address.address,
+      messages.webhook_off(
+        context.config,
+        creator,
+        hook.host(),
+        _name_of(place),
+        path_of(place, hook),
+      ),
+    )
+  }
+}
+
+/**
+ * The job that sends the last event of a webhook.
+ *
+ * @param JobContext context
+ * @param dict payload: from `send_last()`
+ */
+def deliver_last(context, payload: dict) {
+  _post(context, payload, {
+    headers: payload.headers,
+    body: payload.body.to_bytes(),
+  })
+}
+
+/**
+ * Deletes deliveries after 30 days.
+ *
+ * @param Connection conn
+ * @returns number: how many were deleted
+ */
+def sweep(conn) {
+  var count = 0
+
+  while true {
+    var old = conn.fetch_column(
+      'select id from webhook_deliveries where created_at < ? order by id limit ${_BATCH}',
+      [db.now_ms() - _KEPT_FOR],
+    )
+
+    if old.is_empty() {
+      return count
+    }
+
+    count += conn.delete('webhook_deliveries', { id: old })
+  }
+}

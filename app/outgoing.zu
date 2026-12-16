@@ -4,6 +4,7 @@
  * Requests to other servers.
  */
 
+import base64
 import http
 import http.h1
 import http.request { HttpRequest }
@@ -142,31 +143,8 @@ def fetch(config, target: string, options: dict) {
   var current = target
 
   for _ in 0..(_REDIRECTS + 1) {
-    var parsed = nil
-
-    catch {
-      parsed = url.parse(current)
-    } as _invalid
-
-    if parsed == nil or
-        !['http', 'https'].contains(parsed.scheme) or
-        parsed.host == nil or
-        parsed.host.is_empty() {
-      raise Unreachable("This isn't a web address: ${current}")
-    }
-
-    var response = nil
-
-    catch {
-      response = _get(config, parsed, options, until)
-    } as problem
-
-    if problem != nil {
-      raise instance_of(problem, Unreachable)
-          ? problem
-          : Unreachable("Couldn't connect to ${parsed.host}.")
-    }
-
+    var parsed = _parsed(current)
+    var response = _try(config, 'GET', parsed, options, until)
     var next = response.headers.get('location', nil)
 
     if !response.is_redirect() or next == nil {
@@ -179,7 +157,86 @@ def fetch(config, target: string, options: dict) {
   raise Unreachable('Too many redirects.')
 }
 
-def _get(config, parsed, options, until) {
+/**
+ * Sends a request to an address that a user chose, with the same checks as
+ * `fetch()`. Redirects aren't followed, and the response can have any status.
+ *
+ * @param Config config
+ * @param string method
+ * @param string target: an `http` or `https` URL. A username and password in it
+ *    are sent in the `Authorization` header.
+ * @param dict options: `body` as bytes, `headers`, `limit`, after how many bytes
+ *    the response is cut off, `timeout` in milliseconds, and `is_insecure` to
+ *    accept any TLS certificate
+ * @returns HttpResponse
+ * @throws Unreachable
+ */
+def send(config, method: string, target: string, options: dict) {
+  var until = time() + options.get('timeout', _TIMEOUT) / 1000
+  var given = options.clone()
+
+  given['is_cut'] = true
+
+  return _try(
+    config,
+    method,
+    _parsed(target),
+    given,
+    until,
+  )
+}
+
+def _parsed(target) {
+  var parsed = nil
+
+  catch {
+    parsed = url.parse(target)
+  } as _invalid
+
+  if parsed == nil or
+      !['http', 'https'].contains(parsed.scheme) or
+      parsed.host == nil or
+      parsed.host.is_empty() {
+    raise Unreachable("This isn't a web address: ${target}")
+  }
+
+  return parsed
+}
+
+def _try(config, method, parsed, options, until) {
+  var response = nil
+
+  catch {
+    response = _send(config, method, parsed, options, until)
+  } as problem
+
+  if problem != nil {
+    raise instance_of(problem, Unreachable)
+        ? problem
+        : _failure(parsed, problem)
+  }
+
+  return response
+}
+
+# What went wrong, in words that help to fix it.
+def _failure(parsed, problem) {
+  var text = '${problem.message}'.lower()
+
+  if text.match('/certificate|handshake|tls/') {
+    return Unreachable(
+      "The TLS certificate of ${parsed.host} isn't valid or trusted.",
+    )
+  }
+
+  if text.match('/timed? ?out|would block|temporarily unavailable/') {
+    return Unreachable('${parsed.host} took too long to respond.')
+  }
+
+  return Unreachable("Couldn't connect to ${parsed.host}.")
+}
+
+def _send(config, method, parsed, options, until) {
   var secure = parsed.scheme == 'https'
   var port = parsed.port != nil and parsed.port != 0
       ? parsed.port
@@ -198,8 +255,13 @@ def _get(config, parsed, options, until) {
     }
 
     trust.set_alpn(['http/1.1'])
+
+    if options.get('is_insecure', false) {
+      trust.set_insecure(true)
+    }
   }
 
+  var patience = options.get('timeout', _CONNECT_TIMEOUT)
   var connection = stream.connect(
     address.contains(':') ? '[${address}]' : address,
     port,
@@ -208,8 +270,8 @@ def _get(config, parsed, options, until) {
       tls_config: trust,
       server_name: host,
       connect_timeout: _CONNECT_TIMEOUT,
-      read_timeout: _CONNECT_TIMEOUT,
-      write_timeout: _CONNECT_TIMEOUT,
+      read_timeout: patience,
+      write_timeout: patience,
     },
   )
   var response = nil
@@ -219,7 +281,8 @@ def _get(config, parsed, options, until) {
         ? ''
         : '?' + parsed.query
     var path = parsed.path == nil or parsed.path.is_empty() ? '/' : parsed.path
-    var request = HttpRequest('GET', path + query)
+    var request = HttpRequest(method, path + query)
+    var payload = options.get('body', nil)
     var is_usual = port == (secure ? 443 : 80)
 
     request.headers.set(
@@ -229,13 +292,32 @@ def _get(config, parsed, options, until) {
     request.headers.set('User-Agent', 'Gitango/${VERSION}')
     request.headers.set('Connection', 'close')
 
+    if parsed.username != nil and !parsed.username.is_empty() {
+      var name = url.decode(parsed.username)
+      var password = parsed.password == nil ? '' : url.decode(parsed.password)
+
+      request.headers.set(
+        'Authorization',
+        'Basic ${base64.encode("${name}:${password}".to_bytes())}',
+      )
+    }
+
+    if payload != nil {
+      request.headers.set('Content-Length', '${payload.length()}')
+    }
+
     for name, value in options.get('headers', {}) {
       request.headers.set(name, value)
     }
 
-    h1.write_request(connection, request)
+    h1.write_request(connection, request, { body: payload })
     response = h1.read_response(connection, request, { stream: true })
-    response.body = _read_body(response, options.limit, until)
+    response.body = _read_body(
+      response,
+      options.limit,
+      until,
+      options.get('is_cut', false),
+    )
   } as problem
 
   connection.close()
@@ -247,7 +329,8 @@ def _get(config, parsed, options, until) {
   return response
 }
 
-def _read_body(response, limit, until) {
+# With `is_cut`, the rest of a long body is left out.
+def _read_body(response, limit, until, is_cut) {
   var body = bytes(0)
 
   while true {
@@ -260,6 +343,10 @@ def _read_body(response, limit, until) {
     body.extend(piece)
 
     if body.length() > limit {
+      if is_cut {
+        return body[0, limit]
+      }
+
       raise Unreachable('The response is too large.')
     }
 

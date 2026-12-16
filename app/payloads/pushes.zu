@@ -1,0 +1,238 @@
+/**
+ * @module app.payloads.pushes
+ *
+ * Payloads of events about commits, branches and tags.
+ */
+
+import ..api.code_shapes { COMMIT, COMMIT_COMMENT }
+import ..api.shapes { avatar_of, moment }
+import ..domain.code
+import ..domain.commit_comments { CommitComment }
+import ..domain.emails
+import ..domain.pushes
+import ..domain.reactions
+import ..domain.statuses { CommitStatus }
+import ..git.commits
+import ..git.merges
+import ..git.refs
+import ..git.store
+import .common
+
+# How many of the latest commits of a push are listed, and how many files of
+# each.
+var _MOST_COMMITS = 1000
+var _MOST_FILES = 300
+
+# How many branches with a commit are listed.
+var _MOST_BRANCHES = 10
+
+def _identity(who, account) {
+  return {
+    name: who.name,
+    email: who.email,
+    username: account == nil ? nil : account.name,
+    date: moment(who.at),
+  }
+}
+
+# Describes commits as in a push.
+def _commits(call, repository, all) {
+  var context = call.context()
+  var paths = commits.paths_of(
+    code.folder_of(context, repository),
+    all.map(@(commit) => commit.id),
+    _MOST_FILES,
+  )
+
+  return code.described(context, all).map(@(each) {
+    var commit = each.commit
+    var changed = paths.get(commit.id, { added: [], removed: [], modified: [] })
+
+    return {
+      id: commit.id,
+      tree_id: commit.tree,
+      distinct: true,
+      message: commit.message(),
+      timestamp: moment(commit.committer.at),
+      url: call.page_url('/${repository.path()}/commit/${commit.id}'),
+      author: _identity(commit.author, each.author),
+      committer: _identity(commit.committer, each.committer),
+      added: changed.added,
+      removed: changed.removed,
+      modified: changed.modified,
+    }
+  })
+}
+
+# Who pushed. A deploy key pushes for the owner of the repository.
+def _pusher(call, repository) {
+  var context = call.context()
+  var account = context.actor == nil ? repository.owner : context.actor
+
+  return { name: account.name, email: emails.for_commits(context, account) }
+}
+
+# Whether commits were removed from a branch.
+def _is_rewritten(folder, change) {
+  # They may not even exist anymore.
+  return refs.full_ids(folder, [change.before])[0] == nil or
+      !merges.is_ancestor(folder, change.before, change.after)
+}
+
+/**
+ * Describes the change of a branch or tag.
+ *
+ * @param PayloadCall call
+ * @param Repository repository
+ * @param dict change: `ref`, `before` and `after`
+ * @returns dict
+ */
+def push(call, repository, change: dict) {
+  var context = call.context()
+  var folder = code.folder_of(context, repository)
+  var is_new = change.before == store.NOTHING
+  var is_deleted = change.after == store.NOTHING
+  var is_branch = change.ref.starts_with('refs/heads/')
+  var all = is_deleted or !is_branch
+      ? []
+      : _commits(
+          call,
+          repository,
+          pushes.new_commits(folder, change, _MOST_COMMITS),
+        )
+  var head = nil
+
+  # A tag can refer to something else than a commit.
+  if !is_deleted {
+    var ids = refs.full_ids(folder, ['${change.after}^{commit}'])
+
+    if ids[0] != nil {
+      var found = all.filter(@(commit) => commit.id == ids[0])
+
+      head = found.is_empty()
+          ? _commits(call, repository, commits.read(folder, ids)).get(0)
+          : found[0]
+    }
+  }
+
+  var page = call.page_url('/${repository.path()}')
+  var name = common.short_name(change.ref)
+
+  return {
+    ref: change.ref,
+    before: change.before,
+    after: change.after,
+    base_ref: nil,
+    created: is_new,
+    deleted: is_deleted,
+    forced:
+        is_branch and !is_new and !is_deleted and _is_rewritten(folder, change),
+    compare: is_new or is_deleted
+        ? '${page}/commits/${is_deleted ? change.before : name}'
+        : '${page}/compare/${change.before[0, 12]}...${change.after[0, 12]}',
+    commits: all,
+    head_commit: head,
+    pusher: _pusher(call, repository),
+  }
+}
+
+def _push(call, event, place) {
+  return push(call, place.repository, event.details)
+}
+
+# What `create` and `delete` events have in common.
+def _ref(event) {
+  return {
+    ref: common.short_name(event.details.ref),
+    ref_type: event.details.ref.starts_with('refs/tags/') ? 'tag' : 'branch',
+    pusher_type: event.details.is_key ? 'deploy_key' : 'user',
+  }
+}
+
+def _create(_call, event, place) {
+  var body = _ref(event)
+
+  body['master_branch'] = place.repository.default_branch
+  body['description'] = place.repository.description
+
+  return body
+}
+
+def _delete(_call, event, _place) {
+  return _ref(event)
+}
+
+def _comment(call, event, place) {
+  var context = call.context()
+  var comment = context.db.model(CommitComment).include('account').find_by({
+    id: event.details.comment,
+  })
+
+  return comment == nil
+      ? nil
+      : {
+          comment: COMMIT_COMMENT.of(call, {
+            repository: place.repository,
+            comment,
+            reactions: reactions.of(context, [comment])[comment.id],
+          }),
+        }
+}
+
+def _status(call, event, place) {
+  var context = call.context()
+  var repository = place.repository
+  var status = context.db.model(CommitStatus).include('creator').find_by({
+    id: event.details.status,
+  })
+
+  if status == nil {
+    return nil
+  }
+
+  var found = code.read(context, repository, [status.commit_id])
+  var folder = code.folder_of(context, repository)
+
+  return {
+    id: status.id,
+    sha: status.commit_id,
+    name: repository.path(),
+    'context': getprop(status, 'context'),
+    state: status.state,
+    description: status.description,
+    target_url: status.url,
+    avatar_url: status.creator == nil ? nil : avatar_of(call, status.creator),
+    commit: found.is_empty() ? nil : COMMIT.of(call, found[0]),
+    branches: _branches_with(call, repository, folder, status.commit_id),
+    created_at: moment(status.created_at),
+    updated_at: moment(status.created_at),
+  }
+}
+
+def _branches_with(call, repository, folder, commit) {
+  var here = call.url('/repos/${repository.path()}/commits')
+
+  return refs.containing(folder, commit, _MOST_BRANCHES).branches.map(@(name) {
+    var branch = refs.branch(folder, name)
+
+    return branch == nil
+        ? nil
+        : {
+            name,
+            commit: { sha: branch.commit, url: '${here}/${branch.commit}' },
+          }
+  }).compact()
+}
+
+/**
+ * The builders by the name of the event, as in `app.payloads.issues`.
+ *
+ * @type dict
+ */
+var BUILDERS = {
+  push: _push,
+  create: _create,
+  'delete': _delete,
+  commit_comment: _comment,
+  status: _status,
+}
