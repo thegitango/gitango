@@ -42,10 +42,57 @@ Gitango. Set their API URL to `https://git.example.com/api/v3`.
 | `GET /user/gpg_keys` | List your GPG keys |
 | `GET /user/followers`, `GET /user/following` | List your followers and the people you follow |
 | `GET /users` | List users |
-| `GET /users/:name` | Get a user |
+| `GET /users/:name` | Get a user or organization |
 | `GET /users/:name/keys` | List a user's public SSH keys |
 
 Use `POST` and `DELETE` to add and remove email addresses and keys.
+
+### Organizations
+
+| Endpoint | Description |
+| --- | --- |
+| `GET /user/orgs`, `GET /users/:name/orgs` | List the organizations of a user |
+| `GET /organizations` | List all organizations |
+| `POST /orgs` | Create an organization |
+| `GET /orgs/:org` | Get an organization |
+| `PATCH /orgs/:org` | Update or rename an organization, or change what members can do |
+| `DELETE /orgs/:org` | Delete an organization |
+| `GET /orgs/:org/repos` | List the repositories of an organization |
+| `POST /orgs/:org/repos` | Create a repository in an organization |
+| `GET /orgs/:org/members` | List members |
+| `GET /orgs/:org/memberships/:name` | Get the role of a member or their pending invitation |
+| `PUT /orgs/:org/memberships/:name` | Change the role of a member, or invite a user |
+| `DELETE /orgs/:org/memberships/:name` | Remove a member or revoke their invitation |
+| `GET /orgs/:org/public_members` | List public members |
+| `PUT /orgs/:org/public_members/:name`, `DELETE /orgs/:org/public_members/:name` | Make your membership public or private |
+| `GET /orgs/:org/invitations` | List pending invitations |
+| `POST /orgs/:org/invitations` | Invite someone by user ID or email address |
+| `GET /orgs/:org/outside_collaborators` | List outside collaborators |
+| `GET /orgs/:org/audit-log` | List the events in the audit log |
+| `GET /user/memberships/orgs` | List your memberships and invitations |
+| `PATCH /user/memberships/orgs/:org` | Accept an invitation |
+
+Roles have the same names as in the GitHub API: `admin` for owners, and `member`.
+
+### Teams
+
+| Endpoint | Description |
+| --- | --- |
+| `GET /user/teams` | List your teams |
+| `GET /orgs/:org/teams` | List teams |
+| `POST /orgs/:org/teams` | Create a team |
+| `GET /orgs/:org/teams/:team` | Get a team |
+| `PATCH /orgs/:org/teams/:team`, `DELETE /orgs/:org/teams/:team` | Update or delete a team |
+| `GET /orgs/:org/teams/:team/teams` | List child teams |
+| `GET /orgs/:org/teams/:team/members` | List the members of a team |
+| `PUT /orgs/:org/teams/:team/memberships/:name` | Add someone to a team or change their role |
+| `DELETE /orgs/:org/teams/:team/memberships/:name` | Remove someone from a team |
+| `GET /orgs/:org/teams/:team/repos` | List the repositories of a team |
+| `PUT /orgs/:org/teams/:team/repos/:owner/:repo` | Give a team access to a repository |
+| `DELETE /orgs/:org/teams/:team/repos/:owner/:repo` | Remove the access of a team |
+
+`:team` is the name in the address of the team, such as `web-platform`. Use
+`slug` from the response.
 
 ### Repositories
 
@@ -54,7 +101,7 @@ Use `POST` and `DELETE` to add and remove email addresses and keys.
 | `GET /user/repos` | List your repositories and the ones you were added to |
 | `POST /user/repos` | Create a repository |
 | `GET /repositories` | List all repositories you can access |
-| `GET /users/:name/repos` | List the repositories of a user |
+| `GET /users/:name/repos` | List the repositories of a user or organization |
 | `GET /repos/:owner/:repo` | Get a repository |
 | `PATCH /repos/:owner/:repo` | Update, rename or archive a repository |
 | `DELETE /repos/:owner/:repo` | Delete a repository |
@@ -66,6 +113,13 @@ Use `POST` and `DELETE` to add and remove email addresses and keys.
 | `PUT /repos/:owner/:repo/collaborators/:name` | Give a user access |
 | `DELETE /repos/:owner/:repo/collaborators/:name` | Remove a user |
 | `GET /repos/:owner/:repo/collaborators/:name/permission` | Get the access level of a user |
+| `GET /repos/:owner/:repo/teams` | List the teams with access |
+| `GET /repos/:owner/:repo/invitations` | List the people who were invited by email address |
+| `POST /repos/:owner/:repo/invitations` | Invite someone who has no account |
+| `POST /repos/:owner/:repo/transfer` | Transfer a repository to another user or organization |
+| `DELETE /repos/:owner/:repo/transfer` | Cancel a transfer |
+| `GET /user/repository_transfers` | List the repositories that others want to transfer to you |
+| `PATCH /user/repository_transfers/:id`, `DELETE /user/repository_transfers/:id` | Accept or decline a repository |
 | `GET /repos/:owner/:repo/keys` | List deploy keys |
 
 ### Files
@@ -158,6 +212,19 @@ New repositories are private unless you send `visibility` or `"private": false`.
 Gitango copies the files in the background. Until that's done, the `state` of the
 new repository is `preparing`. Request it again until `state` is `ready`.
 
+Send `organization` to fork into an organization.
+
+### Transfer a repository
+
+```sh
+curl https://git.example.com/api/v1/repos/ada/engine/transfer \
+  --header "Authorization: Bearer gtp_..." \
+  --data '{ "new_owner": "acme" }'
+```
+
+The status is 200 if the repository has moved. If the new owner has to accept it
+first, the status is 202.
+
 ### Change a file
 
 Send the content in Base64. To change a file that exists, also send its current
@@ -188,6 +255,9 @@ curl "https://git.example.com/api/v1/repos/ada/engine/releases/12/assets?name=en
 | --- | --- |
 | `account:read` | Read your profile, email addresses and keys |
 | `account:write` | Read and update your profile, email addresses and keys |
+| `org:read` | View your organizations, their members and teams |
+| `org:write` | Invite people, and manage members and teams |
+| `org:admin` | Full access to your organizations, including settings and deletion |
 | `repo:read` | View and clone your private repositories and internal ones |
 | `repo:write` | Push to repositories, change files, branches and releases, and create new repositories |
 | `repo:admin` | Full access, including settings, collaborators, deploy keys and deletion |

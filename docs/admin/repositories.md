@@ -17,7 +17,8 @@ When you delete a repository, everyone loses access to it immediately. You or
 its owner can restore it within 30 days. Deleted repositories are in the
 **Deleted** tab. They still use storage until they're permanently deleted.
 
-When you delete a user, their repositories are permanently deleted too.
+When you delete a user or an organization, their repositories are permanently
+deleted too.
 
 ## Storage
 

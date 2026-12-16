@@ -70,7 +70,9 @@ Suspended users are signed out and can't sign in again. Their profile is
 hidden and their access tokens stop working. Their data is kept, and you can
 unsuspend them at any time.
 
-Deleting a user can't be undone, and nobody else can use their username.
+Deleting a user can't be undone, and nobody else can use their username. If they
+are the only owner of an organization,
+[choose another owner](organizations.md#organizations-without-an-owner) first.
 
 ## Audit log
 

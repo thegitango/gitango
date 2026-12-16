@@ -1,0 +1,135 @@
+# Organizations
+
+Use an organization to share repositories with the people you work with.
+Repositories belong to the organization and not to one person, and you can give
+access to whole teams.
+
+## Create an organization
+
+1. Select **New > Organization**.
+2. Enter a name. It's used in the addresses of your repositories, such as
+   `acme/engine`.
+3. Select **Create organization**.
+
+You're the first owner. If you can't create organizations, ask your
+administrator. They can limit this to themselves.
+
+To show a README on the profile of the organization, create a public repository
+named `.github` and add the file `profile/README.md`. For your own profile,
+create a public repository with the same name as your username.
+
+## Roles
+
+| Role | Allows |
+| --- | --- |
+| Member | See all members and teams, and work on repositories with the access they get |
+| Owner | Full access to the organization, its repositories, teams and settings |
+
+An organization always has at least one owner. We recommend two, so that someone
+can step in when one of you is away.
+
+## Invite people
+
+1. Open the organization and go to **People > Invitations**.
+2. Enter a username or email address, and choose a role.
+3. Optionally, choose the teams they'll join.
+4. Select **Send invitation**.
+
+The invitation expires after 7 days. You can also copy the link and share it
+yourself. People find their invitations on their home page and in their email.
+
+To remove someone, go to **People**. They lose access to private repositories
+immediately and leave all teams. Their forks of private repositories stay in
+their own account.
+
+### Public and private members
+
+Memberships are private, so only other members can see them. Select **Make
+public** next to your name in **People** to show the organization on your
+profile.
+
+## Teams
+
+A team gives several people the same access to repositories.
+
+1. Go to **Teams** and select **New team**.
+2. Enter a name, and choose whether the team is visible to all members or
+   secret. Only its members and owners can see a secret team.
+3. Select **Create team**.
+4. Add members, and then add repositories under **Repositories**. You need admin
+   access to a repository to add it.
+
+Team maintainers can add and remove members and change the settings of their
+team.
+
+### Child teams
+
+Choose a parent team to nest a team. A child team gets the access of all teams
+above it, and you can give it more. For example, if `Platform` can read a
+repository and its child team `API` can write to it, people in `API` can push.
+
+Secret teams can't have a parent or child teams.
+
+## Access to repositories
+
+People get the highest level from all of these:
+
+* Base access, which every member has
+* Their teams, including the teams above them
+* Access that was given to them in **Settings > Access** of the repository
+* The visibility of the repository
+
+Owners have admin access to every repository.
+
+Change the base access in **Settings > Member access** of the organization:
+
+| Base access | Allows members to |
+| --- | --- |
+| None | See public and internal repositories |
+| Read | View and clone every repository |
+| Write | Push to every repository |
+| Admin | Change every repository, including its settings |
+
+The default is read. Choose none if members should only see the private
+repositories of their teams. You can also choose there whether all members can
+create repositories, or only owners.
+
+See [Access levels](repositories.md#access-levels) for what each level allows.
+
+## Outside collaborators
+
+Outside collaborators can work on some repositories without being members of the
+organization. This is useful for contractors and customers. Add them in
+**Settings > Access** of a repository, and find all of them in **People >
+Outside collaborators**.
+
+## Require two factor authentication
+
+Turn on **Require two factor authentication** in **Settings > Member access**.
+People without it lose access to private repositories until they turn it on, and
+they get an email with instructions. They stay in their teams.
+
+You need to turn it on for your own account first.
+
+## Transfer a repository
+
+Move a repository to another user or organization in **Settings > General** of
+the repository, under **Danger zone**.
+
+If you can create repositories for the new owner, it moves immediately.
+Otherwise they get an email and have 7 days to accept it. Links and Git
+addresses redirect to the new ones. Teams lose their access, because they belong
+to the previous organization. People who were added to the repository keep it.
+
+## Audit log
+
+Owners can see every change to members, teams, repositories and settings in
+**Settings > Audit log**.
+
+## Rename or delete an organization
+
+You can do both in **Settings > General**. Links and Git addresses with the old
+name redirect to the new one.
+
+Deleting an organization permanently deletes all of its repositories and teams.
+[Transfer](#transfer-a-repository) the repositories you want to keep first.

@@ -86,4 +86,5 @@ lists your repositories but doesn't include their files. To back up those,
 [clone them](git.md).
 
 You can also delete your account there. This permanently deletes your
-repositories too, and it can't be undone.
+repositories too, and it can't be undone. If you're the only owner of an
+organization, make someone else an owner first.

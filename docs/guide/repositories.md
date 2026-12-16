@@ -3,9 +3,10 @@
 ## Create a repository
 
 1. Select **New > Repository**.
-2. Enter a name and choose who can see it.
-3. Optionally, add a README, a `.gitignore` file and a license.
-4. Select **Create repository**.
+2. Choose the owner: you, or one of your organizations.
+3. Enter a name and choose who can see it.
+4. Optionally, add a README, a `.gitignore` file and a license.
+5. Select **Create repository**.
 
 To push an existing project, leave the files out. The page of an empty
 repository shows the commands to run. See [Clone and push](git.md).
@@ -14,7 +15,7 @@ repository shows the commands to run. See [Clone and push](git.md).
 
 | Visibility | Who can view and clone it |
 | --- | --- |
-| Private | Only people you give access |
+| Private | Only people and teams you give access |
 | Internal | Everyone with an account on your server |
 | Public | Anyone who can reach your server, also without an account |
 
@@ -23,7 +24,11 @@ You can change this in **Settings > General** under **Danger zone**.
 ## Access levels
 
 Go to **Settings > Access** to give people access. You can add them by username
-or email address. They get an email with a link to the repository.
+or email address. They get an email with a link to the repository. If an email
+address has no account yet, it gets an invitation.
+
+In an organization, you can also add teams, and members may already have access.
+See [Organizations](organizations.md#access-to-repositories).
 
 | Level | Allows |
 | --- | --- |
@@ -33,7 +38,8 @@ or email address. They get an email with a link to the repository.
 | Maintain | Change the description, website and other general settings |
 | Admin | Everything, including access, deploy keys, renaming and deletion |
 
-Each level includes the ones above it. The owner always has admin access.
+Each level includes the ones above it. The owner of a repository and the owners
+of its organization always have admin access.
 
 To leave a repository that was shared with you, go to **Settings >
 Repositories** in your account.
@@ -43,8 +49,8 @@ Repositories** in your account.
 A fork is your own copy of a repository. Use one to propose changes to a
 repository that you can't push to.
 
-Open the repository and select **Fork**. You can have one fork of each
-repository. A fork starts with the same visibility as the original and can't be
+Open the repository and select **Fork**. You and each of your organizations can
+have one fork of a repository. A fork starts with the same visibility as the original and can't be
 more visible than it.
 
 ### Update a fork
@@ -92,6 +98,12 @@ A deploy key only works for one repository. Create a separate key for each one.
 Change the name in **Settings > General**. Links and Git addresses with the old
 name redirect to the new one until another repository uses that name. When you
 push to the old address, Git shows the command to update your remote.
+
+## Transfer a repository
+
+Select **Transfer** in **Settings > General** to move a repository to another
+user or organization. See
+[Transfer a repository](organizations.md#transfer-a-repository).
 
 ## Default branch
 
