@@ -1,0 +1,1270 @@
+/**
+ * @module app.domain.rulesets
+ *
+ * Rules for branches, tags and pushes, for a repository or for several
+ * repositories of an organization.
+ *
+ * `rule_checks` compares pushes and merges with them.
+ */
+
+import sql.model { Definition, Model }
+
+import ..db
+import ..errors { Conflict, Invalid, NotFound }
+import .access
+import .accounts { Account }
+import .audit
+import .checks { Checks }
+import .globs
+import .teams { Team }
+
+/**
+ * A person, team or access level that can bypass the rules of a ruleset.
+ */
+class Bypass < Model {
+  var id
+  var ruleset_id
+  var account_id
+  var team_id
+
+  # An access level, or `deploy_key`.
+  var level
+
+  # Whether it only applies to merging pull requests.
+  var is_for_pulls = false
+
+  /**
+   * @type ?Account
+   */
+  var account
+
+  /**
+   * @type ?Team
+   */
+  var team
+
+  static define(model: Definition) {
+    model.table('rule_bypasses')
+    model.cast('is_for_pulls', 'bool')
+    model.belongs_to('account', Account)
+    model.belongs_to('team', Team)
+  }
+}
+
+/**
+ * Rules that apply to the same branches or tags.
+ */
+class Ruleset < Model {
+  var id
+  var repository_id
+
+  # The organization, if it applies to several repositories.
+  var owner_id
+  var name
+
+  # `branch`, `tag` or `push`.
+  var target
+
+  # One of `MODES`.
+  var mode
+
+  # `include` and `exclude`, lists of patterns, and `repositories` with the same
+  # two lists for the rules of an organization.
+  var conditions
+  var created_at
+  var updated_at
+
+  /**
+   * The settings of each rule by its name in `KINDS`.
+   * @type dict
+   */
+  var rules = {}
+
+  /**
+   * Who can bypass the rules, as a list of `Bypass`.
+   * @type list
+   */
+  var bypasses = []
+
+  static define(model: Definition) {
+    model.table('rulesets')
+    model.cast('conditions', 'json')
+    model.transient(['rules', 'bypasses'])
+  }
+
+  /**
+   * Whether the rules are enforced.
+   *
+   * @returns bool
+   */
+  is_active() {
+    return self.mode == 'active'
+  }
+
+  /**
+   * Whether it applies to a repository. Rules of an organization can be limited
+   * to some of its repositories.
+   *
+   * @param Repository repository
+   * @returns bool
+   */
+  covers(repository) {
+    if self.repository_id != nil {
+      return self.repository_id == repository.id
+    }
+
+    var names = self.conditions.repositories
+
+    return _is_in(names.include, repository.lower_name, nil) and
+        !_is_in(names.exclude, repository.lower_name, nil)
+  }
+
+  /**
+   * Whether it applies to a branch or tag of a repository.
+   *
+   * @param Repository repository
+   * @param string target: `branch`, `tag` or `push`
+   * @param string name: the name of the branch or tag
+   * @returns bool
+   */
+  applies_to(repository, target: string, name: string) {
+    if self.target != target or !self.covers(repository) {
+      return false
+    }
+
+    var home = repository.default_branch
+
+    return target == 'push' or
+        (_is_in(self.conditions.include, name, home) and
+            !_is_in(self.conditions.exclude, name, home))
+  }
+}
+
+/**
+ * The pattern for everything, and the one for the default branch.
+ *
+ * @type string
+ */
+var ALL = '~ALL'
+var DEFAULT = '~DEFAULT_BRANCH'
+
+/**
+ * Whether rules are enforced.
+ *
+ * @type dict
+ */
+var MODES = {
+  active: 'Rules are enforced',
+  report: 'Rules are not enforced, but violations are listed',
+  off: 'Rules are turned off',
+}
+
+/**
+ * What rules can apply to.
+ *
+ * @type list
+ */
+var TARGETS = ['branch', 'tag', 'push']
+
+var _REFS = ['branch', 'tag']
+
+/**
+ * The rules, and what they can apply to.
+ *
+ * @type dict
+ */
+var KINDS = {
+  creation: {
+    targets: _REFS,
+    title: 'Restrict creation',
+    about: 'Only people who can bypass these rules can create them.',
+  },
+  update: {
+    targets: _REFS,
+    title: 'Restrict updates',
+    about: 'Only people who can bypass these rules can change them.',
+  },
+  deletion: {
+    targets: _REFS,
+    title: 'Restrict deletion',
+    about: 'Only people who can bypass these rules can delete them.',
+  },
+  force_push: {
+    targets: ['branch'],
+    title: 'Block force pushes',
+    about: "Pushes can't remove or replace commits.",
+  },
+  linear_history: {
+    targets: ['branch'],
+    title: 'Require linear history',
+    about: "Merge commits can't be added.",
+  },
+  signatures: {
+    targets: ['branch'],
+    title: 'Require signed commits',
+    about: 'New commits must have a verified signature.',
+  },
+  pull_request: {
+    targets: ['branch'],
+    title: 'Require a pull request before merging',
+    about: "Commits can't be pushed directly. They have to be merged with a pull request.",
+  },
+  checks: {
+    targets: ['branch'],
+    title: 'Require status checks to pass',
+    about: 'Commits can only be added after these checks were successful.',
+  },
+  merge_queue: {
+    targets: ['branch'],
+    title: 'Require merge queue',
+    about: 'Pull requests are tested together with the ones before them, and then merged in order.',
+  },
+  name: {
+    targets: _REFS,
+    title: 'Restrict names',
+    about: 'New branches or tags must have a name that matches a pattern.',
+  },
+  message: {
+    targets: ['branch'],
+    title: 'Restrict commit messages',
+    about: 'The messages of new commits must match a pattern.',
+  },
+  author_email: {
+    targets: ['branch'],
+    title: 'Restrict author email addresses',
+    about: 'The authors of new commits must use an address that matches a pattern.',
+  },
+  committer_email: {
+    targets: ['branch'],
+    title: 'Restrict committer email addresses',
+    about: 'The committers of new commits must use an address that matches a pattern.',
+  },
+  paths: {
+    targets: ['push'],
+    title: 'Restrict file paths',
+    about: "Files with these paths can't be pushed.",
+  },
+  extensions: {
+    targets: ['push'],
+    title: 'Restrict file extensions',
+    about: "Files with these extensions can't be pushed.",
+  },
+  file_size: {
+    targets: ['push'],
+    title: 'Restrict file size',
+    about: "Files larger than this can't be pushed.",
+  },
+  path_length: {
+    targets: ['push'],
+    title: 'Restrict path length',
+    about: "Files with a longer path can't be pushed.",
+  },
+}
+
+/**
+ * How a pattern in a rule is compared.
+ *
+ * @type dict
+ */
+var OPERATORS = {
+  starts_with: 'starts with',
+  ends_with: 'ends with',
+  contains: 'contains',
+  regex: 'matches the regular expression',
+}
+
+/**
+ * The ways to merge a pull request.
+ *
+ * @type list
+ */
+var METHODS = ['merge', 'squash', 'rebase', 'fast_forward']
+
+/**
+ * The levels that can bypass rules. Deploy keys aren't a level, but can be
+ * chosen the same way.
+ *
+ * @type dict
+ */
+var BYPASS_LEVELS = {
+  admin: 'People with admin access',
+  maintain: 'People with maintain access',
+  write: 'People with write access',
+  deploy_key: 'Deploy keys',
+}
+
+# The most of each thing in a ruleset.
+var _MOST = 100
+var _MOST_RULESETS = 75
+var _LONGEST = 255
+
+# How long results are kept, in milliseconds.
+var _KEPT_FOR = 30 * 86400000
+
+def _is_in(patterns, name, home) {
+  return patterns.some(
+    @(pattern) => pattern == ALL or
+        (pattern == DEFAULT ? name == home : globs.matches(pattern, name)),
+  )
+}
+
+# The column and the ID for a repository or an organization.
+def _key_of(place) {
+  return instance_of(place, Account)
+      ? { owner_id: place.id }
+      : { repository_id: place.id }
+}
+
+# Loads the rules and bypasses of some rulesets.
+def _complete(context, all) {
+  var found = {}
+
+  for ruleset in all {
+    ruleset.rules = {}
+    ruleset.bypasses = []
+    found[ruleset.id] = ruleset
+  }
+
+  if all.is_empty() {
+    return all
+  }
+
+  for row in context.db.fetch_all(
+    'select ruleset_id, kind, settings from rules ' +
+        'where ruleset_id in (${", ".join(["?"] * all.length())})',
+    found.keys(),
+  ) {
+    import json
+
+    found[row.ruleset_id].rules[row.kind] = is_string(row.settings)
+        ? json.decode(row.settings)
+        : row.settings
+  }
+
+  for bypass in context.db
+      .model(Bypass)
+      .include(['account', 'team.organization'])
+      .where({ ruleset_id: found.keys() })
+      .order('id')
+      .all() {
+    found[bypass.ruleset_id].bypasses.append(bypass)
+  }
+
+  return all
+}
+
+/**
+ * The rulesets that a repository or organization has. For a repository, the
+ * ones of its organization that apply to it are included.
+ *
+ * @param Context context
+ * @param Repository|Account place
+ * @returns list
+ */
+def of(context, place) {
+  var found = context.db.model(Ruleset)
+
+  if instance_of(place, Account) {
+    return _complete(
+      context,
+      found.where({ owner_id: place.id }).order('id').all(),
+    )
+  }
+
+  return _complete(
+    context,
+    found
+        .where('repository_id = ? or owner_id = ?', [place.id, place.owner_id])
+        .order('id')
+        .all()
+        .filter(@(ruleset) => ruleset.covers(place)),
+  )
+}
+
+/**
+ * The rulesets that apply to a push or a merge, without the ones that are turned
+ * off.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns list
+ */
+def in_use(context, repository) {
+  return _complete(
+    context,
+    context.db
+        .model(Ruleset)
+        .where('repository_id = ? or owner_id = ?', [
+          repository.id,
+          repository.owner_id,
+        ])
+        .where("mode <> 'off'")
+        .order('id')
+        .all()
+        .filter(@(ruleset) => ruleset.covers(repository)),
+  )
+}
+
+/**
+ * Finds a ruleset.
+ *
+ * @param Context context
+ * @param Repository|Account place
+ * @param number id
+ * @returns Ruleset
+ * @throws NotFound
+ */
+def find(context, place, id: number) {
+  for ruleset in of(context, place) {
+    if ruleset.id == id {
+      return ruleset
+    }
+  }
+
+  raise NotFound('Ruleset not found.')
+}
+
+# Raises an error unless the current user can change rules.
+def _check_change(context, place) {
+  if instance_of(place, Account) {
+    access.check_owner(context, place)
+
+    return
+  }
+
+  access.check(context, place, 'admin')
+
+  if place.is_archived() {
+    raise Conflict('This repository is archived and read only.')
+  }
+}
+
+# Reads a list of patterns.
+def _patterns_in(checks, value, field) {
+  if value == nil {
+    return []
+  }
+
+  if !is_list(value) or value.some(@(each) => !is_string(each)) {
+    checks.add(field, 'Enter a list of patterns.')
+
+    return []
+  }
+
+  var found = value
+      .map(@(each) => each.trim())
+      .filter(@(each) => !each.is_empty())
+      .unique()
+
+  if found.length() > _MOST {
+    checks.add(field, 'You can add up to ${_MOST} patterns.')
+  }
+
+  for pattern in found {
+    if pattern.length() > _LONGEST {
+      checks.add(
+        field,
+        "A pattern can't be longer than ${_LONGEST} characters.",
+      )
+    } else if pattern.match('/[\\x00-\\x20\\x7f~^:\\\\]/') and
+        ![ALL, DEFAULT].contains(pattern) {
+      checks.add(
+        field,
+        "${pattern} isn't a valid pattern. Names can't contain spaces, ~, ^, : or \\.",
+      )
+    }
+  }
+
+  return found
+}
+
+# Reads a whole number in a range.
+def _number_in(checks, given, name, about, least, most, otherwise) {
+  var value = given.get(name, nil)
+
+  if value == nil {
+    return otherwise
+  }
+
+  if !is_number(value) or
+      value != value.floor() or
+      value < least or
+      value > most {
+    checks.add('rules', '${about} must be between ${least} and ${most}.')
+
+    return otherwise
+  }
+
+  return value
+}
+
+def _flag_in(checks, given, name) {
+  var value = given.get(name, false)
+
+  if !is_bool(value) {
+    checks.add('rules', '${name} must be true or false.')
+  }
+
+  return value == true
+}
+
+def _texts_in(checks, given, name, missing) {
+  var value = given.get(name, [])
+
+  if !is_list(value) or value.some(@(each) => !is_string(each)) {
+    checks.add('rules', missing)
+
+    return []
+  }
+
+  var found = value
+      .map(@(each) => each.trim())
+      .filter(@(each) => !each.is_empty())
+      .unique()
+
+  if found.is_empty() {
+    checks.add('rules', missing)
+  } else if found.length() > _MOST or
+      found.some(@(each) => each.length() > _LONGEST) {
+    checks.add(
+      'rules',
+      'A rule can have up to ${_MOST} entries of ${_LONGEST} characters.',
+    )
+  }
+
+  return found
+}
+
+/**
+ * Turns a regular expression from a rule into one for `match()`.
+ *
+ * @param string pattern
+ * @returns string
+ */
+def expression(pattern: string) {
+  var found = ''
+  var at = 0
+
+  while at < pattern.length() {
+    var letter = pattern[at]
+
+    if letter == '\\' and at + 1 < pattern.length() {
+      found += pattern[at, at + 2]
+      at += 2
+      continue
+    }
+
+    found += letter == '/' ? '\\/' : letter
+    at++
+  }
+
+  return '/${found}/'
+}
+
+# Reads a rule with a pattern, such as for commit messages.
+def _comparison_in(checks, given) {
+  var operator = given.get('operator', 'starts_with')
+  var pattern = given.get('pattern', nil)
+
+  if !OPERATORS.contains(operator) {
+    checks.add('rules', 'Select how to compare the text.')
+  }
+
+  if !is_string(pattern) or pattern.trim().is_empty() {
+    checks.add('rules', 'Enter a pattern for each rule.')
+
+    return nil
+  }
+
+  if pattern.length() > _LONGEST {
+    checks.add(
+      'rules',
+      "A pattern can't be longer than ${_LONGEST} characters.",
+    )
+  }
+
+  if operator == 'regex' {
+    catch {
+      ''.match(expression(pattern))
+    } as problem
+
+    if problem != nil {
+      checks.add('rules', "${pattern} isn't a valid regular expression.")
+    }
+  }
+
+  return { operator, pattern, negate: _flag_in(checks, given, 'negate') }
+}
+
+# Reads the settings of a rule.
+def _settings_in(checks, kind, given) {
+  using kind {
+    when 'pull_request' {
+      var methods = given.get('methods', METHODS)
+
+      if !is_list(methods) or
+          methods.is_empty() or
+          methods.some(@(each) => !METHODS.contains(each)) {
+        checks.add('rules', 'Select at least one way to merge.')
+        methods = METHODS
+      }
+
+      return {
+        approvals: _number_in(
+          checks,
+          given,
+          'approvals',
+          'The number of approvals',
+          0,
+          10,
+          1,
+        ),
+        needs_owners: _flag_in(checks, given, 'needs_owners'),
+        dismisses_stale: _flag_in(checks, given, 'dismisses_stale'),
+        needs_other: _flag_in(checks, given, 'needs_other'),
+        needs_resolved: _flag_in(checks, given, 'needs_resolved'),
+        methods: METHODS.filter(@(each) => methods.contains(each)),
+      }
+    }
+
+    when 'checks' {
+      return {
+        names: _texts_in(
+          checks,
+          given,
+          'names',
+          'Enter at least one status check.',
+        ),
+        is_strict: _flag_in(checks, given, 'is_strict'),
+      }
+    }
+
+    when 'merge_queue' {
+      var method = given.get('method', 'merge')
+
+      if !['merge', 'squash', 'rebase'].contains(method) {
+        checks.add('rules', 'Select how the queue merges.')
+      }
+
+      var most = _number_in(
+        checks,
+        given,
+        'most',
+        'The number of pull requests that are tested at once',
+        1,
+        100,
+        5,
+      )
+      var least = _number_in(
+        checks,
+        given,
+        'least',
+        'The number of pull requests that are merged together',
+        1,
+        100,
+        1,
+      )
+
+      if least > most {
+        checks.add(
+          'rules',
+          "The queue can't wait for more pull requests than it tests at once.",
+        )
+      }
+
+      return {
+        method,
+        most,
+        least,
+        wait: _number_in(checks, given, 'wait', 'The waiting time', 0, 360, 5),
+        timeout: _number_in(
+          checks,
+          given,
+          'timeout',
+          'The time limit for checks',
+          1,
+          1440,
+          60,
+        ),
+        needs_all: given.get('needs_all', true) != false,
+      }
+    }
+
+    when 'name', 'message', 'author_email', 'committer_email' {
+      return _comparison_in(checks, given)
+    }
+
+    when 'paths' {
+      return { patterns: _texts_in(checks, given, 'patterns', 'Enter a path.') }
+    }
+
+    when 'extensions' {
+      return {
+        names: _texts_in(
+          checks,
+          given,
+          'names',
+          'Enter a file extension.',
+        ).map(@(each) => each.replace('/^\\*?\\./', '').lower()).unique(),
+      }
+    }
+
+    when 'file_size' {
+      # In megabytes.
+      return {
+        most: _number_in(
+          checks,
+          given,
+          'most',
+          'The file size in MB',
+          1,
+          1000000,
+          100,
+        ),
+      }
+    }
+
+    when 'path_length' {
+      return {
+        most: _number_in(
+          checks,
+          given,
+          'most',
+          'The path length',
+          1,
+          4096,
+          255,
+        ),
+      }
+    }
+  }
+
+  return {}
+}
+
+# Finds the person or team for a name such as `@ada` or `@northlight/web`.
+def _bypass_named(context, place, name) {
+  var organization = instance_of(place, Account) ? place : place.owner
+  var parts = name.replace('/^@/', '').split('/')
+
+  if parts.length() == 1 {
+    import .accounts
+
+    var account = accounts.by_name(context, parts[0])
+
+    return account == nil or account.is_organization()
+        ? nil
+        : { account_id: account.id }
+  }
+
+  var team = organization.name.lower() != parts[0].lower()
+      ? nil
+      : context.db.model(Team).find_by({
+          org_id: organization.id,
+          slug: parts[1].lower(),
+        })
+
+  return team == nil ? nil : { team_id: team.id }
+}
+
+# Reads who can bypass the rules.
+def _bypasses_in(context, checks, place, given) {
+  var found = []
+  var known = []
+
+  if !is_list(given) {
+    checks.add('bypasses', 'Enter a list of people, teams or access levels.')
+
+    return found
+  }
+
+  if given.length() > _MOST {
+    checks.add('bypasses', 'Up to ${_MOST} entries can bypass the rules.')
+  }
+
+  for entry in given {
+    var row = { account_id: nil, team_id: nil, level: nil }
+
+    if entry.get('level', nil) != nil {
+      if !BYPASS_LEVELS.contains(entry.level) {
+        checks.add('bypasses', 'Select an access level.')
+        continue
+      }
+
+      row.level = entry.level
+    } else if entry.get('name', nil) != nil {
+      var target = _bypass_named(context, place, entry.name.trim())
+
+      if target == nil {
+        checks.add(
+          'bypasses',
+          "${entry.name} doesn't exist. Enter @name or @organization/team.",
+        )
+        continue
+      }
+
+      row.extend(target)
+    } else if entry.get('team_id', nil) != nil {
+      var organization = instance_of(place, Account) ? place : place.owner
+
+      if context.db.count('teams', {
+            id: entry.team_id,
+            org_id: organization.id,
+          }) ==
+          0 {
+        checks.add('bypasses', "This team doesn't exist.")
+        continue
+      }
+
+      row.team_id = entry.team_id
+    } else if entry.get('account_id', nil) != nil and
+        context.db.count('accounts', { id: entry.account_id, kind: 'person' }) >
+            0 {
+      row.account_id = entry.account_id
+    } else {
+      checks.add('bypasses', "This user doesn't exist.")
+      continue
+    }
+
+    var key = '${row.account_id}:${row.team_id}:${row.level}'
+
+    if known.contains(key) {
+      continue
+    }
+
+    known.append(key)
+    row['is_for_pulls'] = entry.get('is_for_pulls', false) == true
+    found.append(row)
+  }
+
+  return found
+}
+
+# Reads a ruleset. Missing fields stay unchanged.
+def _read(context, place, given, ruleset) {
+  var checks = Checks(given)
+  var is_new = ruleset == nil
+  var values = {}
+  var target = is_new ? given.get('target', 'branch') : ruleset.target
+
+  if is_new or given.contains('name') {
+    values['name'] = checks.line('name', 'The name', 100, 'Enter a name.')
+  }
+
+  if !TARGETS.contains(target) {
+    checks.add('target', 'Select branches, tags or pushes.')
+  }
+
+  if is_new {
+    values['target'] = target
+  }
+
+  if is_new or given.contains('mode') {
+    var mode = given.get('mode', 'active')
+
+    if !MODES.contains(mode) {
+      checks.add('mode', 'Select whether the rules are enforced.')
+    }
+
+    values['mode'] = mode
+  }
+
+  if is_new or
+      [
+        'include',
+        'exclude',
+        'repositories',
+      ].some(@(name) => given.contains(name)) {
+    var old = is_new
+        ? {
+            include: [],
+            exclude: [],
+            repositories: {
+              include: [ALL],
+              exclude: [],
+            },
+          }
+        : ruleset.conditions
+    var places = given.get('repositories', nil)
+
+    if places == nil or !is_dict(places) {
+      places = old.repositories
+    }
+
+    var conditions = {
+      include: given.contains('include')
+          ? _patterns_in(checks, given.include, 'include')
+          : old.include,
+      exclude: given.contains('exclude')
+          ? _patterns_in(checks, given.exclude, 'exclude')
+          : old.exclude,
+      repositories: {
+        include: _patterns_in(
+          checks,
+          places.get('include', [ALL]),
+          'repositories',
+        ).map(@(each) => each == ALL ? each : each.lower()),
+        exclude: _patterns_in(
+          checks,
+          places.get('exclude', []),
+          'repositories',
+        ).map(@(each) => each.lower()),
+      },
+    }
+
+    if target != 'push' and conditions.include.is_empty() {
+      checks.add(
+        'include',
+        target == 'tag'
+            ? 'Enter the tags that these rules apply to.'
+            : 'Enter the branches that these rules apply to.',
+      )
+    }
+
+    if conditions.repositories.include.is_empty() {
+      checks.add('repositories', 'Enter at least one repository.')
+    }
+
+    values['conditions'] = conditions
+  }
+
+  var rules = nil
+
+  if is_new or given.contains('rules') {
+    var all = given.get('rules', {})
+
+    rules = {}
+
+    if !is_dict(all) {
+      checks.add('rules', 'Enter the rules.')
+      all = {}
+    }
+
+    for kind, settings in all {
+      if !KINDS.contains(kind) or !KINDS[kind].targets.contains(target) {
+        checks.add('rules', "There is no rule named ${kind} for this ruleset.")
+        continue
+      }
+
+      rules[kind] = _settings_in(
+        checks,
+        kind,
+        is_dict(settings) ? settings : {},
+      )
+    }
+  }
+
+  var bypasses = is_new or given.contains('bypasses')
+      ? _bypasses_in(context, checks, place, given.get('bypasses', []))
+      : nil
+
+  checks.done()
+
+  return { values, rules, bypasses }
+}
+
+def _save_parts(conn, ruleset, parts) {
+  if parts.rules != nil {
+    conn.delete('rules', { ruleset_id: ruleset.id })
+
+    if !parts.rules.is_empty() {
+      conn.insert_many(
+        'rules',
+        parts.rules.keys().map(
+          @(kind) => {
+            ruleset_id: ruleset.id,
+            kind,
+            settings: parts.rules[kind],
+          },
+        ),
+      )
+    }
+  }
+
+  if parts.bypasses != nil {
+    conn.delete('rule_bypasses', { ruleset_id: ruleset.id })
+
+    for row in parts.bypasses {
+      row['ruleset_id'] = ruleset.id
+    }
+
+    if !parts.bypasses.is_empty() {
+      conn.insert_many('rule_bypasses', parts.bypasses)
+    }
+  }
+}
+
+def _record(context, action, place, ruleset) {
+  var is_shared = instance_of(place, Account)
+
+  audit.record(context, action, is_shared ? place : place.owner, {
+    name: ruleset.name,
+    place: is_shared ? place.name : place.path(),
+  })
+}
+
+/**
+ * Creates a ruleset.
+ *
+ * @param Context context
+ * @param Repository|Account place: the organization, for rules that apply to
+ *    several repositories
+ * @param dict given: `name`, `target`, `mode`, `include` and `exclude`, the
+ *    patterns for names, `repositories`, the same for an organization, `rules`,
+ *    the settings by their name in `KINDS`, and `bypasses`, a list of `{ name }`,
+ *    `{ account_id }`, `{ team_id }` or `{ level }` with `is_for_pulls`
+ * @returns Ruleset
+ * @throws Invalid
+ */
+def create(context, place, given: dict) {
+  _check_change(context, place)
+
+  var parts = _read(context, place, given, nil)
+
+  if context.db.count('rulesets', _key_of(place)) >= _MOST_RULESETS {
+    raise Invalid('You can create up to ${_MOST_RULESETS} rulesets.')
+  }
+
+  var now = db.now_ms()
+
+  parts.values.extend(_key_of(place))
+  parts.values.extend({ created_at: now, updated_at: now })
+
+  return db.write(context.db, @(conn) {
+    var ruleset = conn.model(Ruleset).create(parts.values)
+
+    _save_parts(conn, ruleset, parts)
+    _record(context, 'ruleset.create', place, ruleset)
+
+    return _complete(context, [ruleset])[0]
+  })
+}
+
+# A repository can only change its own rulesets.
+def _check_own(place, ruleset) {
+  if !instance_of(place, Account) and ruleset.repository_id == nil {
+    raise Conflict(
+      'These rules belong to the organization. Change them in its settings.',
+    )
+  }
+}
+
+/**
+ * Changes a ruleset. Missing fields stay unchanged.
+ *
+ * @param Context context
+ * @param Repository|Account place
+ * @param Ruleset ruleset
+ * @param dict given: as in `create()`, without `target`
+ * @throws Invalid
+ */
+def edit(context, place, ruleset, given: dict) {
+  _check_change(context, place)
+  _check_own(place, ruleset)
+
+  var parts = _read(context, place, given, ruleset)
+
+  parts.values['updated_at'] = db.now_ms()
+  db.write(context.db, @(conn) {
+    db.change(conn, ruleset, parts.values)
+    _save_parts(conn, ruleset, parts)
+    _record(context, 'ruleset.edit', place, ruleset)
+    _complete(context, [ruleset])
+  })
+}
+
+/**
+ * Deletes a ruleset.
+ *
+ * @param Context context
+ * @param Repository|Account place
+ * @param Ruleset ruleset
+ */
+def delete(context, place, ruleset) {
+  _check_change(context, place)
+  _check_own(place, ruleset)
+  db.write(context.db, @(conn) {
+    ruleset.delete(conn)
+    _record(context, 'ruleset.delete', place, ruleset)
+  })
+}
+
+/**
+ * Whether the current user can bypass a ruleset.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param Ruleset ruleset
+ * @param bool is_merge: whether it's for merging a pull request
+ * @returns bool
+ */
+def can_bypass(context, repository, ruleset, is_merge: bool) {
+  var found = ruleset.bypasses.filter(
+    @(bypass) => is_merge or !bypass.is_for_pulls,
+  )
+
+  if found.is_empty() {
+    return false
+  }
+
+  if context.deploy_key != nil {
+    return found.some(@(bypass) => bypass.level == 'deploy_key')
+  }
+
+  var actor = context.actor
+
+  if actor == nil {
+    return false
+  }
+
+  if found.some(@(bypass) => bypass.account_id == actor.id) {
+    return true
+  }
+
+  var teams = found.map(@(bypass) => bypass.team_id).compact()
+
+  if !teams.is_empty() and
+      context.db.fetch_value(
+            'select count(*) from team_ancestors ' +
+                'join team_members on team_members.team_id = team_ancestors.team_id ' +
+                'where account_id = ? and ancestor_id in (${", ".join(["?"] * teams.length())})',
+            [actor.id] + teams,
+          ) >
+          0 {
+    return true
+  }
+
+  var levels = found
+      .map(@(bypass) => bypass.level)
+      .compact()
+      .filter(@(level) => level != 'deploy_key')
+
+  if levels.is_empty() {
+    return false
+  }
+
+  var level = access.level_of(context, repository)
+
+  return levels.some(@(least) => access.includes(level, least))
+}
+
+/**
+ * A push or a merge that rules have stopped, or would have.
+ */
+class RuleResult < Model {
+  var id
+  var ruleset_id
+  var repository_id
+  var account_id
+  var ref
+  var before
+  var after
+
+  # `blocked`, `bypassed` or `reported`.
+  var outcome
+
+  # What the rules didn't allow, as a list of texts.
+  var problems
+  var created_at
+
+  /**
+   * @type Ruleset
+   */
+  var ruleset
+
+  /**
+   * @type ?Account
+   */
+  var account
+
+  static define(model: Definition) {
+    model.table('rule_results')
+    model.cast('problems', 'json')
+    model.belongs_to('ruleset', Ruleset)
+    model.belongs_to('account', Account)
+  }
+
+  /**
+   * The name of the branch or tag.
+   *
+   * @returns string
+   */
+  ref_name() {
+    return self.ref.replace('/^refs\\/(?:heads|tags)\\//', '')
+  }
+}
+
+/**
+ * Saves a result.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param Ruleset ruleset
+ * @param dict change: `ref`, `before` and `after`
+ * @param string outcome: `blocked`, `bypassed` or `reported`
+ * @param list problems
+ */
+def add_result(
+  context,
+  repository,
+  ruleset,
+  change: dict,
+  outcome: string,
+  problems: list,
+) {
+  context.db.insert_many('rule_results', [
+    {
+      ruleset_id: ruleset.id,
+      repository_id: repository.id,
+      account_id: context.actor == nil ? nil : context.actor.id,
+      ref: change.ref,
+      before: change.before,
+      after: change.after,
+      outcome,
+      problems,
+      created_at: db.now_ms(),
+    },
+  ])
+}
+
+/**
+ * The latest results of the rules of a repository or organization.
+ *
+ * @param Context context
+ * @param Repository|Account place
+ * @param ?string outcome: only these
+ * @param number page
+ * @param number size
+ * @returns dict: `records`, `page`, `pages` and `total`
+ */
+def results(context, place, outcome: ?string, page: number, size: number) {
+  var found = context.db.model(RuleResult).include(['ruleset', 'account'])
+
+  if instance_of(place, Account) {
+    access.check_owner(context, place)
+    found = found.where(
+      'ruleset_id in (select id from rulesets where owner_id = ?)',
+      [place.id],
+    )
+  } else {
+    access.check(context, place, 'admin')
+    found = found.where({ repository_id: place.id })
+  }
+
+  if outcome != nil {
+    found = found.where({ outcome })
+  }
+
+  return found.order('id desc').page(page, size)
+}
+
+/**
+ * Deletes old results.
+ *
+ * @param Connection conn
+ */
+def sweep(conn) {
+  conn.exec('delete from rule_results where created_at < ?', [
+    db.now_ms() - _KEPT_FOR,
+  ])
+}

@@ -22,10 +22,10 @@ Use the **Watch** menu at the top of a repository:
 
 | Option | Notifications |
 | --- | --- |
-| Participating and mentions | Only issues you take part in or are mentioned in |
+| Participating and mentions | Only conversations you take part in or are mentioned in |
 | All activity | Everything in this repository |
 | Ignore | None, not even mentions |
-| Custom | The events you select, and issues you take part in |
+| Custom | The events you select, and conversations you take part in |
 
 You automatically watch repositories that you create and the ones that someone
 adds you to with write access. To change this, go to **Settings >

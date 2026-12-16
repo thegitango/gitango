@@ -1,0 +1,956 @@
+import test { * }
+
+import ..app.domain.collaborators
+import ..app.domain.edits
+import ..app.domain.globs
+import ..app.domain.code_owners
+import ..app.domain.issues
+import ..app.domain.merge_queue
+import ..app.domain.merging
+import ..app.domain.organizations
+import ..app.domain.pulls
+import ..app.domain.pushes
+import ..app.domain.repositories
+import ..app.domain.review_threads
+import ..app.domain.reviews
+import ..app.domain.rulesets
+import ..app.domain.statuses
+import ..app.domain.teams
+import ..app.domain.timeline
+import ..app.errors { Conflict, Forbidden, Invalid, NotFound }
+import ..app.git.commits
+import ..app.git.refs
+import ..app.git.store
+import ._support.databases { TestDatabase, label, servers }
+import ._support.people { make, problems_of, visitor, with_mail }
+import ._support.work { finish_jobs }
+
+describe('Patterns', @{
+  it('match branches and tags', @{
+    for row in [
+      ['main', 'main', true],
+      ['main', 'maintenance', false],
+      ['release/*', 'release/1', true],
+      ['release/*', 'release/1/fix', false],
+      ['release/**', 'release/1/fix', true],
+      ['**/fix', 'a/b/fix', true],
+      ['v?.0', 'v1.0', true],
+      ['v?.0', 'v10.0', false],
+      ['v[0-9].x', 'v3.x', true],
+      ['a.b', 'axb', false],
+    ] {
+      expect([row[0], row[1], globs.matches(row[0], row[1])]).to_equal(row)
+    }
+  })
+
+  it('match paths like a .gitignore file', @{
+    for row in [
+      ['*.js', 'a/b/c.js', true],
+      ['/docs/', 'docs/a/b.md', true],
+      ['/docs/', 'a/docs/b.md', false],
+      ['docs/', 'a/docs/b.md', true],
+      ['docs/*', 'docs/a.md', true],
+      ['docs/*', 'docs/a/b.md', false],
+      ['apps/**/test', 'apps/a/b/test', true],
+      ['*', 'anything/at/all', true],
+    ] {
+      expect([row[0], row[1], row[1].match(globs.for_path(row[0])) != false])
+          .to_equal(row)
+    }
+  })
+})
+
+for each in servers() {
+  var server = each
+
+  describe('Rules on ${label(server)}', @{
+    var database = nil
+    var conn = nil
+    var settings = nil
+    var by = nil
+    var acme = nil
+    var engine = nil
+
+    before_all(@{
+      database = TestDatabase(server)
+      conn = database.open()
+      settings = with_mail(database, { url: 'https://git.example.com' })
+    })
+
+    after_all(@{
+      if conn != nil {
+        conn.close()
+      }
+
+      database.remove()
+    })
+
+    # Ada owns the organization, Ben and Cy can write, and Dee can only read.
+    before_each(@{
+      for table in [
+        'mails',
+        'jobs',
+        'rate_limits',
+        'held_names',
+        'repositories',
+        'accounts',
+      ] {
+        conn.delete(table)
+      }
+
+      var as_visitor = visitor(conn, settings)
+
+      by = { visitor: as_visitor }
+
+      for name in ['ada', 'ben', 'cy', 'dee'] {
+        by[name] = as_visitor.acting(make(as_visitor, name))
+      }
+
+      acme = organizations.create(by.ada, by.ada.actor, { name: 'acme' })
+      engine = repositories.create(by.ada, {
+        owner: acme,
+        name: 'engine',
+        visibility: 'public',
+        readme: true,
+      })
+      collaborators.put(by.ada, engine, by.ben.actor, 'write', by.ada.actor)
+      collaborators.put(by.ada, engine, by.cy.actor, 'write', by.ada.actor)
+      engine = repositories.by_id(by.ada, engine.id)
+      work()
+    })
+
+    def work() {
+      finish_jobs(conn, settings)
+    }
+
+    def folder() {
+      return store.path_of(settings, engine.id)
+    }
+
+    def tip(branch) {
+      var found = refs.branch(folder(), branch)
+
+      return found == nil ? nil : found.commit
+    }
+
+    def write(name, branch, path, content, more) {
+      var given = {
+        branch: refs.branch(folder(), branch) == nil ? 'main' : branch,
+        message: 'Change ${path}',
+        changes: [
+          { path, content: content.to_bytes() },
+        ],
+      }
+
+      if given.branch != branch {
+        given['new_branch'] = branch
+      }
+
+      if more != nil {
+        given.extend(more)
+      }
+
+      var made = edits.commit(by[name], engine, given).commit
+
+      work()
+
+      return made
+    }
+
+    # Adds rules to the default branch.
+    def protect(rules, more) {
+      var count = conn.count('rulesets')
+      var given = {
+        name: 'Rules ${count}',
+        include: [rulesets.DEFAULT],
+        rules,
+      }
+
+      if more != nil {
+        given.extend(more)
+      }
+
+      return rulesets.create(by.ada, engine, given)
+    }
+
+    def open(name, head, more) {
+      var given = { title: 'Fix it', head }
+
+      if more != nil {
+        given.extend(more)
+      }
+
+      var pull = pulls.create(by[name], engine, given)
+
+      work()
+
+      return again(pull)
+    }
+
+    def again(pull) {
+      return pulls.numbered(by.ada, engine, pull.issue.number)
+    }
+
+    # What's missing, by kind.
+    def missing(pull, name) {
+      return merging
+          .state_of(by[name == nil ? 'ben' : name], again(pull))
+          .problems
+          .map(@(problem) => problem.kind)
+    }
+
+    # What a push to a branch or tag is refused with.
+    def refusal(action) {
+      catch {
+        action()
+      } as problem
+
+      if problem == nil {
+        return nil
+      }
+
+      if !instance_of(problem, pushes.Rejected) {
+        raise problem
+      }
+
+      return problem.message
+    }
+
+    def review(name, pull, state) {
+      reviews.submit(by[name], again(pull), { state, body: 'Text' })
+      work()
+    }
+
+    def report(commit, name, state) {
+      statuses.add(by.ben, engine, commit, { context: name, state })
+      work()
+    }
+
+    it('check what they are given', @{
+      var wrong = @(given) => problems_of(
+        @() => rulesets.create(by.ada, engine, given),
+      )
+
+      expect(
+        wrong({
+          include: ['main'],
+        }),
+      ).to_equal({ name: 'Enter a name.' })
+      expect(wrong({ name: 'A', include: [] }).keys()).to_equal(['include'])
+      expect(
+        wrong({
+          name: 'A',
+          include: ['a b'],
+        }).keys(),
+      ).to_equal(['include'])
+      expect(
+        wrong({
+          name: 'A',
+          include: ['main'],
+          rules: { nothing: {} },
+        }).keys(),
+      ).to_equal(['rules'])
+      expect(
+        wrong({
+          name: 'A',
+          include: ['main'],
+          rules: {
+            message: { operator: 'regex', pattern: '(' },
+          },
+        }).keys(),
+      ).to_equal(['rules'])
+      expect(@() => rulesets.create(by.ben, engine, { name: 'A' }))
+          .to_raise_instance_of(Forbidden)
+      expect(@() => rulesets.create(by.ben, acme, { name: 'A' })).to_raise()
+    })
+
+    it('protect branches', @{
+      protect(
+        { deletion: {}, force_push: {}, update: {} },
+        {
+          include: ['release/*'],
+        },
+      )
+      write('ben', 'release/1', 'a.txt', 'one\n')
+
+      var first = tip('main')
+      var change = @(after, force) => refusal(
+        @() => edits.update_ref(
+          by.ben,
+          engine,
+          'refs/heads/release/1',
+          after,
+          force,
+        ),
+      )
+
+      expect(change(first, true)).to_be(
+        "The rules of this repository block changes to release/1:\n  release/1 can't be changed.\n  Force pushes to release/1 are blocked.",
+      )
+      expect(refusal(@() => edits.delete_branch(by.ben, engine, 'release/1')))
+          .to_contain("release/1 can't be deleted.")
+
+      # Other branches aren't affected.
+      write('ben', 'other', 'a.txt', 'one\n')
+      edits.delete_branch(by.ben, engine, 'other')
+
+      # Nobody is exempt, unless the rules say so.
+      expect(
+        refusal(@() => edits.delete_branch(by.ada, engine, 'release/1')),
+      ).not.to_be_nil()
+    })
+
+    it('restrict names and who creates them', @{
+      protect(
+        {
+          name: { operator: 'regex', pattern: '^(fix|feature)/' },
+        },
+        {
+          include: [rulesets.ALL],
+        },
+      )
+      protect(
+        { creation: {} },
+        {
+          target: 'tag',
+          include: ['v*'],
+        },
+      )
+
+      var branch = @(name) => refusal(
+        @() => edits.create_branch(by.ben, engine, { name }),
+      )
+
+      expect(branch('fix/1')).to_be_nil()
+      expect(branch('other')).to_contain('The name must match ^(fix|feature)/.')
+      expect(
+        refusal(
+          @() => edits.create_tag(by.ben, engine, { name: 'v1', from: 'main' }),
+        ),
+      )
+          .to_contain("v1 can't be created.")
+    })
+
+    it('restrict commits', @{
+      protect(
+        {
+          message: { operator: 'contains', pattern: 'JIRA' },
+          linear_history: {},
+          signatures: {},
+        },
+        {
+          include: ['main'],
+        },
+      )
+      expect(refusal(@() => write('ben', 'main', 'a.txt', 'one\n')))
+          .to_contain('Commit messages must contain JIRA')
+      expect(
+        refusal(
+          @() => write('ben', 'main', 'a.txt', 'one\n', { message: 'JIRA-1' }),
+        ),
+      )
+          .to_be_nil()
+
+      # Commits from the website are signed by this server.
+      var found = rulesets.results(by.ada, engine, nil, 1, 10)
+
+      expect(found.total).to_be(1)
+      expect([found.records[0].outcome, found.records[0].account.name])
+          .to_equal(['blocked', 'ben'])
+    })
+
+    it('restrict files', @{
+      rulesets.create(by.ada, engine, {
+        name: 'Files',
+        target: 'push',
+        rules: {
+          paths: {
+            patterns: ['secrets/'],
+          },
+          extensions: {
+            names: ['.exe', '*.jar'],
+          },
+          file_size: { most: 1 },
+          path_length: { most: 20 },
+        },
+      })
+
+      var push = @(path, content) => refusal(
+        @() => write('ben', 'work', path, content),
+      )
+
+      expect(push('a/secrets/key', 'x'))
+          .to_contain("Files with these paths aren't allowed: a/secrets/key")
+      expect(push('a/Setup.EXE', 'x'))
+          .to_contain("Files with these extensions aren't allowed: a/Setup.EXE")
+      expect(push('large.txt', 'x' * 1048577))
+          .to_contain("Files can't be larger than 1 MB: large.txt")
+      expect(push('a/long/path/to/a/file.txt', 'x'))
+          .to_contain("Paths can't be longer than 20 characters")
+      expect(push('fine.txt', 'x')).to_be_nil()
+    })
+
+    it('only report problems if they are not enforced', @{
+      protect({ update: {} }, { mode: 'report' })
+      protect({ update: {} }, { mode: 'off' })
+      write('ben', 'main', 'a.txt', 'one\n')
+
+      var found = rulesets.results(by.ada, engine, nil, 1, 10)
+
+      expect(found.records.map(@(each) => each.outcome)).to_equal(['reported'])
+    })
+
+    it('can be bypassed by the people they name', @{
+      var rules = protect(
+        { update: {} },
+        {
+          bypasses: [
+            { name: '@cy' },
+            { level: 'admin', is_for_pulls: true },
+          ],
+        },
+      )
+
+      write('cy', 'main', 'a.txt', 'one\n')
+      expect(refusal(@() => write('ben', 'main', 'a.txt', 'two\n'))).not
+          .to_be_nil()
+
+      # Admins only for pull requests, and only if they say so.
+      expect(refusal(@() => write('ada', 'main', 'a.txt', 'two\n'))).not
+          .to_be_nil()
+      write('ben', 'fix', 'a.txt', 'two\n')
+
+      var pull = open('ben', 'fix')
+
+      expect(@() => merging.merge(by.ada, pull, {}))
+          .to_raise_instance_of(merging.Blocked)
+      expect(@() => merging.merge(by.ben, pull, { bypasses: true }))
+          .to_raise_instance_of(merging.Blocked)
+      expect(merging.state_of(by.ada, pull).can_bypass).to_be_true()
+      expect(merging.state_of(by.ben, pull).can_bypass).to_be_false()
+      merging.merge(by.ada, pull, { bypasses: true })
+      expect(again(pull).state()).to_be('merged')
+      expect(
+        rulesets
+            .results(by.ada, engine, 'bypassed', 1, 10)
+            .records
+            .map(@(each) => each.account.name),
+      )
+          .to_equal(['ada', 'cy'])
+      rulesets.edit(by.ada, engine, rules, { bypasses: [] })
+      expect(refusal(@() => write('cy', 'main', 'a.txt', 'one\n'))).not
+          .to_be_nil()
+    })
+
+    it('require a pull request', @{
+      protect({
+        pull_request: { approvals: 0 },
+      })
+      expect(refusal(@() => write('ada', 'main', 'a.txt', 'one\n')))
+          .to_contain('Changes to main must be made with a pull request.')
+
+      # Without this, the branch could be created again with other commits.
+      edits.create_branch(by.ada, engine, { name: 'trunk' })
+      repositories.edit(by.ada, engine, { default_branch: 'trunk' })
+      rulesets.edit(by.ada, engine, rulesets.of(by.ada, engine)[0], {
+        include: ['main'],
+      })
+      expect(refusal(@() => edits.delete_branch(by.ada, engine, 'main')))
+          .to_contain('because changes require a pull request')
+      write('ben', 'fix', 'a.txt', 'one\n')
+
+      var pull = open('ben', 'fix', { base: 'main' })
+
+      merging.merge(by.ben, pull, {})
+      expect(again(pull).state()).to_be('merged')
+    })
+
+    it('require approvals', @{
+      protect({
+        pull_request: { approvals: 2, dismisses_stale: true },
+      })
+      write('ben', 'fix', 'a.txt', 'one\n')
+
+      var pull = open('ben', 'fix')
+
+      expect(missing(pull)).to_equal(['approvals'])
+      review('dee', pull, 'approved')
+
+      # Dee has no write access, so that doesn't count.
+      expect(merging.state_of(by.ben, again(pull)).problems[0].text).to_be(
+        '2 approvals from people with write access are required, and there are 0.',
+      )
+      review('cy', pull, 'approved')
+      review('ada', pull, 'changes_requested')
+      expect(missing(pull)).to_equal(['changes_requested', 'approvals'])
+      expect(@() => merging.merge(by.ada, pull, {}))
+          .to_raise_instance_of(merging.Blocked)
+      review('ada', pull, 'approved')
+      expect(missing(pull)).to_equal([])
+
+      # New commits need new approvals.
+      write('ben', 'fix', 'a.txt', 'two\n')
+      expect(missing(pull)).to_equal(['approvals'])
+      expect(
+        reviews.of(by.ada, pull).map(@(each) => each.state),
+      ).to_equal(['dismissed', 'dismissed', 'changes_requested', 'dismissed'])
+      review('ada', pull, 'approved')
+      review('cy', pull, 'approved')
+
+      # A comment doesn't change the result.
+      review('cy', pull, 'commented')
+      merging.merge(by.ben, again(pull), {})
+      expect(again(pull).state()).to_be('merged')
+    })
+
+    it('require an approval of the latest commits by someone else', @{
+      protect({
+        pull_request: { approvals: 1, needs_other: true },
+      })
+      write('ben', 'fix', 'a.txt', 'one\n')
+
+      var pull = open('ben', 'fix')
+
+      review('cy', pull, 'approved')
+      expect(missing(pull)).to_equal([])
+
+      # Cy can't approve commits of their own.
+      write('cy', 'fix', 'a.txt', 'two\n')
+      expect(missing(pull)).to_equal(['last_push'])
+      review('cy', pull, 'approved')
+      expect(missing(pull)).to_equal(['last_push'])
+      review('ada', pull, 'approved')
+      expect(missing(pull)).to_equal([])
+    })
+
+    it('require resolved conversations', @{
+      protect({
+        pull_request: { approvals: 0, needs_resolved: true },
+      })
+      write('ben', 'fix', 'a.txt', 'one\n')
+
+      var pull = open('ben', 'fix')
+
+      review_threads.start(by.cy, pull, {
+        path: 'a.txt',
+        line: 1,
+        body: 'Why?',
+      })
+      expect(missing(pull)).to_equal(['conversations'])
+
+      # Pending comments don't count, because others can't see them.
+      review_threads.start(by.ada, pull, {
+        path: 'a.txt',
+        line: 1,
+        body: 'Pending',
+        in_review: true,
+      })
+      review_threads.set_resolved(
+        by.ben,
+        pull,
+        review_threads.of(by.ben, pull)[0],
+        true,
+      )
+      expect(missing(pull)).to_equal([])
+    })
+
+    it('require code owners', @{
+      write(
+        'ada',
+        'main',
+        '.github/CODEOWNERS',
+        '*.zu @cy\n/docs/ @acme/writers\n',
+      )
+
+      var writers = teams.create(by.ada, acme, { name: 'Writers' })
+
+      teams.set_repository(by.ada, writers, engine, 'write')
+      protect({
+        pull_request: { approvals: 1, needs_owners: true },
+      })
+      write('ben', 'fix', 'src/main.zu', 'one\n')
+
+      var pull = open('ben', 'fix')
+
+      # The owner is asked for a review.
+      expect(
+        reviews
+            .requests_of(by.ada, pull)
+            .map(@(each) => [each.name(), each.is_owner]),
+      )
+          .to_equal([
+            ['cy', true],
+          ])
+      review('ada', pull, 'approved')
+      expect(missing(pull)).to_equal(['owners'])
+      review('cy', pull, 'approved')
+      expect(missing(pull)).to_equal([])
+      expect(reviews.requests_of(by.ada, pull)).to_equal([])
+
+      # Another file with other owners.
+      write('ben', 'fix', 'docs/a.md', 'one\n')
+      expect(missing(pull)).to_equal(['owners'])
+      expect(reviews.requests_of(by.ada, pull).map(@(each) => each.name()))
+          .to_equal(['acme/writers'])
+    })
+
+    it('require status checks', @{
+      protect({
+        checks: {
+          names: ['build', 'test'],
+          is_strict: true,
+        },
+      })
+      expect(refusal(@() => write('ada', 'main', 'a.txt', 'one\n')))
+          .to_contain('The status check build has no result yet.')
+
+      var start = tip('main')
+      var head = write('ben', 'fix', 'a.txt', 'one\n')
+      var pull = open('ben', 'fix')
+
+      expect(missing(pull)).to_equal(['checks', 'checks'])
+      report(head, 'build', 'success')
+      report(head, 'test', 'pending')
+      expect(
+        merging
+            .state_of(by.ben, again(pull))
+            .problems
+            .map(@(each) => [each.name, each.state]),
+      )
+          .to_equal([
+            ['test', 'pending'],
+          ])
+      report(head, 'test', 'failure')
+      report(head, 'test', 'success')
+      expect(missing(pull)).to_equal([])
+
+      # A commit with successful checks can be pushed.
+      edits.update_ref(by.ben, engine, 'refs/heads/main', head, false)
+      work()
+      expect(again(pull).state()).to_be('merged')
+
+      # The branch must have the latest commits.
+      edits.create_branch(by.ben, engine, { name: 'old', from: start })
+      head = write('ben', 'old', 'b.txt', 'one\n')
+      pull = open('ben', 'old')
+      report(head, 'build', 'success')
+      report(head, 'test', 'success')
+      expect(missing(pull)).to_equal(['behind'])
+      expect(@() => merging.merge(by.ben, pull, {}))
+          .to_raise_instance_of(merging.Blocked)
+    })
+
+    it('limit how pull requests are merged', @{
+      protect({
+        linear_history: {},
+        pull_request: {
+          approvals: 0,
+          methods: ['merge', 'squash'],
+        },
+      })
+      write('ben', 'fix', 'a.txt', 'one\n')
+
+      var pull = open('ben', 'fix')
+
+      expect(merging.state_of(by.ben, pull).methods).to_equal(['squash'])
+      expect(@() => merging.merge(by.ben, pull, { method: 'rebase' }))
+          .to_raise_instance_of(Conflict)
+      merging.merge(by.ben, pull, {})
+      expect(again(pull).method).to_be('squash')
+    })
+
+    it('can be set for all repositories of an organization', @{
+      var rules = rulesets.create(by.ada, acme, {
+        name: 'Everywhere',
+        include: [rulesets.DEFAULT],
+        repositories: {
+          include: ['eng*'],
+          exclude: [],
+        },
+        rules: { update: {} },
+      })
+
+      expect(refusal(@() => write('ben', 'main', 'a.txt', 'one\n'))).not
+          .to_be_nil()
+      expect(rulesets.of(by.ada, engine).map(@(each) => each.name))
+          .to_equal(['Everywhere'])
+
+      # They can't be changed in the repository.
+      expect(@() => rulesets.delete(by.ben, engine, rules)).to_raise()
+      rulesets.edit(by.ada, acme, rules, {
+        repositories: {
+          include: ['other'],
+          exclude: [],
+        },
+      })
+      write('ben', 'main', 'a.txt', 'one\n')
+      rulesets.delete(by.ada, acme, rules)
+      expect(rulesets.of(by.ada, acme)).to_equal([])
+    })
+
+    describe('with a merge queue', @{
+      var heads = nil
+
+      # The queue tests every pull request with the ones before it.
+      def queue(more, rules) {
+        var queue_rule = { method: 'merge', most: 3 }
+
+        if more != nil {
+          queue_rule.extend(more)
+        }
+
+        var all = {
+          merge_queue: queue_rule,
+          checks: {
+            names: ['build'],
+          },
+        }
+
+        if rules != nil {
+          all.extend(rules)
+        }
+
+        return protect(all)
+      }
+
+      # Opens pull requests whose checks have passed.
+      def three() {
+        heads = []
+
+        return ['a', 'b', 'c'].map(@(name) {
+          var head = write('ben', 'fix-${name}', '${name}.txt', 'one\n')
+
+          report(head, 'build', 'success')
+
+          return open('ben', 'fix-${name}')
+        })
+      }
+
+      def entries() {
+        return merge_queue.of(by.ada, engine, 'main')
+      }
+
+      def states(all) {
+        return all.map(@(pull) => again(pull).state())
+      }
+
+      def reason(pull) {
+        return timeline
+            .listed(by.ada, pull.issue.id, 1, 100)
+            .records
+            .filter(@(event) => event.kind == 'removed_from_merge_queue')
+            .last()
+            .details
+            .reason
+      }
+
+      it('only add pull requests that meet the rules', @{
+        queue(nil, {
+          pull_request: { approvals: 1 },
+        })
+
+        var head = write('ben', 'fix', 'a.txt', 'one\n')
+        var pull = open('ben', 'fix')
+
+        expect(missing(pull)).to_equal(['approvals', 'checks'])
+        expect(@() => merge_queue.add(by.ben, pull, false))
+            .to_raise_instance_of(merging.Blocked)
+        review('cy', pull, 'approved')
+        report(head, 'build', 'success')
+        expect(@() => merging.merge(by.ben, again(pull), {}))
+            .to_raise_instance_of(merging.Blocked)
+        expect(@() => merge_queue.add(by.dee, again(pull), false))
+            .to_raise_instance_of(Forbidden)
+        merge_queue.add(by.ben, again(pull), false)
+        expect(@() => merge_queue.add(by.ben, again(pull), false))
+            .to_raise_instance_of(Conflict)
+        work()
+
+        var entry = entries()[0]
+
+        expect([entry.state, entry.onto]).to_equal(['testing', tip('main')])
+        expect(refs.id_of(folder(), 'refs/queue/1/main')).to_be(entry.commit_id)
+        report(entry.commit_id, 'build', 'success')
+        pull = again(pull)
+        expect([pull.state(), pull.merge_commit, tip('main')])
+            .to_equal(['merged', entry.commit_id, entry.commit_id])
+        expect(pull.merger.name).to_be('ben')
+        expect(refs.id_of(folder(), 'refs/queue/1/main')).to_be_nil()
+        expect(entries()).to_equal([])
+      })
+
+      it('merge several at once', @{
+        queue()
+
+        var all = three()
+
+        for pull in all {
+          merge_queue.add(by.ben, pull, false)
+        }
+
+        work()
+
+        var found = entries()
+
+        expect(found.map(@(entry) => entry.onto))
+            .to_equal([tip('main'), found[0].commit_id, found[1].commit_id])
+
+        # The second one has to wait for the first one.
+        report(found[1].commit_id, 'build', 'success')
+        expect(states(all)).to_equal(['open', 'open', 'open'])
+        report(found[0].commit_id, 'build', 'success')
+        expect(states(all)).to_equal(['merged', 'merged', 'open'])
+        expect(tip('main')).to_be(found[1].commit_id)
+        expect(again(all[1]).merged_onto).to_be(found[0].commit_id)
+
+        # The third one was tested with both, so it doesn't start again.
+        expect(entries()[0].commit_id).to_be(found[2].commit_id)
+        report(found[2].commit_id, 'build', 'success')
+        expect(states(all)).to_equal(['merged', 'merged', 'merged'])
+      })
+
+      it('remove the one that breaks the branch', @{
+        queue()
+
+        var all = three()
+
+        for pull in all {
+          merge_queue.add(by.ben, pull, false)
+        }
+
+        work()
+
+        var found = entries()
+
+        report(found[1].commit_id, 'build', 'failure')
+
+        # It may be the fault of the first one.
+        expect(entries().length()).to_be(3)
+        report(found[0].commit_id, 'build', 'success')
+        expect(states(all)).to_equal(['merged', 'open', 'open'])
+        expect(reason(all[1])).to_be('checks')
+
+        var rest = entries()
+
+        expect(rest.map(@(entry) => entry.pull.issue.number)).to_equal([3])
+        expect([rest[0].onto, rest[0].state])
+            .to_equal([found[0].commit_id, 'testing'])
+        expect(rest[0].commit_id).not.to_be(found[2].commit_id)
+        report(rest[0].commit_id, 'build', 'success')
+        expect(states(all)).to_equal(['merged', 'open', 'merged'])
+      })
+
+      it('wait for more pull requests', @{
+        queue({ least: 2, wait: 10 })
+
+        var all = three()
+
+        merge_queue.add(by.ben, all[0], false)
+        work()
+        report(entries()[0].commit_id, 'build', 'success')
+        expect(states(all)).to_equal(['open', 'open', 'open'])
+        merge_queue.add(by.ben, all[1], false)
+        work()
+        report(entries()[1].commit_id, 'build', 'success')
+        expect(states(all)).to_equal(['merged', 'merged', 'open'])
+
+        # But not forever.
+        merge_queue.add(by.ben, all[2], false)
+        work()
+        report(entries()[0].commit_id, 'build', 'success')
+        conn.exec('update merge_queue set created_at = created_at - 600001')
+        merge_queue.look_at_all(by.ada, {})
+        work()
+        expect(states(all)).to_equal(['merged', 'merged', 'merged'])
+      })
+
+      it('stop waiting for checks', @{
+        queue({ timeout: 5 })
+
+        var all = three()
+
+        merge_queue.add(by.ben, all[0], false)
+        work()
+        conn.exec('update merge_queue set tested_at = tested_at - 300001')
+        merge_queue.look_at_all(by.ada, {})
+        work()
+        expect(entries()).to_equal([])
+        expect(reason(all[0])).to_be('timeout')
+      })
+
+      it('remove pull requests that change or have conflicts', @{
+        queue({ most: 5 })
+
+        var all = three()
+        var head = write('ben', 'fix-d', 'a.txt', 'other\n')
+
+        report(head, 'build', 'success')
+        all.append(open('ben', 'fix-d'))
+
+        for pull in all {
+          merge_queue.add(by.ben, pull, false)
+        }
+
+        work()
+        expect(reason(all[3])).to_be('conflicts')
+        write('ben', 'fix-b', 'b.txt', 'two\n')
+        expect(reason(all[1])).to_be('pushed')
+        issues.close(by.ben, all[2].issue)
+        work()
+        expect(reason(all[2])).to_be('closed')
+        expect(entries().length()).to_be(1)
+        expect(@() => merge_queue.remove(by.dee, all[0]))
+            .to_raise_instance_of(Forbidden)
+        merge_queue.remove(by.cy, all[0])
+        expect(entries()).to_equal([])
+      })
+
+      it('can put a pull request first', @{
+        queue()
+
+        var all = three()
+
+        merge_queue.add(by.ben, all[0], false)
+        merge_queue.add(by.ben, all[1], false)
+        expect(@() => merge_queue.add(by.ben, all[2], true))
+            .to_raise_instance_of(Forbidden)
+        merge_queue.add(by.ada, all[2], true)
+        merge_queue.move_first(by.ada, all[1])
+        work()
+        expect(entries().map(@(entry) => entry.pull.issue.number))
+            .to_equal([2, 3, 1])
+      })
+
+      it('start again when the branch changes', @{
+        queue(nil, nil)
+
+        var all = three()
+
+        merge_queue.add(by.ben, all[0], false)
+        work()
+
+        var before = entries()[0].commit_id
+        var rules = rulesets.of(by.ada, engine)[0]
+
+        rulesets.edit(by.ada, engine, rules, {
+          bypasses: [
+            { level: 'admin' },
+          ],
+        })
+        write('ada', 'main', 'd.txt', 'one\n')
+
+        var entry = entries()[0]
+
+        expect([entry.onto, entry.commit_id == before])
+            .to_equal([tip('main'), false])
+
+        # Without the rule there's no queue.
+        rulesets.delete(by.ada, engine, rules)
+        merge_queue.look_at_all(by.ada, {})
+        work()
+        expect(entries()).to_equal([])
+        expect(reason(all[0])).to_be('off')
+      })
+    })
+  })
+}

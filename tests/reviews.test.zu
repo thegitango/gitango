@@ -1,0 +1,1020 @@
+import test { * }
+
+import ..app.domain.code_owners
+import ..app.domain.collaborators
+import ..app.domain.edits
+import ..app.domain.exports
+import ..app.domain.issue_search
+import ..app.domain.issues
+import ..app.domain.organizations
+import ..app.domain.pull_branches
+import ..app.domain.pulls
+import ..app.domain.reactions
+import ..app.domain.repositories
+import ..app.domain.review_threads
+import ..app.domain.reviews
+import ..app.domain.statuses
+import ..app.domain.teams
+import ..app.domain.texts
+import ..app.domain.timeline
+import ..app.errors { Conflict, Forbidden, Invalid, NotFound }
+import ..app.git.commits
+import ..app.git.refs
+import ..app.git.store
+import ..app.git.trees
+import ..app.render.documents
+import ..app.storage
+import ._support.databases { TestDatabase, label, servers }
+import ._support.people { make, problems_of, sent_mail, visitor, with_mail }
+import ._support.work { finish_jobs }
+
+# A file with the lines "line 1" to "line 30".
+def lines(changes) {
+  var all = []
+
+  for number in 1..31 {
+    var text = changes != nil and changes.contains('${number}')
+        ? changes['${number}']
+        : 'line ${number}'
+
+    if text != nil {
+      all.append(text)
+    }
+  }
+
+  return '\n'.join(all) + '\n'
+}
+
+describe('Code owners', @{
+  it('are read from a file', @{
+    var found = code_owners.parse(
+      '# Everyone\n*  @ada ben@example.com # default\n\n/docs/ @acme/writers\n' +
+          'with\\ space.txt @ada\nempty/\n!no @ada\n*.js ada\n',
+    )
+
+    expect(found.rules.map(@(rule) => [rule.line, rule.pattern, rule.owners]))
+        .to_equal([
+          [
+            2,
+            '*',
+            ['@ada', 'ben@example.com'],
+          ],
+          [
+            4,
+            '/docs/',
+            ['@acme/writers'],
+          ],
+          [
+            5,
+            'with space.txt',
+            ['@ada'],
+          ],
+          [6, 'empty/', []],
+        ])
+    expect(found.problems.map(@(problem) => problem.line)).to_equal([7, 8])
+  })
+})
+
+describe('Suggested changes', @{
+  it('are found in comments', @{
+    expect(
+      documents.suggestions(
+        'Try this:\n```suggestion\none\ntwo\n```\nor\n```suggestion\n```\n' +
+            '> ```suggestion\n> quoted\n> ```\n```js\nsuggestion\n```\n',
+      ),
+    )
+        .to_equal(['one\ntwo\n', ''])
+    expect(documents.suggestions('A suggestion')).to_equal([])
+  })
+
+  it('are shown as given', @{
+    var html = documents.render('Try:\n```suggestion\nnew\n```\n', {
+      suggestions: ['<table class="diff"></table>'],
+    })
+
+    expect(html).to_contain('<table class="diff"></table>')
+    expect(html).not.to_contain('new')
+  })
+})
+
+for each in servers() {
+  var server = each
+
+  describe('Reviews on ${label(server)}', @{
+    var database = nil
+    var conn = nil
+    var settings = nil
+    var by = nil
+    var engine = nil
+    var pull = nil
+
+    before_all(@{
+      database = TestDatabase(server)
+      conn = database.open()
+      settings = with_mail(database, { url: 'https://git.example.com' })
+    })
+
+    after_all(@{
+      if conn != nil {
+        conn.close()
+      }
+
+      database.remove()
+    })
+
+    # Ben has opened a pull request in Ada's repository. Cy can write and Dee can
+    # only read.
+    before_each(@{
+      for table in [
+        'mails',
+        'jobs',
+        'rate_limits',
+        'held_names',
+        'repositories',
+        'accounts',
+      ] {
+        conn.delete(table)
+      }
+
+      var as_visitor = visitor(conn, settings)
+
+      by = { visitor: as_visitor }
+
+      for name in ['ada', 'ben', 'cy', 'dee'] {
+        by[name] = as_visitor.acting(make(as_visitor, name))
+      }
+
+      engine = repositories.create(by.ada, {
+        name: 'engine',
+        visibility: 'public',
+        readme: true,
+      })
+      collaborators.put(by.ada, engine, by.ben.actor, 'write', by.ada.actor)
+      collaborators.put(by.ada, engine, by.cy.actor, 'write', by.ada.actor)
+      write('ada', 'main', { 'a.txt': lines(), 'b.txt': 'one\r\ntwo\r\n' })
+      write('ben', 'fix', {
+        'a.txt': lines({ '10': 'ten', '20': nil }),
+        'b.txt': 'one\r\ntwo\r\nthree\r\n',
+        'c.txt': 'first\nlast',
+      })
+      pull = pulls.create(by.ben, engine, { title: 'Fix it', head: 'fix' })
+      work()
+      conn.delete('mails')
+      again()
+    })
+
+    def work() {
+      finish_jobs(conn, settings)
+    }
+
+    def folder(repository) {
+      return store.path_of(
+        settings,
+        (repository == nil ? engine : repository).id,
+      )
+    }
+
+    def write(name, branch, files, repository) {
+      var place = repository == nil ? engine : repository
+      var is_new = refs.branch(folder(place), branch) == nil
+      var given = {
+        branch: is_new ? 'main' : branch,
+        message: 'Change files',
+        changes: files.keys().map(
+          @(path) => files[path] == nil
+              ? { path, is_deleted: true }
+              : { path, content: files[path].to_bytes() },
+        ),
+      }
+
+      if is_new {
+        given['new_branch'] = branch
+      }
+
+      var made = edits.commit(by[name], place, given).commit
+
+      work()
+
+      return made
+    }
+
+    def again() {
+      pull = pulls.numbered(by.ada, engine, pull.issue.number)
+
+      return pull
+    }
+
+    def content(path, branch, repository) {
+      var place = folder(repository)
+      var commit = refs.branch(place, branch == nil ? 'fix' : branch).commit
+
+      return trees
+          .content(place, trees.find(place, commit, path).id)
+          .to_string()
+    }
+
+    def start(name, given) {
+      var all = { path: 'a.txt', line: 10, body: 'Why?' }
+
+      all.extend(given)
+
+      return review_threads.start(by[name], pull, all)
+    }
+
+    def threads(name) {
+      return review_threads.of(by[name == nil ? 'ada' : name], pull)
+    }
+
+    def thread() {
+      return threads()[0]
+    }
+
+    # Where the first conversation is.
+    def place() {
+      var found = thread()
+
+      return [found.path, found.start_line, found.line, found.is_outdated]
+    }
+
+    def submit(name, state, body) {
+      return reviews.submit(by[name], pull, { state, body })
+    }
+
+    it('have a result', @{
+      expect(problems_of(@() => submit('cy', 'commented', nil)).keys())
+          .to_equal(['body'])
+      expect(problems_of(@() => submit('cy', 'changes_requested', ' ')).keys())
+          .to_equal(['body'])
+      expect(problems_of(@() => submit('cy', 'fine', 'Text')).keys())
+          .to_equal(['state'])
+      expect(problems_of(@() => submit('ben', 'approved', nil)))
+          .to_equal({ state: "You can't approve your own pull request." })
+      expect(@() => submit('visitor', 'commented', 'Text')).to_raise()
+      submit('cy', 'changes_requested', 'Please rename it.')
+      submit('dee', 'approved', nil)
+      submit('ben', 'commented', 'Done')
+      submit('cy', 'commented', 'Thanks')
+      expect(
+        reviews
+            .decisions(by.ada, pull)
+            .map(@(each) => [each.account.name, each.state, each.counts]),
+      )
+          .to_equal([
+            ['cy', 'changes_requested', true],
+            ['dee', 'approved', false],
+          ])
+      submit('cy', 'approved', nil)
+      expect(
+        reviews
+            .reviewers(by.ada, pull)
+            .map(@(each) => [each.account.name, each.state]),
+      )
+          .to_equal([
+            ['cy', 'approved'],
+            ['dee', 'approved'],
+          ])
+      issues.close(by.ben, pull.issue)
+      again()
+      expect(problems_of(@() => submit('cy', 'approved', nil)).keys())
+          .to_equal(['state'])
+    })
+
+    it('only approve what the reviewer has seen', @{
+      var seen = pull.head_commit
+
+      write('ben', 'fix', { 'c.txt': 'other' })
+      again()
+      expect(
+        @() => reviews.submit(by.cy, pull, { state: 'approved', commit: seen }),
+      ).to_raise_instance_of(Conflict)
+      expect(
+        reviews.submit(by.cy, pull, {
+          state: 'approved',
+          commit: pull.head_commit,
+        }).commit_id,
+      )
+          .to_be(pull.head_commit)
+    })
+
+    it('can be dismissed', @{
+      var review = submit('cy', 'changes_requested', 'No')
+
+      expect(@() => reviews.dismiss(by.dee, pull, review, 'Why'))
+          .to_raise_instance_of(Forbidden)
+      expect(problems_of(@() => reviews.dismiss(by.ada, pull, review, ' ')))
+          .to_equal({ message: 'Enter why you dismiss this review.' })
+      reviews.dismiss(by.ada, pull, review, 'It was fixed')
+      expect(reviews.decisions(by.ada, pull)).to_equal([])
+      expect(@() => reviews.dismiss(by.ada, pull, review, 'Again'))
+          .to_raise_instance_of(Conflict)
+
+      var event = timeline.listed(by.ada, pull.issue.id, 1, 100).records.last()
+
+      expect([event.kind, event.details.author, event.details.message])
+          .to_equal(['review_dismissed', 'cy', 'It was fixed'])
+    })
+
+    it('can be requested', @{
+      expect(@() => reviews.request(by.dee, pull, ['cy']))
+          .to_raise_instance_of(Forbidden)
+      expect(problems_of(@() => reviews.request(by.ada, pull, ['ben'])).keys())
+          .to_equal(['reviewers'])
+      expect(problems_of(@() => reviews.request(by.ada, pull, ['who'])).keys())
+          .to_equal(['reviewers'])
+      reviews.request(by.ada, pull, ['@cy', 'Dee'])
+      reviews.request(by.ada, pull, ['cy'])
+      expect(reviews.requests_of(by.ada, pull).map(@(each) => each.name()))
+          .to_equal(['cy', 'dee'])
+      work()
+      expect(
+        sent_mail(conn)
+            .map(@(mail) => mail.recipient)
+            .filter(
+              @(address) => address.starts_with('cy@') or
+                  address.starts_with('dee@'),
+            )
+            .length(),
+      )
+          .to_be(2)
+      submit('cy', 'approved', nil)
+      reviews.remove_requests(by.ada, pull, ['dee'])
+      expect(reviews.requests_of(by.ada, pull)).to_equal([])
+
+      # Someone can be asked again.
+      reviews.request(by.ada, pull, ['cy'])
+      expect(
+        reviews
+            .reviewers(by.ada, pull)
+            .map(@(each) => [each.account.name, each.state]),
+      )
+          .to_equal([
+            ['cy', 'waiting'],
+          ])
+      expect(
+        timeline
+            .listed(by.ada, pull.issue.id, 1, 100)
+            .records
+            .map(@(event) => event.kind)
+            .filter(@(kind) => kind.starts_with('review_')),
+      )
+          .to_equal([
+            'review_requested',
+            'review_requested',
+            'review_request_removed',
+            'review_requested',
+          ])
+    })
+
+    it('can be requested from a team', @{
+      var acme = organizations.create(by.ada, by.ada.actor, { name: 'acme' })
+
+      engine = repositories.create(by.ada, {
+        owner: acme,
+        name: 'engine',
+        readme: true,
+      })
+
+      var writers = teams.create(by.ada, acme, { name: 'Writers' })
+
+      teams.add_member(by.ada, writers, by.ada.actor, 'member')
+      teams.set_repository(by.ada, writers, engine, 'read')
+      write('ada', 'main', {
+        'CODEOWNERS': '*.txt @acme/writers\n*.md @acme/nobody @ada\n',
+      })
+      expect(
+        code_owners
+            .problems(by.ada, engine, refs.branch(folder(), 'main').commit)
+            .map(@(problem) => [problem.path, problem.line]),
+      )
+          .to_equal([
+            ['CODEOWNERS', 1],
+            ['CODEOWNERS', 2],
+          ])
+      teams.set_repository(by.ada, writers, engine, 'write')
+      expect(
+        code_owners
+            .problems(by.ada, engine, refs.branch(folder(), 'main').commit)
+            .map(@(problem) => problem.line),
+      )
+          .to_equal([2])
+      write('ada', 'fix', { 'a.txt': 'one\n' })
+      pull = pulls.create(by.ada, engine, { title: 'Fix it', head: 'fix' })
+      work()
+      expect(reviews.requests_of(by.ada, pull).map(@(each) => each.name()))
+          .to_equal(['acme/writers'])
+      expect(reviews.reviewers(by.ada, pull)[0].team.name).to_be('Writers')
+    })
+
+    describe('with comments', @{
+      it('start conversations about lines', @{
+        start('cy', {})
+
+        var found = thread()
+
+        expect([found.side, found.commit_id, found.is_resolved()])
+            .to_equal(['new', pull.head_commit, false])
+        expect(place()).to_equal(['a.txt', nil, 10, false])
+        expect(
+          review_threads
+              .lines_of(found.excerpt)
+              .map(@(line) => [line.kind, line.old, line.new, line.text]),
+        )
+            .to_equal([
+              [' ', 7, 7, 'line 7'],
+              [' ', 8, 8, 'line 8'],
+              [' ', 9, 9, 'line 9'],
+              ['-', 10, nil, 'line 10'],
+              ['+', nil, 10, 'ten'],
+            ])
+
+        # It's a review of its own.
+        var all = reviews.of(by.ada, pull)
+
+        review_threads.assign(all, threads())
+        expect([all[0].state, all[0].body, all[0].threads.length()])
+            .to_equal(['commented', nil, 1])
+      })
+
+      it('can be about several lines, deleted lines and files', @{
+        start('cy', { start_line: 8, line: 11 })
+        start('cy', { side: 'old', line: 20 })
+        start('cy', { line: nil, path: 'c.txt' })
+
+        # A line that isn't near a change.
+        start('cy', { line: 29 })
+
+        var all = threads()
+
+        expect(
+          all.map(
+            @(each) => [each.path, each.side, each.start_line, each.line],
+          ),
+        )
+            .to_equal([
+              ['a.txt', 'new', 8, 11],
+              ['a.txt', 'old', nil, 20],
+              ['c.txt', 'new', nil, nil],
+              ['a.txt', 'new', nil, 29],
+            ])
+        expect(all[2].is_on_file()).to_be_true()
+        expect(review_threads.lines_of(all[1].excerpt).last())
+            .to_equal({ kind: '-', old: 20, new: nil, text: 'line 20' })
+        expect(review_threads.lines_of(all[3].excerpt).last())
+            .to_equal({ kind: ' ', old: 30, new: 29, text: 'line 30' })
+      })
+
+      it('check the place', @{
+        var wrong = @(given) => problems_of(@() => start('cy', given)).keys()
+
+        expect(wrong({ path: 'README.md' })).to_equal(['path'])
+        expect(wrong({ path: '' })).to_equal(['path'])
+        expect(wrong({ line: 100 })).to_equal(['line'])
+        expect(wrong({ line: 0 })).to_equal(['line'])
+        expect(wrong({ side: 'left' })).to_equal(['side'])
+        expect(wrong({ start_line: 12 })).to_equal(['start_line'])
+        expect(wrong({ body: ' ' })).to_equal(['body'])
+        expect(wrong({ to: '1' * 40 })).to_equal(['commit'])
+        expect(@() => start('visitor', {})).to_raise()
+      })
+
+      it('stay pending until the review is submitted', @{
+        start('cy', { in_review: true })
+
+        # Comments are added to the review that was started.
+        expect(start('cy', { line: 12 }).is_pending).to_be_true()
+        expect(threads().length()).to_be(0)
+        expect(threads('cy').length()).to_be(2)
+        expect(review_threads.count_open(by.ada, pull)).to_be(0)
+        work()
+        expect(sent_mail(conn)).to_equal([])
+        submit('cy', 'changes_requested', 'Two questions')
+        expect(threads().length()).to_be(2)
+        expect(review_threads.count_open(by.ada, pull)).to_be(2)
+        work()
+
+        # One email for the review with its comments.
+        var mails = sent_mail(conn)
+            .filter(@(mail) => mail.recipient.starts_with('ben@'))
+
+        expect(mails.length()).to_be(1)
+        expect(mails[0].body_text).to_contain('Two questions')
+        expect(mails[0].body_text).to_contain('Why?')
+      })
+
+      it('can be discarded with a pending review', @{
+        start('ada', {})
+
+        var answered = thread()
+
+        start('cy', { line: 12, in_review: true })
+        review_threads.reply(by.cy, pull, answered, { body: 'Yes' })
+        expect(threads('cy').map(@(each) => each.comments.length()))
+            .to_equal([2, 1])
+        reviews.discard(by.cy, pull, reviews.pending(by.cy, pull))
+        expect(threads('cy').map(@(each) => each.comments.length()))
+            .to_equal([1])
+        expect(conn.count('review_threads')).to_be(1)
+      })
+
+      it('have answers', @{
+        start('cy', {})
+        review_threads.reply(by.ben, pull, thread(), { body: 'Because.' })
+        review_threads.reply(by.dee, pull, thread(), { body: 'I see.' })
+        expect(thread().comments.map(@(each) => [each.author.name, each.body]))
+            .to_equal([
+              ['cy', 'Why?'],
+              ['ben', 'Because.'],
+              ['dee', 'I see.'],
+            ])
+        work()
+
+        var mails = sent_mail(conn)
+
+        # Cy is told about both answers.
+        expect(
+          mails
+              .filter(
+                @(mail) => mail.recipient.starts_with('cy@') and
+                    (mail.body_text.contains('Because.') or
+                        mail.body_text.contains('I see.')),
+              )
+              .length(),
+        )
+            .to_be(2)
+      })
+
+      it('can be resolved by the author and people with write access', @{
+        start('dee', {})
+        expect(@() => review_threads.set_resolved(by.dee, pull, thread(), true))
+            .to_raise_instance_of(Forbidden)
+        review_threads.set_resolved(by.ben, pull, thread(), true)
+        expect([thread().is_resolved(), thread().resolver.name])
+            .to_equal([true, 'ben'])
+        expect(review_threads.count_open(by.ada, pull)).to_be(0)
+        review_threads.set_resolved(by.cy, pull, thread(), false)
+        expect(thread().is_resolved()).to_be_false()
+      })
+
+      it('can be changed and deleted', @{
+        var comment = start('dee', { body: '- [ ] Test it' })
+
+        expect(@{
+          review_threads.edit(by.ben, pull, comment, { body: 'Other' })
+        }).not.to_raise()
+        expect(
+          @() => review_threads.edit(by.visitor, pull, comment, {
+            body: 'Other',
+          }),
+        )
+            .to_raise()
+        review_threads.edit(by.dee, pull, comment, { body: '- [ ] Again' })
+        review_threads.set_task(by.dee, pull, comment, 0, true)
+        comment = thread().comments[0]
+        expect([comment.body, comment.edited_at == nil])
+            .to_equal(['- [x] Again', false])
+        expect(texts.versions(by.ada, comment).length()).to_be_greater_than(2)
+        review_threads.hide(by.ada, pull, comment, 'resolved')
+        expect(thread().comments[0].hidden_as).to_be('resolved')
+        review_threads.delete(by.dee, pull, comment)
+        expect(conn.count('review_threads')).to_be(0)
+        expect(conn.count('reviews')).to_be(0)
+      })
+
+      it('are found in a repository', @{
+        var comment = start('cy', {})
+        var found = review_threads.comment_in(by.ada, engine, comment.id)
+
+        expect([found.comment.id, found.thread.path, found.pull.issue.number])
+            .to_equal([comment.id, 'a.txt', 1])
+        comment = start('cy', { in_review: true })
+        expect(@() => review_threads.comment_in(by.ada, engine, comment.id))
+            .to_raise_instance_of(NotFound)
+        expect(
+          review_threads.listed(by.ada, {
+            repository: engine,
+            page: 1,
+            size: 10,
+          }).total,
+        )
+            .to_be(1)
+      })
+    })
+
+    it('are in the exports of the author and the owner', @{
+      var read = @(name) {
+        import compress.zip
+        import json
+
+        exports.request(by[name], by[name].actor)
+        work()
+
+        var archive = zip.ZipArchive(
+          storage
+              .open(settings)
+              .path_of(exports.download(by[name], by[name].actor).storage_key),
+        )
+            .read()
+        var found = {}
+
+        for item in archive.files {
+          found[item.name] = json.decode(item.data.to_string())
+        }
+
+        return found
+      }
+
+      start('cy', {})
+      submit('cy', 'approved', 'Good')
+      start('ada', { body: 'Not submitted', in_review: true })
+
+      var written = read('cy')['written.json']
+
+      expect(written.reviews.map(@(each) => [each.number, each.result]))
+          .to_equal([
+            [1, 'commented'],
+            [1, 'approved'],
+          ])
+      expect(written.review_comments.map(@(each) => each.body))
+          .to_equal(['Why?'])
+      expect(written.issues).to_equal([])
+
+      var found = read('ada')['engine.json']
+      var kept = found.pull_requests[0]
+
+      expect(found.issues).to_equal([])
+      expect([kept.author, kept.base, kept.branch, kept.last_commit])
+          .to_equal(['ben', 'main', 'fix', pull.head_commit])
+      expect(kept.reviews.map(@(each) => [each.author, each.result, each.body]))
+          .to_equal([
+            ['cy', 'commented', nil],
+            ['cy', 'approved', 'Good'],
+          ])
+      expect(
+        kept.conversations.map(
+          @(each) => [each.path, each.line, each.comments[0].body],
+        ),
+      )
+          .to_equal([
+            ['a.txt', 10, 'Why?'],
+          ])
+    })
+
+    it('get reactions', @{
+      var comment = start('cy', {})
+      var review = submit('cy', 'approved', 'Good')
+
+      for subject in [comment, review] {
+        expect(
+          reactions.add(by.ben, engine, pull.issue, subject, 'heart').is_new,
+        ).to_be_true()
+        expect(
+          reactions
+              .of(by.ada, [subject])[subject.id]
+              .map(@(each) => [each.name, each.count]),
+        )
+            .to_equal([
+              ['heart', 1],
+            ])
+        reactions.remove(by.ben, engine, pull.issue, subject, 'heart')
+        expect(reactions.of(by.ada, [subject])[subject.id]).to_equal([])
+      }
+    })
+
+    describe('after new commits', @{
+      it('follow their line', @{
+        start('cy', { start_line: 9, line: 11 })
+
+        # Two lines above it.
+        write('ben', 'fix', {
+          'a.txt': 'new\nnew\n' + lines({ '10': 'ten', '20': nil }),
+        })
+        again()
+        expect(place()).to_equal(['a.txt', 11, 13, false])
+
+        # Something below it.
+        write('ben', 'fix', {
+          'a.txt': 'new\nnew\n' + lines({ '10': 'ten', '20': nil, '25': nil }),
+        })
+        again()
+        expect(place()).to_equal(['a.txt', 11, 13, false])
+        expect([thread().first_start, thread().first_line]).to_equal([9, 11])
+      })
+
+      it('are outdated when their line changes', @{
+        start('cy', { start_line: 9, line: 11 })
+        write('ben', 'fix', {
+          'a.txt': lines({ '10': 'TEN', '20': nil }),
+        })
+        again()
+        expect(place()).to_equal(['a.txt', nil, nil, true])
+
+        # It still shows what it was about.
+        expect(review_threads.lines_of(thread().excerpt).last().text)
+            .to_be('line 11')
+
+        # It doesn't come back.
+        write('ben', 'fix', {
+          'a.txt': lines({ '10': 'ten', '20': nil }),
+        })
+        again()
+        expect(thread().is_outdated).to_be_true()
+      })
+
+      it('follow a renamed file', @{
+        start('cy', {})
+        write('ben', 'fix', {
+          'a.txt': nil,
+          'docs/z.txt': lines({ '10': 'ten', '20': nil }),
+        })
+        again()
+        expect(place()).to_equal(['docs/z.txt', nil, 10, false])
+      })
+
+      it('are outdated when their file is deleted', @{
+        start('cy', { path: 'c.txt', line: 1 })
+        start('cy', { path: 'c.txt', line: nil })
+        write('ben', 'fix', { 'c.txt': nil })
+        again()
+        expect(threads().map(@(each) => each.is_outdated))
+            .to_equal([true, true])
+      })
+
+      it('follow deleted lines when the base changes', @{
+        start('cy', { side: 'old', line: 20 })
+        write('ada', 'main', { 'a.txt': 'top\n' + lines() })
+        again()
+        expect(place()).to_equal(['a.txt', nil, 20, false])
+        pull_branches.update(by.ben, pull, {})
+        work()
+        again()
+        expect(place()).to_equal(['a.txt', nil, 21, false])
+      })
+
+      it('can start on older commits', @{
+        var before = pull.head_commit
+
+        write('ben', 'fix', {
+          'a.txt': 'new\n' + lines({ '10': 'ten', '20': nil }),
+        })
+        again()
+        start('cy', { to: before, line: 10 })
+        expect(place()).to_equal(['a.txt', nil, 11, false])
+        expect([thread().commit_id, thread().first_line]).to_equal([before, 10])
+
+        # Only what the last commit has changed.
+        start('cy', { 'from': before, line: 1 })
+        expect(
+          review_threads
+              .lines_of(threads()[1].excerpt)
+              .map(@(line) => line.kind + line.text),
+        )
+            .to_equal(['+new'])
+      })
+    })
+
+    describe('with suggested changes', @{
+      def suggest(name, given, text) {
+        var all = { body: 'Better:\n```suggestion\n${text}```' }
+
+        all.extend(given)
+
+        return start(name, all).id
+      }
+
+      def apply(name, ids, more) {
+        var given = {
+          suggestions: ids.map(@(id) => { comment: id }),
+        }
+
+        if more != nil {
+          given.extend(more)
+        }
+
+        var commit = pull_branches.apply_suggestions(by[name], pull, given)
+
+        work()
+        again()
+
+        return commits.one(folder(), commit)
+      }
+
+      it('add a commit', @{
+        var id = suggest('dee', { start_line: 9, line: 11 }, 'nine\n10\n')
+
+        expect(@() => apply('dee', [id])).to_raise_instance_of(Forbidden)
+
+        var commit = apply('ben', [id])
+
+        expect([commit.subject, commit.author.name, commit.body]).to_equal([
+          'Apply suggestion from @dee',
+          'ben',
+          commit.body.match('/^Co-authored-by: dee <[^>]+>$/')[0],
+        ])
+        expect(commit.id).to_be(pull.head_commit)
+        expect(content('a.txt'))
+            .to_be(lines({ '9': 'nine', '10': '10', '11': nil, '20': nil }))
+
+        var found = thread()
+
+        expect([
+          found.is_resolved(),
+          found.is_outdated,
+          found.comments[0].applied_in,
+        ])
+            .to_equal([true, true, commit.id])
+        expect(@() => apply('ben', [id])).to_raise_instance_of(Conflict)
+      })
+
+      it('can be applied together', @{
+        var ids = [
+          suggest('cy', { line: 25 }, 'Z\n'),
+          suggest('dee', { line: 2 }, ''),
+          suggest('ben', { path: 'c.txt', line: 2 }, 'end\n'),
+          suggest('cy', { path: 'b.txt', line: 3 }, '3\n4\n'),
+        ]
+        var commit = apply('ben', ids, { title: 'Clean up', text: 'All' })
+
+        expect(commit.subject).to_be('Clean up')
+        expect(commit.body.split('\n').take(2)).to_equal(['All', ''])
+        expect(commit.body.split('\n').length()).to_be(4)
+        expect(content('a.txt'))
+            .to_be(lines({ '2': nil, '10': 'ten', '20': nil, '26': 'Z' }))
+
+        # Line breaks stay the way they are in the file.
+        expect(content('b.txt')).to_be('one\r\ntwo\r\n3\r\n4\r\n')
+        expect(content('c.txt')).to_be('first\nend')
+      })
+
+      it("can't change the same lines", @{
+        var ids = [
+          suggest('cy', { start_line: 8, line: 10 }, 'a\n'),
+          suggest('dee', { line: 10 }, 'b\n'),
+        ]
+
+        expect(problems_of(@() => apply('ben', ids)).keys())
+            .to_equal(['suggestions'])
+
+        # After the first one, the other one is about a line that's gone.
+        apply('ben', [ids[0]])
+        expect(@() => apply('ben', [ids[1]])).to_raise_instance_of(Conflict)
+      })
+
+      it('have to change something', @{
+        expect(@() => apply('ben', [suggest('cy', {}, 'ten\n')]))
+            .to_raise_instance_of(Invalid)
+        expect(@() => apply('ben', [start('cy', {}).id]))
+            .to_raise_instance_of(NotFound)
+        expect(
+          @() => apply('ben', [
+            suggest('cy', { side: 'old', line: 20 }, 'x\n'),
+          ]),
+        ).to_raise_instance_of(Conflict)
+      })
+
+      it('can be applied to a fork that allows it', @{
+        var fork = repositories.fork(by.dee, engine, {})
+
+        work()
+        fork = repositories.by_id(by.dee, fork.id)
+        write('dee', 'mine', { 'a.txt': 'one\n' }, fork)
+        pull = pulls.create(by.dee, engine, {
+          title: 'Mine',
+          head: 'dee:mine',
+          allows_edits: true,
+        })
+        work()
+        again()
+
+        var id = suggest('cy', { line: 1 }, 'two\n')
+
+        pull_branches.apply_suggestions(by.cy, pull, {
+          suggestions: [
+            { comment: id },
+          ],
+        })
+        work()
+        again()
+        expect(content('a.txt', 'mine', fork)).to_be('two\n')
+        expect(refs.branch(folder(fork), 'mine').commit).to_be(pull.head_commit)
+
+        # Files can be changed as well.
+        write('ada', 'mine', { 'a.txt': 'three\n' }, fork)
+        expect(content('a.txt', 'mine', fork)).to_be('three\n')
+        expect(@() => write('ada', 'main', { 'a.txt': 'three\n' }, fork))
+            .to_raise_instance_of(Forbidden)
+        expect(@() => write('ada', 'other', { 'a.txt': 'three\n' }, fork))
+            .to_raise_instance_of(Forbidden)
+      })
+    })
+
+    it('are found by a search', @{
+      var found = @(text) => issue_search
+          .find(by.ada, engine, issue_search.parse(text), 1, 10)
+          .records
+          .map(@(issue) => issue.number)
+      var check = @(name, state) {
+        statuses.add(by.cy, engine, pull.head_commit, { context: name, state })
+      }
+
+      issues.create(by.ada, engine, { title: 'An issue' })
+      write('cy', 'other', { 'z.txt': 'one\n' })
+      pulls.create(by.cy, engine, {
+        title: 'Another',
+        head: 'other',
+        is_draft: true,
+      })
+      work()
+      expect(found('is:pr')).to_equal([3, 1])
+      expect(found('is:issue')).to_equal([2])
+      expect(found('is:draft')).to_equal([3])
+      expect(found('draft:false')).to_equal([1])
+      expect(found('head:fix')).to_equal([1])
+      expect(found('head:cy:other')).to_equal([])
+      expect(found('head:ada:other')).to_equal([3])
+      expect(found('base:main sort:created-asc')).to_equal([1, 3])
+      expect(found('sha:${pull.head_commit[0, 8]}')).to_equal([1])
+      expect(found('is:merged')).to_equal([])
+      expect(found('is:unmerged is:pr')).to_equal([3, 1])
+      expect(found('merged:>2020-01-01')).to_equal([])
+      expect(found('is:queued')).to_equal([])
+
+      # Reviews. Comments don't replace a result.
+      expect(found('review:none')).to_equal([3, 1])
+      expect(found('review:required')).to_equal([3, 1])
+      reviews.request(by.ada, pull, ['cy', 'dee'])
+      expect(found('review-requested:dee')).to_equal([1])
+      expect(found('user-review-requested:cy')).to_equal([1])
+      expect(found('team-review-requested:acme/writers')).to_equal([])
+      submit('cy', 'changes_requested', 'No')
+      submit('dee', 'approved', nil)
+      expect(found('review:changes-requested')).to_equal([1])
+      expect(found('review:approved')).to_equal([])
+      submit('cy', 'approved', nil)
+      submit('cy', 'commented', 'Thanks')
+      expect(found('review:approved')).to_equal([1])
+      expect(found('review:required')).to_equal([3])
+      expect(found('review-requested:cy')).to_equal([])
+      expect(found('reviewed-by:cy')).to_equal([1])
+      expect(found('involves:dee')).to_equal([1])
+      expect(found('-reviewed-by:cy is:pr')).to_equal([3])
+
+      # Only the latest result of each check counts.
+      expect(found('status:success')).to_equal([])
+      check('build', 'failure')
+      check('lint', 'pending')
+      expect(found('status:failure')).to_equal([1])
+      expect(found('status:pending')).to_equal([])
+      check('build', 'success')
+      expect(found('status:pending')).to_equal([1])
+      check('lint', 'success')
+      expect(found('status:success')).to_equal([1])
+      expect(found('status:failure')).to_equal([])
+    })
+
+    it('are listed with the status of each commit', @{
+      var add = @(name, state, more) {
+        var given = { state, context: name }
+
+        if more != nil {
+          given.extend(more)
+        }
+
+        return statuses.add(by.cy, engine, pull.head_commit, given)
+      }
+      var all = @() => statuses.of(by.ada, engine, [
+        pull.head_commit,
+      ])[pull.head_commit]
+
+      expect(statuses.combined(all())).to_be_nil()
+      add('build', 'pending', { url: 'https://ci.example.com/1' })
+      add('build', 'success')
+      add(nil, 'success')
+      expect(all().map(@(each) => [each.context, each.state]))
+          .to_equal([
+            ['build', 'success'],
+            ['default', 'success'],
+          ])
+      expect(statuses.combined(all())).to_be('success')
+      add('lint', 'pending')
+      expect(statuses.combined(all())).to_be('pending')
+      add('lint', 'error')
+      expect(statuses.combined(all())).to_be('failure')
+      expect(statuses.recent_names(by.ada, engine))
+          .to_equal(['build', 'default', 'lint'])
+      expect(statuses.listed(by.ada, engine, pull.head_commit, 1, 2).total)
+          .to_be(5)
+      expect(problems_of(@() => add('x', 'green')).keys()).to_equal(['state'])
+      expect(
+        problems_of(@() => add('x', 'success', { url: 'javascript:1' })).keys(),
+      ).to_equal(['url'])
+      expect(
+        @() => statuses.add(by.dee, engine, pull.head_commit, {
+          state: 'success',
+        }),
+      )
+          .to_raise_instance_of(Forbidden)
+      expect(@() => statuses.add(by.cy, engine, '1' * 40, { state: 'success' }))
+          .to_raise_instance_of(NotFound)
+    })
+  })
+}

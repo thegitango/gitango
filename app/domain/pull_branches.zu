@@ -1,0 +1,747 @@
+/**
+ * @module app.domain.pull_branches
+ *
+ * Commits that Gitango adds to the branch of a pull request, and new pull
+ * requests that undo or copy a merged one.
+ */
+
+import ..db
+import ..errors { Conflict, Invalid, NotFound }
+import ..git
+import ..git.merges
+import ..git.merges { MergeConflict }
+import ..git.refs
+import ..git.store
+import ..git.trees
+import ..git.writer
+import ..secrets
+import .access
+import .checks { Checks }
+import .edits
+import .emails
+import .issues
+import .merging
+import .pulls
+import .pushes
+import .review_threads
+import .reviews
+import .signatures
+
+var _BRANCHES = 'refs/heads/'
+
+# The largest file with conflicts that can be edited in the browser.
+var _LARGEST = 1048576
+
+var _MARKER = '/^(?:<{7}|={7}|>{7}|\\|{7})(?: |\$)/m'
+
+# Raises an error unless the current user can add commits to the branch.
+def _check_push(context, pull) {
+  issues.check(context, pull.issue.repository, pull.issue, 'comment')
+
+  if !pull.is_open() {
+    raise Conflict('This pull request is closed.')
+  }
+
+  if pulls.head_tip(context, pull) == nil {
+    raise Conflict('The branch ${pull.head_name()} was deleted.')
+  }
+
+  if !pulls.can_push(context, pull) {
+    access.check(context, pull.head_repository, 'write')
+
+    raise Conflict("You can't push to ${pull.head_name()}.")
+  }
+}
+
+# Runs `body` with a builder for the repository with the branch, which also has
+# the latest commit of the base branch then.
+def _build(context, pull, body) {
+  var source = pull.head_repository
+
+  pulls.bring(context, pull.issue.repository, source, pull.base_commit)
+
+  return writer.build(
+    store.path_of(context.config, source.id),
+    context.config.path('tmp', 'branch-${secrets.token()}'),
+    body,
+  )
+}
+
+# Who commits that the current user creates are from.
+def _author(context) {
+  return {
+    name: context.actor.title(),
+    email: emails.for_commits(context, context.actor),
+  }
+}
+
+# Moves the branch of a pull request.
+def _push(context, pull, builder, before, commit) {
+  if !pushes.apply(context, pull.head_repository, [
+    { ref: _BRANCHES + pull.head_branch, before, after: commit },
+  ], builder) {
+    raise Conflict(
+      'New commits were pushed to ${pull.head_name()} at the same time. Try again.',
+    )
+  }
+}
+
+/**
+ * Adds the latest commits of the base branch to the branch of a pull request.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @param dict given: `method`, which is `merge` or `rebase`, and `commit`, the
+ *    latest commit that the user has seen
+ * @returns string: the hash of the new latest commit
+ * @throws Conflict
+ */
+def update(context, pull, given: dict) {
+  _check_push(context, pull)
+
+  var method = given.get('method', 'merge')
+  var seen = given.get('commit', nil)
+
+  if method != 'merge' and method != 'rebase' {
+    raise Invalid('Select how to update the branch.', 'method')
+  }
+
+  pulls.look_again(context, pull)
+
+  var head = pulls.head_tip(context, pull)
+  var base = pull.base_commit
+
+  if seen != nil and seen != head {
+    raise Conflict(
+      'New commits were pushed to ${pull.head_name()}. Refresh the page and try again.',
+    )
+  }
+
+  return _build(context, pull, @(builder) {
+    var folder = store.path_of(context.config, pull.head_repository_id)
+
+    if merges.is_ancestor(folder, base, head, builder.env()) {
+      raise Conflict(
+        '${pull.head_name()} already has the latest commits of ${pull.base_branch}.',
+      )
+    }
+
+    var here = signatures.committer(context.config)
+    var sign = signatures.signer(context.config)
+    var now = db.now_ms()
+    var commit = nil
+
+    catch {
+      commit = method == 'rebase'
+          ? merges.rebase(folder, builder, base, head, {
+              committer: here,
+              at: now,
+              sign,
+            }).commit
+          : builder.commit({
+              tree: merges.tree_of(builder, head, base),
+              parents: [head, base],
+              author: _author(context),
+              committer: here,
+              at: now,
+              message: "Merge branch '${pull.base_branch}' into ${pull.head_branch}",
+            }, sign)
+    } as problem {
+      raise instance_of(problem, MergeConflict)
+          ? Conflict(merging.conflict_text(problem))
+          : problem
+    }
+
+    _push(context, pull, builder, head, commit)
+
+    return commit
+  })
+}
+
+# The names for the two sides in files with conflicts, instead of the hashes that
+# Git uses.
+def _with_names(text, pull, head, base) {
+  return text
+      .replace('<<<<<<< ${head}', '<<<<<<< ${pull.head_branch}', false)
+      .replace('>>>>>>> ${base}', '>>>>>>> ${pull.base_branch}', false)
+}
+
+# The files with conflicts, from the result of a merge. With `content`, the text
+# is read too.
+def _files(builder, pull, merged, head, base) {
+  var found = []
+
+  for path in merged.conflicts {
+    var stages = merged.stages.get(path, {})
+    var file = { path, can_edit: false, text: nil, why: nil }
+
+    found.append(file)
+
+    if [2, 3].some(@(number) => !stages.contains(number)) {
+      file['why'] = 'It was deleted or renamed in one of the branches.'
+      continue
+    }
+
+    if stages.values().some(
+      @(stage) => ![writer.FILE, writer.EXECUTABLE].contains(stage.mode),
+    ) {
+      file['why'] = "It isn't a regular file in one of the branches."
+      continue
+    }
+
+    var object = builder.read(['${merged.tree}:${path}'])[0]
+
+    if object == nil or object.data.length() > _LARGEST {
+      file['why'] = 'It is too large.'
+      continue
+    }
+
+    var text = object.data.to_string()
+
+    if text.to_bytes() != object.data or
+        text.contains('\x00') or
+        !text.match(_MARKER) {
+      file['why'] = 'It is a binary file.'
+      continue
+    }
+
+    file['can_edit'] = true
+    file['text'] = _with_names(text, pull, head, base)
+  }
+
+  return found
+}
+
+/**
+ * The files with conflicts, with the changes of both branches between markers.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @returns dict: `files`, a list of `{ path, can_edit, text, why }`, where `why` is
+ *    the reason if a file can't be edited in the browser, and `head` and `base`,
+ *    the commits that were merged
+ */
+def conflicts(context, pull) {
+  _check_push(context, pull)
+  pulls.look_again(context, pull)
+
+  var head = pulls.head_tip(context, pull)
+  var base = pull.base_commit
+
+  return _build(
+    context,
+    pull,
+    @(builder) => {
+      files: _files(builder, pull, builder.merge(head, base), head, base),
+      head,
+      base,
+    },
+  )
+}
+
+/**
+ * Merges the base branch into the branch of a pull request, with the conflicts
+ * solved by the user.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @param dict given: `head` and `base`, from `conflicts()`, and `files`, the text
+ *    of each file by its path
+ * @returns string: the hash of the new commit
+ * @throws Invalid
+ * @throws Conflict
+ */
+def solve(context, pull, given: dict) {
+  _check_push(context, pull)
+  pulls.look_again(context, pull)
+
+  var head = pulls.head_tip(context, pull)
+  var base = pull.base_commit
+
+  if given.get('head', nil) != head or given.get('base', nil) != base {
+    raise Conflict(
+      'New commits were pushed while you were solving the conflicts. Refresh the page and start again.',
+    )
+  }
+
+  return _build(context, pull, @(builder) {
+    var merged = builder.merge(head, base)
+    var changes = []
+
+    if merged.conflicts.is_empty() {
+      raise Conflict('There are no conflicts.')
+    }
+
+    for file in _files(builder, pull, merged, head, base) {
+      var text = given.files.get(file.path, nil)
+
+      if !file.can_edit {
+        raise Conflict(
+          "The conflicts in ${file.path} can't be solved in the browser.",
+        )
+      }
+
+      if text == nil {
+        raise Invalid('Solve the conflicts in ${file.path}.', 'files')
+      }
+
+      if text.match(_MARKER) {
+        raise Invalid('${file.path} still has conflict markers.', 'files')
+      }
+
+      # Browsers send forms with Windows line breaks.
+      if !file.text.contains('\r\n') {
+        text = text.replace('\r\n', '\n', false)
+      }
+
+      changes.append({
+        path: file.path,
+        id: builder.add(text.to_bytes()),
+        mode: merged.stages[file.path][2].mode,
+      })
+    }
+
+    var commit = builder.commit({
+      tree: builder.write_tree(merged.tree, changes),
+      parents: [head, base],
+      author: _author(context),
+      committer: signatures.committer(context.config),
+      at: db.now_ms(),
+      message: "Merge branch '${pull.base_branch}' into ${pull.head_branch}",
+    }, signatures.signer(context.config))
+
+    _push(context, pull, builder, head, commit)
+
+    return commit
+  })
+}
+
+# Replaces lines of a file. Each replacement has the new `text` for the lines
+# from `first` to `last`.
+def _with_lines(data, replacements) {
+  var starts = [0]
+  var position = data.index_of(10, 0)
+
+  while position >= 0 {
+    starts.append(position + 1)
+    position = data.index_of(10, position + 1)
+  }
+
+  # What's after the last line break is only a line if there's something.
+  if starts.last() < data.length() {
+    starts.append(data.length())
+  }
+
+  var made = bytes(0)
+  var done = 0
+
+  for each in replacements {
+    var start = starts[each.first - 1]
+    var end = starts[each.last]
+    var old = data[start, end]
+    var text = each.text
+
+    if old.length() > 1 and old[-1] == 10 and old[-2] == 13 {
+      text = text.replace('\n', '\r\n', false)
+    }
+
+    if old.is_empty() or old[-1] != 10 {
+      text = text.replace('/\r?\n$/', '')
+    }
+
+    made.extend(data[done, start])
+    made.extend(text.to_bytes())
+    done = end
+  }
+
+  made.extend(data[done,])
+
+  return made
+}
+
+# Finds the suggested changes to apply, by the path of the file.
+def _chosen(context, pull, wanted) {
+  import ..render.documents
+
+  var by_id = {}
+  var found = {}
+
+  for thread in review_threads.of(context, pull) {
+    for comment in thread.comments {
+      by_id[comment.id] = { thread, comment }
+    }
+  }
+
+  for each in wanted {
+    var entry = by_id.get(each.comment, nil)
+
+    if entry == nil {
+      raise NotFound('Comment not found.')
+    }
+
+    var thread = entry.thread
+    var texts = documents.suggestions(entry.comment.body)
+    var position = each.get('position', 0)
+
+    if position < 0 or position >= texts.length() or thread.is_on_file() {
+      raise NotFound("This comment doesn't suggest a change.")
+    }
+
+    if entry.comment.is_pending {
+      raise Conflict('Submit your review before you apply its suggestions.')
+    }
+
+    if entry.comment.applied_in != nil {
+      raise Conflict('This suggestion was already applied.')
+    }
+
+    if thread.is_outdated or thread.side != 'new' {
+      raise Conflict(
+        "This suggestion can't be applied, because the lines have changed.",
+      )
+    }
+
+    if !found.contains(thread.path) {
+      found[thread.path] = []
+    }
+
+    found[thread.path].append({
+      first: thread.start_line == nil ? thread.line : thread.start_line,
+      last: thread.line,
+      text: texts[position],
+      thread,
+      comment: entry.comment,
+    })
+  }
+
+  for path, all in found {
+    all.sort(@(one, other) => one.first - other.first)
+
+    for number in 1..(all.length()) {
+      if all[number].first <= all[number - 1].last {
+        raise Invalid(
+          'Two of these suggestions change the same lines of ${path}. Apply them one after the other.',
+          'suggestions',
+        )
+      }
+    }
+  }
+
+  return found
+}
+
+/**
+ * Adds a commit with suggested changes from comments, and resolves their
+ * conversations.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @param dict given: `suggestions`, a list with the ID of a `comment` and the
+ *    `position` of the suggestion in it, starting at 0, and the `title` and
+ *    `text` of the commit message
+ * @returns string: the hash of the new commit
+ * @throws Invalid
+ * @throws Conflict
+ */
+def apply_suggestions(context, pull, given: dict) {
+  _check_push(context, pull)
+  pulls.look_again(context, pull)
+
+  var checks = Checks(given)
+  var title = checks.line('title', 'The commit message', 250)
+  var text = checks.text('text', 'The description', 65000)
+
+  checks.done()
+
+  if given.suggestions.is_empty() {
+    raise Invalid('Select a suggestion.', 'suggestions')
+  }
+
+  var head = pulls.head_tip(context, pull)
+  var chosen = _chosen(context, pull, given.suggestions)
+  var all = []
+
+  for changes in chosen.values() {
+    all.extend(changes)
+  }
+
+  if head != pull.head_commit {
+    raise Conflict(
+      'New commits were pushed to ${pull.head_name()}. Refresh the page and try again.',
+    )
+  }
+
+  var authors = {}
+
+  for each in all {
+    var author = each.comment.author
+
+    if author != nil {
+      authors[author.id] = author
+    }
+  }
+
+  if title == nil {
+    title = all.length() > 1
+        ? 'Apply suggestions from code review'
+        : authors.is_empty()
+        ? 'Apply suggestion'
+        : 'Apply suggestion from @${authors.values()[0].name}'
+  }
+
+  var trailers = authors
+      .values()
+      .filter(@(author) => author.id != context.actor.id)
+      .map(
+        @(author) => 'Co-authored-by: ' +
+            writer.identity({
+              name: author.title(),
+              email: emails.for_commits(context, author),
+            }),
+      )
+  var message = '\n\n'.join(
+    [
+      title,
+      text == nil ? nil : text.replace('\r\n', '\n', false),
+      trailers.is_empty() ? nil : '\n'.join(trailers),
+    ].compact(),
+  )
+  var commit = _build(context, pull, @(builder) {
+    var folder = store.path_of(context.config, pull.head_repository_id)
+    var changes = []
+
+    for path, replacements in chosen {
+      var entry = trees.find(folder, head, path)
+      var old = trees.content(folder, entry.id)
+      var fresh = _with_lines(old, replacements)
+
+      if fresh != old {
+        changes.append({ path, id: builder.add(fresh), mode: entry.mode })
+      }
+    }
+
+    if changes.is_empty() {
+      raise Invalid('There are no changes to commit.')
+    }
+
+    var id = builder.commit({
+      tree: builder.write_tree(head, changes),
+      parents: [head],
+      author: _author(context),
+      committer: signatures.committer(context.config),
+      at: db.now_ms(),
+      message,
+    }, signatures.signer(context.config))
+
+    _push(context, pull, builder, head, id)
+
+    return id
+  })
+
+  db.write(context.db, @(conn) {
+    for each in all {
+      conn.update(
+        'review_comments',
+        { applied_in: commit },
+        { id: each.comment.id },
+      )
+      conn.update(
+        'review_threads',
+        { resolved_at: db.now_ms(), resolved_by: context.actor.id },
+        { id: each.thread.id, resolved_at: nil },
+      )
+    }
+
+    reviews.checked_later(context, pull.issue)
+  })
+
+  return commit
+}
+
+# A name for a new branch that doesn't exist yet.
+def _free_name(folder, wanted) {
+  var name = wanted
+  var number = 1
+
+  while refs.exists(folder, _BRANCHES + name) or
+      refs.conflict_with(folder, 'branch', name) != nil {
+    number++
+    name = '${wanted}-${number}'
+  }
+
+  return name
+}
+
+# Creates a branch with one new commit on top of another one.
+def _add_branch(context, pull, given) {
+  var repository = pull.issue.repository
+  var folder = store.path_of(context.config, repository.id)
+
+  edits.check(context, repository)
+
+  return writer.build(
+    folder,
+    context.config.path('tmp', 'branch-${secrets.token()}'),
+    @(builder) {
+      var tree = nil
+
+      catch {
+        tree = merges.tree_of(builder, given.onto, given.theirs, given.base)
+      } as problem {
+        raise instance_of(problem, MergeConflict)
+            ? Conflict(
+                '${given.failed} ${merging.conflict_text(problem)} Use Git on your computer instead: ${given.command}',
+              )
+            : problem
+      }
+
+      if tree ==
+          git.text(
+            ['rev-parse', '${given.onto}^{tree}'],
+            { folder, env: builder.env() },
+          ) {
+        raise Conflict(given.empty)
+      }
+
+      var commit = builder.commit({
+        tree,
+        parents: [given.onto],
+        author: given.author,
+        committer: signatures.committer(context.config),
+        at: db.now_ms(),
+        message: given.message,
+      }, signatures.signer(context.config))
+      var name = _free_name(folder, given.name)
+
+      if !pushes.apply(context, repository, [
+        { ref: _BRANCHES + name, before: store.NOTHING, after: commit },
+      ], builder) {
+        raise Conflict(
+          'This branch was just created by someone else. Try again.',
+        )
+      }
+
+      return name
+    },
+  )
+}
+
+def _check_merged(pull) {
+  if !pull.is_merged() {
+    raise Conflict("This pull request isn't merged.")
+  }
+}
+
+# The command that does the same with Git.
+def _command(context, pull, name) {
+  var folder = store.path_of(context.config, pull.issue.repository_id)
+  var count = git
+      .lines(
+        ['rev-list', '--parents', '--max-count=1', pull.merge_commit],
+        { folder },
+      )[0]
+      .split(' ')
+      .length()
+
+  if count > 2 {
+    return 'git ${name} -m 1 ${pull.merge_commit}'
+  }
+
+  return pull.method == 'squash'
+      ? 'git ${name} ${pull.merge_commit}'
+      : 'git ${name} ${pull.merged_onto}..${pull.merge_commit}'
+}
+
+/**
+ * Opens a pull request that undoes a merged one.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @returns Pull: the new one
+ * @throws Conflict
+ */
+def revert(context, pull) {
+  _check_merged(pull)
+
+  var issue = pull.issue
+  var base = refs.branch(
+    store.path_of(context.config, issue.repository_id),
+    pull.base_branch,
+  )
+
+  if base == nil {
+    raise Conflict('The branch ${pull.base_branch} was deleted.')
+  }
+
+  var title = 'Revert "${issue.title}"'
+  var name = _add_branch(context, pull, {
+    name: 'revert-${issue.number}-${pull.head_branch}',
+    onto: base.commit,
+    theirs: pull.merged_onto,
+    base: pull.merge_commit,
+    author: _author(context),
+    message: '${title}\n\nThis reverts pull request #${issue.number}, merged in ${pull.merge_commit}.',
+    failed: "This pull request can't be reverted automatically.",
+    empty: 'The changes of this pull request were already undone.',
+    command: _command(context, pull, 'revert'),
+  })
+
+  return pulls.create(context, issue.repository, {
+    title: title[0, title.length().min(255)],
+    body: 'Reverts #${issue.number}.',
+    base: pull.base_branch,
+    head: name,
+  })
+}
+
+/**
+ * Opens a pull request that adds the changes of a merged one to another branch,
+ * such as the one of an older release.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @param string target: the name of the branch
+ * @returns Pull: the new one
+ * @throws NotFound
+ * @throws Conflict
+ */
+def copy(context, pull, target: string) {
+  _check_merged(pull)
+
+  var issue = pull.issue
+  var base = refs.branch(
+    store.path_of(context.config, issue.repository_id),
+    target,
+  )
+
+  if base == nil {
+    raise NotFound("The branch ${target} doesn't exist.")
+  }
+
+  if target == pull.base_branch {
+    raise Invalid('${target} already has these changes.', 'branch')
+  }
+
+  var author = issue.author
+  var name = _add_branch(context, pull, {
+    name: 'cherry-pick-${issue.number}-to-${target.replace("/", "-", false)}',
+    onto: base.commit,
+    theirs: pull.merge_commit,
+    base: pull.merged_onto,
+    author: author == nil
+        ? _author(context)
+        : { name: author.title(), email: emails.for_commits(context, author) },
+    message: '${issue.title} (#${issue.number})\n\n(cherry picked from commit ${pull.merge_commit})',
+    failed: "The changes can't be added to ${target} automatically.",
+    empty: '${target} already has these changes.',
+    command: _command(context, pull, 'cherry-pick'),
+  })
+  var title = '${issue.title} (${target})'
+
+  return pulls.create(context, issue.repository, {
+    title: title.length() > 255 ? issue.title : title,
+    body: 'Adds the changes of #${issue.number} to `${target}`.',
+    base: target,
+    head: name,
+  })
+}

@@ -1,0 +1,1421 @@
+/**
+ * @module app.domain.pulls
+ *
+ * Pull requests: opening and editing them, their branches and their changes.
+ *
+ * A pull request is an issue of the kind `pull` with a `Pull`. Comments, labels
+ * and notifications are the same as for issues. The commits of a fork are
+ * copied to the repository, where `refs/pull/<number>/head` points to the
+ * latest one, so the pages read only one repository.
+ */
+
+import sql.model { Definition, Model }
+
+import ..db
+import ..errors { Conflict, Invalid, NotFound }
+import ..git
+import ..git.commits
+import ..git.diffs
+import ..git.merges
+import ..git.refs
+import ..git.store
+import ..git.trees
+import ..git.writer
+import ..secrets
+import .access
+import .accounts { Account }
+import .checks { Checks }
+import .comparison
+import .issues
+import .issues { Issue }
+import .lfs
+import .notices
+import .references
+import .repositories
+import .repositories { Repository }
+import .statuses
+import .texts
+import .timeline
+import .triage
+import .watches
+
+/**
+ * The branches and the state of a pull request.
+ */
+class Pull < Model {
+  var id
+  var issue_id
+  var base_branch
+  var head_repository_id
+
+  # The name of the owner of the branch, which stays after a fork was deleted.
+  var head_owner
+  var head_branch
+
+  # The latest commit of each branch, and the one that both have in common.
+  # They don't change anymore after the merge.
+  var base_commit
+  var head_commit
+  var start_commit
+  var is_draft = false
+
+  # Whether people with write access to the repository can push to the branch of
+  # a fork.
+  var allows_edits = false
+
+  # The number of commits and changed files, and of changed lines.
+  var commits = 0
+  var files = 0
+  var additions = 0
+  var deletions = 0
+  var pushed_by
+  var pushed_at
+
+  # The result of the status checks of the latest commit: `success`, `failure`,
+  # `pending`, or `nil` without checks.
+  var status
+
+  # The commits that were compared to find conflicts, and the paths that have
+  # some.
+  var checked_base
+  var checked_head
+  var conflicts
+  var merged_at
+  var merged_by
+
+  # How it was merged: one of `merging.METHODS`, or `push`.
+  var method
+  var merge_commit
+
+  # The latest commit of the base branch before the merge.
+  var merged_onto
+
+  # A merge that has started: `method`, `commit`, `onto` and `actor`.
+  var plan
+  var planned_at
+
+  # How to merge it as soon as it meets all requirements, or `nil`.
+  var auto_merge
+  var auto_by
+
+  /**
+   * The issue with the title, the text and the number.
+   * @type Issue
+   */
+  var issue
+
+  /**
+   * The repository with the changes. `nil` if it was deleted.
+   * @type ?Repository
+   */
+  var head_repository
+
+  /**
+   * Who merged it.
+   * @type ?Account
+   */
+  var merger
+
+  static define(model: Definition) {
+    model.table('pulls')
+    model.cast('is_draft', 'bool')
+    model.cast('allows_edits', 'bool')
+    model.cast('conflicts', 'json')
+    model.cast('plan', 'json')
+    model.cast('auto_merge', 'json')
+    model.transient(['issue'])
+    model.belongs_to('head_repository', Repository, {
+      foreign_key: 'head_repository_id',
+    })
+    model.belongs_to('merger', Account, { foreign_key: 'merged_by' })
+  }
+
+  /**
+   * @returns bool
+   */
+  is_open() {
+    return self.issue.is_open()
+  }
+
+  /**
+   * @returns bool
+   */
+  is_merged() {
+    return self.merged_at != nil
+  }
+
+  /**
+   * Whether the changes come from another repository.
+   *
+   * @returns bool
+   */
+  is_from_fork() {
+    return self.head_repository_id != self.issue.repository_id
+  }
+
+  /**
+   * The state for icons and lists.
+   *
+   * @returns string: `merged`, `closed`, `draft` or `open`
+   */
+  state() {
+    return self.is_merged()
+        ? 'merged'
+        : !self.is_open()
+        ? 'closed'
+        : self.is_draft
+        ? 'draft'
+        : 'open'
+  }
+
+  /**
+   * The name of the branch with the changes, with the owner in front of it if
+   * it's in another repository.
+   *
+   * @returns string
+   */
+  head_name() {
+    return self.is_from_fork()
+        ? '${self.head_owner}:${self.head_branch}'
+        : self.head_branch
+  }
+
+  /**
+   * The path of its page.
+   *
+   * @returns string
+   */
+  path() {
+    return self.issue.path()
+  }
+
+  /**
+   * The name that Git has for the latest commit.
+   *
+   * @returns string
+   */
+  ref() {
+    return 'refs/pull/${self.issue.number}/head'
+  }
+}
+
+/**
+ * The most commits that an event in the timeline lists.
+ *
+ * @type number
+ */
+var MOST_COMMITS = 250
+
+# How much of a commit's message an event keeps.
+var _LONGEST = 200
+
+# Where the text of new pull requests can come from, the folder for several of
+# them, and the repository with the ones for all repositories of an owner.
+var _TEMPLATES = [
+  '.gitango/PULL_REQUEST_TEMPLATE.md',
+  '.github/PULL_REQUEST_TEMPLATE.md',
+  '.github/pull_request_template.md',
+  'PULL_REQUEST_TEMPLATE.md',
+  'pull_request_template.md',
+  'docs/PULL_REQUEST_TEMPLATE.md',
+  'docs/pull_request_template.md',
+]
+var _TEMPLATE_FOLDERS = [
+  '.gitango/PULL_REQUEST_TEMPLATE',
+  '.github/PULL_REQUEST_TEMPLATE',
+  'PULL_REQUEST_TEMPLATE',
+  'docs/PULL_REQUEST_TEMPLATE',
+]
+var _SHARED = '.github'
+var _LARGEST = 65536
+
+var _BRANCHES = 'refs/heads/'
+
+# All pull requests, with what their pages need.
+def _all(context) {
+  return context.db.model(Pull).include(['head_repository.owner', 'merger'])
+}
+
+/**
+ * The pull request of an issue.
+ *
+ * @param Context context
+ * @param Issue issue: of the kind `pull`
+ * @returns Pull
+ */
+def of(context, issue) {
+  var pull = _all(context).find_by({ issue_id: issue.id })
+
+  pull.issue = issue
+  issue.pull = pull
+
+  return pull
+}
+
+/**
+ * Sets the pull requests of several issues.
+ *
+ * @param Context context
+ * @param list issues: issues of other kinds are skipped
+ */
+def attach(context, issues: list) {
+  var by_id = {}
+
+  for issue in issues {
+    if issue.kind == 'pull' {
+      by_id[issue.id] = issue
+    }
+  }
+
+  if by_id.is_empty() {
+    return
+  }
+
+  for pull in _all(context).where({ issue_id: by_id.keys() }).all() {
+    pull.issue = by_id[pull.issue_id]
+    pull.issue.pull = pull
+  }
+}
+
+/**
+ * Finds a pull request by its number.
+ *
+ * @param Context context
+ * @param Repository repository: which the current user can see
+ * @param number number
+ * @returns Pull: with the labels and assignees of its issue
+ * @throws NotFound
+ */
+def numbered(context, repository, number: number) {
+  catch {
+    return issues.numbered(context, repository, number, 'pull').pull
+  } as problem {
+    if instance_of(problem, NotFound) {
+      raise NotFound('Pull request not found.')
+    }
+
+    raise problem
+  }
+}
+
+/**
+ * Finds a pull request by the ID of its issue, without checking permissions.
+ *
+ * @param Context context
+ * @param number id
+ * @returns ?Pull
+ */
+def by_issue(context, id: number) {
+  var issue = issues.by_id(context, id)
+
+  return issue == nil or issue.kind != 'pull' ? nil : of(context, issue)
+}
+
+/**
+ * Reads a pull request again, because someone else may have changed it.
+ *
+ * @param Connection conn
+ * @param Pull pull
+ */
+def refresh(conn, pull) {
+  var issue = pull.issue
+  var repository = pull.head_repository
+
+  issues.refresh(conn, issue)
+  pull.reload(conn)
+  pull.issue = issue
+  pull.load(conn, 'merger')
+
+  if pull.head_repository_id != nil {
+    pull.head_repository = repository
+  }
+}
+
+# The folder of the repository that a pull request belongs to.
+def _folder(context, pull) {
+  return store.path_of(context.config, pull.issue.repository_id)
+}
+
+/**
+ * The latest commit of the branch with the changes.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @returns ?string: `nil` if the branch or its repository was deleted
+ */
+def head_tip(context, pull) {
+  if pull.head_repository == nil or pull.head_repository.is_deleted() {
+    return nil
+  }
+
+  var branch = refs.branch(
+    store.path_of(context.config, pull.head_repository_id),
+    pull.head_branch,
+  )
+
+  return branch == nil ? nil : branch.commit
+}
+
+/**
+ * Copies a commit and its history from a fork.
+ *
+ * @param Context context
+ * @param Repository from
+ * @param Repository to
+ * @param string commit
+ */
+def bring(context, from, to, commit: string) {
+  if from.id == to.id {
+    return
+  }
+
+  writer.build(
+    store.path_of(context.config, to.id),
+    context.config.path('tmp', 'pull-${secrets.token()}'),
+    @(builder) {
+      builder.fetch(store.path_of(context.config, from.id), commit)
+      builder.keep()
+    },
+  )
+  lfs.share(context.db, from.id, to.id)
+}
+
+/**
+ * Sets the commit that Git has for a pull request.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @param string commit
+ */
+def point(context, pull, commit: string) {
+  git.run(
+    ['update-ref', pull.ref(), commit],
+    { folder: _folder(context, pull) },
+  )
+}
+
+/**
+ * Compares two branches.
+ *
+ * @param string folder: the repository
+ * @param string base
+ * @param string head
+ * @returns dict: `start_commit`, `commits`, `files`, `additions` and `deletions`
+ */
+def measure(folder: string, base: string, head: string) {
+  var start = commits.merge_base(folder, base, head)
+
+  if start == nil {
+    start = head
+  }
+
+  var totals = diffs.totals(diffs.changes(folder, start, head))
+
+  return {
+    start_commit: start,
+    commits: commits.count(
+      folder,
+      [head],
+      {
+        not: [base],
+      },
+    ),
+    files: totals.files,
+    additions: totals.added,
+    deletions: totals.deleted,
+  }
+}
+
+/**
+ * Updates what depends on the base branch: the commit where the changes start,
+ * the totals, and the files with conflicts. Pages and merges call this, so the
+ * values are only calculated if someone needs them.
+ *
+ * @param Context context
+ * @param Pull pull
+ */
+def look_again(context, pull) {
+  if !pull.is_open() {
+    return
+  }
+
+  var folder = _folder(context, pull)
+  var base = refs.branch(folder, pull.base_branch)
+
+  # The job for this push closes it or selects another branch.
+  if base == nil {
+    return
+  }
+
+  var changes = {}
+
+  if base.commit != pull.base_commit {
+    changes = measure(folder, base.commit, pull.head_commit)
+    changes['base_commit'] = base.commit
+  }
+
+  if pull.checked_base != base.commit or pull.checked_head != pull.head_commit {
+    changes['checked_base'] = base.commit
+    changes['checked_head'] = pull.head_commit
+    changes['conflicts'] = merges.conflicts(
+      folder,
+      context.config.path('tmp', 'check-${secrets.token()}'),
+      base.commit,
+      pull.head_commit,
+    )
+  }
+
+  if changes.is_empty() {
+    return
+  }
+
+  # A push in the meantime has newer values.
+  context.db.update('pulls', changes, {
+    id: pull.id,
+    head_commit: pull.head_commit,
+    merged_at: nil,
+  })
+
+  for name in changes.keys() {
+    setprop(pull, name, changes[name])
+  }
+}
+
+/**
+ * Whether the files can't be merged automatically.
+ *
+ * @param Pull pull: after `look_again()`
+ * @returns bool
+ */
+def has_conflicts(pull) {
+  return pull.conflicts != nil and !pull.conflicts.is_empty()
+}
+
+/**
+ * The commits of a pull request, with the oldest first.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @param number skip
+ * @param number limit
+ * @returns list
+ */
+def commits_of(context, pull, skip: number, limit: number) {
+  var left = pull.commits - skip
+
+  if left <= 0 {
+    return []
+  }
+
+  # Git counts from the latest one.
+  var size = left.min(limit)
+
+  return commits
+      .log(
+        _folder(context, pull),
+        [pull.head_commit],
+        {
+          not: [pull.is_merged() ? pull.merged_onto : pull.base_commit],
+          skip: left - size,
+          limit: size,
+        },
+      )
+      .commits
+      .reverse()
+}
+
+/**
+ * A short form of commits, for an event in the timeline.
+ *
+ * @param list all
+ * @returns list
+ */
+def noted(all: list) {
+  return all
+      .take(MOST_COMMITS)
+      .map(
+        @(commit) => {
+          id: commit.id,
+          subject: commit.subject[0, commit.subject.length().min(_LONGEST)],
+          author: { name: commit.author.name, email: commit.author.email },
+        },
+      )
+}
+
+/**
+ * The texts that new pull requests can start with.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns dict: `body`, the default one or `nil`, and `named`, the others by the
+ *    name of their file
+ */
+def templates(context, repository) {
+  var found = _templates_in(context, repository)
+
+  if found.body == nil and
+      found.named.is_empty() and
+      repository.lower_name != _SHARED {
+    var shared = repositories.with_name(context, repository.owner, _SHARED)
+
+    if shared != nil and
+        (shared.visibility == 'public' or access.can(context, shared, 'read')) {
+      return _templates_in(context, shared)
+    }
+  }
+
+  return found
+}
+
+def _templates_in(context, repository) {
+  var found = { body: nil, named: {} }
+
+  if repository.is_empty() or repository.state != 'ready' {
+    return found
+  }
+
+  var folder = store.path_of(context.config, repository.id)
+  var ref = refs.branch(folder, repository.default_branch)
+
+  if ref == nil {
+    return found
+  }
+
+  var read = @(entry) => entry != nil and
+          entry.kind == 'file' and
+          entry.size <= _LARGEST
+      ? trees.content(folder, entry.id).to_string()
+      : nil
+
+  for path in _TEMPLATES {
+    found.body = read(trees.find(folder, ref.commit, path))
+
+    if found.body != nil {
+      break
+    }
+  }
+
+  for path in _TEMPLATE_FOLDERS {
+    var place = trees.find(folder, ref.commit, path)
+
+    if place != nil and place.is_folder() {
+      for entry in trees.entries(folder, place) {
+        var text = entry.name.lower().ends_with('.md') ? read(entry) : nil
+
+        if text != nil {
+          found.named[entry.name] = text
+        }
+      }
+
+      break
+    }
+  }
+
+  return found
+}
+
+/**
+ * Suggests a title and a text.
+ *
+ * @param Comparison found
+ * @param ?string template
+ * @returns dict: `title` and `body`
+ */
+def suggestion_for(found, template: ?string) {
+  var all = found.commits(0, 2).commits
+  var title = found.head.ref.name
+  var body = template == nil ? '' : template
+
+  if all.length() == 1 {
+    title = all[0].subject
+
+    if template == nil {
+      body = all[0].body
+    } else if !all[0].body.is_empty() {
+      body = all[0].body + '\n\n' + template
+    }
+  } else {
+    title = title.replace('/[-_]+/', ' ').trim()
+    title = title[0, 1].upper() + title[1,]
+  }
+
+  return { title: title[0, title.length().min(255)], body }
+}
+
+/**
+ * The open pull request for two branches.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string base
+ * @param Repository head_repository
+ * @param string head
+ * @returns ?number: its number
+ */
+def existing(context, repository, base: string, head_repository, head: string) {
+  return context.db.fetch_value(
+    'select number from issues join pulls on issue_id = issues.id ' +
+        "where repository_id = ? and state = 'open' and base_branch = ? " +
+        'and head_repository_id = ? and head_branch = ?',
+    [repository.id, base, head_repository.id, head],
+  )
+}
+
+/**
+ * Why a comparison can't become a pull request.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param Comparison found
+ * @returns ?string: `nil` if it can
+ */
+def problem_with(context, repository, found) {
+  if found.problem != nil {
+    return found.problem
+  }
+
+  if found.base.repository.id != repository.id or !found.base.ref.is_branch() {
+    return 'Choose a branch to merge the changes into.'
+  }
+
+  if !found.head.ref.is_branch() {
+    return 'Choose a branch with the changes.'
+  }
+
+  if found.head.repository.id == repository.id and
+      found.head.ref.name == found.base.ref.name {
+    return 'Choose two different branches.'
+  }
+
+  if found.start == found.head.ref.commit {
+    return 'There are no new commits in ${found.head.text}.'
+  }
+
+  var number = existing(
+    context,
+    repository,
+    found.base.ref.name,
+    found.head.repository,
+    found.head.ref.name,
+  )
+
+  return number == nil
+      ? nil
+      : 'There is already a pull request for these branches: #${number}.'
+}
+
+/**
+ * Opens a pull request.
+ *
+ * @param Context context
+ * @param Repository repository: the one to merge into
+ * @param dict given: `title`, `body`, `base`, the name of a branch, `head`, the
+ *    branch with the changes, with the owner in front of it if it's in a fork,
+ *    such as `ada:fix`, `is_draft`, `allows_edits`, and for people with triage
+ *    access, `labels`, `assignees`, `milestone` and `reviewers`, a list of names
+ *    such as `ada` or `northlight/web`
+ * @returns Pull
+ * @throws Invalid
+ */
+def create(context, repository, given: dict) {
+  issues.check(context, repository, nil, 'comment')
+
+  var checks = Checks(given)
+  var title = checks.line('title', 'The title', 255, 'Enter a title.')
+  var body = texts.read(checks, 'body', 'The description')
+
+  checks.done()
+
+  var base = given.get('base', nil)
+  var head = given.get('head', nil)
+
+  if base == nil or base.is_empty() {
+    base = repository.default_branch
+  }
+
+  if head == nil or head.is_empty() {
+    raise Invalid('Choose the branch with the changes.', 'head')
+  }
+
+  var found = comparison.open(context, repository, '${base}...${head}')
+  var problem = problem_with(context, repository, found)
+
+  if problem != nil {
+    raise Invalid(problem, 'head')
+  }
+
+  var can_triage = issues.rights(context, repository).triage
+  var chosen = triage.read_for_new(context, repository, given, can_triage)
+
+  import .reviews
+
+  var reviewers = can_triage
+      ? reviews.read_reviewers(
+          context,
+          repository,
+          given.get('reviewers', []),
+          context.actor,
+        )
+      : []
+
+  issues.take_from_limit(context)
+
+  var source = found.head.repository
+  var tip = found.head.ref.commit
+
+  bring(context, source, repository, tip)
+
+  var folder = store.path_of(context.config, repository.id)
+  var now = db.now_ms()
+  var values = measure(folder, found.base.ref.commit, tip)
+
+  values.extend({
+    base_branch: found.base.ref.name,
+    base_commit: found.base.ref.commit,
+    head_repository_id: source.id,
+    head_owner: source.owner.name,
+    head_branch: found.head.ref.name,
+    head_commit: tip,
+    status: statuses.combined(statuses.of(context, repository, [tip])[tip]),
+    is_draft: given.get('is_draft', false) == true,
+    allows_edits:
+        source.id != repository.id and
+        given.get('allows_edits', false) == true and
+        access.can(context, source, 'write'),
+    pushed_by: context.actor.id,
+    pushed_at: now,
+  })
+
+  var pull = db.write(context.db, @(conn) {
+    var issue = conn.model(Issue).create({
+      repository_id: repository.id,
+      kind: 'pull',
+      number: issues.next_number(conn, repository.id),
+      title,
+      body,
+      author_id: context.actor.id,
+      state: 'open',
+      created_at: now,
+      updated_at: now,
+    })
+    var row = values.clone()
+
+    issue.repository = repository
+    issue.author = context.actor
+    row['issue_id'] = issue.id
+
+    var pull = conn.model(Pull).create(row)
+
+    pull.issue = issue
+    pull.head_repository = source
+    issue.pull = pull
+    point(context, pull, tip)
+    triage.apply_to_new(context, issue, chosen)
+    watches.subscribe(conn, issue.id, context.actor.id, 'author')
+    timeline.add(context, issue.id, 'committed', {
+      count: pull.commits,
+      commits: noted(commits_of(context, pull, 0, MOST_COMMITS)),
+    })
+    issues.refer(context, issue, issue.body)
+    link_issues(context, issue)
+    notices.send_later(context, 'opened', issue)
+    reviews.add_requests(context, pull, reviewers)
+
+    if !pull.is_draft {
+      reviews.ask_owners(context, pull)
+    }
+
+    return pull
+  })
+
+  issues.add_details(context, [pull.issue])
+
+  return pull.issue.pull
+}
+
+/**
+ * Saves which issues a pull request closes, from its description. Call this in
+ * `db.write()` after the text has changed.
+ *
+ * @param Context context
+ * @param Issue issue: of the kind `pull`
+ */
+def link_issues(context, issue) {
+  var entries = references
+      .read(context, issue.body)
+      .issues
+      .filter(@(entry) => entry.is_closing)
+  var wanted = references
+      .issues_of(context, issue.repository, entries)
+      .compact()
+      .filter(@(target) => target.kind == 'issue')
+      .map(@(target) => target.id)
+  var known = context.db.fetch_column(
+    "select target_id from issue_links where issue_id = ? and kind = 'fixes'",
+    [issue.id],
+  )
+
+  for id in known {
+    if !wanted.contains(id) {
+      context.db.delete('issue_links', {
+        issue_id: issue.id,
+        target_id: id,
+        kind: 'fixes',
+      })
+    }
+  }
+
+  for id in wanted {
+    db.add_if_missing(context.db, 'issue_links', {
+      issue_id: issue.id,
+      target_id: id,
+      kind: 'fixes',
+      created_at: db.now_ms(),
+    })
+  }
+}
+
+# Raises an error if it's already merged or closed.
+def _check_open(pull) {
+  if pull.is_merged() {
+    raise Conflict('This pull request is already merged.')
+  }
+
+  if !pull.is_open() {
+    raise Conflict('This pull request is closed. Reopen it first.')
+  }
+}
+
+/**
+ * Selects another branch to merge into.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @param string name
+ * @throws Invalid
+ */
+def set_base(context, pull, name: string) {
+  var issue = pull.issue
+  var repository = issue.repository
+
+  issues.check(context, repository, issue, 'edit')
+  _check_open(pull)
+
+  if name == pull.base_branch {
+    return
+  }
+
+  var found = comparison.open(
+    context,
+    repository,
+    '${name}...${pull.head_commit}',
+  )
+
+  if found.base == nil or !found.base.ref.is_branch() {
+    raise Invalid("The branch ${name} doesn't exist.", 'base')
+  }
+
+  if found.problem != nil {
+    raise Invalid(found.problem, 'base')
+  }
+
+  if found.start == pull.head_commit {
+    raise Invalid(
+      '${name} already has all commits of this pull request.',
+      'base',
+    )
+  }
+
+  if !pull.is_from_fork() and name == pull.head_branch {
+    raise Invalid('Choose two different branches.', 'base')
+  }
+
+  if pull.head_repository != nil {
+    var number = existing(
+      context,
+      repository,
+      name,
+      pull.head_repository,
+      pull.head_branch,
+    )
+
+    if number != nil {
+      raise Invalid(
+        'There is already a pull request for these branches: #${number}.',
+        'base',
+      )
+    }
+  }
+
+  db.write(context.db, @(conn) {
+    change_base(context, conn, pull, name, found.base.ref.commit)
+  })
+}
+
+/**
+ * Changes the base branch without checks. Call this in `db.write()`.
+ *
+ * @param Context context
+ * @param Connection conn
+ * @param Pull pull
+ * @param string name
+ * @param string commit: its latest commit
+ */
+def change_base(context, conn, pull, name: string, commit: string) {
+  import .merge_queue
+
+  var before = pull.base_branch
+  var changes = measure(_folder(context, pull), commit, pull.head_commit)
+
+  changes.extend({ base_branch: name, base_commit: commit, auto_merge: nil })
+  merge_queue.drop(context, pull, 'base')
+  db.change(conn, pull, changes)
+  timeline.add(context, pull.issue.id, 'base_ref_changed', {
+    before,
+    after: name,
+  })
+  issues.touch(conn, pull.issue)
+}
+
+/**
+ * Turns a pull request into a draft, or marks it as ready for review.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @param bool is_draft
+ */
+def set_draft(context, pull, is_draft: bool) {
+  var issue = pull.issue
+
+  issues.check(context, issue.repository, issue, 'edit')
+  _check_open(pull)
+
+  if pull.is_draft == is_draft {
+    return
+  }
+
+  import .merge_queue
+  import .reviews
+
+  db.write(context.db, @(conn) {
+    if is_draft {
+      merge_queue.drop(context, pull, 'draft')
+    }
+
+    db.change(conn, pull, {
+      is_draft,
+      auto_merge: is_draft ? nil : pull.auto_merge,
+    })
+    timeline.add(
+      context,
+      issue.id,
+      is_draft ? 'convert_to_draft' : 'ready_for_review',
+    )
+    issues.touch(conn, issue)
+
+    if !is_draft {
+      reviews.ask_owners(context, pull)
+      notices.send_later(context, 'ready', issue)
+    }
+  })
+}
+
+/**
+ * Sets whether people with write access to the repository can push to the branch
+ * of a fork.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @param bool allows_edits
+ */
+def set_edits(context, pull, allows_edits: bool) {
+  _check_open(pull)
+
+  if pull.head_repository == nil or !pull.is_from_fork() {
+    raise Invalid("This pull request isn't from a fork.", 'allows_edits')
+  }
+
+  access.check(context, pull.head_repository, 'write')
+  db.change(context.db, pull, { allows_edits })
+}
+
+/**
+ * Whether the current user can change the branch with the changes.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @returns bool
+ */
+def can_push(context, pull) {
+  var source = pull.head_repository
+
+  if context.actor == nil or
+      source == nil or
+      source.is_archived() or
+      source.is_deleted() {
+    return false
+  }
+
+  return access.can(context, source, 'write') or
+      (pull.is_from_fork() and
+          pull.allows_edits and
+          pull.is_open() and
+          access.can(context, pull.issue.repository, 'write'))
+}
+
+/**
+ * Whether someone can push to a branch of a fork because of a pull request that
+ * allows it.
+ *
+ * @param Context context
+ * @param Repository fork
+ * @param ?string branch: `nil` for any branch
+ * @returns bool
+ */
+def allows_push(context, fork, branch: ?string) {
+  if context.actor == nil or
+      context.deploy_key != nil or
+      fork.origin_id == nil {
+    return false
+  }
+
+  var found = context.db
+      .model(Pull)
+      .where({ head_repository_id: fork.id, allows_edits: true })
+      .where("issue_id in (select id from issues where state = 'open')")
+
+  if branch != nil {
+    found = found.where({ head_branch: branch })
+  }
+
+  for pull in found.all() {
+    var issue = issues.by_id(context, pull.issue_id)
+
+    if issue != nil and access.can(context, issue.repository, 'write') {
+      return true
+    }
+  }
+
+  return false
+}
+
+/**
+ * Raises an error if a pull request can't be opened again.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @throws Conflict
+ */
+def check_reopen(context, pull) {
+  if pull.is_merged() {
+    raise Conflict("A merged pull request can't be reopened.")
+  }
+
+  if head_tip(context, pull) == nil {
+    raise Conflict(
+      "This pull request can't be reopened, because the branch ${pull.head_name()} was deleted. Restore the branch first.",
+    )
+  }
+
+  if refs.branch(_folder(context, pull), pull.base_branch) == nil {
+    raise Conflict(
+      "This pull request can't be reopened, because the branch ${pull.base_branch} was deleted.",
+    )
+  }
+
+  var number = existing(
+    context,
+    pull.issue.repository,
+    pull.base_branch,
+    pull.head_repository,
+    pull.head_branch,
+  )
+
+  if number != nil {
+    raise Conflict(
+      'There is another open pull request for these branches: #${number}.',
+    )
+  }
+}
+
+/**
+ * Follows a change of the state. Called by `issues.set_state()`.
+ *
+ * @param Context context
+ * @param Issue issue
+ */
+def state_changed(context, issue) {
+  import ..jobs.queue
+  import .merge_queue
+
+  var pull = issue.pull == nil ? of(context, issue) : issue.pull
+
+  if issue.is_open() {
+    # Commits that were pushed in the meantime aren't known yet.
+    queue.enqueue(
+      context.db,
+      'pulls.update',
+      { issue: issue.id, actor: context.actor == nil ? nil : context.actor.id },
+      { priority: 1 },
+    )
+
+    return
+  }
+
+  merge_queue.drop(context, pull, 'closed')
+
+  if pull.auto_merge != nil {
+    db.change(context.db, pull, { auto_merge: nil, auto_by: nil })
+  }
+}
+
+/**
+ * Whether the branch with the changes can be deleted: after the merge or after
+ * closing, if no other open pull request uses it.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @returns bool
+ */
+def can_delete_branch(context, pull) {
+  var source = pull.head_repository
+
+  if pull.is_open() or
+      source == nil or
+      pull.head_branch == source.default_branch or
+      !access.can(context, source, 'write') or
+      source.is_archived() {
+    return false
+  }
+
+  var tip = head_tip(context, pull)
+
+  return tip != nil and
+      tip == pull.head_commit and
+      context.db.fetch_value(
+            'select count(*) from pulls join issues on issues.id = issue_id ' +
+                "where state = 'open' and head_repository_id = ? and head_branch = ?",
+            [source.id, pull.head_branch],
+          ) ==
+          0
+}
+
+/**
+ * Deletes the branch with the changes.
+ *
+ * @param Context context
+ * @param Pull pull
+ */
+def delete_branch(context, pull) {
+  import .edits
+
+  if !can_delete_branch(context, pull) {
+    raise Conflict("The branch ${pull.head_name()} can't be deleted.")
+  }
+
+  edits.delete_branch(context, pull.head_repository, pull.head_branch)
+}
+
+/**
+ * Whether the deleted branch with the changes can be restored.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @returns bool
+ */
+def can_restore_branch(context, pull) {
+  var source = pull.head_repository
+
+  return !pull.is_open() and
+      source != nil and
+      !source.is_deleted() and
+      !source.is_archived() and
+      access.can(context, source, 'write') and
+      head_tip(context, pull) == nil
+}
+
+/**
+ * Creates the branch with the changes again.
+ *
+ * @param Context context
+ * @param Pull pull
+ */
+def restore_branch(context, pull) {
+  import .edits
+
+  if !can_restore_branch(context, pull) {
+    raise Conflict("The branch ${pull.head_name()} can't be restored.")
+  }
+
+  bring(context, pull.issue.repository, pull.head_repository, pull.head_commit)
+  edits.create_ref(
+    context,
+    pull.head_repository,
+    _BRANCHES + pull.head_branch,
+    pull.head_commit,
+  )
+}
+
+/**
+ * The pull requests that have a commit.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string commit
+ * @returns list: with the latest first
+ */
+def with_commit(context, repository, commit: string) {
+  var folder = store.path_of(context.config, repository.id)
+  var numbers = git
+      .lines(
+        [
+          'for-each-ref',
+          '--contains=${commit}',
+          '--format=%(refname)',
+          'refs/pull/*/head',
+        ],
+        { folder },
+      )
+      .map(@(ref) => ref.split('/')[2].to_number())
+  var all = context.db.model(Issue).include('author').where({
+    repository_id: repository.id,
+    kind: 'pull',
+  })
+
+  # Branches that were created later contain it too.
+  all = numbers.is_empty()
+      ? all.where('id in (select issue_id from pulls where merge_commit = ?)', [
+          commit,
+        ])
+      : all.where(
+          'number in (${", ".join(["?"] * numbers.length())}) ' +
+              'or id in (select issue_id from pulls where merge_commit = ?)',
+          numbers + [commit],
+        )
+
+  var found = all.order('id desc').limit(50).all()
+
+  for issue in found {
+    issue.repository = repository
+  }
+
+  attach(context, found)
+
+  return found.map(@(issue) => issue.pull).filter(@(pull) {
+    return pull.merge_commit == commit or
+        pull.head_commit == commit or
+        !merges.is_ancestor(folder, commit, pull.start_commit)
+  })
+}
+
+/**
+ * The number of open pull requests for each branch of a repository.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param list names: of branches
+ * @returns dict: the latest open or merged pull request by the branch with the
+ *    changes, as `Pull`
+ */
+def by_branch(context, repository, names: list) {
+  var found = {}
+
+  if names.is_empty() {
+    return found
+  }
+
+  var all = _all(context)
+      .where({ head_repository_id: repository.id, head_branch: names })
+      .order('id')
+      .all()
+  var known = issues.with_ids(context, all.map(@(pull) => pull.issue_id))
+
+  for pull in all {
+    var issue = known.get(pull.issue_id, nil)
+
+    if issue == nil or !access.can(context, issue.repository, 'read') {
+      continue
+    }
+
+    pull.issue = issue
+
+    var other = found.get(pull.head_branch, nil)
+
+    # An open one is more useful than a closed one.
+    if other == nil or pull.is_open() or !other.is_open() {
+      found[pull.head_branch] = pull
+    }
+  }
+
+  return found
+}
+
+/**
+ * Remembers that the current user has seen a file, until it changes again.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @param string path
+ * @param bool is_viewed
+ */
+def set_viewed(context, pull, path: string, is_viewed: bool) {
+  import hash
+
+  if context.actor == nil {
+    return
+  }
+
+  var key = {
+    issue_id: pull.issue.id,
+    account_id: context.actor.id,
+    path_hash: hash.sha256(path),
+  }
+
+  if !is_viewed {
+    context.db.delete('viewed_files', key)
+
+    return
+  }
+
+  var entry = trees.find(_folder(context, pull), pull.head_commit, path)
+
+  db.put(context.db, 'viewed_files', key, {
+    blob_id: entry == nil ? nil : entry.id,
+  })
+}
+
+/**
+ * The files that the current user has marked as viewed and that haven't changed
+ * since.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @param list changes: from `diffs.changes()`
+ * @returns list: paths
+ */
+def viewed(context, pull, changes: list) {
+  import hash
+
+  if context.actor == nil {
+    return []
+  }
+
+  var known = {}
+
+  for row in context.db.fetch_all(
+    'select path_hash, blob_id from viewed_files where issue_id = ? and account_id = ?',
+    [pull.issue.id, context.actor.id],
+  ) {
+    known[row.path_hash] = [row.blob_id]
+  }
+
+  return known.is_empty()
+      ? []
+      : changes
+            .filter(@(change) {
+              var entry = known.get(hash.sha256(change.path), nil)
+
+              return entry != nil and entry[0] == change.id
+            })
+            .map(@(change) => change.path)
+}

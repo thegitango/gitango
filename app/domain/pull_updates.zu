@@ -1,0 +1,503 @@
+/**
+ * @module app.domain.pull_updates
+ *
+ * What pushes mean for pull requests: new commits, merges that were done with
+ * Git, and deleted branches.
+ *
+ * The job for a push can run twice or after another push, so it always compares
+ * the pull requests with the branches as they are now.
+ */
+
+import ..db
+import ..git
+import ..git.commits
+import ..git.merges
+import ..git.refs
+import ..git.store
+import .access
+import .accounts
+import .auto_merge
+import .issues
+import .merge_queue
+import .merging
+import .notices
+import .pulls
+import .pulls { Pull }
+import .review_threads
+import .reviews
+import .statuses
+import .timeline
+
+var _BRANCHES = 'refs/heads/'
+
+def _folder(context, pull) {
+  return store.path_of(context.config, pull.issue.repository_id)
+}
+
+# The open pull requests that match some conditions.
+def _open(context, conditions, repository_id) {
+  var found = context.db
+      .model(Pull)
+      .where(conditions)
+      .where("issue_id in (select id from issues where state = 'open')")
+
+  if repository_id != nil {
+    found = found.where(
+      'issue_id in (select id from issues where repository_id = ?)',
+      [repository_id],
+    )
+  }
+
+  return found
+      .order('id')
+      .all()
+      .map(@(pull) => pulls.by_issue(context, pull.issue_id))
+      .compact()
+}
+
+/**
+ * Updates the pull requests that a push affects.
+ *
+ * @param JobContext context
+ * @param Repository repository
+ * @param Push push
+ */
+def after_push(context, repository, push) {
+  var actor = push.account_id == nil
+      ? nil
+      : accounts.find(context, push.account_id)
+  var as_actor = context.acting(actor)
+  var branches = push.refs.filter(
+    @(change) => change.ref.starts_with(_BRANCHES),
+  )
+
+  for change in branches {
+    if change.after != store.NOTHING {
+      continue
+    }
+
+    var name = change.ref[_BRANCHES.length(),]
+    var renamed = _new_name(branches, change)
+
+    if renamed != nil {
+      _renamed(as_actor, repository, name, renamed)
+    } else {
+      _deleted(as_actor, repository, name, change.before, push.id)
+    }
+
+    context.renew()
+  }
+
+  for change in branches {
+    if change.after == store.NOTHING {
+      continue
+    }
+
+    var name = change.ref[_BRANCHES.length(),]
+
+    for pull in _open(context, {
+      head_repository_id: repository.id,
+      head_branch: name,
+    }) {
+      update(as_actor, pull)
+      context.renew()
+    }
+
+    if change.before == store.NOTHING {
+      _restored(as_actor, repository, name, change.after, push.id)
+    }
+
+    _find_merged(as_actor, repository, name, change)
+    auto_merge.branch_changed(context, repository, name)
+    merge_queue.branch_changed(context, repository, name)
+    context.renew()
+  }
+}
+
+# The new name of a branch if the same push has created another one with the
+# same commit, which is how branches are renamed.
+def _new_name(branches, deleted) {
+  for change in branches {
+    if change.before == store.NOTHING and change.after == deleted.before {
+      return change.ref[_BRANCHES.length(),]
+    }
+  }
+
+  return nil
+}
+
+def _renamed(context, repository, old, name) {
+  for pull in _open(context, {
+    head_repository_id: repository.id,
+    head_branch: old,
+  }) {
+    db.write(context.db, @(conn) {
+      db.change(conn, pull, { head_branch: name })
+      timeline.add(context, pull.issue.id, 'head_ref_renamed', {
+        before: old,
+        after: name,
+      })
+    })
+  }
+
+  for pull in _open(context, { base_branch: old }, repository.id) {
+    db.write(context.db, @(conn) {
+      merge_queue.drop(context, pull, 'base')
+      db.change(conn, pull, { base_branch: name })
+      timeline.add(context, pull.issue.id, 'base_ref_changed', {
+        before: old,
+        after: name,
+      })
+    })
+  }
+}
+
+/**
+ * Compares a pull request with its branch, and adds the commits that were pushed
+ * since.
+ *
+ * @param Context context: with who pushed them
+ * @param Pull pull
+ */
+def update(context, pull) {
+  var tip = pulls.head_tip(context, pull)
+
+  if tip == nil or tip == pull.head_commit or !pull.is_open() {
+    return
+  }
+
+  var repository = pull.issue.repository
+  var folder = _folder(context, pull)
+  var base = refs.branch(folder, pull.base_branch)
+  var base_commit = base == nil ? pull.base_commit : base.commit
+  var before = {
+    head_commit: pull.head_commit,
+    start_commit: pull.start_commit,
+  }
+
+  pulls.bring(context, pull.head_repository, repository, tip)
+
+  var is_forced = !merges.is_ancestor(folder, before.head_commit, tip)
+  var values = pulls.measure(folder, base_commit, tip)
+  var new = is_forced
+      ? []
+      : commits
+            .log(
+              folder,
+              [tip],
+              {
+                not: [before.head_commit, base_commit],
+                limit: pulls.MOST_COMMITS,
+              },
+            )
+            .commits
+            .reverse()
+
+  values.extend({
+    base_commit,
+    head_commit: tip,
+    status: statuses.combined(statuses.of(context, repository, [tip])[tip]),
+    pushed_by: context.actor == nil ? nil : context.actor.id,
+    pushed_at: db.now_ms(),
+  })
+
+  db.write(context.db, @(conn) {
+    # A merge or the job of another push may have been faster.
+    if conn.update('pulls', values, {
+          id: pull.id,
+          head_commit: before.head_commit,
+          merged_at: nil,
+        }) ==
+        0 {
+      return
+    }
+
+    pulls.refresh(conn, pull)
+
+    if !pull.is_open() {
+      return
+    }
+
+    pulls.point(context, pull, tip)
+
+    if is_forced {
+      timeline.add(context, pull.issue.id, 'head_ref_force_pushed', {
+        before: before.head_commit,
+        after: tip,
+      })
+    } else {
+      timeline.add(context, pull.issue.id, 'committed', {
+        count: new.length(),
+        commits: pulls.noted(new),
+      })
+    }
+
+    review_threads.follow(context, pull, before)
+    reviews.dismiss_stale(context, pull)
+    merge_queue.drop(context, pull, 'pushed')
+
+    # Someone who can't merge must not add commits to a merge that others have
+    # agreed to.
+    if pull.auto_merge != nil and
+        (context.actor == nil or !access.can(context, repository, 'write')) {
+      auto_merge.drop(context, pull, 'pushed')
+    }
+
+    if values.commits == 0 {
+      _close(context, pull)
+
+      return
+    }
+
+    if !pull.is_draft {
+      reviews.ask_owners(context, pull)
+    }
+
+    issues.touch(conn, pull.issue)
+    notices.send_later(context, 'pushed', pull.issue, {
+      count: new.length(),
+      before: before.head_commit,
+      after: tip,
+      is_forced,
+    })
+    reviews.checked_later(context, pull.issue)
+  })
+}
+
+def _close(context, pull) {
+  if issues.set_state(context, pull.issue, 'closed') {
+    notices.send_later(context, 'closed', pull.issue)
+  }
+}
+
+# Finds the pull requests whose commits are in their base branch now.
+def _find_merged(context, repository, branch, change) {
+  var folder = store.path_of(context.config, repository.id)
+  var all = _open(context, { base_branch: branch }, repository.id)
+
+  if all.is_empty() {
+    return
+  }
+
+  var tip = refs.branch(folder, branch)
+
+  if tip == nil {
+    return
+  }
+
+  var merged = git.lines(
+    [
+      'for-each-ref',
+      '--merged=${tip.commit}',
+      '--format=%(refname)',
+      'refs/pull/*/head',
+    ],
+    { folder },
+  )
+
+  for pull in all {
+    # Gitango has merged it, or is about to.
+    if pull.plan != nil {
+      merging.complete(context, pull)
+      continue
+    }
+
+    if !merged.contains(pull.ref()) {
+      continue
+    }
+
+    var found = _merge_of(folder, pull, change, tip.commit)
+
+    merging.finish(context, pull, {
+      method: 'push',
+      commit: found.commit,
+      onto: found.onto,
+      head: pull.head_commit,
+    })
+  }
+}
+
+# The commit of a branch that added the commits of a pull request, and the one
+# before it.
+def _merge_of(folder, pull, change, tip) {
+  var before = change.before == store.NOTHING
+      ? pull.start_commit
+      : change.before
+  var steps = git.lines(
+    ['rev-list', '--first-parent', '--reverse', '${before}..${tip}', '--'],
+    { folder },
+  )
+
+  if steps.is_empty() or merges.is_ancestor(folder, pull.head_commit, before) {
+    return { commit: pull.head_commit, onto: pull.start_commit }
+  }
+
+  # All later commits have them too.
+  var low = 0
+  var high = steps.length() - 1
+
+  while low < high {
+    var middle = (low + high) // 2
+
+    if merges.is_ancestor(folder, pull.head_commit, steps[middle]) {
+      high = middle
+    } else {
+      low = middle + 1
+    }
+  }
+
+  var commit = commits.one(folder, steps[low])
+
+  return commit.is_merge()
+      ? { commit: commit.id, onto: commit.parents[0] }
+      : { commit: pull.head_commit, onto: pull.start_commit }
+}
+
+def _deleted(context, repository, name, commit, push_id) {
+  var key = 'push:${push_id}'
+
+  for pull in _open(context, {
+    head_repository_id: repository.id,
+    head_branch: name,
+  }) {
+    # Someone may have created it again.
+    if pulls.head_tip(context, pull) != nil {
+      continue
+    }
+
+    # The base branch may have its commits already, such as after a push that
+    # changed both.
+    if _is_merged(context, pull) {
+      continue
+    }
+
+    db.write(context.db, @(_conn) {
+      timeline.add(
+        context,
+        pull.issue.id,
+        'head_ref_deleted',
+        { branch: name },
+        { key },
+      )
+      _close(context, pull)
+    })
+  }
+
+  for id in _closed_with(context, repository, name, commit) {
+    timeline.add(context, id, 'head_ref_deleted', { branch: name }, { key })
+  }
+
+  for pull in _open(context, { base_branch: name }, repository.id) {
+    _lost_base(context, repository, pull, name, key)
+  }
+}
+
+def _is_merged(context, pull) {
+  var folder = _folder(context, pull)
+  var base = refs.branch(folder, pull.base_branch)
+
+  if base == nil or !merges.is_ancestor(folder, pull.head_commit, base.commit) {
+    return false
+  }
+
+  _find_merged(context, pull.issue.repository, pull.base_branch, {
+    before: pull.base_commit,
+    after: base.commit,
+  })
+
+  return true
+}
+
+# The closed pull requests that a branch was for, if it still has their commits.
+def _closed_with(context, repository, name, commit) {
+  return context.db.fetch_column(
+    'select issue_id from pulls join issues on issues.id = issue_id ' +
+        "where head_repository_id = ? and head_branch = ? and head_commit = ? and state = 'closed'",
+    [repository.id, name, commit],
+  )
+}
+
+def _restored(context, repository, name, commit, push_id) {
+  for id in _closed_with(context, repository, name, commit) {
+    if context.db.count('timeline_events', {
+          issue_id: id,
+          kind: 'head_ref_deleted',
+        }) >
+        0 {
+      timeline.add(
+        context,
+        id,
+        'head_ref_restored',
+        { branch: name },
+        { key: 'restore:${push_id}' },
+      )
+    }
+  }
+}
+
+# Pull requests on top of a merged one continue with the branch that it was
+# merged into. Others can't be merged anymore.
+def _lost_base(context, repository, pull, name, key) {
+  var folder = store.path_of(context.config, repository.id)
+
+  if refs.branch(folder, name) != nil {
+    return
+  }
+
+  var target = context.db.fetch_value(
+    'select base_branch from pulls join issues on issues.id = issue_id ' +
+        'where repository_id = ? and head_repository_id = ? and head_branch = ? ' +
+        'and merged_at is not null order by merged_at desc limit 1',
+    [repository.id, repository.id, name],
+  )
+  var base = target == nil ? nil : refs.branch(folder, target)
+
+  if base != nil and
+      !(pull.head_repository_id == repository.id and
+          pull.head_branch == target) and
+      (pull.head_repository == nil or
+          pulls.existing(
+                context,
+                repository,
+                target,
+                pull.head_repository,
+                pull.head_branch,
+              ) ==
+              nil) {
+    db.write(context.db, @(conn) {
+      pulls.change_base(context, conn, pull, target, base.commit)
+    })
+
+    return
+  }
+
+  db.write(context.db, @(_conn) {
+    timeline.add(
+      context,
+      pull.issue.id,
+      'base_ref_deleted',
+      { branch: name },
+      { key },
+    )
+    _close(context, pull)
+  })
+}
+
+/**
+ * The job that looks for new commits of a pull request after it was reopened.
+ *
+ * @param JobContext context
+ * @param dict payload: the IDs of the `issue` and the `actor`
+ */
+def update_later(context, payload: dict) {
+  var pull = pulls.by_issue(context, payload.issue)
+
+  if pull != nil and pull.is_open() {
+    update(
+      context.acting(
+        payload.actor == nil ? nil : accounts.find(context, payload.actor),
+      ),
+      pull,
+    )
+  }
+}

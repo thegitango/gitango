@@ -1,0 +1,784 @@
+/**
+ * @module app.domain.merging
+ *
+ * Merges pull requests.
+ *
+ * The new commit is saved as the plan of the pull request before the branch
+ * changes. If Gitango stops in between, `finish_later()` finds the plan and
+ * completes the merge, so a pull request can't stay open after its commits were
+ * merged.
+ */
+
+import ..db
+import ..errors { Conflict, Invalid }
+import ..git.commits
+import ..git.merges
+import ..git.merges { MergeConflict }
+import ..git.refs
+import ..git.store
+import ..git.writer
+import ..jobs.queue
+import ..secrets
+import ..words { listed }
+import .access
+import .accounts
+import .checks { Checks }
+import .emails
+import .issues
+import .notices
+import .pulls
+import .pushes
+import .requirements
+import .rule_checks
+import .signatures
+import .statuses
+import .timeline
+
+/**
+ * The ways to merge a pull request, and what each one does.
+ *
+ * @type dict
+ */
+var METHODS = {
+  merge: {
+    title: 'Create a merge commit',
+    button: 'Merge pull request',
+    about: 'All commits are added to the base branch with a merge commit.',
+  },
+  squash: {
+    title: 'Squash and merge',
+    button: 'Squash and merge',
+    about: 'The commits are combined into one commit in the base branch.',
+  },
+  rebase: {
+    title: 'Rebase and merge',
+    button: 'Rebase and merge',
+    about: 'The commits are added to the base branch one by one, without a merge commit.',
+  },
+  fast_forward: {
+    title: 'Fast forward',
+    button: 'Fast forward',
+    about: 'The base branch is moved to the latest commit. No new commits are created.',
+  },
+}
+
+# How often a merge is tried again if someone pushes at the same moment.
+var _TRIES = 4
+
+# When an interrupted merge is completed, in seconds, and how long another one
+# can't start, in milliseconds.
+var _FINISH_AFTER = 60
+var _CLAIMED_FOR = 600000
+
+# How many commits the message of a squashed commit lists.
+var _MOST = 250
+
+var _BRANCHES = 'refs/heads/'
+var _CO_AUTHOR = '/^co-authored-by:\\s*(.*?)\\s*<([^>]+)>\\s*$/i'
+
+/**
+ * Raised if a pull request doesn't meet the rules of the branch.
+ */
+class Blocked < Conflict {
+
+  /**
+   * What's missing, as from `rule_checks.preview()`.
+   * @type list
+   */
+  var problems
+
+  @new(problems: list) {
+    parent(' '.join(problems.map(@(problem) => problem.text)))
+    self.problems = problems
+  }
+}
+
+def _folder(context, pull) {
+  return store.path_of(context.config, pull.issue.repository_id)
+}
+
+# The co authors in a text, and the text without them.
+def _split_co_authors(text) {
+  var people = []
+  var lines = []
+
+  for line in text.split('\n') {
+    var found = line.trim().match(_CO_AUTHOR)
+
+    if found {
+      people.append({ name: found[1], email: found[2] })
+    } else {
+      lines.append(line)
+    }
+  }
+
+  return { people, text: '\n'.join(lines).trim() }
+}
+
+# The lines for everyone who wrote one of the commits, except for the author of
+# the new one.
+def _co_authors(context, people, author) {
+  var owners = emails.owners_of(
+    context,
+    people.map(@(person) => person.email).unique(),
+  )
+  var known = []
+  var lines = []
+
+  for person in people {
+    var address = person.email.lower()
+    var owner = owners.get(address, nil)
+    var key = owner == nil ? address : '${owner.id}'
+
+    if known.contains(key) or
+        (author != nil and owner != nil and owner.id == author.id) {
+      continue
+    }
+
+    known.append(key)
+    lines.append('Co-authored-by: ${writer.identity(person)}')
+  }
+
+  return lines
+}
+
+def _squash_message(context, pull) {
+  var issue = pull.issue
+  var repository = issue.repository
+  var all = pulls.commits_of(context, pull, 0, _MOST)
+  var parts = all.map(@(commit) => _split_co_authors(commit.body))
+  var people = []
+
+  for position, commit in all {
+    people.append({ name: commit.author.name, email: commit.author.email })
+    people.extend(parts[position].people)
+  }
+
+  var title = repository.squash_title == 'default' and all.length() == 1
+      ? all[0].subject
+      : issue.title
+  var text = ''
+
+  if repository.squash_text == 'body' {
+    text = issue.body == nil ? '' : issue.body
+  } else if repository.squash_text == 'commits' {
+    text = all.length() == 1
+        ? parts[0].text
+        : '\n\n'.join(
+            all.map(@(commit, position) {
+              var body = parts[position].text
+
+              return '* ${commit.subject}' +
+                  (body.is_empty() ? '' : '\n\n' + body)
+            }),
+          )
+  }
+
+  var lines = _co_authors(context, people, issue.author)
+
+  if !lines.is_empty() {
+    text += (text.is_empty() ? '' : '\n\n') + '\n'.join(lines)
+  }
+
+  return { title: '${title} (#${issue.number})', text }
+}
+
+/**
+ * The message of the new commit, from the settings of the repository.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @param string method: one of `METHODS`
+ * @returns ?dict: `title` and `text`, or `nil` if the merge doesn't create a
+ *    commit of its own
+ */
+def message_for(context, pull, method: string) {
+  var issue = pull.issue
+  var repository = issue.repository
+
+  if method == 'squash' {
+    return _squash_message(context, pull)
+  }
+
+  if method != 'merge' {
+    return nil
+  }
+
+  var has_title = repository.merge_title == 'title'
+
+  return {
+    title: has_title
+        ? '${issue.title} (#${issue.number})'
+        : 'Merge pull request #${issue.number} from ${pull.head_owner}/${pull.head_branch}',
+    text: repository.merge_text == 'body'
+        ? (issue.body == nil ? '' : issue.body)
+        : repository.merge_text == 'title' and !has_title
+        ? issue.title
+        : '',
+  }
+}
+
+/**
+ * The way to merge that's selected at first.
+ *
+ * @param Repository repository
+ * @param list methods: the allowed ones
+ * @returns ?string: `nil` if none is allowed
+ */
+def default_method(repository, methods: list) {
+  return methods.is_empty()
+      ? nil
+      : methods.contains(repository.merge_method)
+      ? repository.merge_method
+      : methods[0]
+}
+
+/**
+ * Whether a pull request can be merged, and what's missing.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @param ?string method: the one to check, by default the one that's selected at
+ *    first
+ * @returns dict: `state`, which is `merged`, `closed`, `draft`, `conflicts`,
+ *    `blocked` or `ready`, `problems`, as from `rule_checks.preview()`,
+ *    `can_merge`, whether the current user has write access, `can_bypass`,
+ *    `methods`, the allowed ones, `method`, `queue`, the settings of the merge
+ *    queue, if it has to be used, `behind`, the number of commits that are only
+ *    in the base branch, and `can_update`
+ */
+def state_of(context, pull, method: ?string) {
+  var issue = pull.issue
+  var repository = issue.repository
+  var found = {
+    state: pull.state(),
+    problems: [],
+    can_merge: issues.rights(context, repository, issue).moderate,
+    can_bypass: false,
+    methods: [],
+    method: nil,
+    queue: nil,
+    behind: 0,
+    can_update: false,
+  }
+
+  if !pull.is_open() {
+    return found
+  }
+
+  pulls.look_again(context, pull)
+  found['queue'] = requirements.queue_for(context, repository, pull.base_branch)
+  found['methods'] = found.queue == nil
+      ? requirements.methods_for(context, repository, pull.base_branch)
+      : [found.queue.method]
+  found['method'] = found.methods.contains(method)
+      ? method
+      : default_method(repository, found.methods)
+  found['behind'] = refs.ahead_behind(
+    _folder(context, pull),
+    pull.base_commit,
+    [pull.head_commit],
+  )[0].behind
+  found['can_update'] = found.behind > 0 and
+      repository.allows_update and
+      pulls.can_push(context, pull)
+
+  if found.method == nil {
+    found.problems.append({
+      kind: 'method',
+      text: 'The settings of this repository and the rules of ${pull.base_branch} allow no way to merge.',
+    })
+  } else {
+    var preview = rule_checks.preview(context, pull, found.method)
+
+    found['problems'] = preview.problems
+    found['can_bypass'] = found.can_merge and
+        !preview.problems.is_empty() and
+        preview.can_bypass
+  }
+
+  if found.queue != nil {
+    found['problems'] = found.problems.filter(
+      @(problem) => !requirements.NOT_FOR_QUEUE.contains(problem.kind),
+    )
+  }
+
+  found['state'] = pull.is_draft
+      ? 'draft'
+      : pulls.has_conflicts(pull)
+      ? 'conflicts'
+      : found.problems.is_empty()
+      ? 'ready'
+      : 'blocked'
+
+  return found
+}
+
+/**
+ * Creates the commits of a merge.
+ *
+ * @param Context context: the current user is the author of a merge commit
+ * @param CommitBuilder builder
+ * @param Pull pull
+ * @param dict given: `method`, `onto`, the commit to start from, `title` and
+ *    `text`, by default the ones from `message_for()`
+ * @returns string: the hash of the latest commit
+ * @throws MergeConflict
+ * @throws Conflict
+ */
+def build(context, builder, pull, given: dict) {
+  var folder = _folder(context, pull)
+  var head = pull.head_commit
+  var onto = given.onto
+  var here = signatures.committer(context.config)
+  var sign = signatures.signer(context.config)
+  var now = db.now_ms()
+
+  if merges.is_ancestor(folder, head, onto, builder.env()) {
+    raise Conflict(
+      '${pull.base_branch} already has all commits of this pull request.',
+    )
+  }
+
+  if given.method == 'fast_forward' {
+    if !merges.is_ancestor(folder, onto, head, builder.env()) {
+      raise Conflict(
+        '${pull.base_branch} has commits that are not in ${pull.head_name()}. Update the branch first.',
+      )
+    }
+
+    return head
+  }
+
+  if given.method == 'rebase' {
+    var made = merges.rebase(folder, builder, onto, head, {
+      committer: here,
+      at: now,
+      sign,
+    })
+
+    if made.commit == onto {
+      raise Conflict(
+        '${pull.base_branch} already has all changes of this pull request.',
+      )
+    }
+
+    return made.commit
+  }
+
+  var is_squash = given.method == 'squash'
+  var message = message_for(context, pull, given.method)
+  var title = given.get('title', nil) == nil ? message.title : given.title
+  var text = given.get('text', nil) == nil ? message.text : given.text
+  var author = is_squash and pull.issue.author != nil
+      ? pull.issue.author
+      : context.actor
+
+  return builder.commit({
+    tree: merges.tree_of(builder, onto, head),
+    parents: is_squash ? [onto] : [onto, head],
+    author: author == nil
+        ? here
+        : { name: author.title(), email: emails.for_commits(context, author) },
+    committer: here,
+    at: now,
+    message: text.trim().is_empty()
+        ? title
+        : title + '\n\n' + text.replace('\r\n', '\n'),
+  }, sign)
+}
+
+# Makes sure that only one merge runs at a time.
+def _claim(context, pull) {
+  var now = db.now_ms()
+
+  if context.db.exec(
+        'update pulls set planned_at = ? where id = ? and merged_at is null ' +
+            'and head_commit = ? and (planned_at is null or planned_at < ?)',
+        [now, pull.id, pull.head_commit, now - _CLAIMED_FOR],
+      ).rows_affected ==
+      0 {
+    raise Conflict('This pull request is already being merged.')
+  }
+}
+
+# Whether the commit of a plan is in the branch.
+def _has_landed(context, pull, plan) {
+  var folder = _folder(context, pull)
+  var branch = refs.branch(folder, pull.base_branch)
+
+  return branch != nil and
+      plan != nil and
+      commits.one(folder, plan.commit) != nil and
+      merges.is_ancestor(folder, plan.commit, branch.commit)
+}
+
+/**
+ * Explains why changes can't be combined.
+ *
+ * @param MergeConflict problem
+ * @returns string
+ */
+def conflict_text(problem) {
+  var paths = problem.paths.take(3)
+  var rest = problem.paths.length() - paths.length()
+  var names = rest > 0 ? paths + ['${rest} more'] : paths
+
+  if problem.commit != nil {
+    return paths.is_empty()
+        ? "The commit ${problem.commit.short()} can't be rebased."
+        : "The commit ${problem.commit.short()} can't be rebased because of conflicts in ${listed(names)}."
+  }
+
+  return 'There are conflicts in ${listed(names)}.'
+}
+
+# Reads what the user chose for the merge.
+def _read(context, pull, given, methods) {
+  var checks = Checks(given)
+  var title = checks.line('title', 'The commit message', 250)
+  var text = checks.text('text', 'The description', 65000)
+  var method = given.get('method', nil)
+
+  checks.done()
+
+  if method == nil {
+    method = default_method(pull.issue.repository, methods)
+  }
+
+  if method != nil and !METHODS.contains(method) {
+    raise Invalid('Select how to merge.', 'method')
+  }
+
+  if method == nil or !methods.contains(method) {
+    raise Conflict(
+      method == nil
+          ? 'This pull request can\'t be merged, because no way to merge is allowed.'
+          : '"${METHODS[method].title}" is not allowed for ${pull.base_branch}.',
+    )
+  }
+
+  # An empty text is different from a missing one.
+  return {
+    method,
+    title,
+    text: text == nil and given.get('text', nil) != nil ? '' : text,
+  }
+}
+
+/**
+ * Merges a pull request.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @param dict given: `method`, one of `METHODS`, `title` and `text` for the new
+ *    commit, `commit`, the latest commit that the user has seen, and `bypasses`,
+ *    whether the user wants to bypass the rules
+ * @throws Blocked if the rules of the branch don't allow it
+ * @throws Conflict if it can't be merged
+ */
+def merge(context, pull, given: dict) {
+  var issue = pull.issue
+  var repository = issue.repository
+
+  issues.check(context, repository, issue, 'moderate')
+
+  for _try in 0.._TRIES {
+    pulls.refresh(context.db, pull)
+
+    if pull.is_merged() {
+      raise Conflict('This pull request is already merged.')
+    }
+
+    if !pull.is_open() {
+      raise Conflict('This pull request is closed.')
+    }
+
+    if pull.is_draft {
+      raise Conflict(
+        "This pull request is a draft. Mark it as ready for review first.",
+      )
+    }
+
+    var seen = given.get('commit', nil)
+
+    if seen != nil and seen != pull.head_commit {
+      raise Conflict(
+        'New commits were pushed to ${pull.head_name()}. Check them before you merge.',
+      )
+    }
+
+    pulls.look_again(context, pull)
+
+    var chosen = _read(
+      context,
+      pull,
+      given,
+      given.get('bypasses', false) == true
+          ? METHODS.keys().filter(
+              @(method) => getprop(repository, 'allows_${method}'),
+            )
+          : requirements.methods_for(context, repository, pull.base_branch),
+    )
+
+    if pulls.has_conflicts(pull) {
+      raise Conflict(conflict_text(MergeConflict(pull.conflicts, nil)))
+    }
+
+    var preview = rule_checks.preview(context, pull, chosen.method)
+
+    chosen['bypasses'] = given.get('bypasses', false) == true
+
+    if !preview.problems.is_empty() and
+        !(chosen.bypasses and preview.can_bypass) {
+      raise Blocked(preview.problems)
+    }
+
+    var plan = _run(context, pull, chosen)
+
+    if plan != nil {
+      finish(context, pull, plan)
+
+      return
+    }
+  }
+
+  raise Conflict(
+    'Someone else is changing ${pull.base_branch}. Try again in a moment.',
+  )
+}
+
+# Creates the commits and changes the branch. Returns the plan, or `nil` if the
+# branch has changed in the meantime.
+def _run(context, pull, chosen) {
+  var repository = pull.issue.repository
+  var onto = pull.base_commit
+  var plan = nil
+  var is_done = false
+
+  _claim(context, pull)
+
+  catch {
+    is_done = writer.build(
+      _folder(context, pull),
+      context.config.path('tmp', 'merge-${secrets.token()}'),
+      @(builder) {
+        var values = chosen.clone()
+
+        values['onto'] = onto
+        plan = {
+          method: chosen.method,
+          commit: build(context, builder, pull, values),
+          onto,
+          head: pull.head_commit,
+          actor: context.actor.id,
+        }
+
+        db.write(context.db, @(conn) {
+          db.change(conn, pull, { plan })
+          queue.enqueue(
+            conn,
+            'pulls.finish',
+            { issue: pull.issue.id },
+            {
+              key: 'pulls.finish:${pull.issue.id}',
+              delay: _FINISH_AFTER,
+              priority: 1,
+            },
+          )
+        })
+
+        return pushes.apply(
+          context,
+          repository,
+          [
+            {
+              ref: _BRANCHES + pull.base_branch,
+              before: onto,
+              after: plan.commit,
+            },
+          ],
+          builder,
+          {
+            pulls: [pull],
+            method: chosen.method,
+            bypasses: chosen.bypasses,
+          },
+        )
+      },
+    )
+  } as problem
+
+  # Something may have failed after the branch was changed.
+  if is_done or (plan != nil and _has_landed(context, pull, plan)) {
+    return plan
+  }
+
+  context.db.update(
+    'pulls',
+    { plan: nil, planned_at: nil },
+    { id: pull.id, merged_at: nil },
+  )
+
+  if problem != nil {
+    raise instance_of(problem, MergeConflict)
+        ? Conflict(conflict_text(problem))
+        : problem
+  }
+
+  return nil
+}
+
+/**
+ * Marks a pull request as merged, closes the issues that it fixes, and deletes
+ * its branch if the repository is set up like that. Does nothing if it's already
+ * marked.
+ *
+ * @param Context context: with who merged it
+ * @param Pull pull
+ * @param dict plan: `method`, `commit`, the hash of the latest new commit, `onto`,
+ *    the latest commit before the merge, and `head`, the one of the pull request
+ * @returns bool: whether it was marked
+ */
+def finish(context, pull, plan: dict) {
+  var folder = _folder(context, pull)
+  var values = {
+    merged_at: db.now_ms(),
+    merged_by: context.actor == nil ? nil : context.actor.id,
+    method: plan.method,
+    merge_commit: plan.commit,
+    merged_onto: plan.onto,
+    plan: nil,
+    planned_at: nil,
+    auto_merge: nil,
+    auto_by: nil,
+  }
+
+  # Commits that were pushed after the merge aren't part of it.
+  values.extend(pulls.measure(folder, plan.onto, plan.head))
+  values['head_commit'] = plan.head
+  values['base_commit'] = plan.onto
+
+  var is_first = db.write(context.db, @(conn) {
+    if conn.update('pulls', values, { id: pull.id, merged_at: nil }) == 0 {
+      pulls.refresh(conn, pull)
+
+      return false
+    }
+
+    pulls.refresh(conn, pull)
+    pulls.point(context, pull, plan.head)
+    timeline.add(context, pull.issue.id, 'merged', {
+      commit: plan.commit,
+      method: plan.method,
+      base: pull.base_branch,
+    })
+    issues.set_state(context, pull.issue, 'closed', 'merged')
+    _close_fixed(context, pull)
+    notices.send_later(context, 'merged', pull.issue)
+
+    return true
+  })
+
+  if is_first {
+    _delete_branch(context, pull)
+  }
+
+  return is_first
+}
+
+# Closes the issues that the description names with a closing word.
+def _close_fixed(context, pull) {
+  var repository = pull.issue.repository
+
+  if pull.base_branch != repository.default_branch {
+    return
+  }
+
+  for id in context.db.fetch_column(
+    "select target_id from issue_links where issue_id = ? and kind = 'fixes' order by id",
+    [pull.issue.id],
+  ) {
+    var issue = issues.by_id(context, id)
+
+    # Whoever merges can close issues of the same repository.
+    if issue == nil or
+        !issue.is_open() or
+        issue.repository.is_archived() or
+        (issue.repository_id != repository.id and
+            !issues.rights(context, issue.repository, issue).close) {
+      continue
+    }
+
+    if issues.set_state(context, issue, 'closed', 'completed', {
+      pull: pull.issue.number,
+      repository_id: repository.id,
+    }) {
+      notices.send_later(context, 'closed', issue, {
+        pull: { path: repository.path(), number: pull.issue.number },
+      })
+    }
+  }
+}
+
+def _delete_branch(context, pull) {
+  if !pull.issue.repository.deletes_merged or
+      pull.is_from_fork() or
+      !pulls.can_delete_branch(context, pull) {
+    return
+  }
+
+  catch {
+    pulls.delete_branch(context, pull)
+  } as problem {
+    # The rules of the repository can protect the branch.
+    if !instance_of(problem, pushes.Rejected) and
+        !instance_of(problem, Conflict) {
+      raise problem
+    }
+  }
+}
+
+/**
+ * Completes a merge whose commits are already in the branch.
+ *
+ * @param Context context
+ * @param Pull pull: with a `plan`
+ * @returns bool: `false` if the commits aren't in the branch
+ */
+def complete(context, pull) {
+  if pull.plan == nil or !_has_landed(context, pull, pull.plan) {
+    return false
+  }
+
+  var plan = pull.plan
+  var actor = plan.actor == nil ? nil : accounts.find(context, plan.actor)
+
+  finish(context.acting(actor), pull, plan)
+
+  return true
+}
+
+/**
+ * The job that completes a merge that was interrupted.
+ *
+ * @param JobContext context
+ * @param dict payload: the ID of the `issue`
+ */
+def finish_later(context, payload: dict) {
+  var pull = pulls.by_issue(context, payload.issue)
+
+  if pull == nil or
+      pull.is_merged() or
+      pull.plan == nil or
+      complete(context, pull) {
+    return
+  }
+
+  # It was stopped before the branch changed, so it can be merged again.
+  context.db.update(
+    'pulls',
+    { plan: nil, planned_at: nil },
+    { id: pull.id, merged_at: nil, planned_at: pull.planned_at },
+  )
+}

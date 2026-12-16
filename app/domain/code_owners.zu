@@ -1,0 +1,317 @@
+/**
+ * @module app.domain.code_owners
+ *
+ * The people and teams who own files, from a `CODEOWNERS` file.
+ *
+ * Each line has a pattern and its owners, such as `/docs/ @ada @northlight/web`.
+ * The last matching line counts. The file works the same as on GitHub.
+ */
+
+import ..git.refs
+import ..git.store
+import ..git.trees
+import .access
+import .accounts { Account }
+import .emails
+import .globs
+import .teams { Team }
+
+/**
+ * Where the file can be. The first one that exists is used.
+ *
+ * @type list
+ */
+var PLACES = [
+  '.gitango/CODEOWNERS',
+  '.github/CODEOWNERS',
+  'CODEOWNERS',
+  'docs/CODEOWNERS',
+]
+
+# The largest file that's read, in bytes.
+var _LARGEST = 3145728
+
+/**
+ * Reads the lines of a file.
+ *
+ * @param string text
+ * @returns dict: `rules`, a list of `{ line, pattern, owners, match }`, where
+ *    `match` is a regular expression, and `problems`, a list of `{ line, text,
+ *    message }`
+ */
+def parse(text: string) {
+  var found = { rules: [], problems: [] }
+
+  for position, line in text.replace('\r\n', '\n', false).split('\n') {
+    var rest = line.replace('/(^|[^\\\\])#.*$/', '$1').trim()
+
+    if rest.is_empty() {
+      continue
+    }
+
+    # A space in a path is written as `\ `.
+    var words = rest.matches('/(?:\\\\.|[^\\s\\\\])+/')
+
+    if !words or words[0].is_empty() {
+      continue
+    }
+
+    var pattern = words[0][0].replace('/\\\\(.)/', '$1')
+    var owners = words[0][1,]
+    var wrong = owners.filter(
+      @(owner) => !owner.match('/^@[A-Za-z0-9-]+(?:\\/[A-Za-z0-9._-]+)?$/') and
+          !owner.match('/^[^@\\s]+@[^@\\s]+$/'),
+    )
+    var problem = nil
+
+    if pattern.starts_with('!') {
+      problem = "Patterns can't start with an exclamation mark."
+    } else if !wrong.is_empty() {
+      problem = "${wrong[0]} isn't a user, a team or an email address. Write @name, @organization/team or an email address."
+    }
+
+    if problem != nil {
+      found.problems.append({
+        line: position + 1,
+        text: line,
+        message: problem,
+      })
+      continue
+    }
+
+    found.rules.append({
+      line: position + 1,
+      pattern,
+      owners,
+      match: globs.for_path(pattern),
+    })
+  }
+
+  return found
+}
+
+/**
+ * Finds the file in a commit.
+ *
+ * @param string folder: the repository
+ * @param string commit
+ * @returns ?Entry
+ */
+def file_in(folder: string, commit: string) {
+  for path in PLACES {
+    var entry = trees.find(folder, commit, path)
+
+    if entry != nil and entry.kind == 'file' and entry.size <= _LARGEST {
+      return entry
+    }
+  }
+
+  return nil
+}
+
+/**
+ * The owners of some files.
+ *
+ * @param string folder: the repository
+ * @param string commit: the one with the `CODEOWNERS` file
+ * @param list paths
+ * @returns dict: a list of names for each path, as they're in the file, such as
+ *    `@ada`. Paths without owners are missing.
+ */
+def of(folder: string, commit: string, paths: list) {
+  var found = {}
+  var entry = paths.is_empty() ? nil : file_in(folder, commit)
+
+  if entry == nil {
+    return found
+  }
+
+  var rules = parse(trees.content(folder, entry.id).to_string()).rules.reverse()
+
+  for path in paths {
+    for rule in rules {
+      if path.match(rule.match) {
+        if !rule.owners.is_empty() {
+          found[path] = rule.owners
+        }
+
+        break
+      }
+    }
+  }
+
+  return found
+}
+
+# The teams of the organization that can write to the repository, by name.
+def _teams_in(context, repository, names) {
+  var found = {}
+
+  if names.is_empty() or !repository.owner.is_organization() {
+    return found
+  }
+
+  var start = '@${repository.owner.name.lower()}/'
+  var slugs = names
+      .map(@(name) => name.lower())
+      .filter(@(name) => name.starts_with(start))
+      .map(@(name) => name[start.length(),])
+
+  if slugs.is_empty() {
+    return found
+  }
+
+  var all = context.db.model(Team).include('organization').where({
+    org_id: repository.owner_id,
+    slug: slugs,
+  }).all()
+
+  if all.is_empty() {
+    return found
+  }
+
+  var marks = ', '.join(['?'] * all.length())
+  var ids = all.map(@(team) => team.id)
+  var levels = {}
+  var members = {}
+
+  # A team also has the access of the teams above it, and the members of the
+  # teams below it.
+  for row in context.db.fetch_all(
+    'select team_ancestors.team_id as id, level from team_repositories ' +
+        'join team_ancestors on ancestor_id = team_repositories.team_id ' +
+        'where repository_id = ? and team_ancestors.team_id in (${marks})',
+    [repository.id] + ids,
+  ) {
+    levels[row.id] = levels.get(row.id, false) or
+        access.includes(row.level, 'write')
+  }
+
+  for row in context.db.fetch_all(
+    'select ancestor_id, account_id from team_ancestors ' +
+        'join team_members on team_members.team_id = team_ancestors.team_id ' +
+        'where ancestor_id in (${marks})',
+    ids,
+  ) {
+    members.set(
+      row.ancestor_id,
+      members.get(row.ancestor_id, []) + [row.account_id],
+    )
+  }
+
+  for team in all {
+    if levels.get(team.id, false) {
+      found[start + team.slug] = {
+        team,
+        account: nil,
+        members: members.get(team.id, []).unique(),
+      }
+    }
+  }
+
+  return found
+}
+
+/**
+ * Finds the owners with write access to a repository. Others can't own files.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param list names: as in `of()`
+ * @returns dict: for each name, `account` or `team`, and `members`, the IDs of the
+ *    accounts who can approve for it. Names that don't exist are missing.
+ */
+def find(context, repository, names: list) {
+  var found = {}
+  var by_team = _teams_in(
+    context,
+    repository,
+    names.filter(@(name) => name.starts_with('@') and name.contains('/')),
+  )
+  var people = {}
+  var wanted = names
+      .filter(@(name) => name.starts_with('@') and !name.contains('/'))
+      .map(@(name) => name[1,].lower())
+
+  if !wanted.is_empty() {
+    for account in context.db.model(Account).where({
+      lower_name: wanted,
+      kind: 'person',
+      suspended_at: nil,
+    }).all() {
+      people['@' + account.lower_name] = account
+    }
+  }
+
+  for name in names {
+    if !name.starts_with('@') {
+      people[name] = emails.owner_of(context, name)
+    }
+  }
+
+  for name in names {
+    var key = name.starts_with('@') ? name.lower() : name
+    var account = people.get(key, nil)
+
+    if by_team.contains(key) {
+      found[name] = by_team[key]
+    } else if account != nil and
+        access.can(context.acting(account), repository, 'write') {
+      found[name] = {
+        team: nil,
+        account,
+        members: [account.id],
+      }
+    }
+  }
+
+  return found
+}
+
+/**
+ * The problems of the file in a branch, to show next to it.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string commit
+ * @returns list: a list of `{ path, line, text, message }`
+ */
+def problems(context, repository, commit: string) {
+  var folder = store.path_of(context.config, repository.id)
+  var entry = file_in(folder, commit)
+
+  if entry == nil {
+    return []
+  }
+
+  var text = trees.content(folder, entry.id).to_string()
+  var lines = text.split('\n')
+  var read = parse(text)
+  var found = read.problems
+  var names = []
+
+  for rule in read.rules {
+    names.extend(rule.owners)
+  }
+
+  var known = find(context, repository, names.unique())
+
+  for rule in read.rules {
+    for owner in rule.owners {
+      if !known.contains(owner) {
+        found.append({
+          line: rule.line,
+          text: lines[rule.line - 1],
+          message: "${owner} doesn't exist or doesn't have write access to this repository.",
+        })
+      }
+    }
+  }
+
+  return found.sort(@(a, b) => a.line - b.line).map(@(problem) {
+    problem['path'] = entry.path
+    problem['text'] = problem.text.trim()
+
+    return problem
+  })
+}

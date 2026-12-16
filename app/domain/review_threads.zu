@@ -1,0 +1,1017 @@
+/**
+ * @module app.domain.review_threads
+ *
+ * Conversations about the changed lines of a pull request.
+ *
+ * A conversation belongs to a line of the latest changes and follows it when
+ * new commits are pushed. If the line was changed, the conversation is outdated
+ * and only keeps the lines that it was started on.
+ */
+
+import sql.model { Definition, Model }
+
+import ..db
+import ..errors { Forbidden, Invalid, NotFound }
+import ..git
+import ..git.diffs
+import ..git.store
+import .accounts { Account }
+import .checks { Checks }
+import .issues
+import .notices
+import .reviews
+import .texts
+import .watches
+
+/**
+ * A comment in a conversation.
+ */
+class ReviewComment < Model {
+  var id
+  var thread_id
+  var issue_id
+
+  # `nil` for a reply that isn't part of a review.
+  var review_id
+  var author_id
+  var body
+
+  # `web`, `api` or `mail`.
+  var via = 'web'
+
+  # Why it's collapsed, one of `comments.HIDDEN`.
+  var hidden_as
+
+  # The commit with the suggested change, if it was applied.
+  var applied_in
+  var created_at
+  var edited_at
+
+  /**
+   * `nil` if the account was deleted.
+   * @type ?Account
+   */
+  var author
+
+  /**
+   * Whether only the author can see it, because the review isn't submitted.
+   * @type bool
+   */
+  var is_pending = false
+
+  static define(model: Definition) {
+    model.table('review_comments')
+    model.transient(['is_pending'])
+    model.belongs_to('author', Account, { foreign_key: 'author_id' })
+  }
+
+  /**
+   * The column and ID that other tables refer to it with.
+   *
+   * @returns dict
+   */
+  own_key() {
+    return { review_comment_id: self.id }
+  }
+}
+
+/**
+ * A conversation.
+ */
+class ReviewThread < Model {
+  var id
+  var issue_id
+
+  # Where it is in the latest changes. `side` is `old` for deleted lines and
+  # otherwise `new`. Without a line, it's about the whole file.
+  var path
+  var side
+  var start_line
+  var line
+  var is_outdated = false
+
+  # Where it was started, with the lines above it as a patch.
+  var commit_id
+  var first_path
+  var first_start
+  var first_line
+  var excerpt
+  var resolved_at
+  var resolved_by
+  var created_at
+
+  /**
+   * Who resolved it.
+   * @type ?Account
+   */
+  var resolver
+
+  /**
+   * The comments, with the oldest first.
+   * @type list
+   */
+  var comments = []
+
+  static define(model: Definition) {
+    model.table('review_threads')
+    model.cast('is_outdated', 'bool')
+    model.transient(['comments'])
+    model.belongs_to('resolver', Account, { foreign_key: 'resolved_by' })
+  }
+
+  /**
+   * @returns bool
+   */
+  is_resolved() {
+    return self.resolved_at != nil
+  }
+
+  /**
+   * Whether it's about a whole file.
+   *
+   * @returns bool
+   */
+  is_on_file() {
+    return self.first_line == nil
+  }
+}
+
+# How many lines an excerpt has above the ones the conversation is about, and the
+# most lines that it can be about.
+var _ABOVE = 3
+var _MOST_LINES = 500
+
+# How many lines of those an excerpt keeps.
+var _LONGEST_EXCERPT = 40
+
+# A condition for the comments that the current user can see.
+var _VISIBLE = "(review_id is null or review_id in (select id from reviews " +
+    "where state <> 'pending' or author_id = ?))"
+
+def _folder(context, pull) {
+  return store.path_of(context.config, pull.issue.repository_id)
+}
+
+# Loads the comments of some conversations. Ones without a visible comment are
+# left out.
+def _complete(context, threads) {
+  var by_id = {}
+  var actor = context.actor == nil ? 0 : context.actor.id
+
+  for thread in threads {
+    thread.comments = []
+    by_id[thread.id] = thread
+  }
+
+  if threads.is_empty() {
+    return []
+  }
+
+  var pending = context.actor == nil
+      ? []
+      : context.db.fetch_column(
+          "select id from reviews where issue_id = ? and author_id = ? and state = 'pending'",
+          [threads[0].issue_id, actor],
+        )
+
+  for comment in context.db
+      .model(ReviewComment)
+      .include('author')
+      .where({ thread_id: by_id.keys() })
+      .where(_VISIBLE, [actor])
+      .order(['created_at', 'id'])
+      .all() {
+    comment.is_pending = pending.contains(comment.review_id)
+    by_id[comment.thread_id].comments.append(comment)
+  }
+
+  return threads.filter(@(thread) => !thread.comments.is_empty())
+}
+
+/**
+ * The conversations of a pull request, with the oldest first.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @returns list: a list of `ReviewThread`
+ */
+def of(context, pull) {
+  return _complete(
+    context,
+    context.db
+        .model(ReviewThread)
+        .include('resolver')
+        .where({ issue_id: pull.issue.id })
+        .order(['created_at', 'id'])
+        .all(),
+  )
+}
+
+/**
+ * Finds a conversation.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @param number id
+ * @returns ReviewThread
+ * @throws NotFound
+ */
+def find(context, pull, id: number) {
+  var found = _complete(
+    context,
+    context.db.model(ReviewThread).include('resolver').where({
+      id,
+      issue_id: pull.issue.id,
+    }).all(),
+  )
+
+  if found.is_empty() {
+    raise NotFound('Conversation not found.')
+  }
+
+  return found[0]
+}
+
+/**
+ * Finds a comment in a repository.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param number id
+ * @returns dict: `comment`, its `thread` and its `pull`
+ * @throws NotFound
+ */
+def comment_in(context, repository, id: number) {
+  import .pulls
+
+  var comment = context.db.model(ReviewComment).find_by({ id })
+  var pull = comment == nil ? nil : pulls.by_issue(context, comment.issue_id)
+
+  if pull == nil or pull.issue.repository_id != repository.id {
+    raise NotFound('Comment not found.')
+  }
+
+  pull.issue.repository = repository
+
+  var thread = find(context, pull, comment.thread_id)
+  var found = thread.comments.filter(@(each) => each.id == id)
+
+  if found.is_empty() {
+    raise NotFound('Comment not found.')
+  }
+
+  return { comment: found[0], thread, pull }
+}
+
+/**
+ * The comments of a pull request, or of all in a repository, in pages.
+ *
+ * @param Context context
+ * @param dict given: either `pull` or `repository`, and `review`, for the ones of
+ *    a review, `order`, which is `created` or `updated`, `is_up` for the oldest
+ *    first, `since`, `page` and `size`
+ * @returns dict: `records`, `page`, `pages` and `total`
+ */
+def listed(context, given: dict) {
+  import sql { Raw }
+
+  var found = context.db.model(ReviewComment).include('author').where(
+    _VISIBLE,
+    [context.actor == nil ? 0 : context.actor.id],
+  )
+  var since = given.get('since', nil)
+  var direction = given.get('is_up', true) ? 'asc' : 'desc'
+
+  if given.get('review', nil) != nil {
+    found = found.where({ review_id: given.review.id })
+  }
+
+  found = given.get('pull', nil) != nil
+      ? found.where({ issue_id: given.pull.issue.id })
+      : found.where(
+          'issue_id in (select id from issues where repository_id = ?)',
+          [given.repository.id],
+        )
+
+  if since != nil {
+    found = found.where('created_at >= ? or edited_at >= ?', [since, since])
+  }
+
+  return found
+      .order(
+        given.get('order', 'created') == 'updated'
+            ? [
+                Raw('coalesce(edited_at, created_at) ${direction}'),
+                'id ${direction}',
+              ]
+            : ['created_at ${direction}', 'id ${direction}'],
+      )
+      .page(given.page, given.size)
+}
+
+/**
+ * Sets the conversations that each review started.
+ *
+ * @param list reviews
+ * @param list threads: from `of()`
+ */
+def assign(reviews: list, threads: list) {
+  var by_id = {}
+
+  for review in reviews {
+    review.threads = []
+    by_id[review.id] = review
+  }
+
+  for thread in threads {
+    var review = by_id.get(thread.comments[0].review_id, nil)
+
+    if review != nil {
+      review.threads.append(thread)
+    }
+  }
+}
+
+# The changed file with a path, with its sections. Returns `nil` if it isn't part
+# of the changes.
+def _change_at(folder, from, to, path, side) {
+  var found = diffs
+      .changes(folder, from, to)
+      .filter(
+        @(change) => side == 'old'
+            ? change.old_path == path or change.path == path
+            : change.path == path,
+      )
+
+  if found.is_empty() {
+    return nil
+  }
+
+  if found[0].is_binary() {
+    found[0].hunks = []
+  } else {
+    diffs.read(folder, from, to, [found[0]])
+  }
+
+  return found[0]
+}
+
+# The lines up to the ones the conversation is about, as a patch.
+def _excerpt(folder, change, side, start_line, line) {
+  var first = (start_line == nil ? line : start_line) - _ABOVE
+  var shown = []
+
+  first = first.max(line - _LONGEST_EXCERPT).max(1)
+
+  for hunk in change.hunks {
+    var position = -1
+
+    for index, each in hunk.lines {
+      if (side == 'old' ? each.old : each.new) == line {
+        position = index
+      }
+    }
+
+    if position == -1 {
+      continue
+    }
+
+    var top = position
+
+    while top > 0 {
+      var above = hunk.lines[top - 1]
+      var number = side == 'old' ? above.old : above.new
+
+      if (number != nil and number < first) or
+          position - top >= _LONGEST_EXCERPT {
+        break
+      }
+
+      top--
+    }
+
+    shown = hunk.lines[top, position + 1]
+    break
+  }
+
+  # A line that isn't near a change is the same in both versions.
+  if shown.is_empty() {
+    var id = side == 'old' ? change.old_id : change.id
+    var lines = git.objects(folder, [id])[0].data.to_string().split('\n')
+
+    for number in first..(line + 1) {
+      if number > lines.length() {
+        break
+      }
+
+      shown.append({
+        kind: ' ',
+        old: side == 'old' ? number : diffs.old_line(change, number),
+        new: side == 'old' ? diffs.new_line(change, number) : number,
+        text: lines[number - 1],
+      })
+    }
+  }
+
+  var olds = shown.map(@(each) => each.old).compact()
+  var news = shown.map(@(each) => each.new).compact()
+  var head = '@@ -${olds.is_empty() ? 0 : olds[0]},${olds.length()} ' +
+      '+${news.is_empty() ? 0 : news[0]},${news.length()} @@'
+
+  return '\n'.join(
+    [head] + shown.map(@(each) => each.kind + each.text.replace('/\\r$/', '')),
+  )
+}
+
+/**
+ * Reads the lines of an excerpt.
+ *
+ * @param string excerpt
+ * @returns list: `{ kind, old, new, text }`, as in a `Hunk`
+ */
+def lines_of(excerpt: string) {
+  var lines = excerpt.split('\n')
+  var head = lines[0].match('/^@@ -(\\d+),\\d+ \\+(\\d+),\\d+ @@/')
+
+  if !head {
+    return []
+  }
+
+  var old = head[1].to_number()
+  var new = head[2].to_number()
+
+  return lines[1,].map(@(line) {
+    var kind = line.is_empty() ? ' ' : line[0]
+    var found = {
+      kind,
+      old: kind == '+' ? nil : old,
+      new: kind == '-' ? nil : new,
+      text: line.is_empty() ? '' : line[1,],
+    }
+
+    if kind != '+' {
+      old++
+    }
+    if kind != '-' {
+      new++
+    }
+
+    return found
+  })
+}
+
+# Finds out where the lines of a conversation are after other changes. Returns
+# `path`, `start_line`, `line` and `is_outdated`.
+def _moved(folder, place, from, to) {
+  var found = {
+    path: place.path,
+    start_line: place.start_line,
+    line: place.line,
+    is_outdated: false,
+  }
+
+  if from == to {
+    return found
+  }
+
+  var change = _cached_change(folder, from, to, place.path)
+
+  if change == nil {
+    return found
+  }
+
+  if change.status == 'deleted' {
+    found['is_outdated'] = true
+  }
+
+  found['path'] = change.path
+
+  if place.line == nil {
+    return found
+  }
+
+  var first = place.start_line == nil ? place.line : place.start_line
+  var line = diffs.new_line(change, place.line)
+
+  # All of the lines have to be unchanged and still follow each other.
+  if found.is_outdated or
+      line == nil or
+      (first..(place.line)).to_list().some(
+        @(number) => diffs.new_line(change, number) !=
+            line - place.line + number,
+      ) {
+    return { path: change.path, start_line: nil, line: nil, is_outdated: true }
+  }
+
+  found['line'] = line
+
+  if place.start_line != nil {
+    found['start_line'] = line - place.line + place.start_line
+  }
+
+  return found
+}
+
+# The last comparisons, because several conversations are often in one file.
+var _known = { key: nil, changes: {} }
+
+def _cached_change(folder, from, to, path) {
+  var key = '${folder}:${from}:${to}'
+
+  if _known.key != key {
+    var changes = {}
+
+    for change in diffs.changes(folder, from, to) {
+      if change.status != 'added' and change.status != 'copied' {
+        changes[change.old_path] = change
+      }
+    }
+
+    _known.key = key
+    _known.changes = changes
+  }
+
+  var change = _known.changes.get(path, nil)
+
+  if change != nil and change.hunks == nil {
+    if change.is_binary() {
+      change.hunks = []
+    } else {
+      diffs.read(folder, from, to, [change])
+    }
+  }
+
+  return change
+}
+
+/**
+ * Moves the conversations to the new places of their lines. Call this in
+ * `db.write()` after the commits of a pull request have changed.
+ *
+ * @param Context context
+ * @param Pull pull: with the new commits
+ * @param dict before: the old `head_commit` and `start_commit`
+ */
+def follow(context, pull, before: dict) {
+  var folder = _folder(context, pull)
+
+  for thread in context.db.model(ReviewThread).where({
+    issue_id: pull.issue.id,
+    is_outdated: false,
+  }).all() {
+    var is_old = thread.side == 'old'
+    var from = is_old ? before.start_commit : before.head_commit
+    var to = is_old ? pull.start_commit : pull.head_commit
+
+    if from == to {
+      continue
+    }
+
+    db.change(context.db, thread, _moved(folder, thread, from, to))
+  }
+}
+
+# Reads the lines that a new conversation is about.
+def _place_in(context, pull, given) {
+  var folder = _folder(context, pull)
+  var from = given.get('from', nil)
+  var to = given.get('to', nil)
+  var path = given.get('path', nil)
+  var side = given.get('side', 'new')
+  var line = given.get('line', nil)
+  var start_line = given.get('start_line', nil)
+
+  if from == nil {
+    from = pull.start_commit
+  }
+
+  if to == nil {
+    to = pull.head_commit
+  }
+
+  if path == nil or path.is_empty() {
+    raise Invalid('Select a file.', 'path')
+  }
+
+  if side != 'old' and side != 'new' {
+    raise Invalid('Select a line of the old or the new version.', 'side')
+  }
+
+  # Only commits of the pull request, because someone could otherwise read ones
+  # that were removed.
+  for id in [from, to] {
+    if id != pull.start_commit and
+        id != pull.head_commit and
+        !_is_part(folder, pull, id) {
+      raise Invalid(
+        "The commit ${id} isn't part of this pull request.",
+        'commit',
+      )
+    }
+  }
+
+  var change = _change_at(folder, from, to, path, side)
+
+  if change == nil {
+    raise Invalid("${path} wasn't changed.", 'path')
+  }
+
+  if line == nil {
+    var moved = _moved(
+      folder,
+      { path: change.path, line: nil, start_line: nil },
+      to,
+      pull.head_commit,
+    )
+
+    return {
+      path: moved.path,
+      side: 'new',
+      start_line: nil,
+      line: nil,
+      is_outdated: moved.is_outdated,
+      commit_id: to,
+      first_path: change.path,
+      first_start: nil,
+      first_line: nil,
+      excerpt: '',
+    }
+  }
+
+  if start_line != nil and start_line == line {
+    start_line = nil
+  }
+
+  var id = side == 'old' ? change.old_id : change.id
+  var count = id == nil or change.is_binary()
+      ? 0
+      : git.objects(folder, [id])[0].data.to_string().split('\n').length()
+
+  if line < 1 or line > count {
+    raise Invalid("${path} doesn't have a line ${line}.", 'line')
+  }
+
+  if start_line != nil and
+      (start_line < 1 or
+          start_line > line or
+          line - start_line >= _MOST_LINES) {
+    raise Invalid(
+      'Select up to ${_MOST_LINES} lines, with the first one at the top.',
+      'start_line',
+    )
+  }
+
+  var first_path = side == 'old' ? change.old_path : change.path
+  var moved = side == 'old' and from != pull.start_commit
+      ? { path: first_path, start_line: nil, line: nil, is_outdated: true }
+      : _moved(
+          folder,
+          { path: first_path, line, start_line },
+          side == 'old' ? from : to,
+          side == 'old' ? pull.start_commit : pull.head_commit,
+        )
+
+  return {
+    path: side == 'old' ? change.path : moved.path,
+    side,
+    start_line: moved.start_line,
+    line: moved.line,
+    is_outdated: moved.is_outdated,
+    commit_id: side == 'old' ? from : to,
+    first_path,
+    first_start: start_line,
+    first_line: line,
+    excerpt: _excerpt(folder, change, side, start_line, line),
+  }
+}
+
+def _is_part(folder, pull, id) {
+  import ..git.merges
+
+  return id.match('/^[0-9a-f]{40}$/') != false and
+      git.objects(folder, [id])[0] != nil and
+      merges.is_ancestor(folder, id, pull.head_commit)
+}
+
+def _body_in(given) {
+  var checks = Checks(given)
+  var body = texts.read(checks, 'body', 'The comment', 'Enter a comment.')
+
+  checks.done()
+
+  return body
+}
+
+/**
+ * Starts a conversation.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @param dict given: `path`, `side`, which is `old` or `new`, `line` and
+ *    `start_line`, if it's about several lines, `body`, `via`, `from` and `to`,
+ *    the commits that the user was looking at, and `in_review`, to submit it
+ *    later together with other comments. Without a line, it's about the file.
+ * @returns ReviewComment
+ * @throws Invalid
+ */
+def start(context, pull, given: dict) {
+  issues.check(context, pull.issue.repository, pull.issue, 'comment')
+
+  var body = _body_in(given)
+  var place = _place_in(context, pull, given)
+
+  issues.take_from_limit(context)
+
+  return db.write(context.db, @(conn) {
+    var via = given.get('via', 'web')
+    var before = reviews.pending(context, pull)
+    var stays_pending = given.get('in_review', false) == true or before != nil
+    var review = reviews.start(context, pull, via)
+    var now = db.now_ms()
+
+    place['issue_id'] = pull.issue.id
+    place['created_at'] = now
+
+    var thread = conn.model(ReviewThread).create(place)
+    var comment = _add(conn, context, thread, review.id, body, via)
+
+    comment.is_pending = stays_pending
+
+    if !stays_pending {
+      db.change(conn, review, { state: 'commented', submitted_at: now })
+      issues.refer(context, pull.issue, body)
+      issues.touch(conn, pull.issue)
+      watches.subscribe(conn, pull.issue.id, context.actor.id, 'comment')
+      notices.send_later(context, 'reviewed', pull.issue, { review: review.id })
+      reviews.checked_later(context, pull.issue)
+    }
+
+    return comment
+  })
+}
+
+def _add(conn, context, thread, review_id, body, via) {
+  var comment = conn.model(ReviewComment).create({
+    thread_id: thread.id,
+    issue_id: thread.issue_id,
+    review_id,
+    author_id: context.actor.id,
+    body,
+    via,
+    created_at: db.now_ms(),
+  })
+
+  comment.author = context.actor
+  thread.comments.append(comment)
+
+  return comment
+}
+
+/**
+ * Answers in a conversation.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @param ReviewThread thread
+ * @param dict given: `body`, `via` and `in_review`, as in `start()`
+ * @returns ReviewComment
+ * @throws Invalid
+ */
+def reply(context, pull, thread, given: dict) {
+  issues.check(context, pull.issue.repository, pull.issue, 'comment')
+
+  var body = _body_in(given)
+  var via = given.get('via', 'web')
+
+  issues.take_from_limit(context)
+
+  return db.write(context.db, @(conn) {
+    # An answer by email doesn't wait for a review that was started on the
+    # website.
+    var stays_pending = given.get('in_review', false) == true or
+        (via != 'mail' and reviews.pending(context, pull) != nil)
+
+    # Others can't see the comments above it either.
+    if thread.comments.every(@(each) => each.is_pending) {
+      stays_pending = true
+    }
+
+    var comment = _add(
+      conn,
+      context,
+      thread,
+      stays_pending ? reviews.start(context, pull, via).id : nil,
+      body,
+      via,
+    )
+
+    comment.is_pending = stays_pending
+
+    if !stays_pending {
+      issues.refer(context, pull.issue, body)
+      issues.touch(conn, pull.issue)
+      watches.subscribe(conn, pull.issue.id, context.actor.id, 'comment')
+      notices.send_later(context, 'replied', pull.issue, { reply: comment.id })
+    }
+
+    return comment
+  })
+}
+
+/**
+ * Whether the current user can resolve conversations: the author of the pull
+ * request and people with write access.
+ *
+ * @param dict rights: from `issues.rights()`
+ * @returns bool
+ */
+def can_resolve(rights: dict) {
+  return rights.edit
+}
+
+/**
+ * Resolves a conversation, or opens it again.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @param ReviewThread thread
+ * @param bool is_resolved
+ */
+def set_resolved(context, pull, thread, is_resolved: bool) {
+  issues.check(context, pull.issue.repository, pull.issue, 'edit')
+
+  if thread.is_resolved() == is_resolved {
+    return
+  }
+
+  db.write(context.db, @(conn) {
+    thread.resolver = is_resolved ? context.actor : nil
+    db.change(conn, thread, {
+      resolved_at: is_resolved ? db.now_ms() : nil,
+      resolved_by: is_resolved ? context.actor.id : nil,
+    })
+    reviews.checked_later(context, pull.issue)
+  })
+}
+
+/**
+ * The number of conversations that aren't resolved.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @returns number
+ */
+def count_open(context, pull) {
+  return context.db.fetch_value(
+    'select count(*) from review_threads where issue_id = ? and resolved_at is null ' +
+        'and id in (select thread_id from review_comments where review_id is null or review_id in (' +
+        "select id from reviews where state <> 'pending'))",
+    [pull.issue.id],
+  )
+}
+
+/**
+ * What the current user can do with a comment.
+ *
+ * @param Context context
+ * @param dict rights: from `issues.rights()`
+ * @param ReviewComment comment
+ * @returns dict: `edit`, `delete` and `hide`
+ */
+def rights_for(context, rights: dict, comment) {
+  import .comments
+
+  var found = comments.rights_for(context, rights, comment)
+
+  if comment.is_pending {
+    found['hide'] = false
+  }
+
+  return found
+}
+
+def _check(context, pull, comment, right) {
+  var issue = pull.issue
+  var rights = issues.rights(context, issue.repository, issue)
+
+  if rights_for(context, rights, comment)[right] {
+    return
+  }
+
+  issues.check(context, issue.repository, issue, 'comment')
+
+  raise Forbidden('You can only change your own comments.')
+}
+
+/**
+ * Changes the text of a comment.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @param ReviewComment comment
+ * @param dict given: `body`
+ * @throws Invalid
+ */
+def edit(context, pull, comment, given: dict) {
+  _check(context, pull, comment, 'edit')
+
+  var body = _body_in(given)
+  var before = comment.body
+
+  if body == before {
+    return
+  }
+
+  db.write(context.db, @(conn) {
+    if comment.is_pending {
+      db.change(conn, comment, { body })
+
+      return
+    }
+
+    texts.keep_version(context, comment)
+    db.change(conn, comment, { body, edited_at: db.now_ms() })
+    issues.touch(conn, pull.issue)
+    issues.refer(context, pull.issue, body)
+    notices.send_later(context, 'edited', pull.issue, {
+      reply: comment.id,
+      before,
+    })
+  })
+}
+
+/**
+ * Checks or unchecks a task in a comment.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @param ReviewComment comment
+ * @param number position: the number of the task, starting at 0
+ * @param bool is_done
+ * @throws Conflict if there's no such task
+ */
+def set_task(context, pull, comment, position: number, is_done: bool) {
+  _check(context, pull, comment, 'edit')
+  db.write(context.db, @(conn) {
+    var body = texts.with_task(comment.body, position, is_done)
+
+    if body != comment.body {
+      texts.keep_version(context, comment)
+      db.change(conn, comment, { body, edited_at: db.now_ms() })
+    }
+  })
+}
+
+/**
+ * Hides a comment, or shows it again.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @param ReviewComment comment
+ * @param ?string reason: one of `comments.HIDDEN`, or `nil` to show it
+ * @throws Invalid
+ */
+def hide(context, pull, comment, reason: ?string) {
+  import .comments
+
+  _check(context, pull, comment, 'hide')
+
+  if reason != nil and !comments.HIDDEN.contains(reason) {
+    raise Invalid('Select a reason.', 'reason')
+  }
+
+  db.change(context.db, comment, { hidden_as: reason })
+}
+
+/**
+ * Deletes a comment, and the conversation if it was the only one.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @param ReviewComment comment
+ */
+def delete(context, pull, comment) {
+  _check(context, pull, comment, 'delete')
+  db.write(context.db, @(conn) {
+    comment.delete(conn)
+
+    if conn.count('review_comments', { thread_id: comment.thread_id }) == 0 {
+      conn.delete('review_threads', { id: comment.thread_id })
+    }
+
+    _forget_empty(conn, comment)
+    reviews.checked_later(context, pull.issue)
+  })
+}
+
+# Deletes a review that only had this comment.
+def _forget_empty(conn, comment) {
+  if comment.review_id != nil and
+      conn.count('review_comments', { review_id: comment.review_id }) == 0 {
+    conn.exec(
+      'delete from reviews where id = ? and body is null ' +
+          "and state in ('commented', 'pending')",
+      [comment.review_id],
+    )
+  }
+}

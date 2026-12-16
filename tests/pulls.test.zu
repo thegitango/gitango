@@ -1,0 +1,1140 @@
+import os
+import test { * }
+
+import ..app.domain.accounts
+import ..app.domain.auto_merge
+import ..app.domain.collaborators
+import ..app.domain.comments
+import ..app.domain.edits
+import ..app.domain.issue_links
+import ..app.domain.issues
+import ..app.domain.merging
+import ..app.domain.people
+import ..app.domain.pull_branches
+import ..app.domain.pulls
+import ..app.domain.pushes
+import ..app.domain.repositories
+import ..app.domain.reviews
+import ..app.domain.statuses
+import ..app.domain.timeline
+import ..app.errors { Conflict, Forbidden, Invalid, NotFound }
+import ..app.git
+import ..app.git.commits
+import ..app.git.refs
+import ..app.git.store
+import ..app.git.trees
+import ._support.databases { TestDatabase, label, servers }
+import ._support.people { make, problems_of, sent_mail, visitor, with_mail }
+import ._support.work { finish_jobs }
+
+for each in servers() {
+  var server = each
+
+  describe('Pull requests on ${label(server)}', @{
+    var database = nil
+    var conn = nil
+    var settings = nil
+    var by = nil
+    var engine = nil
+
+    before_all(@{
+      database = TestDatabase(server)
+      conn = database.open()
+      settings = with_mail(database, { url: 'https://git.example.com' })
+    })
+
+    after_all(@{
+      if conn != nil {
+        conn.close()
+      }
+
+      database.remove()
+    })
+
+    # Ada owns the repository, Ben can write, Cy can triage, and Dee can only
+    # read.
+    before_each(@{
+      for table in [
+        'mails',
+        'jobs',
+        'rate_limits',
+        'held_names',
+        'repositories',
+        'accounts',
+      ] {
+        conn.delete(table)
+      }
+
+      var as_visitor = visitor(conn, settings)
+
+      by = { visitor: as_visitor }
+
+      for name in ['ada', 'ben', 'cy', 'dee'] {
+        by[name] = as_visitor.acting(make(as_visitor, name))
+      }
+
+      engine = repositories.create(by.ada, {
+        name: 'engine',
+        visibility: 'public',
+        readme: true,
+      })
+      collaborators.put(by.ada, engine, by.ben.actor, 'write', by.ada.actor)
+      collaborators.put(by.ada, engine, by.cy.actor, 'triage', by.ada.actor)
+      work()
+      conn.delete('mails')
+    })
+
+    def work() {
+      finish_jobs(conn, settings)
+    }
+
+    def folder(repository) {
+      return store.path_of(
+        settings,
+        (repository == nil ? engine : repository).id,
+      )
+    }
+
+    # Changes a file in a branch, which is created if it doesn't exist.
+    def write(name, branch, path, content, more) {
+      var repository = more == nil ? engine : more.get('in', engine)
+      var is_new = refs.branch(folder(repository), branch) == nil
+      var given = {
+        branch: is_new ? repository.default_branch : branch,
+        message: 'Change ${path}',
+        changes: [
+          { path, content: content.to_bytes() },
+        ],
+      }
+
+      if is_new {
+        given['new_branch'] = branch
+      }
+
+      if more != nil {
+        given.extend(more)
+      }
+
+      var made = edits.commit(by[name], repository, given).commit
+
+      work()
+
+      return made
+    }
+
+    def tip(branch, repository) {
+      var found = refs.branch(folder(repository), branch)
+
+      return found == nil ? nil : found.commit
+    }
+
+    def open(name, head, more) {
+      var given = { title: 'Fix it', head }
+
+      if more != nil {
+        given.extend(more)
+      }
+
+      var pull = pulls.create(by[name], engine, given)
+
+      work()
+
+      return pulls.numbered(by[name], engine, pull.issue.number)
+    }
+
+    def again(pull) {
+      return pulls.numbered(by.visitor, engine, pull.issue.number)
+    }
+
+    # The kinds of the events in a timeline.
+    def events(pull) {
+      return timeline
+          .listed(by.ada, pull.issue.id, 1, 100)
+          .records
+          .map(@(event) => event.kind)
+    }
+
+    def event(pull, kind) {
+      return timeline
+          .listed(by.ada, pull.issue.id, 1, 100)
+          .records
+          .filter(@(each) => each.kind == kind)
+          .last()
+    }
+
+    def content(commit, path) {
+      var entry = trees.find(folder(), commit, path)
+
+      return entry == nil ? nil : trees.content(folder(), entry.id).to_string()
+    }
+
+    def merge(name, pull, given) {
+      merging.merge(by[name], pull, given == nil ? {} : given)
+      work()
+
+      return again(pull)
+    }
+
+    it('are opened from a branch', @{
+      var first = write('ben', 'fix', 'a.txt', 'one\n')
+
+      write('ben', 'fix', 'b.txt', 'two\nthree\n')
+
+      var pull = open('ben', 'fix', { body: 'See #1.' })
+
+      expect([pull.issue.number, pull.issue.kind, pull.issue.title])
+          .to_equal([1, 'pull', 'Fix it'])
+      expect([pull.base_branch, pull.head_branch, pull.state()])
+          .to_equal(['main', 'fix', 'open'])
+      expect([pull.commits, pull.files, pull.additions, pull.deletions])
+          .to_equal([2, 2, 3, 0])
+      expect([pull.base_commit, pull.head_commit, pull.start_commit])
+          .to_equal([tip('main'), tip('fix'), tip('main')])
+      expect(pull.path()).to_be('/ada/engine/pull/1')
+      expect(refs.id_of(folder(), 'refs/pull/1/head')).to_be(tip('fix'))
+
+      var all = pulls.commits_of(by.ben, pull, 0, 10)
+
+      expect(all.map(@(commit) => commit.subject))
+          .to_equal(['Change a.txt', 'Change b.txt'])
+      expect(all[0].id).to_be(first)
+      expect(pulls.commits_of(by.ben, pull, 1, 10).length()).to_be(1)
+      expect(events(pull)).to_equal(['committed'])
+      expect(event(pull, 'committed').details.count).to_be(2)
+    })
+
+    it('need different branches with new commits', @{
+      var problem_with = @(given) => problems_of(
+        @() => open('ben', given.head, given),
+      )['head']
+
+      expect(problem_with({ head: '' }))
+          .to_be('Choose the branch with the changes.')
+      expect(problem_with({ head: 'main' }))
+          .to_be('Choose two different branches.')
+      expect(problem_with({ head: 'nothing' })).to_contain('nothing')
+      edits.create_branch(by.ben, engine, { name: 'same' })
+      expect(problem_with({ head: 'same' })).to_contain('no new commits')
+      write('ben', 'fix', 'a.txt', 'one\n')
+      expect(problem_with({ head: tip('fix') }))
+          .to_be('Choose a branch with the changes.')
+      open('ben', 'fix')
+      expect(problem_with({ head: 'fix' }))
+          .to_contain('already a pull request for these branches: #1')
+      expect(problems_of(@() => open('ben', 'fix', { title: ' ' })))
+          .to_equal({ title: 'Enter a title.' })
+    })
+
+    it('can be opened by everyone who can read the repository', @{
+      write('ben', 'fix', 'a.txt', 'one\n')
+
+      var pull = open('dee', 'fix', {
+        labels: ['bug'],
+        reviewers: ['ben'],
+        assignees: ['ben'],
+      })
+
+      # Only people with triage access can choose these.
+      expect(pull.issue.labels).to_equal([])
+      expect(reviews.requests_of(by.dee, pull)).to_equal([])
+      expect(
+        @() => pulls.create(by.visitor, engine, { title: 'x', head: 'fix' }),
+      ).to_raise()
+    })
+
+    it('follow their branch', @{
+      var first = write('ben', 'fix', 'a.txt', 'one\n')
+      var pull = open('ben', 'fix')
+
+      conn.delete('mails')
+      write('ada', 'fix', 'a.txt', 'one\ntwo\n')
+      pull = again(pull)
+      expect([pull.commits, pull.additions, pull.head_commit])
+          .to_equal([2, 2, tip('fix')])
+      expect(pull.pushed_by).to_be(by.ada.actor.id)
+      expect(events(pull)).to_equal(['committed', 'committed'])
+      expect(event(pull, 'committed').details.commits.length()).to_be(1)
+      expect(refs.id_of(folder(), 'refs/pull/1/head')).to_be(tip('fix'))
+
+      var mail = sent_mail(conn)
+
+      expect(mail.map(@(each) => each.recipient)).to_equal(['ben@example.com'])
+      expect(mail[0].body_text).to_contain('ada pushed 1 commit to fix.')
+
+      # Removing the last commit is a force push.
+      var before = tip('fix')
+
+      edits.update_ref(by.ben, engine, 'refs/heads/fix', first, true)
+      work()
+      pull = again(pull)
+      expect([pull.commits, pull.head_commit]).to_equal([1, first])
+      expect(event(pull, 'head_ref_force_pushed').details)
+          .to_equal({ before, after: first })
+    })
+
+    it('are closed when nothing is left of their branch', @{
+      write('ben', 'fix', 'a.txt', 'one\n')
+
+      var pull = open('ben', 'fix')
+
+      edits.update_ref(by.ben, engine, 'refs/heads/fix', tip('main'), true)
+      work()
+      expect(again(pull).state()).to_be('closed')
+    })
+
+    for each in ['merge', 'squash', 'rebase'] {
+      var method = each
+
+      it('can be merged with ${method}', @{
+        write('ben', 'fix', 'a.txt', 'one\n')
+        write('ben', 'fix', 'b.txt', 'two\n')
+
+        var pull = open('ben', 'fix', { body: 'A longer text.' })
+        var base = write('ada', 'main', 'c.txt', 'three\n')
+        var head = tip('fix')
+
+        pull = merge('ada', pull, { method, commit: head })
+
+        var commit = commits.one(folder(), tip('main'))
+        var parents = {
+          merge: [base, head],
+          squash: [base],
+        }
+
+        expect([pull.state(), pull.method]).to_equal(['merged', method])
+        expect([pull.merge_commit, pull.merged_onto])
+            .to_equal([commit.id, base])
+        expect(pull.merger.name).to_be('ada')
+        expect([pull.issue.state, pull.issue.reason])
+            .to_equal(['closed', 'merged'])
+        expect([pull.commits, pull.files]).to_equal([2, 2])
+        expect(pulls.commits_of(by.ada, pull, 0, 10).length()).to_be(2)
+
+        for path, text in { 'a.txt': 'one', 'b.txt': 'two', 'c.txt': 'three' } {
+          expect(content(commit.id, path)).to_be(text + '\n')
+        }
+
+        if parents.contains(method) {
+          expect(commit.parents).to_equal(parents[method])
+        }
+
+        using method {
+          when 'merge' {
+            expect(commit.message())
+                .to_be('Merge pull request #1 from ada/fix\n\nFix it')
+            expect(commit.author.name).to_be('ada')
+          }
+
+          when 'squash' {
+            expect(commit.message())
+                .to_be('Fix it (#1)\n\n* Change a.txt\n\n* Change b.txt')
+            expect(commit.author.name).to_be('ben')
+          }
+
+          when 'rebase' {
+            var old = commits.one(folder(), head)
+
+            expect(commit.message()).to_be(old.message())
+            expect(commit.author).to_equal(old.author)
+            expect(commit.signature).not.to_be_nil()
+            expect(commits.one(folder(), commit.parents[0]).parents)
+                .to_equal([base])
+          }
+        }
+
+        expect(events(pull)).to_equal(['committed', 'merged', 'closed'])
+        expect(event(pull, 'merged').details)
+            .to_equal({ commit: commit.id, method, base: 'main' })
+        expect(@() => merging.merge(by.ada, pull, {}))
+            .to_raise_instance_of(Conflict)
+        expect(@() => issues.reopen(by.ada, pull.issue))
+            .to_raise_instance_of(Conflict)
+      })
+    }
+
+    it('can be merged by moving the branch', @{
+      repositories.edit(by.ada, engine, { allows_fast_forward: true })
+      write('ben', 'fix', 'a.txt', 'one\n')
+
+      var pull = open('ben', 'fix')
+      var head = tip('fix')
+
+      pull = merge('ben', pull, { method: 'fast_forward' })
+      expect([tip('main'), pull.merge_commit]).to_equal([head, head])
+      expect(pull.state()).to_be('merged')
+
+      # Not if the base branch has other commits.
+      write('ben', 'other', 'b.txt', 'two\n')
+      pull = open('ben', 'other')
+      write('ada', 'main', 'c.txt', 'three\n')
+      expect(@() => merging.merge(by.ben, pull, { method: 'fast_forward' }))
+          .to_raise_instance_of(Conflict)
+      expect(again(pull).state()).to_be('open')
+      expect(again(pull).planned_at).to_be_nil()
+    })
+
+    it('only merge what the user has seen', @{
+      var seen = write('ben', 'fix', 'a.txt', 'one\n')
+      var pull = open('ben', 'fix')
+
+      write('ben', 'fix', 'a.txt', 'two\n')
+      expect(@() => merging.merge(by.ada, pull, { commit: seen }))
+          .to_raise_instance_of(Conflict)
+      expect(again(pull).state()).to_be('open')
+    })
+
+    it('use the text that the user enters', @{
+      write('ben', 'fix', 'a.txt', 'one\n')
+
+      var pull = open('ben', 'fix')
+
+      merge('ada', pull, {
+        method: 'squash',
+        title: 'A better title',
+        text: 'And\r\ntext',
+      })
+      expect(commits.one(folder(), tip('main')).message())
+          .to_be('A better title\n\nAnd\ntext')
+      write('ben', 'next', 'b.txt', 'two\n')
+      merge('ada', open('ben', 'next'), {
+        method: 'squash',
+        title: 'Only a title',
+        text: '',
+      })
+      expect(commits.one(folder(), tip('main')).message()).to_be('Only a title')
+    })
+
+    it('keep everyone who worked on them as co authors', @{
+      write('ben', 'fix', 'a.txt', 'one\n')
+      write('ada', 'fix', 'b.txt', 'two\n', {
+        description: 'Because.\n\nCo-authored-by: Dee <dee@example.com>\nCo-authored-by: Ben <ben@example.com>',
+      })
+      write('ada', 'fix', 'c.txt', 'two\n')
+
+      var pull = open('ben', 'fix')
+      var message = merging.message_for(by.ada, pull, 'squash')
+
+      expect(message.title).to_be('Fix it (#1)')
+      expect(message.text).to_match(
+        '/^\\* Change a\\.txt\\n\\n\\* Change b\\.txt\\n\\nBecause\\.\\n\\n\\* Change c\\.txt\\n\\nCo-authored-by: ada <[^>]+>\\nCo-authored-by: Dee <dee@example.com>$/',
+      )
+    })
+
+    it('start messages like the settings say', @{
+      write('ben', 'fix', 'a.txt', 'one\n')
+
+      var pull = open('ben', 'fix', { body: 'The text.' })
+      var with = @(given, method) {
+        repositories.edit(by.ada, engine, given)
+        pull.issue.repository = repositories.by_id(by.ada, engine.id)
+
+        var found = merging.message_for(by.ada, pull, method)
+
+        return [found.title, found.text]
+      }
+
+      expect(with({ merge_title: 'title', merge_text: 'body' }, 'merge'))
+          .to_equal(['Fix it (#1)', 'The text.'])
+      expect(with({ merge_title: 'default', merge_text: 'blank' }, 'merge'))
+          .to_equal(['Merge pull request #1 from ada/fix', ''])
+
+      # A single commit keeps its own message.
+      expect(with({}, 'squash')).to_equal(['Change a.txt (#1)', ''])
+      expect(with({ squash_title: 'title', squash_text: 'body' }, 'squash'))
+          .to_equal(['Fix it (#1)', 'The text.'])
+      expect(merging.message_for(by.ada, pull, 'rebase')).to_be_nil()
+    })
+
+    it('can only be merged in allowed ways', @{
+      write('ben', 'fix', 'a.txt', 'one\n')
+
+      var pull = open('ben', 'fix')
+
+      repositories.edit(by.ada, engine, {
+        allows_merge: false,
+        allows_rebase: false,
+      })
+      engine = repositories.by_id(by.ada, engine.id)
+      expect(engine.merge_method).to_be('squash')
+      pull = again(pull)
+      expect(merging.state_of(by.ada, pull).methods).to_equal(['squash'])
+      expect(@() => merging.merge(by.ada, pull, { method: 'merge' }))
+          .to_raise_instance_of(Conflict)
+      expect(
+        problems_of(
+          @() => repositories.edit(by.ada, engine, { allows_squash: false }),
+        ),
+      )
+          .to_equal({ merge_method: 'Select at least one way to merge.' })
+      expect(merge('ada', pull).method).to_be('squash')
+    })
+
+    it('need write access to be merged', @{
+      write('ben', 'fix', 'a.txt', 'one\n')
+
+      var pull = open('cy', 'fix')
+
+      for name in ['cy', 'dee'] {
+        expect(@() => merging.merge(by[name], again(pull), {}))
+            .to_raise_instance_of(Forbidden)
+        expect(merging.state_of(by[name], again(pull)).can_merge).to_be_false()
+      }
+
+      expect(merging.state_of(by.ben, again(pull)).can_merge).to_be_true()
+    })
+
+    it('show conflicts and solve them', @{
+      write('ada', 'main', 'a.txt', 'one\ntwo\nthree\n')
+      write('ada', 'main', 'b.txt', 'one\n')
+      write('ben', 'fix', 'a.txt', 'one\nFIX\nthree\n')
+
+      var pull = open('ben', 'fix')
+
+      expect(merging.state_of(by.ada, pull).state).to_be('ready')
+      write('ada', 'main', 'a.txt', 'one\nMAIN\nthree\n')
+      pull = again(pull)
+
+      var state = merging.state_of(by.ada, pull)
+
+      expect([state.state, state.behind]).to_equal(['conflicts', 1])
+      expect(pull.conflicts).to_equal(['a.txt'])
+      expect(@() => merging.merge(by.ada, pull, {}))
+          .to_raise_instance_of(Conflict)
+      expect(@() => pull_branches.update(by.ada, pull, {}))
+          .to_raise_instance_of(Conflict)
+
+      var found = pull_branches.conflicts(by.ben, pull)
+
+      expect(found.files.map(@(file) => file.path)).to_equal(['a.txt'])
+      expect(found.files[0].text)
+          .to_be('one\n<<<<<<< fix\nFIX\n=======\nMAIN\n>>>>>>> main\nthree\n')
+
+      var solve = @(name, text) => pull_branches.solve(by[name], pull, {
+        head: found.head,
+        base: found.base,
+        files: { 'a.txt': text },
+      })
+
+      expect(problems_of(@() => solve('ben', found.files[0].text)))
+          .to_equal({ files: 'a.txt still has conflict markers.' })
+      expect(@() => solve('dee', 'x')).to_raise()
+
+      var commit = solve('ben', 'one\r\nBOTH\r\nthree\r\n')
+
+      work()
+      pull = again(pull)
+      expect([pull.head_commit, pull.commits]).to_equal([commit, 2])
+      expect(content(commit, 'a.txt')).to_be('one\nBOTH\nthree\n')
+      expect(commits.one(folder(), commit).parents)
+          .to_equal([found.head, found.base])
+      expect(commits.one(folder(), commit).subject)
+          .to_be("Merge branch 'main' into fix")
+      expect(merging.state_of(by.ada, pull).state).to_be('ready')
+      expect(merge('ada', pull).state()).to_be('merged')
+    })
+
+    it('explain conflicts that need Git', @{
+      write('ada', 'main', 'a.txt', 'one\n')
+      write('ben', 'fix', 'a.txt', 'two\n')
+
+      var pull = open('ben', 'fix')
+
+      edits.commit(by.ada, engine, {
+        branch: 'main',
+        message: 'Delete it',
+        changes: [
+          { path: 'a.txt', is_deleted: true },
+        ],
+      })
+      work()
+
+      var file = pull_branches.conflicts(by.ben, again(pull)).files[0]
+
+      expect([file.path, file.can_edit, file.text])
+          .to_equal(['a.txt', false, nil])
+      expect(file.why).to_contain('deleted or renamed')
+    })
+
+    it('can be updated with the base branch', @{
+      write('ben', 'fix', 'a.txt', 'one\n')
+
+      var pull = open('ben', 'fix')
+
+      expect(merging.state_of(by.ben, pull).can_update).to_be_false()
+      expect(@() => pull_branches.update(by.ben, pull, {}))
+          .to_raise_instance_of(Conflict)
+
+      var base = write('ada', 'main', 'b.txt', 'two\n')
+      var head = tip('fix')
+
+      pull = again(pull)
+      expect(merging.state_of(by.ben, pull).can_update).to_be_true()
+      expect(merging.state_of(by.dee, pull).can_update).to_be_false()
+      expect(@() => pull_branches.update(by.ben, pull, { commit: base }))
+          .to_raise_instance_of(Conflict)
+
+      var commit = pull_branches.update(by.ben, pull, { commit: head })
+
+      work()
+      expect(tip('fix')).to_be(commit)
+      expect(commits.one(folder(), commit).parents).to_equal([head, base])
+      pull = again(pull)
+
+      # Commits of the base branch don't count.
+      expect([pull.commits, pull.files]).to_equal([2, 1])
+      expect(event(pull, 'committed').details.count).to_be(1)
+
+      # A rebase removes the merge commit.
+      base = write('ada', 'main', 'c.txt', 'three\n')
+      commit = pull_branches.update(by.ben, again(pull), { method: 'rebase' })
+      work()
+      pull = again(pull)
+      expect([pull.commits, pull.start_commit]).to_equal([1, base])
+      expect(commits.one(folder(), commit).parents).to_equal([base])
+      expect(events(pull)).to_contain('head_ref_force_pushed')
+    })
+
+    it('are merged by a push with Git', @{
+      write('ben', 'fix', 'a.txt', 'one\n')
+
+      var pull = open('ben', 'fix')
+      var before = tip('main')
+
+      edits.update_ref(by.ada, engine, 'refs/heads/main', tip('fix'), false)
+      work()
+      pull = again(pull)
+      expect([pull.state(), pull.method, pull.merge_commit])
+          .to_equal(['merged', 'push', tip('fix')])
+      expect([pull.merger.name, pull.merged_onto]).to_equal(['ada', before])
+      expect(pull.commits).to_be(1)
+    })
+
+    it('find the merge commit of a push', @{
+      write('ben', 'fix', 'a.txt', 'one\n')
+      write('ben', 'later', 'b.txt', 'two\n')
+
+      var pull = open('ben', 'fix')
+      var other = open('ben', 'later')
+
+      # Both are merged in another branch first.
+      edits.create_branch(by.ada, engine, { name: 'all' })
+      work()
+
+      var place = folder()
+      var add = @(head) {
+        var base = tip('all')
+        var tree = git.lines(
+          ['merge-tree', '--write-tree', base, head],
+          { folder: place },
+        )[0]
+        var commit = git.text(
+          ['commit-tree', tree, '-p', base, '-p', head, '-m', 'Merge'],
+          {
+            folder: place,
+            env: {
+              GIT_AUTHOR_NAME: 'Ada',
+              GIT_AUTHOR_EMAIL: 'ada@example.com',
+              GIT_COMMITTER_NAME: 'Ada',
+              GIT_COMMITTER_EMAIL: 'ada@example.com',
+            },
+          },
+        )
+
+        edits.update_ref(by.ada, engine, 'refs/heads/all', commit, false)
+
+        return commit
+      }
+      var base = tip('main')
+      var first = add(tip('fix'))
+      var second = add(tip('later'))
+
+      edits.update_ref(by.ada, engine, 'refs/heads/main', second, false)
+      work()
+      pull = again(pull)
+      other = again(other)
+      expect([pull.merge_commit, pull.merged_onto]).to_equal([first, base])
+      expect([other.merge_commit, other.merged_onto]).to_equal([second, first])
+    })
+
+    it('close the issues in their description', @{
+      var one = issues.create(by.dee, engine, { title: 'One' })
+      var two = issues.create(by.dee, engine, { title: 'Two' })
+      var three = issues.create(by.dee, engine, { title: 'Three' })
+
+      write('ben', 'fix', 'a.txt', 'one\n')
+
+      var pull = open('ben', 'fix', { body: 'Fixes #1, see #3.' })
+
+      issues.edit(by.ben, pull.issue, { body: 'Fixes #1, closes #2, see #3.' })
+      work()
+      conn.delete('mails')
+      merge('ada', pull)
+
+      var state = @(issue) {
+        var found = issues.by_id(by.ada, issue.id)
+
+        return [found.state, found.reason]
+      }
+
+      expect(state(one)).to_equal(['closed', 'completed'])
+      expect(state(two)).to_equal(['closed', 'completed'])
+      expect(state(three)).to_equal(['open', nil])
+
+      var event = timeline
+          .listed(by.ada, one.id, 1, 100)
+          .records
+          .filter(@(event) => event.kind == 'closed')[0]
+
+      expect([event.details.pull, event.actor.name]).to_equal([4, 'ada'])
+      expect(
+        '\n'.join(
+          sent_mail(conn)
+              .filter(@(mail) => mail.recipient == 'dee@example.com')
+              .map(@(mail) => mail.body_text),
+        ),
+      )
+          .to_contain('Closed #1 as completed with ada/engine#4.')
+    })
+
+    it('only close issues when they are merged into the default branch', @{
+      var issue = issues.create(by.dee, engine, { title: 'One' })
+
+      edits.create_branch(by.ben, engine, { name: 'release' })
+      write('ben', 'fix', 'a.txt', 'one\n')
+      merge('ada', open('ben', 'fix', { base: 'release', body: 'Fixes #1' }))
+      expect(issues.by_id(by.ada, issue.id).state).to_be('open')
+    })
+
+    it('are closed and reopened with their branch', @{
+      write('ben', 'fix', 'a.txt', 'one\n')
+
+      var pull = open('ben', 'fix')
+      var head = tip('fix')
+
+      edits.delete_branch(by.ben, engine, 'fix')
+      work()
+      pull = again(pull)
+      expect(pull.state()).to_be('closed')
+      expect(events(pull)).to_equal(['committed', 'head_ref_deleted', 'closed'])
+      expect(@() => issues.reopen(by.ben, pull.issue))
+          .to_raise_instance_of(Conflict)
+      expect(
+        @() => comments.add(by.ben, pull.issue, { body: 'x', then: 'reopen' }),
+      ).to_raise_instance_of(Conflict)
+      expect(pulls.can_restore_branch(by.ben, pull)).to_be_true()
+      expect(pulls.can_restore_branch(by.dee, pull)).to_be_false()
+      pulls.restore_branch(by.ben, pull)
+      work()
+      expect(tip('fix')).to_be(head)
+      expect(events(again(pull))).to_contain('head_ref_restored')
+      issues.reopen(by.ben, pull.issue)
+      write('ben', 'fix', 'a.txt', 'two\n')
+      expect(again(pull).commits).to_be(2)
+    })
+
+    it('find commits that were pushed while they were closed', @{
+      write('ben', 'fix', 'a.txt', 'one\n')
+
+      var pull = open('ben', 'fix')
+
+      issues.close(by.ben, pull.issue)
+      expect([again(pull).issue.state, again(pull).issue.reason])
+          .to_equal(['closed', nil])
+      write('ben', 'fix', 'a.txt', 'two\n')
+      expect(again(pull).commits).to_be(1)
+      issues.reopen(by.ben, pull.issue)
+      work()
+      expect(again(pull).commits).to_be(2)
+    })
+
+    it('move to the base of the pull request they build on', @{
+      write('ben', 'one', 'a.txt', 'one\n')
+      edits.create_branch(by.ben, engine, { name: 'two', from: 'one' })
+      write('ben', 'two', 'b.txt', 'two\n')
+
+      var first = open('ben', 'one')
+      var second = open('ben', 'two', { base: 'one' })
+
+      expect(second.commits).to_be(1)
+      first = merge('ada', first)
+      expect(pulls.can_delete_branch(by.ada, first)).to_be_true()
+      pulls.delete_branch(by.ada, first)
+      work()
+      second = again(second)
+      expect([second.state(), second.base_branch, second.commits])
+          .to_equal(['open', 'main', 1])
+      expect(event(second, 'base_ref_changed').details)
+          .to_equal({ before: 'one', after: 'main' })
+    })
+
+    it('are closed when their base branch is deleted', @{
+      edits.create_branch(by.ben, engine, { name: 'release' })
+      write('ben', 'fix', 'a.txt', 'one\n')
+
+      var pull = open('ben', 'fix', { base: 'release' })
+
+      edits.delete_branch(by.ben, engine, 'release')
+      work()
+      expect(again(pull).state()).to_be('closed')
+      expect(events(pull)).to_contain('base_ref_deleted')
+      expect(@() => issues.reopen(by.ben, again(pull).issue))
+          .to_raise_instance_of(Conflict)
+    })
+
+    it('follow renamed branches', @{
+      write('ben', 'fix', 'a.txt', 'one\n')
+
+      var pull = open('ben', 'fix')
+
+      edits.rename_branch(by.ben, engine, 'fix', { name: 'better' })
+      work()
+      edits.rename_branch(by.ada, engine, 'main', { name: 'trunk' })
+      work()
+      pull = again(pull)
+      expect([pull.state(), pull.head_branch, pull.base_branch])
+          .to_equal(['open', 'better', 'trunk'])
+      expect(event(pull, 'head_ref_renamed').details)
+          .to_equal({ before: 'fix', after: 'better' })
+    })
+
+    it('delete merged branches if the repository is set up like that', @{
+      repositories.edit(by.ada, engine, { deletes_merged: true })
+      write('ben', 'fix', 'a.txt', 'one\n')
+
+      var pull = merge('ada', open('ben', 'fix'))
+
+      expect(tip('fix')).to_be_nil()
+      expect(events(pull)).to_contain('head_ref_deleted')
+    })
+
+    it('can be drafts', @{
+      write('ben', 'fix', 'a.txt', 'one\n')
+
+      var pull = open('ben', 'fix', { is_draft: true })
+
+      expect(pull.state()).to_be('draft')
+      expect(merging.state_of(by.ada, pull).state).to_be('draft')
+      expect(@() => merging.merge(by.ada, pull, {}))
+          .to_raise_instance_of(Conflict)
+      expect(@() => pulls.set_draft(by.dee, pull, false))
+          .to_raise_instance_of(Forbidden)
+      pulls.set_draft(by.ben, pull, false)
+      pulls.set_draft(by.ada, pull, true)
+      pulls.set_draft(by.ada, pull, false)
+      expect(events(pull)).to_equal([
+        'committed',
+        'ready_for_review',
+        'convert_to_draft',
+        'ready_for_review',
+      ])
+      expect(merge('ada', pull).state()).to_be('merged')
+    })
+
+    it('can get another base branch', @{
+      edits.create_branch(by.ben, engine, { name: 'release' })
+      write('ada', 'main', 'c.txt', 'three\n')
+      write('ben', 'fix', 'a.txt', 'one\n')
+
+      var pull = open('ben', 'fix')
+
+      pulls.set_base(by.ben, pull, 'release')
+      pull = again(pull)
+      expect([pull.base_branch, pull.commits]).to_equal(['release', 2])
+      expect(problems_of(@() => pulls.set_base(by.ben, pull, 'nothing')))
+          .to_equal({ base: "The branch nothing doesn't exist." })
+      expect(problems_of(@() => pulls.set_base(by.ben, pull, 'fix')).keys())
+          .to_equal(['base'])
+    })
+
+    it('are merged when they are ready', @{
+      repositories.edit(by.ada, engine, { allows_auto_merge: true })
+      write('ada', 'main', 'a.txt', 'one\n')
+      write('ben', 'fix', 'a.txt', 'two\n')
+
+      var pull = open('ben', 'fix')
+
+      write('ada', 'main', 'a.txt', 'three\n')
+      pull = again(pull)
+      expect(@() => auto_merge.start(by.dee, pull, {}))
+          .to_raise_instance_of(Forbidden)
+      auto_merge.start(by.ada, pull, { method: 'squash' })
+      work()
+      pull = again(pull)
+      expect([pull.state(), pull.auto_merge.method])
+          .to_equal(['open', 'squash'])
+      auto_merge.stop(by.ben, pull)
+      expect(again(pull).auto_merge).to_be_nil()
+      auto_merge.start(by.ada, pull, { method: 'squash' })
+
+      # Ben has write access, so this doesn't turn it off.
+      var found = pull_branches.conflicts(by.ben, pull)
+
+      pull_branches.solve(by.ben, pull, {
+        head: found.head,
+        base: found.base,
+        files: { 'a.txt': 'four\n' },
+      })
+      work()
+      pull = again(pull)
+      expect([pull.state(), pull.method, pull.merger.name])
+          .to_equal(['merged', 'squash', 'ada'])
+      expect(content(tip('main'), 'a.txt')).to_be('four\n')
+    })
+
+    it('finish a merge that was interrupted', @{
+      write('ben', 'fix', 'a.txt', 'one\n')
+
+      var pull = open('ben', 'fix')
+      var onto = tip('main')
+
+      # As if the server had stopped after it changed the branch.
+      merging.merge(by.ada, pull, {})
+
+      var commit = tip('main')
+
+      conn.update(
+        'pulls',
+        {
+          merged_at: nil,
+          merged_by: nil,
+          merge_commit: nil,
+          plan: '{"method":"merge","commit":"${commit}","onto":"${onto}","head":"${pull.head_commit}","actor":${by.ada.actor.id}}',
+        },
+        { id: pull.id },
+      )
+      conn.update(
+        'issues',
+        { state: 'open', reason: nil },
+        { id: pull.issue.id },
+      )
+      expect(again(pull).state()).to_be('open')
+      merging.finish_later(by.visitor, { issue: pull.issue.id })
+      pull = again(pull)
+      expect([pull.state(), pull.merge_commit, pull.merger.name])
+          .to_equal(['merged', commit, 'ada'])
+
+      # A merge that never got to the branch can be tried again.
+      write('ben', 'next', 'b.txt', 'two\n')
+      pull = open('ben', 'next')
+      conn.update(
+        'pulls',
+        {
+          planned_at: 1,
+          plan: '{"method":"merge","commit":"${pull.head_commit}","onto":"${onto}","head":"${pull.head_commit}","actor":1}',
+        },
+        { id: pull.id },
+      )
+      merging.finish_later(by.visitor, { issue: pull.issue.id })
+      expect([again(pull).state(), again(pull).plan]).to_equal(['open', nil])
+    })
+
+    it('can be reverted', @{
+      write('ada', 'main', 'a.txt', 'one\ntwo\nthree\nfour\nfive\nsix\n')
+
+      for method in ['merge', 'squash', 'rebase'] {
+        write('ben', 'fix-${method}', '${method}.txt', 'new\n')
+        write(
+          'ben',
+          'fix-${method}',
+          'a.txt',
+          'ONE\ntwo\nthree\nfour\nfive\nsix\n',
+        )
+
+        var pull = open('ben', 'fix-${method}')
+
+        expect(@() => pull_branches.revert(by.ada, pull))
+            .to_raise_instance_of(Conflict)
+        pull = merge('ada', pull, { method })
+
+        var undo = pull_branches.revert(by.ben, pull)
+
+        expect(undo.issue.title).to_be('Revert "Fix it"')
+        expect(undo.head_branch)
+            .to_be('revert-${pull.issue.number}-fix-${method}')
+        expect(undo.files).to_be(2)
+        merge('ada', undo)
+        expect(content(tip('main'), '${method}.txt')).to_be_nil()
+        expect(content(tip('main'), 'a.txt')).to_start_with('one\n')
+
+        # There's nothing left to undo.
+        expect(@() => pull_branches.revert(by.ben, pull))
+            .to_raise_instance_of(Conflict)
+      }
+    })
+
+    it('can be copied to another branch', @{
+      edits.create_branch(by.ben, engine, { name: 'release/1' })
+      write('ada', 'main', 'other.txt', 'not in the release\n')
+      write('ben', 'fix', 'a.txt', 'one\n')
+      write('ben', 'fix', 'b.txt', 'two\n')
+
+      var pull = merge('ada', open('ben', 'fix'))
+      var made = pull_branches.copy(by.ada, pull, 'release/1')
+
+      expect([made.base_branch, made.head_branch, made.files])
+          .to_equal(['release/1', 'cherry-pick-1-to-release-1', 2])
+
+      var commit = pulls.commits_of(by.ada, made, 0, 5)[0]
+
+      expect(commit.author.name).to_be('ben')
+      expect(
+        commit.message(),
+      ).to_be('Fix it (#1)\n\n(cherry picked from commit ${pull.merge_commit})')
+      expect(content(commit.id, 'other.txt')).to_be_nil()
+      expect(@() => pull_branches.copy(by.ada, pull, 'nothing'))
+          .to_raise_instance_of(NotFound)
+    })
+
+    it('remember the files that someone has seen', @{
+      write('ben', 'fix', 'a.txt', 'one\n')
+      write('ben', 'fix', 'b.txt', 'two\n')
+
+      var pull = open('ben', 'fix')
+      var seen = @() {
+        import ..app.git.diffs
+
+        var now = again(pull)
+
+        return pulls.viewed(
+          by.ada,
+          now,
+          diffs.changes(folder(), now.start_commit, now.head_commit),
+        )
+      }
+
+      pulls.set_viewed(by.ada, pull, 'a.txt', true)
+      pulls.set_viewed(by.ada, pull, 'b.txt', true)
+      expect(seen()).to_equal(['a.txt', 'b.txt'])
+
+      # Only the file that changes has to be read again.
+      write('ben', 'fix', 'b.txt', 'three\n')
+      expect(seen()).to_equal(['a.txt'])
+      pulls.set_viewed(by.ada, again(pull), 'a.txt', false)
+      expect(seen()).to_equal([])
+    })
+
+    it('are found by commit and branch', @{
+      var commit = write('ben', 'fix', 'a.txt', 'one\n')
+      var pull = open('ben', 'fix')
+      var numbers = @(id) => pulls
+          .with_commit(by.ada, engine, id)
+          .map(@(each) => each.issue.number)
+
+      expect(numbers(commit)).to_equal([1])
+      expect(numbers(tip('main'))).to_equal([])
+      pull = merge('ada', pull, { method: 'squash' })
+      expect(numbers(pull.merge_commit)).to_equal([1])
+      expect(
+        pulls.by_branch(by.ada, engine, ['fix', 'main'])['fix'].issue.number,
+      ).to_be(1)
+    })
+
+    it("can't be deleted", @{
+      write('ben', 'fix', 'a.txt', 'one\n')
+
+      var pull = open('ben', 'fix')
+
+      expect(@() => issues.delete(by.ada, pull.issue))
+          .to_raise_instance_of(Conflict)
+    })
+
+    it('are deleted with the account of their owner', @{
+      write('ada', 'fix', 'a.txt', 'one\n')
+
+      var pull = merge('ada', open('ada', 'fix'))
+
+      write('ben', 'other', 'b.txt', 'one\n')
+      merge('ben', open('ben', 'other'))
+      people.delete(by.ben, by.ben.actor)
+      pull = again(pull)
+      expect(pull.state()).to_be('merged')
+      people.delete(by.ada, by.ada.actor)
+      work()
+      expect([conn.count('repositories'), conn.count('pulls')]).to_equal([0, 0])
+    })
+
+    describe('from a fork', @{
+      var fork = nil
+
+      before_each(@{
+        fork = repositories.fork(by.dee, engine, {})
+        work()
+        fork = repositories.by_id(by.dee, fork.id)
+      })
+
+      it('copy the commits of the fork', @{
+        var head = write('dee', 'fix', 'a.txt', 'one\n', { 'in': fork })
+        var pull = open('dee', 'dee:fix')
+
+        expect([pull.is_from_fork(), pull.head_name()])
+            .to_equal([true, 'dee:fix'])
+        expect(commits.one(folder(), head).subject).to_be('Change a.txt')
+        head = write('dee', 'fix', 'a.txt', 'two\n', { 'in': fork })
+        expect([again(pull).head_commit, again(pull).commits])
+            .to_equal([head, 2])
+        pull = merge('ben', pull)
+        expect(pull.state()).to_be('merged')
+        expect(commits.one(folder(), pull.merge_commit).message())
+            .to_start_with('Merge pull request #1 from dee/fix')
+        expect(content(tip('main'), 'a.txt')).to_be('two\n')
+      })
+
+      it('let maintainers push to the branch if the author wants it', @{
+        write('dee', 'fix', 'a.txt', 'one\n', { 'in': fork })
+
+        var pull = open('dee', 'dee:fix')
+
+        expect(pulls.can_push(by.ben, pull)).to_be_false()
+        expect(pulls.allows_push(by.ben, fork, 'fix')).to_be_false()
+        expect(@() => pulls.set_edits(by.ben, pull, true))
+            .to_raise_instance_of(Forbidden)
+        pulls.set_edits(by.dee, pull, true)
+        expect(pulls.can_push(by.ben, pull)).to_be_true()
+        expect(pulls.can_push(by.cy, pull)).to_be_false()
+        write('ada', 'main', 'b.txt', 'two\n')
+        pull = again(pull)
+        pull_branches.update(by.ben, pull, {})
+        work()
+        expect([again(pull).commits, again(pull).pushed_by])
+            .to_equal([2, by.ben.actor.id])
+
+        # Only this branch, and only adding commits to it.
+        var try_to = @(ref, before, after) => pushes.accept(by.ben, fork, [
+          { ref, before, after },
+        ])
+        var commit = tip('fix', fork)
+
+        try_to('refs/heads/fix', commit, commit)
+        expect(@() => try_to('refs/heads/main', tip('main', fork), commit))
+            .to_raise_instance_of(pushes.Rejected)
+        expect(@() => try_to('refs/heads/new', store.NOTHING, commit))
+            .to_raise_instance_of(pushes.Rejected)
+        expect(@() => try_to('refs/heads/fix', commit, store.NOTHING))
+            .to_raise_instance_of(pushes.Rejected)
+        issues.close(by.ada, pull.issue)
+        expect(@() => try_to('refs/heads/fix', commit, commit))
+            .to_raise_instance_of(pushes.Rejected)
+      })
+
+      it('stay when the fork is deleted', @{
+        write('dee', 'fix', 'a.txt', 'one\n', { 'in': fork })
+
+        var pull = open('dee', 'dee:fix')
+
+        repositories.delete(by.dee, fork)
+        work()
+        pull = again(pull)
+        expect([pull.state(), pull.head_name()]).to_equal(['open', 'dee:fix'])
+        expect(pulls.commits_of(by.ada, pull, 0, 5).length()).to_be(1)
+        expect(pulls.can_push(by.dee, pull)).to_be_false()
+
+        # Deleted repositories are removed completely after some time.
+        repositories.purge(by.dee, fork.id)
+        pull = again(pull)
+        expect(pull.head_repository).to_be_nil()
+        expect(merge('ada', pull).state()).to_be('merged')
+        expect(content(tip('main'), 'a.txt')).to_be('one\n')
+      })
+    })
+  })
+}

@@ -1,0 +1,260 @@
+/**
+ * @module app.domain.requirements
+ *
+ * What a pull request needs before it can be merged, from the rules of the branch.
+ */
+
+import ..git.merges
+import ..git.store
+import ..words { counted }
+import .reviews
+import .review_threads
+import .rule_checks
+import .rulesets
+
+# How many files a message lists.
+var _SHOWN = 3
+
+# How messages describe the ways to merge.
+var _WAYS = {
+  merge: 'Merge commits',
+  squash: 'Squash merges',
+  rebase: 'Rebase merges',
+  fast_forward: 'Fast forward merges',
+}
+
+/**
+ * The kinds of requirements that the merge queue takes care of.
+ *
+ * @type list
+ */
+var NOT_FOR_QUEUE = ['merge_queue', 'method', 'behind']
+
+/**
+ * The ways to merge that the rules of a branch allow.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string branch
+ * @returns list: from `rulesets.METHODS`, without the ones that the settings of
+ *    the repository turn off
+ */
+def methods_for(context, repository, branch: string) {
+  var found = rulesets.METHODS.filter(
+    @(method) => getprop(repository, 'allows_${method}'),
+  )
+
+  for ruleset in rulesets.in_use(context, repository) {
+    if !ruleset.is_active() or
+        !ruleset.applies_to(repository, 'branch', branch) {
+      continue
+    }
+
+    var rules = ruleset.rules
+
+    if rules.contains('linear_history') {
+      found = found.filter(@(method) => method != 'merge')
+    }
+
+    if rules.contains('pull_request') {
+      found = found.filter(
+        @(method) => rules.pull_request.methods.contains(method),
+      )
+    }
+  }
+
+  return found
+}
+
+/**
+ * The settings of the merge queue for a branch.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string branch
+ * @returns ?dict: from the rule, or `nil` if the branch doesn't have one
+ */
+def queue_for(context, repository, branch: string) {
+  for ruleset in rulesets.in_use(context, repository) {
+    if ruleset.is_active() and
+        ruleset.rules.contains('merge_queue') and
+        ruleset.applies_to(repository, 'branch', branch) {
+      return ruleset.rules.merge_queue
+    }
+  }
+
+  return nil
+}
+
+/**
+ * The status checks that a branch requires.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string branch
+ * @returns list: their names
+ */
+def checks_for(context, repository, branch: string) {
+  var found = []
+
+  for ruleset in rulesets.in_use(context, repository) {
+    if ruleset.is_active() and
+        ruleset.rules.contains('checks') and
+        ruleset.applies_to(repository, 'branch', branch) {
+      found.extend(ruleset.rules.checks.names)
+    }
+  }
+
+  return found.unique()
+}
+
+# What the reviews are missing.
+def _in_reviews(context, pull, settings) {
+  var found = []
+  var decisions = reviews
+      .decisions(context, pull)
+      .filter(@(each) => each.counts)
+  var approved = decisions.filter(@(each) => each.state == 'approved')
+  var against = decisions.filter(@(each) => each.state == 'changes_requested')
+
+  if settings.approvals > 0 and !against.is_empty() {
+    var names = against.map(@(each) => each.account.name)
+
+    found.append({
+      kind: 'changes_requested',
+      people: names,
+      text: '${", ".join(names)} requested changes.',
+    })
+  }
+
+  if approved.length() < settings.approvals {
+    found.append({
+      kind: 'approvals',
+      needed: settings.approvals,
+      count: approved.length(),
+      text: settings.approvals == 1
+          ? 'An approval from someone with write access is required.'
+          : '${settings.approvals} approvals from people with write access are required, and there ${approved.length() == 1 ? "is" : "are"} ${approved.length()}.',
+    })
+  }
+
+  if settings.needs_owners {
+    var missing = _without_owner(context, pull, approved)
+
+    if !missing.is_empty() {
+      var rest = missing.length() - _SHOWN
+
+      found.append({
+        kind: 'owners',
+        paths: missing,
+        text: 'An approval from a code owner is required for ${", ".join(missing.take(_SHOWN))}${rest > 0 ? " and ${counted(rest, 'more file')}" : ""}.',
+      })
+    }
+  }
+
+  if settings.needs_other and
+      !approved.some(
+        @(each) => each.review.commit_id == pull.head_commit and
+            each.account.id != pull.pushed_by,
+      ) {
+    found.append({
+      kind: 'last_push',
+      text: 'The latest commits need an approval from someone who did not push them.',
+    })
+  }
+
+  return found
+}
+
+# The changed files whose owners haven't approved them.
+def _without_owner(context, pull, approved) {
+  var found = reviews.owners_of(context, pull)
+  var people = approved.map(@(each) => each.account.id)
+
+  return found.paths.keys().filter(@(path) {
+    var owners = found.paths[path]
+        .map(@(name) => found.owners.get(name, nil))
+        .compact()
+
+    return !owners.is_empty() and
+        !owners.some(
+          @(owner) => owner.members.some(@(id) => people.contains(id)),
+        )
+  }).sort()
+}
+
+/**
+ * Compares a pull request with the rules of one ruleset.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @param dict rules: from `Ruleset.rules`
+ * @param dict given: `method`, how it's merged, `base`, the latest commit of the
+ *    branch, and `is_queue`, if the merge queue does it. The queue tests a commit
+ *    of its own, so the checks of the pull request don't matter anymore.
+ * @returns list: what's missing, as `{ kind, text }` with more details for some
+ *    kinds
+ */
+def of_rules(context, pull, rules: dict, given: dict) {
+  var found = []
+  var repository = pull.issue.repository
+  var is_queue = given.get('is_queue', false)
+
+  if rules.contains('merge_queue') and !is_queue {
+    found.append({
+      kind: 'merge_queue',
+      text: 'Changes to ${pull.base_branch} must go through the merge queue.',
+    })
+  }
+
+  if rules.contains('pull_request') {
+    var settings = rules.pull_request
+    var method = given.get('method', nil)
+
+    if !is_queue and method != nil and !settings.methods.contains(method) {
+      found.append({
+        kind: 'method',
+        text: "${_WAYS[method]} aren't allowed for ${pull.base_branch}.",
+      })
+    }
+
+    found.extend(_in_reviews(context, pull, settings))
+
+    if settings.needs_resolved {
+      var count = review_threads.count_open(context, pull)
+
+      if count > 0 {
+        found.append({
+          kind: 'conversations',
+          count,
+          text: '${counted(count, "conversation")} must be resolved.',
+        })
+      }
+    }
+  }
+
+  if rules.contains('checks') and !is_queue {
+    found.extend(
+      rule_checks.missing_checks(
+        context,
+        repository,
+        pull.head_commit,
+        rules.checks.names,
+      ),
+    )
+
+    if rules.checks.is_strict and
+        !merges.is_ancestor(
+          store.path_of(context.config, repository.id),
+          given.base,
+          pull.head_commit,
+        ) {
+      found.append({
+        kind: 'behind',
+        text: '${pull.head_name()} must contain the latest commits of ${pull.base_branch}.',
+      })
+    }
+  }
+
+  return found
+}

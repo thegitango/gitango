@@ -1,0 +1,746 @@
+/**
+ * @module app.domain.rule_checks
+ *
+ * Compares pushes and merges with the rules of a repository.
+ *
+ * Every change of a branch or tag passes through here, whether it comes from
+ * Git, the website, the API or the merge queue.
+ */
+
+import ..git
+import ..git.commits
+import ..git.refs
+import ..git.store
+import ..words { counted }
+import .rulesets
+import .signatures
+import .statuses
+
+var _BRANCHES = 'refs/heads/'
+var _TAGS = 'refs/tags/'
+
+# How many commits or files a message lists.
+var _SHOWN = 3
+
+# How many commits are read at once.
+var _AT_ONCE = 500
+
+# The rules about the content of commits.
+var _ABOUT_COMMITS = [
+  'linear_history',
+  'signatures',
+  'message',
+  'author_email',
+  'committer_email',
+]
+
+# The ones that apply to the commits of a pull request with each way to merge.
+# Commits that a merge creates are signed by Gitango.
+var _PREVIEWED = {
+  merge: ['signatures', 'message', 'author_email', 'committer_email'],
+  rebase: ['message', 'author_email'],
+  fast_forward: _ABOUT_COMMITS,
+}
+
+/**
+ * What a push changes. Commits and files are only read if a rule needs them.
+ */
+class Push {
+  var context
+  var repository
+  var folder
+
+  # The environment for Git to read the new objects.
+  var env
+  var refs
+
+  # See `check()`.
+  var given
+
+  var _branches
+  var _paths
+
+  @new(context, repository, refs: list, given: dict) {
+    self.context = context
+    self.repository = repository
+    self.folder = store.path_of(context.config, repository.id)
+    self.env = given.get('env', nil)
+    self.refs = refs
+    self.given = given
+  }
+
+  /**
+   * Reads the commits that a change adds, with the oldest first. For a new
+   * branch, the ones in the default branch and in other branches with the same
+   * rules aren't new.
+   *
+   * @param dict change
+   * @param Ruleset ruleset
+   * @param function(1) body: receives a list of commits
+   */
+  each_commit(change: dict, ruleset, body) {
+    var known = ['^${change.before}']
+
+    if change.before == store.NOTHING {
+      if self._branches == nil {
+        self._branches = refs.branches(self.folder)
+      }
+
+      var home = self.repository.default_branch
+
+      known = self._branches
+          .filter(
+            @(branch) => _BRANCHES + branch.name != change.ref and
+                (branch.name == home or
+                    ruleset.applies_to(self.repository, 'branch', branch.name)),
+          )
+          .map(@(branch) => '^${branch.commit}')
+          .unique()
+    }
+
+    var ids = git.lines(
+      ['rev-list', '--reverse', '--topo-order', change.after] + known + ['--'],
+      { folder: self.folder, env: self.env },
+    )
+    var at = 0
+
+    while at < ids.length() {
+      body(
+        commits.read(
+          self.folder,
+          ids[at, (at + _AT_ONCE).min(ids.length())],
+          self.env,
+        ),
+      )
+      at += _AT_ONCE
+    }
+  }
+
+  /**
+   * Whether a change removes commits from a branch.
+   *
+   * @param dict change
+   * @returns bool
+   */
+  is_forced(change: dict) {
+    return change.before != store.NOTHING and
+        change.after != store.NOTHING and
+        commits.merge_base(
+              self.folder,
+              change.before,
+              change.after,
+              self.env,
+            ) !=
+            change.before
+  }
+
+  # What's new, as arguments for Git.
+  _new() {
+    var added = self.refs
+        .filter(@(change) => change.after != store.NOTHING)
+        .map(@(change) => change.after)
+    var before = self.refs
+        .filter(@(change) => change.before != store.NOTHING)
+        .map(@(change) => change.before)
+
+    # Commits of a pull request are already in the repository, so only those in
+    # branches and tags count as known.
+    return added + ['--not', '--branches', '--tags'] + before
+  }
+
+  /**
+   * The paths of the files that the new commits add or change.
+   *
+   * @returns list
+   */
+  paths() {
+    if self._paths != nil {
+      return self._paths
+    }
+
+    if !self.refs.some(@(change) => change.after != store.NOTHING) {
+      return []
+    }
+
+    var found = {}
+
+    git.each_part(
+      [
+            'log',
+            '--format=',
+            '--name-only',
+            '--diff-filter=d',
+            '--no-renames',
+
+            # For merge commits, only the files that differ from all parents.
+            '-c',
+            '-z',
+          ] +
+          self._new() +
+          ['--'],
+      { folder: self.folder, env: self.env },
+      @(part) {
+        for path in part.split('\x00') {
+          if !path.is_empty() {
+            found[path] = true
+          }
+        }
+      },
+      0,
+    )
+    self._paths = found.keys()
+
+    return self._paths
+  }
+
+  /**
+   * The paths of new files that are larger than a limit.
+   *
+   * @param number limit: in bytes
+   * @returns list
+   */
+  large_files(limit: number) {
+    if !self.refs.some(@(change) => change.after != store.NOTHING) {
+      return []
+    }
+
+    var large = {}
+    var found = []
+    var options = { folder: self.folder, env: self.env }
+
+    # Files that are left out because of their size start with `~`.
+    for line in git.lines(
+      [
+            'rev-list',
+            '--objects',
+            '--filter=blob:limit=${limit + 1}',
+            '--filter-print-omitted',
+          ] +
+          self._new() +
+          ['--'],
+      options,
+    ) {
+      if line.starts_with('~') {
+        large[line[1,]] = true
+      }
+    }
+
+    if large.is_empty() {
+      return []
+    }
+
+    for line in git.lines(
+      ['rev-list', '--objects'] + self._new() + ['--'],
+      options,
+    ) {
+      if line.length() > 41 and large.contains(line[0, 40]) {
+        found.append(line[41,])
+      }
+    }
+
+    return found
+  }
+}
+
+# The first few entries of a list as text, and how many more there are.
+def _some(all) {
+  var rest = all.length() - _SHOWN
+
+  return ', '.join(all.take(_SHOWN)) + (rest > 0 ? ' and ${rest} more' : '')
+}
+
+/**
+ * Whether a text matches the pattern of a rule.
+ *
+ * @param dict settings: `operator`, `pattern` and `negate`
+ * @param string text
+ * @returns bool
+ */
+def matches(settings: dict, text: string) {
+  var found = false
+
+  using settings.operator {
+    when 'starts_with' {
+      found = text.starts_with(settings.pattern)
+    }
+    when 'ends_with' {
+      found = text.ends_with(settings.pattern)
+    }
+    when 'contains' found = text.contains(settings.pattern)
+    when 'regex' {
+      found = text.match(rulesets.expression(settings.pattern)) != false
+    }
+  }
+
+  return found != settings.get('negate', false)
+}
+
+# How a message describes the pattern of a rule.
+def _pattern_text(settings) {
+  var word = {
+    starts_with: 'start with',
+    ends_with: 'end with',
+    contains: 'contain',
+    regex: 'match',
+  }[settings.operator]
+
+  return '${settings.get("negate", false) ? "must not" : "must"} ${word} ${settings.pattern}'
+}
+
+# The rules that apply to the new commits. Before a merge, these are only the ones
+# that its commits can already be compared with.
+def _about_commits(push, ruleset) {
+  var found = {}
+  var kinds = !push.given.get('is_preview', false)
+      ? _ABOUT_COMMITS
+      : _PREVIEWED.get(push.given.get('method', nil), [])
+
+  for kind in kinds {
+    if ruleset.rules.contains(kind) {
+      found[kind] = ruleset.rules[kind]
+    }
+  }
+
+  return found
+}
+
+# The problems with the new commits of a branch.
+def _in_commits(push, change, ruleset) {
+  var rules = _about_commits(push, ruleset)
+  var found = []
+  var wrong = {}
+  var here = signatures.committer(push.context.config).email
+
+  for kind in _ABOUT_COMMITS {
+    wrong[kind] = []
+  }
+
+  push.each_commit(change, ruleset, @(all) {
+    var verified = rules.contains('signatures')
+        ? signatures.check(push.context, all)
+        : {}
+
+    for commit in all {
+      if rules.contains('linear_history') and commit.is_merge() {
+        wrong['linear_history'].append(commit.short())
+      }
+
+      if rules.contains('signatures') {
+        var verification = verified.get(commit.id, nil)
+
+        if verification == nil or !verification.is_verified {
+          wrong['signatures'].append(commit.short())
+        }
+      }
+
+      if rules.contains('message') and
+          !matches(rules.message, commit.message()) {
+        wrong['message'].append(commit.short())
+      }
+
+      if rules.contains('author_email') and
+          !matches(rules.author_email, commit.author.email) {
+        wrong['author_email'].append(commit.author.email)
+      }
+
+      # Commits that are made on the website have the address of Gitango.
+      if rules.contains('committer_email') and
+          commit.committer.email != here and
+          !matches(rules.committer_email, commit.committer.email) {
+        wrong['committer_email'].append(commit.committer.email)
+      }
+    }
+  })
+
+  for kind in _ABOUT_COMMITS {
+    var names = wrong[kind].unique()
+
+    if names.is_empty() {
+      continue
+    }
+
+    var text = ''
+
+    using kind {
+      when 'linear_history' {
+        text = "Merge commits aren't allowed: ${_some(names)}"
+      }
+
+      when 'signatures' {
+        text = "These commits don't have a verified signature: ${_some(names)}"
+      }
+
+      when 'message' {
+        text = 'Commit messages ${_pattern_text(rules.message)}: ${_some(names)}'
+      }
+
+      when 'author_email' {
+        text = 'Author email addresses ${_pattern_text(rules.author_email)}: ${_some(names)}'
+      }
+
+      when 'committer_email' {
+        text = 'Committer email addresses ${_pattern_text(rules.committer_email)}: ${_some(names)}'
+      }
+    }
+
+    found.append({ kind, text })
+  }
+
+  return found
+}
+
+/**
+ * The status checks that a commit still needs.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string commit_id
+ * @param list names: the required checks
+ * @returns list: `{ kind, name, state, text }` for each that wasn't successful,
+ *    where `kind` is `checks`, and `state` is `missing`, `pending` or `failure`
+ */
+def missing_checks(context, repository, commit_id: string, names: list) {
+  var all = statuses.of(context, repository, [commit_id])[commit_id]
+  var found = []
+
+  for name in names {
+    var status = nil
+
+    for each in all {
+      if each.context == name {
+        status = each
+      }
+    }
+
+    if status == nil {
+      found.append({
+        kind: 'checks',
+        name,
+        state: 'missing',
+        text: 'The status check ${name} has no result yet.',
+      })
+    } else if status.state == 'pending' {
+      found.append({
+        kind: 'checks',
+        name,
+        state: 'pending',
+        text: "The status check ${name} isn't finished.",
+      })
+    } else if status.state != 'success' {
+      found.append({
+        kind: 'checks',
+        name,
+        state: 'failure',
+        text: 'The status check ${name} failed.',
+      })
+    }
+  }
+
+  return found
+}
+
+# The problems with a change of a branch or tag.
+def _in_ref(push, change, ruleset) {
+  var rules = ruleset.rules
+  var name = change.ref.replace('/^refs\\/(?:heads|tags)\\//', '')
+  var is_new = change.before == store.NOTHING
+  var is_deleted = change.after == store.NOTHING
+  var pulls = push.given.get('pulls', [])
+  var is_queue = push.given.get('is_queue', false)
+  var is_preview = push.given.get('is_preview', false)
+  var found = []
+  var add = @(kind, text) {
+    found.append({ kind, text })
+  }
+
+  if is_new {
+    if rules.contains('creation') {
+      add('creation', "${name} can't be created.")
+    }
+
+    if rules.contains('name') and !matches(rules.name, name) {
+      add('name', 'The name ${_pattern_text(rules.name)}.')
+    }
+  } else if is_deleted {
+    if rules.contains('deletion') {
+      add('deletion', "${name} can't be deleted.")
+    } else if rules.contains('pull_request') or rules.contains('merge_queue') {
+      # Otherwise it could be deleted and created again with other commits.
+      add(
+        'deletion',
+        "${name} can't be deleted, because changes require a pull request.",
+      )
+    }
+  } else {
+    if rules.contains('update') {
+      add('update', "${name} can't be changed.")
+    }
+
+    if rules.contains('force_push') and !is_preview and push.is_forced(change) {
+      add('force_push', 'Force pushes to ${name} are blocked.')
+    }
+
+    if !pulls.is_empty() {
+      import .requirements
+
+      for pull in pulls {
+        found.extend(
+          requirements.of_rules(push.context, pull, rules, {
+            is_queue,
+            method: push.given.get('method', nil),
+            base: change.before,
+          }),
+        )
+      }
+    } else {
+      if rules.contains('merge_queue') {
+        add(
+          'merge_queue',
+          'Changes to ${name} must go through the merge queue.',
+        )
+      } else if rules.contains('pull_request') {
+        add(
+          'pull_request',
+          'Changes to ${name} must be made with a pull request.',
+        )
+      }
+    }
+  }
+
+  if is_deleted {
+    return found
+  }
+
+  # A merge is checked with the results of the pull request, and the queue with
+  # the results of the commit that it has tested.
+  if rules.contains('checks') and (pulls.is_empty() or is_queue) {
+    found.extend(
+      missing_checks(
+        push.context,
+        push.repository,
+        change.after,
+        rules.checks.names,
+      ),
+    )
+  }
+
+  if !_about_commits(push, ruleset).is_empty() {
+    found.extend(_in_commits(push, change, ruleset))
+  }
+
+  return found
+}
+
+# The problems with the files of a push.
+def _in_files(push, ruleset) {
+  import .globs
+
+  var rules = ruleset.rules
+  var found = []
+
+  if rules.contains('paths') {
+    var patterns = rules.paths.patterns.map(@(each) => globs.for_path(each))
+    var wrong = push.paths().filter(
+      @(path) => patterns.some(@(pattern) => path.match(pattern) != false),
+    )
+
+    if !wrong.is_empty() {
+      found.append({
+        kind: 'paths',
+        text: "Files with these paths aren't allowed: ${_some(wrong)}",
+      })
+    }
+  }
+
+  if rules.contains('extensions') {
+    var names = rules.extensions.names
+    var wrong = push.paths().filter(@(path) {
+      var file = path.split('/').last().lower()
+
+      return names.some(@(name) => file.ends_with('.${name}'))
+    })
+
+    if !wrong.is_empty() {
+      found.append({
+        kind: 'extensions',
+        text: "Files with these extensions aren't allowed: ${_some(wrong)}",
+      })
+    }
+  }
+
+  if rules.contains('path_length') {
+    var most = rules.path_length.most
+    var wrong = push.paths().filter(@(path) => path.length() > most)
+
+    if !wrong.is_empty() {
+      found.append({
+        kind: 'path_length',
+        text: "Paths can't be longer than ${counted(most, 'character')}: ${_some(wrong)}",
+      })
+    }
+  }
+
+  if rules.contains('file_size') {
+    var most = rules.file_size.most
+    var wrong = push.large_files(most * 1048576)
+
+    if !wrong.is_empty() {
+      found.append({
+        kind: 'file_size',
+        text: "Files can't be larger than ${most} MB: ${_some(wrong)}",
+      })
+    }
+  }
+
+  return found
+}
+
+# Compares a push with the rules. Returns `{ ruleset, change, problems, outcome }`
+# for each ruleset and branch or tag with problems, where `outcome` is `reported`,
+# `bypassed` or `blocked`.
+def _look(context, repository, refs, given) {
+  var found = []
+
+  # There's nothing to protect before the first push.
+  if repository.is_empty() {
+    return found
+  }
+
+  var all = rulesets.in_use(context, repository)
+
+  if all.is_empty() {
+    return found
+  }
+
+  var push = Push(context, repository, refs, given == nil ? {} : given)
+  var is_merge = !push.given.get('pulls', []).is_empty()
+  var wants = !is_merge or push.given.get('bypasses', false)
+
+  for ruleset in all {
+    var by_change = []
+
+    if ruleset.target == 'push' {
+      by_change.append([refs[0], _in_files(push, ruleset)])
+    } else {
+      var start = ruleset.target == 'branch' ? _BRANCHES : _TAGS
+
+      for change in refs {
+        if change.ref.starts_with(start) and
+            ruleset.applies_to(
+              repository,
+              ruleset.target,
+              change.ref[start.length(),],
+            ) {
+          by_change.append([change, _in_ref(push, change, ruleset)])
+        }
+      }
+    }
+
+    for entry in by_change {
+      if !entry[1].is_empty() {
+        found.append({
+          ruleset,
+          change: entry[0],
+          problems: entry[1],
+          outcome: !ruleset.is_active()
+              ? 'reported'
+              : wants and
+                    rulesets.can_bypass(context, repository, ruleset, is_merge)
+              ? 'bypassed'
+              : 'blocked',
+        })
+      }
+    }
+  }
+
+  return found
+}
+
+/**
+ * Compares a push or a merge with the rules, and records what they stopped.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param list refs: the changes, as `{ ref, before, after }`
+ * @param ?dict given: `env`, the environment for Git to read the new objects,
+ *    and for a merge, `pulls`, the pull requests, `method`, `is_queue`, if the
+ *    merge queue does it, and `bypasses`, whether the user wants to bypass the
+ *    rules. People who push do it automatically.
+ * @returns dict: `blocked` and `bypassed`, lists of `{ name, problems }` with the
+ *    name of the branch or tag, and texts
+ */
+def check(context, repository, refs: list, given: ?dict) {
+  var found = { blocked: [], bypassed: [] }
+
+  for entry in _look(context, repository, refs, given) {
+    var texts = entry.problems.map(@(problem) => problem.text)
+
+    rulesets.add_result(
+      context,
+      repository,
+      entry.ruleset,
+      entry.change,
+      entry.outcome,
+      texts,
+    )
+
+    if entry.outcome != 'reported' {
+      found[entry.outcome].append({
+        name: entry.change.ref.replace('/^refs\\/(?:heads|tags)\\//', ''),
+        problems: texts,
+      })
+    }
+  }
+
+  return found
+}
+
+/**
+ * Finds out what stops a pull request from being merged, without recording it.
+ *
+ * @param Context context
+ * @param Pull pull: after `pulls.look_again()`
+ * @param string method: one of `rulesets.METHODS`
+ * @returns dict: `problems`, a list of `{ kind, text }` with more details for some
+ *    kinds, and `can_bypass`, whether the current user can merge it anyway
+ */
+def preview(context, pull, method: string) {
+  var found = { problems: [], can_bypass: true }
+  var known = []
+
+  for entry in _look(
+    context,
+    pull.issue.repository,
+    [
+      {
+        ref: _BRANCHES + pull.base_branch,
+        before: pull.base_commit,
+        after: pull.head_commit,
+      },
+    ],
+    {
+      pulls: [pull],
+      method,
+      bypasses: true,
+      is_preview: true,
+    },
+  ) {
+    if entry.outcome == 'reported' {
+      continue
+    }
+
+    if entry.outcome == 'blocked' {
+      found.can_bypass = false
+    }
+
+    # Several rulesets can have the same rules.
+    for problem in entry.problems {
+      if !known.contains(problem.text) {
+        known.append(problem.text)
+        found.problems.append(problem)
+      }
+    }
+  }
+
+  return found
+}

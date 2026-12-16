@@ -1,0 +1,996 @@
+/**
+ * @module app.domain.reviews
+ *
+ * Reviews of pull requests, and the people and teams who are asked for one.
+ */
+
+import sql.model { Definition, Model }
+
+import ..db
+import ..errors { Conflict, Forbidden, Invalid, NotFound }
+import ..git.diffs
+import ..git.store
+import ..jobs.queue
+import .access
+import .accounts { Account }
+import .checks { Checks }
+import .code_owners
+import .issues
+import .notices
+import .rulesets
+import .teams { Team }
+import .texts
+import .timeline
+import .watches
+
+/**
+ * A review.
+ */
+class Review < Model {
+  var id
+  var issue_id
+  var author_id
+
+  # `pending`, `commented`, `approved`, `changes_requested` or `dismissed`.
+  var state
+  var body
+
+  # The latest commit when it was submitted.
+  var commit_id
+
+  # `web`, `api` or `mail`.
+  var via = 'web'
+
+  # Why it's collapsed, one of `comments.HIDDEN`.
+  var hidden_as
+
+  # Why it was dismissed.
+  var dismissal
+  var created_at
+  var submitted_at
+  var edited_at
+
+  /**
+   * `nil` if the account was deleted.
+   * @type ?Account
+   */
+  var author
+
+  /**
+   * The conversations that it started. Set by `review_threads`.
+   * @type list
+   */
+  var threads = []
+
+  static define(model: Definition) {
+    model.table('reviews')
+    model.transient(['threads'])
+    model.belongs_to('author', Account, { foreign_key: 'author_id' })
+  }
+
+  /**
+   * The column and ID that other tables refer to it with.
+   *
+   * @returns dict
+   */
+  own_key() {
+    return { review_id: self.id }
+  }
+}
+
+/**
+ * Someone who was asked for a review.
+ */
+class ReviewRequest < Model {
+  var id
+  var issue_id
+  var account_id
+  var team_id
+
+  # Whether they were asked because they own changed files.
+  var is_owner = false
+  var asked_by
+  var created_at
+
+  /**
+   * @type ?Account
+   */
+  var account
+
+  /**
+   * @type ?Team
+   */
+  var team
+
+  static define(model: Definition) {
+    model.table('review_requests')
+    model.cast('is_owner', 'bool')
+    model.belongs_to('account', Account)
+    model.belongs_to('team', Team)
+  }
+
+  /**
+   * The name, such as `ada` or `northlight/web`.
+   *
+   * @returns string
+   */
+  name() {
+    return self.account != nil
+        ? self.account.name
+        : '${self.team.organization.name}/${self.team.slug}'
+  }
+}
+
+/**
+ * The results that a review can have.
+ *
+ * @type dict
+ */
+var RESULTS = {
+  commented: 'Comment',
+  approved: 'Approve',
+  changes_requested: 'Request changes',
+}
+
+/**
+ * How many people and teams can be asked.
+ *
+ * @type number
+ */
+var MOST_REQUESTS = 100
+
+/**
+ * The submitted reviews of a pull request, with the oldest first.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @returns list
+ */
+def of(context, pull) {
+  return context.db
+      .model(Review)
+      .include('author')
+      .where({ issue_id: pull.issue.id })
+      .where("state <> 'pending'")
+      .order(['submitted_at', 'id'])
+      .all()
+}
+
+/**
+ * The review that the current user hasn't submitted yet.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @returns ?Review
+ */
+def pending(context, pull) {
+  if context.actor == nil {
+    return nil
+  }
+
+  return context.db
+      .model(Review)
+      .include('author')
+      .where({
+        issue_id: pull.issue.id,
+        author_id: context.actor.id,
+        state: 'pending',
+      })
+      .order('id')
+      .first()
+}
+
+/**
+ * Finds a review that the current user can see.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @param number id
+ * @returns Review
+ * @throws NotFound
+ */
+def find(context, pull, id: number) {
+  var review = context.db.model(Review).include('author').find_by({
+    id,
+    issue_id: pull.issue.id,
+  })
+
+  if review == nil or
+      (review.state == 'pending' and
+          (context.actor == nil or review.author_id != context.actor.id)) {
+    raise NotFound('Review not found.')
+  }
+
+  return review
+}
+
+/**
+ * The result of each reviewer: their latest review that isn't just a comment.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @returns list: `{ account, state, review, counts }`, where `counts` says whether
+ *    they have write access, so their result counts
+ */
+def decisions(context, pull) {
+  var latest = {}
+
+  for review in of(context, pull) {
+    if review.author == nil {
+      continue
+    }
+
+    if review.state == 'dismissed' {
+      # The one before it doesn't count again.
+      latest[review.author_id] = nil
+    } else if review.state != 'commented' {
+      latest[review.author_id] = review
+    } else if !latest.contains(review.author_id) {
+      latest[review.author_id] = nil
+    }
+  }
+
+  return latest.values().compact().map(
+    @(review) => {
+      account: review.author,
+      state: review.state,
+      review,
+      counts: access.can(
+        context.acting(review.author),
+        pull.issue.repository,
+        'write',
+      ),
+    },
+  )
+}
+
+/**
+ * Everyone who reviewed a pull request or was asked to, for its page.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @returns list: `{ account, team, state, request }`, where `state` is `waiting`
+ *    or the state of the latest review
+ */
+def reviewers(context, pull) {
+  var found = {}
+
+  for review in of(context, pull) {
+    if review.author == nil or review.author_id == pull.issue.author_id {
+      continue
+    }
+
+    var before = found.get(review.author_id, nil)
+
+    # A comment doesn't replace a result.
+    if before == nil or
+        review.state != 'commented' or
+        before.state == 'dismissed' {
+      found[review.author_id] = {
+        account: review.author,
+        team: nil,
+        state: review.state,
+        request: nil,
+      }
+    }
+  }
+
+  for request in requests_of(context, pull) {
+    if request.team != nil {
+      found.set('team ${request.team_id}', {
+        account: nil,
+        team: request.team,
+        state: 'waiting',
+        request,
+      })
+    } else {
+      found[request.account_id] = {
+        account: request.account,
+        team: nil,
+        state: 'waiting',
+        request,
+      }
+    }
+  }
+
+  return found.values()
+}
+
+/**
+ * The people and teams who were asked and haven't reviewed it yet.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @returns list: a list of `ReviewRequest`
+ */
+def requests_of(context, pull) {
+  return context.db
+      .model(ReviewRequest)
+      .include(['account', 'team.organization'])
+      .where({ issue_id: pull.issue.id })
+      .order('id')
+      .all()
+}
+
+# Finds people with access to a repository, and teams of its organization.
+def _find_reviewers(context, repository, names) {
+  var found = []
+  var people = {}
+  var wanted = names
+      .map(@(name) => name.trim().replace('/^@/', '').lower())
+      .filter(@(name) => !name.is_empty())
+      .unique()
+  var start = repository.owner.name.lower() + '/'
+
+  if wanted.is_empty() {
+    return []
+  }
+
+  for account in context.db.model(Account).where({
+    lower_name: wanted,
+    kind: 'person',
+    suspended_at: nil,
+  }).all() {
+    people[account.lower_name] = account
+  }
+
+  for name in wanted {
+    if !name.contains('/') {
+      var account = people.get(name, nil)
+
+      if account == nil or
+          !access.can(context.acting(account), repository, 'read') {
+        raise Invalid("${name} can't review this.", 'reviewers')
+      }
+
+      found.append({ account, team: nil })
+      continue
+    }
+
+    var team = name.starts_with(start) and repository.owner.is_organization()
+        ? context.db.model(Team).include('organization').find_by({
+            org_id: repository.owner_id,
+            slug: name[start.length(),],
+          })
+        : nil
+
+    if team == nil or !_has_access(context, repository, team) {
+      raise Invalid(
+        "${name} can't review this. A team needs access to the repository.",
+        'reviewers',
+      )
+    }
+
+    found.append({ account: nil, team })
+  }
+
+  return found
+}
+
+def _has_access(context, repository, team) {
+  return context.db.fetch_value(
+        'select count(*) from team_repositories ' +
+            'join team_ancestors on ancestor_id = team_repositories.team_id ' +
+            'where repository_id = ? and team_ancestors.team_id = ?',
+        [repository.id, team.id],
+      ) >
+      0
+}
+
+/**
+ * Finds the people and teams to ask for a review.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param list names: such as `ada` or `northlight/web`
+ * @param ?Account author: the author of the pull request, who can't be asked
+ * @returns list: `{ account, team }`
+ * @throws Invalid
+ */
+def read_reviewers(context, repository, names: list, author) {
+  if names.is_empty() {
+    return []
+  }
+
+  if names.length() > MOST_REQUESTS {
+    raise Invalid(
+      'You can ask up to ${MOST_REQUESTS} people and teams.',
+      'reviewers',
+    )
+  }
+
+  var found = _find_reviewers(context, repository, names)
+
+  if author != nil and
+      found.some(
+        @(each) => each.account != nil and each.account.id == author.id,
+      ) {
+    raise Invalid("Authors can't review their own pull request.", 'reviewers')
+  }
+
+  return found
+}
+
+/**
+ * Asks people and teams for a review. Call this in `db.write()`.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @param list all: from `read_reviewers()`
+ * @param ?bool is_owner: whether they're asked because they own files
+ */
+def add_requests(context, pull, all: list, is_owner: ?bool) {
+  var issue = pull.issue
+  var people = []
+  var teams = []
+
+  for each in all {
+    var is_new = db.add_if_missing(context.db, 'review_requests', {
+      issue_id: issue.id,
+      account_id: each.account == nil ? nil : each.account.id,
+      team_id: each.team == nil ? nil : each.team.id,
+      is_owner: is_owner == true,
+      asked_by: context.actor == nil ? nil : context.actor.id,
+      created_at: db.now_ms(),
+    })
+
+    if !is_new {
+      continue
+    }
+
+    timeline.add(context, issue.id, 'review_requested', {
+      name: each.account != nil
+          ? each.account.name
+          : '${each.team.organization.name}/${each.team.slug}',
+      is_team: each.team != nil,
+      is_owner: is_owner == true,
+    })
+
+    if each.account != nil {
+      people.append(each.account.id)
+      watches.subscribe(context.db, issue.id, each.account.id, 'review')
+    } else {
+      teams.append(each.team.id)
+    }
+  }
+
+  if !people.is_empty() or !teams.is_empty() {
+    notices.send_later(context, 'review_requested', issue, { people, teams })
+  }
+}
+
+/**
+ * Asks people and teams for a review, or asks them again.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @param list names: such as `ada` or `northlight/web`
+ * @throws Invalid
+ */
+def request(context, pull, names: list) {
+  var issue = pull.issue
+
+  issues.check(context, issue.repository, issue, 'triage')
+
+  if !pull.is_open() {
+    raise Conflict('This pull request is closed.')
+  }
+
+  var found = read_reviewers(context, issue.repository, names, issue.author)
+
+  if found.is_empty() {
+    raise Invalid('Enter a user or a team.', 'reviewers')
+  }
+
+  db.write(context.db, @(conn) {
+    if conn.count('review_requests', { issue_id: issue.id }) + found.length() >
+        MOST_REQUESTS {
+      raise Invalid(
+        'You can ask up to ${MOST_REQUESTS} people and teams.',
+        'reviewers',
+      )
+    }
+
+    add_requests(context, pull, found)
+    issues.touch(conn, issue)
+  })
+}
+
+/**
+ * Takes back requests for a review.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @param list names: such as `ada` or `northlight/web`
+ */
+def remove_requests(context, pull, names: list) {
+  var issue = pull.issue
+
+  issues.check(context, issue.repository, issue, 'triage')
+
+  var wanted = names.map(@(name) => name.trim().replace('/^@/', '').lower())
+
+  db.write(context.db, @(conn) {
+    for request in requests_of(context, pull) {
+      if wanted.contains(request.name().lower()) {
+        request.delete(conn)
+        timeline.add(context, issue.id, 'review_request_removed', {
+          name: request.name(),
+          is_team: request.team_id != nil,
+        })
+      }
+    }
+
+    issues.touch(conn, issue)
+  })
+}
+
+/**
+ * The owners of the changed files, from the `CODEOWNERS` file in the base
+ * branch.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @returns dict: `paths`, the names by path, and `owners`, from
+ *    `code_owners.find()`
+ */
+def owners_of(context, pull) {
+  var folder = store.path_of(context.config, pull.issue.repository_id)
+  var paths = {}
+
+  if code_owners.file_in(folder, pull.base_commit) == nil {
+    return { paths, owners: {} }
+  }
+
+  var changed = {}
+
+  for change in diffs.changes(folder, pull.start_commit, pull.head_commit) {
+    changed[change.path] = true
+    changed[change.old_path] = true
+  }
+
+  paths = code_owners.of(folder, pull.base_commit, changed.keys())
+
+  var names = []
+
+  for each in paths.values() {
+    names.extend(each)
+  }
+
+  return {
+    paths,
+    owners: code_owners.find(context, pull.issue.repository, names.unique()),
+  }
+}
+
+/**
+ * Asks the owners of the changed files for a review, except for the ones who
+ * were already asked or have reviewed it. Call this in `db.write()`.
+ *
+ * @param Context context
+ * @param Pull pull
+ */
+def ask_owners(context, pull) {
+  var found = owners_of(context, pull)
+  var reviewed = of(context, pull).map(@(review) => review.author_id)
+  var all = {}
+
+  for owner in found.owners.values() {
+    if owner.team != nil {
+      if !owner.members.some(@(id) => reviewed.contains(id)) {
+        all['team ${owner.team.id}'] = { account: nil, team: owner.team }
+      }
+    } else if owner.account.id != pull.issue.author_id and
+        !reviewed.contains(owner.account.id) {
+      all['account ${owner.account.id}'] = { account: owner.account, team: nil }
+    }
+  }
+
+  add_requests(context, pull, all.values().take(MOST_REQUESTS), true)
+}
+
+/**
+ * Starts a review, or returns the one that the current user has started.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @param string via: `web`, `api` or `mail`
+ * @returns Review
+ */
+def start(context, pull, via: string) {
+  issues.check(context, pull.issue.repository, pull.issue, 'comment')
+
+  var found = pending(context, pull)
+
+  if found != nil {
+    return found
+  }
+
+  var review = context.db.model(Review).create({
+    issue_id: pull.issue.id,
+    author_id: context.actor.id,
+    state: 'pending',
+    commit_id: pull.head_commit,
+    via,
+    created_at: db.now_ms(),
+  })
+
+  review.author = context.actor
+
+  return review
+}
+
+# The number of comments of a review.
+def _count_comments(context, review) {
+  return context.db.count('review_comments', { review_id: review.id })
+}
+
+/**
+ * Submits a review, with the comments that were added to it.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @param dict given: `state`, one of `RESULTS`, `body`, `via` and `commit`, the
+ *    latest commit that the user has seen
+ * @returns Review
+ * @throws Invalid
+ */
+def submit(context, pull, given: dict) {
+  var issue = pull.issue
+  var state = given.get('state', 'commented')
+
+  issues.check(context, issue.repository, issue, 'comment')
+
+  if !RESULTS.contains(state) {
+    raise Invalid('Select comment, approve or request changes.', 'state')
+  }
+
+  if state != 'commented' {
+    if issue.author_id == context.actor.id {
+      raise Invalid(
+        state == 'approved'
+            ? "You can't approve your own pull request."
+            : "You can't request changes on your own pull request.",
+        'state',
+      )
+    }
+
+    if !pull.is_open() {
+      raise Invalid(
+        'This pull request is closed, so you can only comment.',
+        'state',
+      )
+    }
+  }
+
+  var checks = Checks(given)
+  var body = texts.read(checks, 'body', 'The comment')
+
+  checks.done()
+
+  var seen = given.get('commit', nil)
+
+  # An approval is only for the commits that the reviewer has seen.
+  if state == 'approved' and seen != nil and seen != pull.head_commit {
+    raise Conflict(
+      'New commits were pushed while you were reviewing. Check them before you approve.',
+    )
+  }
+
+  var before = pending(context, pull)
+  var count = before == nil ? 0 : _count_comments(context, before)
+
+  if body == nil and count == 0 and state != 'approved' {
+    raise Invalid('Enter a comment.', 'body')
+  }
+
+  issues.take_from_limit(context)
+
+  return db.write(context.db, @(conn) {
+    var review = start(context, pull, given.get('via', 'web'))
+    var now = db.now_ms()
+
+    db.change(conn, review, {
+      state,
+      body,
+      commit_id: pull.head_commit,
+      submitted_at: now,
+    })
+
+    # The comments count from now on.
+    conn.update(
+      'review_comments',
+      { created_at: now },
+      { review_id: review.id },
+    )
+    _answered(context, pull)
+    _follow(context, pull, review)
+    issues.touch(conn, issue)
+    watches.subscribe(conn, issue.id, context.actor.id, 'comment')
+    notices.send_later(context, 'reviewed', issue, { review: review.id })
+    checked_later(context, issue)
+
+    return review
+  })
+}
+
+# Records what the texts of a review mention.
+def _follow(context, pull, review) {
+  var all = context.db.fetch_column(
+    'select body from review_comments where review_id = ?',
+    [review.id],
+  )
+
+  if review.body != nil {
+    all.append(review.body)
+  }
+
+  for body in all {
+    issues.refer(context, pull.issue, body)
+  }
+}
+
+# Removes the request for the current user, and the ones for their teams.
+def _answered(context, pull) {
+  context.db.exec(
+    'delete from review_requests where issue_id = ? and (account_id = ? or team_id in (' +
+        'select ancestor_id from team_ancestors ' +
+        'join team_members on team_members.team_id = team_ancestors.team_id ' +
+        'where account_id = ?))',
+    [pull.issue.id, context.actor.id, context.actor.id],
+  )
+}
+
+/**
+ * Queues another look at whether a pull request can be merged, for automatic
+ * merges and the merge queue. Call this in `db.write()` after a review or
+ * another change that can make a difference.
+ *
+ * @param Context context
+ * @param Issue issue
+ */
+def checked_later(context, issue) {
+  queue.enqueue(
+    context.db,
+    'pulls.checked',
+    { issue: issue.id },
+    { priority: 2 },
+  )
+}
+
+/**
+ * Deletes a review that wasn't submitted, with its comments.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @param Review review
+ * @throws Conflict if it was submitted
+ */
+def discard(context, pull, review) {
+  issues.check(context, pull.issue.repository, pull.issue, 'comment')
+
+  if review.state != 'pending' {
+    raise Conflict("A submitted review can't be deleted.")
+  }
+
+  db.write(context.db, @(conn) {
+    var ids = conn.fetch_column(
+      'select thread_id from review_comments where review_id = ?',
+      [review.id],
+    )
+
+    review.delete(conn)
+
+    # Conversations that only had these comments.
+    for id in ids.unique() {
+      if conn.count('review_comments', { thread_id: id }) == 0 {
+        conn.delete('review_threads', { id })
+      }
+    }
+  })
+}
+
+/**
+ * What the current user can do with the text of a review.
+ *
+ * @param Context context
+ * @param dict rights: from `issues.rights()`
+ * @param Review review
+ * @returns dict: `edit`, `hide` and `dismiss`
+ */
+def rights_for(context, rights: dict, review) {
+  var is_own = context.actor != nil and
+      review.author_id == context.actor.id and
+      !rights.is_blocked
+
+  return {
+    edit:
+        review.body != nil and (rights.moderate or (is_own and rights.comment)),
+    hide: review.body != nil and rights.triage,
+    dismiss:
+        rights.moderate and
+        ['approved', 'changes_requested'].contains(review.state),
+  }
+}
+
+/**
+ * Changes the text of a review.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @param Review review
+ * @param dict given: `body`
+ * @throws Invalid
+ */
+def edit(context, pull, review, given: dict) {
+  var issue = pull.issue
+  var checks = Checks(given)
+  var rights = issues.rights(context, issue.repository, issue)
+
+  if !rights_for(context, rights, review).edit and
+      !(review.body == nil and
+          context.actor != nil and
+          review.author_id == context.actor.id) {
+    issues.check(context, issue.repository, issue, 'comment')
+
+    raise Forbidden('You can only change your own reviews.')
+  }
+
+  var body = texts.read(checks, 'body', 'The comment', 'Enter a comment.')
+
+  checks.done()
+
+  if body == review.body {
+    return
+  }
+
+  var before = review.body
+
+  db.write(context.db, @(conn) {
+    if review.state != 'pending' {
+      texts.keep_version(context, review)
+    }
+
+    db.change(conn, review, { body, edited_at: db.now_ms() })
+
+    if review.state != 'pending' {
+      issues.touch(conn, issue)
+      issues.refer(context, issue, body)
+      notices.send_later(context, 'edited', issue, {
+        review: review.id,
+        before,
+      })
+    }
+  })
+}
+
+/**
+ * Checks or unchecks a task in the text of a review.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @param Review review
+ * @param number position: the number of the task, starting at 0
+ * @param bool is_done
+ * @throws Conflict if there's no such task
+ */
+def set_task(context, pull, review, position: number, is_done: bool) {
+  edit(context, pull, review, {
+    body: texts.with_task(
+      review.body == nil ? '' : review.body,
+      position,
+      is_done,
+    ),
+  })
+}
+
+/**
+ * Hides the text of a review, or shows it again.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @param Review review
+ * @param ?string reason: one of `comments.HIDDEN`, or `nil` to show it
+ * @throws Invalid
+ */
+def hide(context, pull, review, reason: ?string) {
+  import .comments
+
+  issues.check(context, pull.issue.repository, pull.issue, 'triage')
+
+  if reason != nil and !comments.HIDDEN.contains(reason) {
+    raise Invalid('Select a reason.', 'reason')
+  }
+
+  db.change(context.db, review, { hidden_as: reason })
+}
+
+/**
+ * Dismisses a review, so it doesn't count anymore.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @param Review review
+ * @param ?string why
+ * @throws Invalid
+ */
+def dismiss(context, pull, review, why: ?string) {
+  var issue = pull.issue
+
+  issues.check(context, issue.repository, issue, 'moderate')
+
+  var checks = Checks({ message: why })
+  var message = checks.line(
+    'message',
+    'The reason',
+    1000,
+    'Enter why you dismiss this review.',
+  )
+
+  checks.done()
+
+  if !['approved', 'changes_requested'].contains(review.state) {
+    raise Conflict("This review can't be dismissed.")
+  }
+
+  db.write(context.db, @(conn) {
+    set_dismissed(context, pull, review, message)
+    issues.touch(conn, issue)
+    notices.send_later(context, 'dismissed', issue, { review: review.id })
+    checked_later(context, issue)
+  })
+}
+
+/**
+ * Dismisses a review without checks. Call this in `db.write()`.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @param Review review
+ * @param string message
+ */
+def set_dismissed(context, pull, review, message: string) {
+  var before = review.state
+
+  db.change(context.db, review, { state: 'dismissed', dismissal: message })
+  timeline.add(context, pull.issue.id, 'review_dismissed', {
+    review: review.id,
+    author: review.author == nil ? nil : review.author.name,
+    state: before,
+    message,
+  })
+}
+
+/**
+ * Dismisses the approvals of older commits if a rule of the base branch says so.
+ * Call this in `db.write()` after new commits were pushed.
+ *
+ * @param Context context
+ * @param Pull pull
+ */
+def dismiss_stale(context, pull) {
+  var repository = pull.issue.repository
+  var is_needed = rulesets
+      .in_use(context, repository)
+      .some(
+        @(ruleset) => ruleset.is_active() and
+            ruleset.rules.contains('pull_request') and
+            ruleset.rules.pull_request.dismisses_stale and
+            ruleset.applies_to(repository, 'branch', pull.base_branch),
+      )
+
+  if !is_needed {
+    return
+  }
+
+  for review in of(context, pull) {
+    if review.state == 'approved' and review.commit_id != pull.head_commit {
+      set_dismissed(
+        context,
+        pull,
+        review,
+        'New commits were pushed after this review.',
+      )
+    }
+  }
+}

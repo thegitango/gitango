@@ -14,6 +14,7 @@ import ..db
 import ..jobs.queue
 import ..mail
 import ..mail.messages
+import ..words { counted }
 import .access
 import .accounts
 import .accounts { Account }
@@ -28,6 +29,7 @@ import .watches { Watch }
 # The reasons from the most to the least specific. Someone gets the first one
 # that applies.
 var _REASONS = [
+  'review',
   'assign',
   'mention',
   'team_mention',
@@ -36,6 +38,13 @@ var _REASONS = [
   'manual',
   'subscribed',
 ]
+
+# Changes that only people who follow the pull request are told about, and not
+# everyone who watches the repository.
+var _FOR_FOLLOWERS = ['pushed', 'dismissed']
+
+# How many lines of code an email shows above a comment.
+var _LINES = 5
 
 # How many accounts are told in one transaction.
 var _AT_ONCE = 100
@@ -49,12 +58,16 @@ var _REMEMBERED = 30 * 86400000
  *
  * @param Context context
  * @param string what: `opened`, `commented`, `closed`, `reopened`, `assigned` or
- *    `edited`
+ *    `edited`, and for pull requests, `ready`, `pushed`, `merged`, `reviewed`,
+ *    `replied`, `dismissed` or `review_requested`
  * @param Issue issue
- * @param ?dict given: `comment`, the ID of the comment, `people`, the IDs of the
- *    new assignees, `before`, the old text after `edited`, `state`, if a comment
- *    also closed or reopened the issue, and `commit`, the `path` and `id` of the
- *    commit that closed it
+ * @param ?dict given: `comment`, the ID of the comment, `review` and `reply`, the
+ *    IDs of a review and of a comment in a conversation, `people`, the IDs of the
+ *    new assignees or reviewers, `teams`, the IDs of the teams, `before`, the old
+ *    text after `edited`, `state`, if a comment also closed or reopened the issue,
+ *    `commit`, the `path` and `id` of the commit that closed it, `pull`, the
+ *    `path` and `number` of the pull request that closed it, and after `pushed`,
+ *    the `count` of the commits and `is_forced`
  */
 def send_later(context, what: string, issue, given: ?dict) {
   var payload = given == nil ? {} : given.clone()
@@ -62,10 +75,17 @@ def send_later(context, what: string, issue, given: ?dict) {
   if what == 'edited' {
     var text = issue.body
 
-    if payload.get('comment', nil) != nil {
-      text = context.db.fetch_value('select body from comments where id = ?', [
-        payload.comment,
-      ])
+    for name, table in {
+      comment: 'comments',
+      review: 'reviews',
+      reply: 'review_comments',
+    } {
+      if payload.get(name, nil) != nil {
+        text = context.db.fetch_value(
+          'select body from ${table} where id = ?',
+          [payload[name]],
+        )
+      }
     }
 
     var fresh = _new_mentions(context, payload.before, text)
@@ -135,6 +155,18 @@ def _put(found, ids, reason) {
   }
 }
 
+# The members of some teams, and of the teams below them.
+def _members_of(context, ids) {
+  return ids.is_empty()
+      ? []
+      : context.db.fetch_column(
+          'select distinct account_id from team_members ' +
+              'join team_ancestors on team_ancestors.team_id = team_members.team_id ' +
+              'where ancestor_id in (${", ".join(["?"] * ids.length())})',
+          ids,
+        )
+}
+
 # The people and team members that a text mentions, with their reason.
 def _mentioned(context, people, teams) {
   var found = {}
@@ -144,24 +176,54 @@ def _mentioned(context, people, teams) {
     references.people_of(context, people).map(@(account) => account.id),
     'mention',
   )
+  _put(
+    found,
+    _members_of(
+      context,
+      references.teams_of(context, teams).compact().map(@(team) => team.id),
+    ),
+    'team_mention',
+  )
 
-  var ids = references
-      .teams_of(context, teams)
-      .compact()
-      .map(@(team) => team.id)
+  return found
+}
+
+# The review or the comment in a conversation that a message is about, with the
+# conversations of its comments. Returns `nil` if it was deleted.
+def _review_of(context, payload) {
+  import .reviews { Review }
+  import .review_threads { ReviewComment, ReviewThread }
+
+  var found = { review: nil, comments: [], threads: {} }
+  var comments = context.db.model(ReviewComment)
+
+  if payload.get('review', nil) != nil {
+    found.review = context.db.model(Review).include('author').find_by({
+      id: payload.review,
+    })
+
+    if found.review == nil {
+      return nil
+    }
+
+    found.comments = comments
+        .where({ review_id: payload.review })
+        .order('id')
+        .all()
+  } else {
+    found.comments = comments.where({ id: payload.reply }).all()
+
+    if found.comments.is_empty() {
+      return nil
+    }
+  }
+
+  var ids = found.comments.map(@(comment) => comment.thread_id).unique()
 
   if !ids.is_empty() {
-    # Members of the teams below them too.
-    _put(
-      found,
-      context.db.fetch_column(
-        'select distinct account_id from team_members ' +
-            'join team_ancestors on team_ancestors.team_id = team_members.team_id ' +
-            'where ancestor_id in (${", ".join(["?"] * ids.length())})',
-        ids,
-      ),
-      'team_mention',
-    )
+    for thread in context.db.model(ReviewThread).where({ id: ids }).all() {
+      found.threads[thread.id] = thread
+    }
   }
 
   return found
@@ -232,29 +294,53 @@ def send(context, payload: dict) {
     return
   }
 
+  var review = payload.get('review', nil) == nil and
+          payload.get('reply', nil) == nil
+      ? nil
+      : _review_of(context, payload)
+
+  if (payload.get('review', nil) != nil or payload.get('reply', nil) != nil) and
+      review == nil {
+    return
+  }
+
   var actor = payload.actor == nil ? nil : accounts.find(context, payload.actor)
   var as_actor = context.acting(actor)
   var found = {}
 
   if payload.what == 'assigned' {
     _put(found, payload.people, 'assign')
+  } else if payload.what == 'review_requested' {
+    _put(found, payload.people, 'review')
+    _put(found, _members_of(context, payload.teams), 'review')
   } else if payload.what == 'edited' {
     found = _mentioned(as_actor, payload.mentions, payload.teams)
   } else {
-    var text = comment != nil
-        ? comment.body
+    var texts = comment != nil
+        ? [comment.body]
         : payload.what == 'opened'
-        ? issue.body
-        : nil
-    var named = references.read(context, text)
+        ? [issue.body]
+        : review != nil and payload.what != 'dismissed'
+        ? [review.review == nil ? nil : review.review.body] +
+              review.comments.map(@(each) => each.body)
+        : []
+    var people = []
+    var teams = []
 
-    found = _mentioned(as_actor, named.people, named.teams)
+    for text in texts {
+      var named = references.read(context, text)
+
+      people.extend(named.people)
+      teams.extend(named.teams)
+    }
+
+    found = _mentioned(as_actor, people.unique(), teams)
   }
 
   var watchers = _watchers(context, issue.repository, issue.kind + 's')
   var mentioned = found.clone()
 
-  if payload.what != 'assigned' and payload.what != 'edited' {
+  if !['assigned', 'edited', 'review_requested'].contains(payload.what) {
     for row in context.db.fetch_all(
       'select account_id, reason, case when is_on = true then 1 else 0 end as is_on ' +
           'from subscriptions where issue_id = ?',
@@ -268,7 +354,9 @@ def send(context, payload: dict) {
       }
     }
 
-    _put(found, watchers.watching, 'subscribed')
+    if !_FOR_FOLLOWERS.contains(payload.what) {
+      _put(found, watchers.watching, 'subscribed')
+    }
   }
 
   for id in watchers.ignoring {
@@ -285,6 +373,7 @@ def send(context, payload: dict) {
     columns: {
       issue_id: issue.id,
       comment_id: comment == nil ? nil : comment.id,
+      anchor: _anchor_of(payload),
     },
     subscribe: @(conn, account) {
       if mentioned.contains(account.id) {
@@ -292,10 +381,23 @@ def send(context, payload: dict) {
       }
     },
     write: @{
-      return _issue_mail(context, payload, issue, comment, actor)
+      return _issue_mail(context, payload, issue, comment, review, actor)
     },
     token: ['issue', issue.id],
+    reply_token: _conversation_of(review),
   })
+}
+
+# Where the answer to an email goes, if it's only about one conversation. Other
+# answers are added as comments to the issue or pull request.
+def _conversation_of(review) {
+  if review == nil or
+      review.threads.length() != 1 or
+      (review.review != nil and review.review.body != nil) {
+    return nil
+  }
+
+  return ['conversation', review.threads.keys()[0]]
 }
 
 /**
@@ -338,6 +440,15 @@ def send_release(context, payload: dict) {
       token: ['repository', repository.id],
     },
   )
+}
+
+# The part of the page that a notification opens.
+def _anchor_of(payload) {
+  if payload.get('reply', nil) != nil {
+    return 'review-comment-${payload.reply}'
+  }
+
+  return payload.get('review', nil) == nil ? nil : 'review-${payload.review}'
 }
 
 # Adds the notifications and emails for some people. Each group is told in one
@@ -406,6 +517,7 @@ def _notify(conn, account, given) {
     issue_id: nil,
     release_id: nil,
     comment_id: nil,
+    anchor: nil,
     reason: given.reasons[account.id],
     is_unread: true,
     is_done: false,
@@ -538,22 +650,119 @@ var _AS = {
   duplicate: ' as a duplicate',
 }
 
-def _state_line(issue, state, commit) {
+def _state_line(issue, state, given) {
   if state == 'open' {
     return 'Reopened #${issue.number}.'
   }
 
   var line = 'Closed #${issue.number}${_AS.get(issue.reason, "")}'
+  var commit = given == nil ? nil : given.get('commit', nil)
+  var pull = given == nil ? nil : given.get('pull', nil)
+
+  if pull != nil {
+    return '${line} with ${pull.path}#${pull.number}.'
+  }
 
   return commit == nil
       ? '${line}.'
       : '${line} with ${commit.path}@${commit.id[0, 7]}.'
 }
 
+# The sentences about the result of a review.
+var _RESULTS = {
+  approved: 'approved',
+  changes_requested: 'requested changes on',
+}
+
+# A comment in a conversation as Markdown, with the code it's about.
+def _with_code(comment, thread) {
+  var number = thread.first_line == nil
+      ? ''
+      : thread.first_start == nil
+      ? ', line ${thread.first_line}'
+      : ', lines ${thread.first_start} to ${thread.first_line}'
+  var code = ''
+
+  if thread.first_line != nil {
+    var lines = thread.excerpt.split('\n')[1,]
+
+    code = '\n\n````diff\n' +
+        '\n'.join(lines[(lines.length() - _LINES).max(0),]) +
+        '\n````'
+  }
+
+  return '`${thread.first_path}`${number}:${code}\n\n${comment.body}'
+}
+
+# The text of a review with all of its comments.
+def _review_text(review) {
+  var parts = []
+
+  if review.review != nil and review.review.body != nil {
+    parts.append(review.review.body)
+  }
+
+  for comment in review.comments {
+    var thread = review.threads.get(comment.thread_id, nil)
+
+    if thread != nil {
+      parts.append(_with_code(comment, thread))
+    }
+  }
+
+  return parts.is_empty() ? nil : '\n\n'.join(parts)
+}
+
+# What happened to a pull request, in a sentence.
+def _pull_line(payload, issue, review, actor) {
+  var who = actor == nil ? 'Someone' : actor.title()
+  var pull = issue.pull
+
+  using payload.what {
+    when 'merged' {
+      return 'Merged #${issue.number} into ${pull.base_branch}.'
+    }
+    when 'ready' {
+      return '#${issue.number} is ready for review.'
+    }
+
+    when 'review_requested' {
+      return '${who} requested your review on #${issue.number}.'
+    }
+
+    when 'pushed' {
+      return payload.is_forced
+          ? '${who} force pushed ${pull.head_name()}.'
+          : '${who} pushed ${counted(payload.count, "commit")} to ${pull.head_name()}.'
+    }
+
+    when 'dismissed' {
+      return '${who} dismissed the review by ${review.review.author == nil ? "a deleted user" : review.review.author.title()}.'
+    }
+
+    when 'reviewed' {
+      var result = review.review == nil
+          ? nil
+          : _RESULTS.get(review.review.state, nil)
+
+      return result == nil ? nil : '${who} ${result} this pull request.'
+    }
+  }
+
+  return nil
+}
+
 # The email about a change of an issue, for everyone.
-def _issue_mail(context, payload, issue, comment, actor) {
+def _issue_mail(context, payload, issue, comment, review, actor) {
   var text = nil
   var line = nil
+
+  if issue.kind == 'pull' {
+    import .pulls
+
+    pulls.of(context, issue)
+    line = _pull_line(payload, issue, review, actor)
+  }
 
   using payload.what {
     when 'opened' {
@@ -561,7 +770,7 @@ def _issue_mail(context, payload, issue, comment, actor) {
     }
 
     when 'closed' {
-      line = _state_line(issue, 'closed', payload.get('commit', nil))
+      line = _state_line(issue, 'closed', payload)
     }
 
     when 'reopened' {
@@ -572,8 +781,20 @@ def _issue_mail(context, payload, issue, comment, actor) {
       line = '${actor == nil ? "Someone" : actor.title()} assigned you to #${issue.number}.'
     }
 
+    when 'merged', 'ready', 'review_requested', 'pushed' {
+      text = nil
+    }
+
+    when 'dismissed' {
+      text = review.review.dismissal
+    }
+
     default {
-      text = comment == nil ? issue.body : comment.body
+      text = review != nil
+          ? _review_text(review)
+          : comment == nil
+          ? issue.body
+          : comment.body
 
       if payload.get('state', nil) != nil {
         line = _state_line(issue, payload.state)
@@ -589,11 +810,12 @@ def _issue_mail(context, payload, issue, comment, actor) {
       : payload.what == 'commented'
       ? '<comment-${comment.id}@${host}>'
       : '<issue-${issue.id}-${payload.once}@${host}>'
+  var anchor = comment == nil ? _anchor_of(payload) : 'comment-${comment.id}'
 
   return messages.conversation(context.config, {
     repository: issue.repository,
     title: '${issue.title} (#${issue.number})',
-    path: issue.path() + (comment == nil ? '' : '#comment-${comment.id}'),
+    path: issue.path() + (anchor == nil ? '' : '#${anchor}'),
     text,
     html: _rendered(context, issue.repository, text),
     line,
@@ -625,18 +847,21 @@ def _release_mail(context, repository, release, actor) {
 
 # Adds why this person gets the email, and the link to unsubscribe.
 def _for_one(context, message, account, given) {
-  var token = @(purpose) => mail_tokens.create(
+  var reply_token = given.get('reply_token', nil)
+  var token = @(purpose, subject) => mail_tokens.create(
     context,
     purpose,
     account.id,
-    given.token[0],
-    given.token[1],
+    subject[0],
+    subject[1],
   )
 
   return messages.conversation_for(context.config, message, {
     reason: given.reasons[account.id],
-    unsubscribe: context.config.url('/unsubscribe/${token("unsubscribe")}'),
-    reply_token: token('reply'),
+    unsubscribe: context.config.url(
+      '/unsubscribe/${token("unsubscribe", given.token)}',
+    ),
+    reply_token: token('reply', reply_token == nil ? given.token : reply_token),
   })
 }
 

@@ -1,0 +1,265 @@
+/**
+ * @module app.domain.statuses
+ *
+ * The results that other services report for commits, such as a build.
+ */
+
+import sql.model { Definition, Model }
+
+import ..db
+import ..errors { Conflict, NotFound }
+import ..git.commits
+import ..git.store
+import ..jobs.queue
+import .access
+import .accounts { Account }
+import .checks { Checks }
+
+/**
+ * A result for a commit.
+ */
+class CommitStatus < Model {
+  var id
+  var repository_id
+  var commit_id
+
+  # The name of the check, such as `ci/build`.
+  var context
+
+  # One of `STATES`.
+  var state
+  var description
+  var url
+  var creator_id
+  var created_at
+
+  /**
+   * `nil` if the account was deleted.
+   * @type ?Account
+   */
+  var creator
+
+  static define(model: Definition) {
+    model.table('commit_statuses')
+    model.belongs_to('creator', Account, { foreign_key: 'creator_id' })
+  }
+}
+
+/**
+ * The states, and how they're shown.
+ *
+ * @type dict
+ */
+var STATES = {
+  pending: 'In progress',
+  success: 'Successful',
+  failure: 'Failed',
+  error: 'Error',
+}
+
+# The name of a check without one.
+var _DEFAULT = 'default'
+
+# How many results a commit can have for each name.
+var _MOST = 1000
+
+# How long the names of checks are suggested for rules, in milliseconds.
+var _RECENT = 30 * 86400000
+
+/**
+ * Adds a result. The latest one counts for each name.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string commit_id: the hash of a commit
+ * @param dict given: `state`, one of `STATES`, `context`, the name of the check,
+ *    `description` and `url`, where the details are
+ * @returns CommitStatus
+ * @throws Invalid
+ */
+def add(context, repository, commit_id: string, given: dict) {
+  access.check(context, repository, 'write')
+
+  if repository.is_archived() {
+    raise Conflict('This repository is archived and read only.')
+  }
+
+  var checks = Checks(given)
+  var name = checks.line('context', 'The name of the check', 255)
+  var description = checks.line('description', 'The description', 255)
+  var url = checks.line('url', 'The URL', 2000)
+  var state = given.get('state', nil)
+
+  if state == nil or !STATES.contains(state) {
+    checks.add('state', 'Set a state: pending, success, failure or error.')
+  }
+
+  if url != nil and !url.match('/^https?:\\/\\/[^\\s]+$/i') {
+    checks.add('url', 'Enter a URL that starts with http:// or https://.')
+  }
+
+  checks.done()
+
+  if commits.one(store.path_of(context.config, repository.id), commit_id) ==
+      nil {
+    raise NotFound("This commit doesn't exist.")
+  }
+
+  var values = {
+    repository_id: repository.id,
+    commit_id,
+    context: name == nil ? _DEFAULT : name,
+    state,
+    description,
+    url,
+    creator_id: context.actor == nil ? nil : context.actor.id,
+    created_at: db.now_ms(),
+  }
+
+  if context.db.count('commit_statuses', {
+        repository_id: repository.id,
+        commit_id,
+        context: values['context'],
+      }) >=
+      _MOST {
+    raise Conflict('This check has too many results for this commit.')
+  }
+
+  return db.write(context.db, @(conn) {
+    var status = conn.model(CommitStatus).create(values)
+
+    status.creator = context.actor
+    update_pulls(context, repository.id, commit_id)
+    queue.enqueue(
+      conn,
+      'pulls.checked',
+      { repository: repository.id, commit: commit_id },
+      { priority: 2 },
+    )
+
+    return status
+  })
+}
+
+/**
+ * The latest result of each check for several commits.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param list commit_ids
+ * @returns dict: a list of `CommitStatus` for each commit, sorted by name
+ */
+def of(context, repository, commit_ids: list) {
+  return _latest(context, repository.id, commit_ids)
+}
+
+def _latest(context, repository_id, commit_ids) {
+  var found = {}
+
+  for id in commit_ids {
+    found[id] = []
+  }
+
+  if commit_ids.is_empty() {
+    return found
+  }
+
+  var ids = context.db.fetch_column(
+    'select max(id) from commit_statuses where repository_id = ? ' +
+        'and commit_id in (${", ".join(["?"] * commit_ids.length())}) ' +
+        'group by commit_id, context',
+    [repository_id] + commit_ids,
+  )
+
+  if ids.is_empty() {
+    return found
+  }
+
+  for status in context.db
+      .model(CommitStatus)
+      .include('creator')
+      .where({ id: ids })
+      .order(['context', 'id'])
+      .all() {
+    found[status.commit_id].append(status)
+  }
+
+  return found
+}
+
+/**
+ * All results of a commit, with the latest first.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string commit_id
+ * @param number page
+ * @param number size
+ * @returns dict: `records`, `page`, `pages` and `total`
+ */
+def listed(context, repository, commit_id: string, page: number, size: number) {
+  return context.db
+      .model(CommitStatus)
+      .include('creator')
+      .where({ repository_id: repository.id, commit_id })
+      .order('id desc')
+      .page(page, size)
+}
+
+/**
+ * The result of several checks together.
+ *
+ * @param list all: from `of()`
+ * @returns ?string: `failure` if one of them failed, `pending` if one isn't
+ *    finished, `success`, or `nil` without checks
+ */
+def combined(all: list) {
+  if all.is_empty() {
+    return nil
+  }
+
+  if all.some(
+    @(status) => status.state == 'failure' or status.state == 'error',
+  ) {
+    return 'failure'
+  }
+
+  return all.some(@(status) => status.state == 'pending')
+      ? 'pending'
+      : 'success'
+}
+
+/**
+ * Saves the result of a commit for the pull requests whose latest commit it is,
+ * which lists show and searches use.
+ *
+ * @param Context context
+ * @param number repository_id
+ * @param string commit_id
+ */
+def update_pulls(context, repository_id: number, commit_id: string) {
+  context.db.exec(
+    'update pulls set status = ? where head_commit = ? ' +
+        'and issue_id in (select id from issues where repository_id = ?)',
+    [
+      combined(_latest(context, repository_id, [commit_id])[commit_id]),
+      commit_id,
+      repository_id,
+    ],
+  )
+}
+
+/**
+ * The names of the checks that had a result lately, to choose from.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns list
+ */
+def recent_names(context, repository) {
+  return context.db.fetch_column(
+    'select distinct context from commit_statuses ' +
+        'where repository_id = ? and created_at > ? order by context',
+    [repository.id, db.now_ms() - _RECENT],
+  )
+}

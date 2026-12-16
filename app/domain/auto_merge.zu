@@ -1,0 +1,268 @@
+/**
+ * @module app.domain.auto_merge
+ *
+ * Merges pull requests as soon as they meet all requirements.
+ */
+
+import ..db
+import ..errors { Conflict, GitangoError, Invalid }
+import ..jobs.queue
+import .access
+import .accounts
+import .checks { Checks }
+import .issues
+import .merge_queue
+import .merging
+import .pulls
+import .pulls { Pull }
+import .requirements
+import .reviews
+import .statuses
+import .timeline
+
+/**
+ * Whether pull requests of a branch can be merged automatically. A merge queue
+ * always allows it.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @returns bool
+ */
+def is_allowed(context, pull) {
+  var repository = pull.issue.repository
+
+  return repository.allows_auto_merge or
+      requirements.queue_for(context, repository, pull.base_branch) != nil
+}
+
+/**
+ * Merges a pull request as soon as it can be merged.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @param dict given: `method`, `title` and `text`, as in `merging.merge()`
+ * @throws Invalid
+ * @throws Conflict
+ */
+def start(context, pull, given: dict) {
+  var issue = pull.issue
+  var repository = issue.repository
+
+  issues.check(context, repository, issue, 'moderate')
+
+  if !is_allowed(context, pull) {
+    raise Conflict('Automatic merging is turned off for this repository.')
+  }
+
+  if !pull.is_open() {
+    raise Conflict('This pull request is closed.')
+  }
+
+  if pull.is_draft {
+    raise Conflict(
+      'This pull request is a draft. Mark it as ready for review first.',
+    )
+  }
+
+  var settings = requirements.queue_for(context, repository, pull.base_branch)
+  var methods = settings == nil
+      ? requirements.methods_for(context, repository, pull.base_branch)
+      : [settings.method]
+  var checks = Checks(given)
+  var title = checks.line('title', 'The commit message', 250)
+  var text = checks.text('text', 'The description', 65000)
+  var method = given.get('method', nil)
+
+  checks.done()
+
+  if method == nil or settings != nil {
+    method = merging.default_method(repository, methods)
+  }
+
+  if method == nil or !methods.contains(method) {
+    raise Invalid('Select how to merge.', 'method')
+  }
+
+  db.write(context.db, @(conn) {
+    db.change(conn, pull, {
+      auto_merge: { method, title, text },
+      auto_by: context.actor.id,
+    })
+    timeline.add(context, issue.id, 'auto_merge_enabled', { method })
+    issues.touch(conn, issue)
+    reviews.checked_later(context, issue)
+  })
+}
+
+/**
+ * Turns off the automatic merge of a pull request.
+ *
+ * @param Context context
+ * @param Pull pull
+ */
+def stop(context, pull) {
+  issues.check(context, pull.issue.repository, pull.issue, 'edit')
+
+  if pull.auto_merge != nil {
+    db.write(context.db, @(_conn) {
+      drop(context, pull, nil)
+    })
+  }
+}
+
+/**
+ * Turns it off without checks. Call this in `db.write()`.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @param ?string why: `pushed`, `access` or `method`, or `nil` if someone did it
+ */
+def drop(context, pull, why: ?string) {
+  db.change(context.db, pull, { auto_merge: nil, auto_by: nil })
+  timeline.add(context, pull.issue.id, 'auto_merge_disabled', { reason: why })
+}
+
+/**
+ * Merges a pull request if it meets all requirements now.
+ *
+ * @param JobContext context
+ * @param Pull pull: with an `auto_merge`
+ * @returns bool: whether it was merged or added to the merge queue
+ */
+def run(context, pull) {
+  var wanted = pull.auto_merge
+  var repository = pull.issue.repository
+
+  if wanted == nil or
+      !pull.is_open() or
+      pull.is_draft or
+      repository.is_archived() {
+    return false
+  }
+
+  var account = pull.auto_by == nil ? nil : accounts.find(context, pull.auto_by)
+  var as_actor = context.acting(account)
+
+  if account == nil or
+      account.is_suspended() or
+      !access.can(as_actor, repository, 'write') {
+    db.write(context.db, @(_conn) {
+      drop(context, pull, 'access')
+    })
+
+    return false
+  }
+
+  var state = merging.state_of(as_actor, pull, wanted.method)
+
+  if state.queue != nil {
+    if state.state != 'ready' {
+      return false
+    }
+
+    merge_queue.add(as_actor, pull, false)
+
+    return true
+  }
+
+  if !state.methods.contains(wanted.method) {
+    db.write(context.db, @(_conn) {
+      drop(context, pull, 'method')
+    })
+
+    return false
+  }
+
+  if state.state != 'ready' {
+    return false
+  }
+
+  catch {
+    merging.merge(as_actor, pull, {
+      method: wanted.method,
+      title: wanted.title,
+      text: wanted.text,
+      commit: pull.head_commit,
+    })
+  } as problem {
+    # Something has changed in the meantime. The job that follows that change
+    # tries it again.
+    if !instance_of(problem, GitangoError) {
+      raise problem
+    }
+
+    context.log.info(
+      "couldn't merge ${pull.path()} automatically: ${problem.message}",
+    )
+
+    return false
+  }
+
+  return true
+}
+
+/**
+ * The job that looks at pull requests again after a review, a status check or
+ * another change.
+ *
+ * @param JobContext context
+ * @param dict payload: the ID of the `issue`, or the ID of the `repository` and a
+ *    `commit` with a new result
+ */
+def checked(context, payload: dict) {
+  if payload.get('issue', nil) != nil {
+    var pull = pulls.by_issue(context, payload.issue)
+
+    if pull != nil {
+      run(context, pull)
+      merge_queue.look_at(context, pull)
+    }
+
+    return
+  }
+
+  # Two results at the same moment don't see each other when they're saved.
+  statuses.update_pulls(context, payload.repository, payload.commit)
+
+  for id in context.db.fetch_column(
+    'select issue_id from pulls join issues on issues.id = issue_id ' +
+        "where repository_id = ? and state = 'open' and head_commit = ? " +
+        'and auto_by is not null order by issue_id',
+    [payload.repository, payload.commit],
+  ) {
+    var pull = pulls.by_issue(context, id)
+
+    if pull != nil {
+      run(context, pull)
+      context.renew()
+    }
+  }
+
+  merge_queue.tested(context, payload.repository, payload.commit)
+}
+
+/**
+ * Looks at all pull requests of a branch again, because it has new commits.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string branch
+ */
+def branch_changed(context, repository, branch: string) {
+  for pull in context.db
+      .model(Pull)
+      .where({ base_branch: branch })
+      .where('auto_by is not null')
+      .where(
+        "issue_id in (select id from issues where repository_id = ? and state = 'open')",
+        [repository.id],
+      )
+      .all() {
+    queue.enqueue(
+      context.db,
+      'pulls.checked',
+      { issue: pull.issue_id },
+      { priority: 2 },
+    )
+  }
+}

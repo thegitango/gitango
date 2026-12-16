@@ -1,0 +1,745 @@
+/**
+ * @module app.domain.merge_queue
+ *
+ * Merges the pull requests of a branch one after the other.
+ *
+ * Each entry gets a commit with the changes of its pull request on top of the
+ * entry before it. The status checks run for these commits, so every combination
+ * is tested before it gets into the branch. `refs/queue/<number>/<branch>` points
+ * to them.
+ */
+
+import sql.model { Definition, Model }
+
+import ..db
+import ..errors { Conflict }
+import ..git
+import ..git.merges { MergeConflict }
+import ..git.refs
+import ..git.store
+import ..git.writer
+import ..jobs.queue
+import ..secrets
+import .access
+import .accounts { Account }
+import .issues
+import .merging
+import .pulls
+import .pushes
+import .repositories
+import .requirements
+import .rule_checks
+import .timeline
+
+/**
+ * A pull request in the queue.
+ */
+class QueueEntry < Model {
+  var id
+  var repository_id
+  var branch
+  var issue_id
+  var added_by
+
+  # Lower numbers are merged first.
+  var position
+
+  # `waiting` or `testing`.
+  var state
+
+  # Where Git finds the commit, the commit of the pull request, the one before
+  # it and the result.
+  var ref
+  var head_commit
+  var onto
+  var commit_id
+  var tested_at
+  var created_at
+
+  /**
+   * Who added it.
+   * @type ?Account
+   */
+  var adder
+
+  /**
+   * @type Pull
+   */
+  var pull
+
+  static define(model: Definition) {
+    model.table('merge_queue')
+    model.transient(['pull'])
+    model.belongs_to('adder', Account, { foreign_key: 'added_by' })
+  }
+}
+
+var _BRANCHES = 'refs/heads/'
+var _MINUTE = 60000
+
+# How often the queue continues with the next group in one job.
+var _MOST_ROUNDS = 100
+
+def _all(context) {
+  return context.db.model(QueueEntry).include('adder')
+}
+
+/**
+ * The entry of a pull request.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @returns ?QueueEntry
+ */
+def entry_of(context, pull) {
+  var entry = _all(context).find_by({ issue_id: pull.issue.id })
+
+  if entry != nil {
+    entry.pull = pull
+  }
+
+  return entry
+}
+
+/**
+ * The entries of a branch in order.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string branch
+ * @returns list
+ */
+def of(context, repository, branch: string) {
+  var found = _all(context)
+      .where({ repository_id: repository.id, branch })
+      .order(['position', 'id'])
+      .all()
+  var known = issues.with_ids(context, found.map(@(entry) => entry.issue_id))
+
+  pulls.attach(context, known.values())
+
+  for entry in found {
+    entry.pull = known[entry.issue_id].pull
+    entry.pull.issue.repository = repository
+  }
+
+  return found
+}
+
+/**
+ * The branches of a repository with pull requests in their queue.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns dict: the number of entries by the name of the branch
+ */
+def counts(context, repository) {
+  var found = {}
+
+  for row in context.db.fetch_all(
+    'select branch, count(*) as number from merge_queue where repository_id = ? ' +
+        'group by branch order by branch',
+    [repository.id],
+  ) {
+    found[row.branch] = row.number
+  }
+
+  return found
+}
+
+# Queues the job that continues with a branch.
+def _continue(context, repository_id, branch) {
+  queue.enqueue(
+    context.db,
+    'pulls.queue',
+    { repository: repository_id, branch },
+    { key: 'pulls.queue:${repository_id}:${branch}', priority: 2 },
+  )
+}
+
+/**
+ * Adds a pull request to the queue of its base branch.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @param bool is_first: whether it goes to the front, for people with admin access
+ * @returns QueueEntry
+ * @throws Blocked if it doesn't meet the rules
+ * @throws Conflict
+ */
+def add(context, pull, is_first: bool) {
+  var issue = pull.issue
+  var repository = issue.repository
+
+  issues.check(context, repository, issue, 'moderate')
+
+  if is_first {
+    access.check(context, repository, 'admin')
+  }
+
+  var state = merging.state_of(context, pull)
+
+  if !pull.is_open() {
+    raise Conflict('This pull request is closed.')
+  }
+
+  if state.queue == nil {
+    raise Conflict("${pull.base_branch} doesn't have a merge queue.")
+  }
+
+  if state.state == 'draft' {
+    raise Conflict(
+      'This pull request is a draft. Mark it as ready for review first.',
+    )
+  }
+
+  if state.state == 'conflicts' {
+    raise Conflict(merging.conflict_text(MergeConflict(pull.conflicts, nil)))
+  }
+
+  if state.state == 'blocked' {
+    raise merging.Blocked(state.problems)
+  }
+
+  return db.write(context.db, @(conn) {
+    var limits = conn.fetch_one(
+      'select min(position) as first_one, max(position) as last_one from merge_queue ' +
+          'where repository_id = ? and branch = ?',
+      [repository.id, pull.base_branch],
+    )
+    var is_new = db.add_if_missing(conn, 'merge_queue', {
+      repository_id: repository.id,
+      branch: pull.base_branch,
+      issue_id: issue.id,
+      added_by: context.actor.id,
+      position: limits.last_one == nil
+          ? 1
+          : is_first
+          ? limits.first_one - 1
+          : limits.last_one + 1,
+      state: 'waiting',
+      head_commit: pull.head_commit,
+      created_at: db.now_ms(),
+    })
+
+    if !is_new {
+      raise Conflict('This pull request is already in the merge queue.')
+    }
+
+    if pull.auto_merge != nil {
+      db.change(conn, pull, { auto_merge: nil, auto_by: nil })
+    }
+
+    timeline.add(context, issue.id, 'added_to_merge_queue', {
+      branch: pull.base_branch,
+    })
+    issues.touch(conn, issue)
+    _continue(context, repository.id, pull.base_branch)
+
+    return entry_of(context, pull)
+  })
+}
+
+/**
+ * Takes a pull request out of the queue.
+ *
+ * @param Context context
+ * @param Pull pull
+ */
+def remove(context, pull) {
+  issues.check(context, pull.issue.repository, pull.issue, 'edit')
+
+  db.write(context.db, @(_conn) {
+    drop(context, pull, nil)
+  })
+}
+
+/**
+ * Moves an entry to the front.
+ *
+ * @param Context context
+ * @param Pull pull
+ */
+def move_first(context, pull) {
+  access.check(context, pull.issue.repository, 'admin')
+
+  var entry = entry_of(context, pull)
+
+  if entry == nil {
+    raise Conflict("This pull request isn't in the merge queue.")
+  }
+
+  db.write(context.db, @(conn) {
+    var first = conn.fetch_value(
+      'select min(position) from merge_queue where repository_id = ? and branch = ?',
+      [entry.repository_id, entry.branch],
+    )
+
+    if entry.position != first {
+      db.change(conn, entry, { position: first - 1 })
+      _continue(context, entry.repository_id, entry.branch)
+    }
+  })
+}
+
+/**
+ * Takes a pull request out of the queue without checks, if it's in it. Call this
+ * in `db.write()`.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @param ?string why: `merged`, `closed`, `draft`, `base`, `pushed`, `conflicts`,
+ *    `checks`, `timeout`, `rules` or `off`, or `nil` if someone did it
+ * @param ?string text: more about it, such as the rules that it doesn't meet
+ */
+def drop(context, pull, why: ?string, text: ?string) {
+  var entry = entry_of(context, pull)
+
+  if entry == nil {
+    return
+  }
+
+  var folder = store.path_of(context.config, entry.repository_id)
+
+  if context.db.delete('merge_queue', { id: entry.id }) == 0 {
+    return
+  }
+
+  if entry.ref != nil {
+    git.run(
+      ['update-ref', '-d', entry.ref],
+      {
+        folder,
+        allow: [1, 128],
+      },
+    )
+  }
+
+  if why == 'merged' {
+    return
+  }
+
+  timeline.add(context, pull.issue.id, 'removed_from_merge_queue', {
+    branch: entry.branch,
+    reason: why,
+    text,
+  })
+  _continue(context, entry.repository_id, entry.branch)
+}
+
+/**
+ * Continues with the queue of a pull request, because something about it has
+ * changed.
+ *
+ * @param Context context
+ * @param Pull pull
+ */
+def look_at(context, pull) {
+  var entry = entry_of(context, pull)
+
+  if entry != nil {
+    _continue(context, entry.repository_id, entry.branch)
+  }
+}
+
+/**
+ * Continues with the queues that have tested a commit.
+ *
+ * @param Context context
+ * @param number repository_id
+ * @param string commit: with a new result
+ */
+def tested(context, repository_id: number, commit: string) {
+  for branch in context.db.fetch_column(
+    'select distinct branch from merge_queue where repository_id = ? and commit_id = ?',
+    [repository_id, commit],
+  ) {
+    _continue(context, repository_id, branch)
+  }
+}
+
+/**
+ * Continues with the queue of a branch, because the branch has changed.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string branch
+ */
+def branch_changed(context, repository, branch: string) {
+  if context.db.count('merge_queue', { repository_id: repository.id, branch }) >
+      0 {
+    _continue(context, repository.id, branch)
+  }
+}
+
+/**
+ * The job that looks at all queues every minute, for time limits.
+ *
+ * @param JobContext context
+ * @param dict _payload
+ */
+def look_at_all(context, _payload: dict) {
+  for row in context.db.fetch_all(
+    'select distinct repository_id, branch from merge_queue',
+  ) {
+    _continue(context, row.repository_id, row.branch)
+  }
+}
+
+/**
+ * The job that continues with the queue of a branch.
+ *
+ * @param JobContext context
+ * @param dict payload: the ID of the `repository` and the `branch`
+ */
+def process(context, payload: dict) {
+  var repository = repositories.by_id(context, payload.repository)
+
+  if repository == nil or repository.is_deleted() or repository.is_archived() {
+    return
+  }
+
+  for _round in 0.._MOST_ROUNDS {
+    if !_advance(context, repository, payload.branch) {
+      return
+    }
+
+    context.renew()
+  }
+}
+
+# Tests and merges the next entries. Returns whether there may be more to do now.
+def _advance(context, repository, branch) {
+  var entries = of(context, repository, branch)
+
+  if entries.is_empty() {
+    return false
+  }
+
+  var settings = requirements.queue_for(context, repository, branch)
+  var folder = store.path_of(context.config, repository.id)
+  var tip = refs.branch(folder, branch)
+
+  if settings == nil or tip == nil {
+    for entry in entries {
+      _drop(context, entry, 'off')
+    }
+
+    return false
+  }
+
+  if _finish_landed(context, folder, entries, tip.commit) {
+    return true
+  }
+
+  var testing = _prepare(context, folder, entries, settings, tip.commit)
+
+  if testing == nil {
+    return true
+  }
+
+  if testing.is_empty() {
+    return false
+  }
+
+  var results = _results(
+    context,
+    repository,
+    testing,
+    requirements.checks_for(context, repository, branch),
+    settings,
+  )
+  var count = 0
+
+  for position, result in results {
+    if result.state == 'success' and
+        (!settings.needs_all or position == count) {
+      count = position + 1
+    }
+  }
+
+  # What comes after the ones that can be merged. Without `needs_all`, a later
+  # entry can still be successful.
+  var rest = results[count,]
+
+  if !rest.is_empty() and
+      ['failure', 'timeout'].contains(rest[0].state) and
+      (settings.needs_all or
+          rest.every(@(result) => result.state != 'pending')) {
+    _drop(
+      context,
+      testing[count],
+      rest[0].state == 'timeout' ? 'timeout' : 'checks',
+      rest[0].text,
+    )
+
+    return true
+  }
+
+  if count == 0 or
+      (count < settings.least and
+          db.now_ms() - testing[0].created_at < settings.wait * _MINUTE) {
+    return false
+  }
+
+  return _merge(context, repository, branch, settings, testing[0, count], tip)
+}
+
+def _drop(context, entry, why, text) {
+  db.write(context.db, @(_conn) {
+    drop(context, entry.pull, why, text)
+  })
+}
+
+# Marks entries as merged whose commits are already in the branch, because the
+# job was interrupted after changing it.
+def _finish_landed(context, folder, entries, tip) {
+  import ..git.merges
+
+  var landed = entries.filter(
+    @(entry) => entry.commit_id != nil and
+        merges.is_ancestor(folder, entry.commit_id, tip),
+  )
+
+  for entry in landed {
+    _finish(context, entry)
+  }
+
+  return !landed.is_empty()
+}
+
+def _finish(context, entry) {
+  var settings = requirements.queue_for(
+    context,
+    entry.pull.issue.repository,
+    entry.branch,
+  )
+
+  merging.finish(context.acting(entry.adder), entry.pull, {
+    method: settings == nil ? 'merge' : settings.method,
+    commit: entry.commit_id,
+    onto: entry.onto,
+    head: entry.head_commit,
+  })
+  _drop(context, entry, 'merged')
+}
+
+# Why an entry can't stay in the queue, or `nil`.
+def _problem_with(context, entry, settings, tip) {
+  var pull = entry.pull
+
+  if !pull.is_open() {
+    return 'closed'
+  }
+
+  if pull.is_draft {
+    return 'draft'
+  }
+
+  if pull.base_branch != entry.branch {
+    return 'base'
+  }
+
+  if pull.head_commit != entry.head_commit {
+    return 'pushed'
+  }
+
+  pull.base_commit = tip
+
+  return rule_checks
+      .preview(context, pull, settings.method)
+      .problems
+      .filter(
+        @(problem) => problem.kind != 'checks' and
+            !requirements.NOT_FOR_QUEUE.contains(problem.kind),
+      )
+}
+
+# Creates the commits of the next entries. Returns the ones that are being tested,
+# or `nil` if something has changed and the queue has to be read again.
+def _prepare(context, folder, entries, settings, tip) {
+  var testing = []
+  var onto = tip
+
+  for entry in entries {
+    if testing.length() == settings.most {
+      break
+    }
+
+    var problem = _problem_with(context, entry, settings, tip)
+
+    if is_string(problem) {
+      _drop(context, entry, problem)
+      continue
+    }
+
+    if !problem.is_empty() {
+      _drop(
+        context,
+        entry,
+        'rules',
+        ' '.join(problem.map(@(each) => each.text)),
+      )
+      continue
+    }
+
+    if entry.state != 'testing' or
+        entry.onto != onto or
+        refs.id_of(folder, entry.ref) != entry.commit_id {
+      var made = _build(context, folder, entry, settings, onto)
+
+      if made == nil {
+        continue
+      }
+
+      # Another worker may have done the same.
+      if context.db.update('merge_queue', made, {
+            id: entry.id,
+            commit_id: entry.commit_id,
+            onto: entry.onto,
+          }) ==
+          0 {
+        return nil
+      }
+
+      for name, value in made {
+        setprop(entry, name, value)
+      }
+
+      git.run(['update-ref', entry.ref, entry.commit_id], { folder })
+    }
+
+    onto = entry.commit_id
+    testing.append(entry)
+  }
+
+  return testing
+}
+
+# Creates the commit of an entry. Returns the new values, or `nil` if it was
+# dropped.
+def _build(context, folder, entry, settings, onto) {
+  var pull = entry.pull
+  var commit = nil
+
+  catch {
+    commit = writer.build(
+      folder,
+      context.config.path('tmp', 'queue-${secrets.token()}'),
+      @(builder) {
+        var id = merging.build(context.acting(entry.adder), builder, pull, {
+          method: settings.method,
+          onto,
+        })
+
+        builder.keep()
+
+        return id
+      },
+    )
+  } as problem
+
+  if problem != nil {
+    var is_conflict = instance_of(problem, MergeConflict)
+
+    if !is_conflict and !instance_of(problem, Conflict) {
+      raise problem
+    }
+
+    _drop(
+      context,
+      entry,
+      'conflicts',
+      is_conflict ? merging.conflict_text(problem) : problem.message,
+    )
+
+    return nil
+  }
+
+  return {
+    state: 'testing',
+    ref: 'refs/queue/${pull.issue.number}/${entry.branch}',
+    onto,
+    commit_id: commit,
+    tested_at: db.now_ms(),
+  }
+}
+
+# The results of the status checks for each entry, as `{ state, text }`.
+def _results(context, repository, testing, names, settings) {
+  return testing.map(@(entry) {
+    var missing = names.is_empty()
+        ? []
+        : rule_checks.missing_checks(
+            context,
+            repository,
+            entry.commit_id,
+            names,
+          )
+
+    if missing.is_empty() {
+      return { state: 'success', text: nil }
+    }
+
+    var failed = missing.filter(@(check) => check.state == 'failure')
+
+    if !failed.is_empty() {
+      return {
+        state: 'failure',
+        text: ' '.join(failed.map(@(check) => check.text)),
+      }
+    }
+
+    var is_late = db.now_ms() - entry.tested_at > settings.timeout * _MINUTE
+
+    return {
+      state: is_late ? 'timeout' : 'pending',
+      text: ' '.join(missing.map(@(check) => check.text)),
+    }
+  })
+}
+
+# Moves the branch to the commit of the last entry.
+def _merge(context, repository, branch, settings, entries, tip) {
+  var is_done = false
+
+  catch {
+    is_done = pushes.apply(
+      context.acting(entries.last().adder),
+      repository,
+      [
+        {
+          ref: _BRANCHES + branch,
+          before: tip.commit,
+          after: entries.last().commit_id,
+        },
+      ],
+      nil,
+      {
+        pulls: entries.map(@(entry) => entry.pull),
+        method: settings.method,
+        is_queue: true,
+      },
+    )
+  } as problem
+
+  if problem != nil {
+    if !instance_of(problem, pushes.Rejected) {
+      raise problem
+    }
+
+    # The last one is the only one whose commit was compared with the rules for
+    # the first time, unless there is just one.
+    _drop(context, entries.last(), 'rules', problem.message)
+
+    return true
+  }
+
+  if is_done {
+    for entry in entries {
+      _finish(context, entry)
+    }
+  }
+
+  return true
+}
