@@ -75,6 +75,12 @@ See [Git over SSH](ssh.md).
 | `git.max_push_size` | `2147483648` | Maximum size of a push, in bytes. Set to `0` for no limit. |
 | `lfs.max_file_size` | `5368709120` | Maximum size of a file in Git LFS, in bytes. Set to `0` for no limit. |
 
+## Files in issues
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| `uploads.max_size` | `26214400` | Maximum size of a file attached to an issue or comment, in bytes. Set to `0` for no limit. |
+
 ## Outgoing connections
 
 Gitango loads some files from other servers, such as images in a README.
@@ -104,6 +110,8 @@ Gitango loads some files from other servers, such as images in a README.
 | `mail.url` | None | URL of your [SMTP server](mail.md), for example `smtp://user:password@mail.example.com:587`. Gitango can't send email without it. |
 | `mail.from` | `gitango` at the host in `url` | Sender address. You can include a name: `Acme Git <git@example.com>`. |
 | `mail.tls` | `require` | Encryption for SMTP connections. `require` only sends over encrypted connections, `prefer` uses encryption when available and `disable` turns it off. |
+| `mail.reply_address` | None | Address that receives [replies to notifications](mail.md#reply-to-notifications-by-email), for example `reply@example.com`. |
+| `mail.inbox_url` | None | IMAP URL of the mailbox for this address, for example `imaps://reply%40example.com:password@mail.example.com/INBOX`. |
 
 ## Background jobs
 

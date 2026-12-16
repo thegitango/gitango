@@ -1,0 +1,511 @@
+/**
+ * @module app.domain.issue_links
+ *
+ * How issues belong together: parents with child issues, issues that block
+ * others, and duplicates.
+ *
+ * The two issues can be in different repositories. Both timelines show it.
+ */
+
+import sql.model { Definition, Model }
+
+import ..db
+import ..errors { Conflict, Invalid, NotFound }
+import .access
+import .issues
+import .issues { Issue }
+import .references
+import .repositories
+import .timeline
+
+/**
+ * A link from one issue to another.
+ */
+class IssueLink < Model {
+  var id
+
+  # `issue_id` is the parent of `target_id`, blocks it, or is a duplicate of it.
+  var issue_id
+  var target_id
+  var kind
+  var position
+  var created_at
+
+  static define(model: Definition) {
+    model.table('issue_links')
+  }
+}
+
+/**
+ * How many child issues a parent can have, and how many levels of them.
+ *
+ * @type number
+ */
+var MOST_CHILDREN = 100
+var MOST_LEVELS = 8
+
+# How many issues can block another one.
+var _MOST_BLOCKERS = 50
+
+# The events for the issue and for the target of each kind.
+var _EVENTS = {
+  'parent': {
+    added: ['sub_issue_added', 'parent_issue_added'],
+    removed: ['sub_issue_removed', 'parent_issue_removed'],
+  },
+  blocks: {
+    added: ['blocking_added', 'blocked_by_added'],
+    removed: ['blocking_removed', 'blocked_by_removed'],
+  },
+  duplicate: {
+    added: ['marked_as_duplicate', 'duplicate_added'],
+    removed: ['unmarked_as_duplicate', 'duplicate_removed'],
+  },
+}
+
+# Reads the linked issues that the current user can see, in the order of the
+# IDs.
+def _visible(context, ids) {
+  if ids.is_empty() {
+    return []
+  }
+
+  var found = {}
+  var places = {}
+  var all = context.db.model(Issue).include(['author']).where({ id: ids }).all()
+
+  for repository in repositories.visible_of(
+    context,
+    all.map(@(issue) => issue.repository_id).unique(),
+  ) {
+    places[repository.id] = repository
+  }
+
+  for issue in all {
+    if places.contains(issue.repository_id) {
+      issue.repository = places[issue.repository_id]
+      found[issue.id] = issue
+    }
+  }
+
+  return ids.map(@(id) => found.get(id, nil)).compact()
+}
+
+def _links(context, filter) {
+  return context.db.model(IssueLink).where(filter).order([
+    'position',
+    'id',
+  ]).all()
+}
+
+/**
+ * The issues that belong to an issue.
+ *
+ * @param Context context
+ * @param Issue issue
+ * @returns dict: `above`, its parent or `nil`, `children`, `blocked_by`,
+ *    `blocking`, `duplicate_of`, the original or `nil`, and `duplicates`, without
+ *    the ones that the current user can't see
+ */
+def of(context, issue) {
+  var links = context.db
+      .model(IssueLink)
+      .where('issue_id = ? or target_id = ?', [issue.id, issue.id])
+      .order(['position', 'id'])
+      .all()
+  var known = {}
+
+  for each in _visible(
+    context,
+    links
+        .map(
+          @(link) => link.issue_id == issue.id ? link.target_id : link.issue_id,
+        )
+        .unique(),
+  ) {
+    known[each.id] = each
+  }
+
+  var select = @(kind, is_source) => links
+      .filter(
+        @(link) => link.kind == kind and
+            (is_source ? link.issue_id : link.target_id) == issue.id,
+      )
+      .map(
+        @(link) => known.get(is_source ? link.target_id : link.issue_id, nil),
+      )
+      .compact()
+  var parents = select('parent', false)
+  var originals = select('duplicate', true)
+
+  return {
+    above: parents.is_empty() ? nil : parents[0],
+    children: select('parent', true),
+    blocked_by: select('blocks', false),
+    blocking: select('blocks', true),
+    duplicate_of: originals.is_empty() ? nil : originals[0],
+    duplicates: select('duplicate', false),
+  }
+}
+
+/**
+ * The progress of the child issues of several issues.
+ *
+ * @param Context context
+ * @param list issues
+ * @returns dict: `total`, `done` and `percent` by the ID, without issues that
+ *    have none
+ */
+def progress(context, issues: list) {
+  var found = {}
+
+  if issues.is_empty() {
+    return found
+  }
+
+  for row in context.db.fetch_all(
+    'select issue_id, count(*) as total, ' +
+        "count(case when state = 'closed' then 1 end) as done " +
+        'from issue_links join issues on issues.id = target_id ' +
+        "where issue_links.kind = 'parent' " +
+        'and issue_id in (${", ".join(["?"] * issues.length())}) group by issue_id',
+    issues.map(@(issue) => issue.id),
+  ) {
+    found[row.issue_id] = {
+      total: row.total,
+      done: row.done,
+      percent: (row.done * 100 / row.total).floor(),
+    }
+  }
+
+  return found
+}
+
+/**
+ * Finds an issue by how it's written in a form: `#12`, `12`, `ada/engine#12` or
+ * the address of its page.
+ *
+ * @param Context context
+ * @param Repository repository: the one that `#12` belongs to
+ * @param string text
+ * @returns Issue
+ * @throws Invalid if it doesn't exist or the current user can't see it
+ */
+def written_as(context, repository, text: string) {
+  var wanted = text.trim()
+  var entries = references
+      .read_plain(
+        context,
+        wanted.match('/^[0-9]{1,10}$/') ? '#${wanted}' : wanted,
+      )
+      .issues
+  var found = entries.is_empty()
+      ? [nil]
+      : references.issues_of(context, repository, [entries[0]])
+
+  if found[0] == nil {
+    raise Invalid("The issue ${wanted} doesn't exist.", 'issue')
+  }
+
+  return issues.by_id(context, found[0].id)
+}
+
+# Adds a link and both events. Returns whether it's new.
+def _add(context, issue, target, kind) {
+  var conn = context.db
+  var last = conn.fetch_value(
+    'select max(position) from issue_links where issue_id = ? and kind = ?',
+    [issue.id, kind],
+  )
+
+  if !db.add_if_missing(conn, 'issue_links', {
+    issue_id: issue.id,
+    target_id: target.id,
+    kind,
+    position: last == nil ? 0 : last + 1,
+    created_at: db.now_ms(),
+  }) {
+    return false
+  }
+
+  _record(context, issue, target, _EVENTS[kind].added)
+
+  return true
+}
+
+def _record(context, issue, target, events) {
+  timeline.add(context, issue.id, events[0], nil, { source_id: target.id })
+  timeline.add(context, target.id, events[1], nil, { source_id: issue.id })
+  issues.touch(context.db, issue)
+  issues.touch(context.db, target)
+}
+
+def _remove(context, issue, target, kind) {
+  if context.db.delete('issue_links', {
+        issue_id: issue.id,
+        target_id: target.id,
+        kind,
+      }) >
+      0 {
+    _record(context, issue, target, _EVENTS[kind].removed)
+  }
+}
+
+# The current user has to be able to change one issue and to see the other.
+def _check(context, issue, other) {
+  issues.check(context, issue.repository, issue, 'triage')
+  access.check_visible(context, other.repository)
+
+  if issue.id == other.id {
+    raise Invalid("An issue can't be linked to itself.", 'issue')
+  }
+
+  if issue.kind != 'issue' or other.kind != 'issue' {
+    raise Invalid('Only issues can be linked.', 'issue')
+  }
+}
+
+# The IDs of all issues above an issue, with the closest first.
+def _above(conn, id) {
+  var found = []
+  var current = id
+
+  while found.length() < MOST_LEVELS * 2 {
+    current = conn.fetch_value(
+      "select issue_id from issue_links where target_id = ? and kind = 'parent'",
+      [current],
+    )
+
+    if current == nil {
+      break
+    }
+
+    found.append(current)
+  }
+
+  return found
+}
+
+# How many levels of child issues are below an issue.
+def _depth(conn, id) {
+  var ids = [id]
+  var depth = 0
+
+  while depth < MOST_LEVELS * 2 {
+    ids = conn.fetch_column(
+      "select target_id from issue_links where kind = 'parent' " +
+          'and issue_id in (${", ".join(["?"] * ids.length())})',
+      ids,
+    )
+
+    if ids.is_empty() {
+      break
+    }
+
+    depth++
+  }
+
+  return depth
+}
+
+/**
+ * Adds a child issue. An issue has only one parent.
+ *
+ * @param Context context
+ * @param Issue issue: the parent
+ * @param Issue child
+ * @param ?bool replaces: moves the child if it already has another parent
+ * @throws Invalid
+ * @throws Conflict
+ */
+def add_child(context, issue, child, replaces: ?bool) {
+  _check(context, issue, child)
+
+  db.write(context.db, @(conn) {
+    var above = _above(conn, issue.id)
+    var current = _above(conn, child.id)
+
+    if !current.is_empty() {
+      if current[0] == issue.id {
+        raise Conflict('#${child.number} is already a child issue.')
+      }
+
+      if replaces != true {
+        raise Conflict('#${child.number} already has a parent issue.')
+      }
+
+      _remove(context, issues.by_id(context, current[0]), child, 'parent')
+    }
+
+    if above.contains(child.id) {
+      raise Conflict("A parent issue can't be added as a child issue.")
+    }
+
+    # The issues above, this one, the child and everything below it.
+    if above.length() + 2 + _depth(conn, child.id) > MOST_LEVELS {
+      raise Conflict("Child issues can't have more than ${MOST_LEVELS} levels.")
+    }
+
+    if conn.count('issue_links', { issue_id: issue.id, kind: 'parent' }) >=
+        MOST_CHILDREN {
+      raise Conflict(
+        "An issue can't have more than ${MOST_CHILDREN} child issues.",
+      )
+    }
+
+    _add(context, issue, child, 'parent')
+  })
+}
+
+/**
+ * Removes a child issue from its parent. The issue itself stays.
+ *
+ * @param Context context
+ * @param Issue issue: the parent
+ * @param Issue child
+ */
+def remove_child(context, issue, child) {
+  _check(context, issue, child)
+  db.write(context.db, @(_conn) {
+    _remove(context, issue, child, 'parent')
+  })
+}
+
+/**
+ * Moves a child issue to another position.
+ *
+ * @param Context context
+ * @param Issue issue: the parent
+ * @param Issue child
+ * @param ?Issue after: the child to put it after, or `nil` to put it first
+ * @throws NotFound if one of them isn't a child of this issue
+ */
+def move_child(context, issue, child, after) {
+  _check(context, issue, child)
+
+  db.write(context.db, @(conn) {
+    var links = _links(context, { issue_id: issue.id, kind: 'parent' })
+    var ids = links.map(@(link) => link.target_id)
+
+    if !ids.contains(child.id) or (after != nil and !ids.contains(after.id)) {
+      raise NotFound('Child issue not found.')
+    }
+
+    var order = ids.filter(@(id) => id != child.id)
+    var position = after == nil ? 0 : order.index_of(after.id) + 1
+
+    order = order[0, position] + [child.id] + order[position,]
+
+    for link in links {
+      var wanted = order.index_of(link.target_id)
+
+      if link.position != wanted {
+        conn.update('issue_links', { position: wanted }, { id: link.id })
+      }
+    }
+  })
+}
+
+/**
+ * Marks an issue as blocked by another one.
+ *
+ * @param Context context
+ * @param Issue issue: the one that has to wait
+ * @param Issue blocker
+ * @throws Conflict
+ */
+def add_blocker(context, issue, blocker) {
+  _check(context, issue, blocker)
+
+  db.write(context.db, @(conn) {
+    if conn.count('issue_links', {
+          issue_id: issue.id,
+          target_id: blocker.id,
+          kind: 'blocks',
+        }) >
+        0 {
+      raise Conflict('#${issue.number} already blocks #${blocker.number}.')
+    }
+
+    if conn.count('issue_links', { target_id: issue.id, kind: 'blocks' }) >=
+        _MOST_BLOCKERS {
+      raise Conflict(
+        "An issue can't be blocked by more than ${_MOST_BLOCKERS} issues.",
+      )
+    }
+
+    if !_add(context, blocker, issue, 'blocks') {
+      raise Conflict(
+        '#${issue.number} is already blocked by #${blocker.number}.',
+      )
+    }
+  })
+}
+
+/**
+ * Removes a blocker.
+ *
+ * @param Context context
+ * @param Issue issue
+ * @param Issue blocker
+ */
+def remove_blocker(context, issue, blocker) {
+  _check(context, issue, blocker)
+  db.write(context.db, @(_conn) {
+    _remove(context, blocker, issue, 'blocks')
+  })
+}
+
+/**
+ * Marks an issue as a duplicate of another one. It isn't closed by this.
+ *
+ * @param Context context
+ * @param Issue issue
+ * @param Issue original
+ * @throws Invalid
+ */
+def mark_duplicate(context, issue, original) {
+  issues.check(context, issue.repository, issue, 'close')
+  access.check_visible(context, original.repository)
+
+  if issue.id == original.id {
+    raise Invalid("An issue can't be a duplicate of itself.", 'issue')
+  }
+
+  db.write(context.db, @(_conn) {
+    for link in _links(context, { issue_id: issue.id, kind: 'duplicate' }) {
+      if link.target_id == original.id {
+        return
+      }
+
+      _remove(
+        context,
+        issue,
+        issues.by_id(context, link.target_id),
+        'duplicate',
+      )
+    }
+
+    _add(context, issue, original, 'duplicate')
+  })
+}
+
+/**
+ * Removes the mark as a duplicate.
+ *
+ * @param Context context
+ * @param Issue issue
+ */
+def unmark_duplicate(context, issue) {
+  issues.check(context, issue.repository, issue, 'close')
+  db.write(context.db, @(_conn) {
+    for link in _links(context, { issue_id: issue.id, kind: 'duplicate' }) {
+      _remove(
+        context,
+        issue,
+        issues.by_id(context, link.target_id),
+        'duplicate',
+      )
+    }
+  })
+}

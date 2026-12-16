@@ -1,0 +1,226 @@
+/**
+ * @module app.domain.uploads
+ *
+ * Images and other files that are attached to issues and comments.
+ *
+ * Everyone who can see the repository can open them. The text of an issue refers
+ * to them by their address.
+ */
+
+import sql.model { Definition, Model }
+import uuid
+
+import ..db
+import ..errors { Invalid, NotFound, TooLarge }
+import ..jobs.queue
+import ..storage
+import .access
+import .issues
+import .limits
+import .repositories
+import .repositories { Repository }
+
+/**
+ * An uploaded file.
+ */
+class Upload < Model {
+  var id
+
+  # The random part of the address.
+  var token
+  var repository_id
+  var account_id
+  var name
+  var type
+  var size
+  var storage_key
+  var created_at
+
+  /**
+   * @type Repository
+   */
+  var repository
+
+  static define(model: Definition) {
+    model.table('uploads')
+    model.belongs_to('repository', Repository)
+  }
+
+  /**
+   * @returns bool
+   */
+  is_image() {
+    return self.type.starts_with('image/')
+  }
+
+  /**
+   * The path of the file on this server.
+   *
+   * @returns string
+   */
+  path() {
+    return '/${self.repository.path()}/uploads/${self.token}/${self.name}'
+  }
+}
+
+# How many files someone can upload per hour.
+var _PER_HOUR = 200
+
+# The token in the address of a file.
+var _TOKEN = '/\\/uploads\\/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\\//'
+
+/**
+ * Raises an error if the current user can't upload files.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param number size: in bytes
+ * @throws TooLarge
+ */
+def check(context, repository, size: number) {
+  issues.check(context, repository, nil, 'comment')
+
+  var limit = context.config.get('uploads.max_size')
+
+  if limit > 0 and size > limit {
+    raise TooLarge(limit)
+  }
+}
+
+# The name for an address. Other characters become hyphens.
+def _name_in(name) {
+  var kept = name
+      .replace('\\', '/')
+      .split('/')
+      .last()
+      .trim()
+      .replace('/[^\\w.-]+/u', '-')
+      .replace('/^[.-]+/', '')
+
+  if kept.length() > 100 {
+    kept = kept[kept.length() - 100,]
+  }
+
+  return kept.is_empty() ? 'file' : kept
+}
+
+/**
+ * Adds an uploaded file.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param dict given: `name`, `type`, `size` and `path`, the uploaded file, which
+ *    is moved
+ * @returns Upload
+ * @throws Invalid
+ */
+def add(context, repository, given: dict) {
+  check(context, repository, given.size)
+
+  if given.size == 0 {
+    raise Invalid('This file is empty.', 'file')
+  }
+
+  limits.take(context, 'uploads by ${context.actor.id}', _PER_HOUR, 3600)
+
+  var token = uuid.v4()
+  var key = 'uploads/${repository.id}/${token}'
+  var files = storage.open(context.config)
+
+  files.adopt(key, given.path)
+
+  catch {
+    var upload = context.db.model(Upload).create({
+      token,
+      repository_id: repository.id,
+      account_id: context.actor.id,
+      name: _name_in(given.name),
+      type: given.type,
+      size: given.size,
+      storage_key: key,
+      created_at: db.now_ms(),
+    })
+
+    upload.repository = repository
+
+    return upload
+  } as problem {
+    files.delete(key)
+
+    raise problem
+  }
+}
+
+/**
+ * Finds a file by the token in its address.
+ *
+ * @param Context context
+ * @param string token
+ * @returns Upload
+ * @throws NotFound if it doesn't exist or the current user can't see its
+ *    repository
+ */
+def find(context, token: string) {
+  var upload = context.db.model(Upload).find_by({ token })
+  var repository = upload == nil
+      ? nil
+      : repositories.by_id(context, upload.repository_id)
+
+  if repository == nil or !access.can(context, repository, 'read') {
+    raise NotFound('File not found.')
+  }
+
+  upload.repository = repository
+
+  return upload
+}
+
+# The tokens of the files in a text.
+def _tokens_in(text) {
+  var found = text == nil ? false : text.matches(_TOKEN)
+
+  return found ? found[1] : []
+}
+
+/**
+ * Moves the files of an issue to another repository, so the people there can see
+ * them. Call this in `db.write()`.
+ *
+ * @param Context context
+ * @param Issue issue
+ * @param Repository before
+ * @param Repository target
+ */
+def move(context, issue, before, target) {
+  var tokens = _tokens_in(issue.body)
+
+  for body in context.db.fetch_column(
+    "select body from comments where issue_id = ? and body like '%/uploads/%'",
+    [issue.id],
+  ) {
+    tokens.extend(_tokens_in(body))
+  }
+
+  for token in tokens.unique() {
+    context.db.update(
+      'uploads',
+      { repository_id: target.id },
+      { token, repository_id: before.id },
+    )
+  }
+}
+
+/**
+ * Deletes all files of a repository. Call this before the repository is deleted
+ * from the database.
+ *
+ * @param Connection conn
+ * @param number repository_id
+ */
+def forget_files_of(conn, repository_id: number) {
+  var files = conn.model(Upload).where({ repository_id }).pluck('storage_key')
+
+  if !files.is_empty() {
+    queue.enqueue(conn, 'care.delete_files', { files })
+  }
+}

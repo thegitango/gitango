@@ -1,0 +1,652 @@
+/**
+ * @module app.domain.notices
+ *
+ * Tells people about changes, with a notification and an email.
+ *
+ * A change queues one job with `send_later()`. The job finds out who wants to
+ * know, so people who lost their access in the meantime get nothing. It can run
+ * twice, but nobody gets the same message twice.
+ */
+
+import uuid
+
+import ..db
+import ..jobs.queue
+import ..mail
+import ..mail.messages
+import .access
+import .accounts
+import .accounts { Account }
+import .blocks
+import .emails
+import .mail_tokens
+import .references
+import .repositories
+import .watches
+import .watches { Watch }
+
+# The reasons from the most to the least specific. Someone gets the first one
+# that applies.
+var _REASONS = [
+  'assign',
+  'mention',
+  'team_mention',
+  'author',
+  'comment',
+  'manual',
+  'subscribed',
+]
+
+# How many accounts are told in one transaction.
+var _AT_ONCE = 100
+
+# How long finished messages are remembered, in milliseconds.
+var _REMEMBERED = 30 * 86400000
+
+/**
+ * Queues the messages for a change. Call this in the same `db.write()` as the
+ * change.
+ *
+ * @param Context context
+ * @param string what: `opened`, `commented`, `closed`, `reopened`, `assigned` or
+ *    `edited`
+ * @param Issue issue
+ * @param ?dict given: `comment`, the ID of the comment, `people`, the IDs of the
+ *    new assignees, `before`, the old text after `edited`, `state`, if a comment
+ *    also closed or reopened the issue, and `commit`, the `path` and `id` of the
+ *    commit that closed it
+ */
+def send_later(context, what: string, issue, given: ?dict) {
+  var payload = given == nil ? {} : given.clone()
+
+  if what == 'edited' {
+    var text = issue.body
+
+    if payload.get('comment', nil) != nil {
+      text = context.db.fetch_value('select body from comments where id = ?', [
+        payload.comment,
+      ])
+    }
+
+    var fresh = _new_mentions(context, payload.before, text)
+
+    # Only people who weren't mentioned before are told about an edit.
+    if fresh == nil {
+      return
+    }
+
+    payload.remove('before')
+    payload.extend(fresh)
+  }
+
+  payload.extend({
+    once: uuid.v4(),
+    what,
+    issue: issue.id,
+    actor: context.actor == nil ? nil : context.actor.id,
+  })
+  queue.enqueue(context.db, 'notices.send', payload, { priority: 3 })
+}
+
+/**
+ * Queues the messages for a published release. Call this in the same
+ * `db.write()`.
+ *
+ * @param Context context
+ * @param Release release
+ */
+def release_later(context, release) {
+  queue.enqueue(
+    context.db,
+    'notices.release',
+    {
+      once: uuid.v4(),
+      release: release.id,
+      actor: context.actor == nil ? nil : context.actor.id,
+    },
+    { priority: 3 },
+  )
+}
+
+# The names that are in a text but weren't before, or `nil`.
+def _new_mentions(context, before, after) {
+  var old = references.read(context, before)
+  var new = references.read(context, after)
+  var known = old.people.map(@(name) => name.lower())
+  var known_teams = old.teams.map(@(team) => '/'.join(team).lower())
+  var people = new.people.filter(@(name) => !known.contains(name.lower()))
+  var teams = new.teams.filter(
+    @(team) => !known_teams.contains('/'.join(team).lower()),
+  )
+
+  return people.is_empty() and teams.is_empty()
+      ? nil
+      : { mentions: people, teams }
+}
+
+# Adds people with a reason, unless they already have a better one.
+def _put(found, ids, reason) {
+  for id in ids {
+    var known = found.get(id, nil)
+
+    if known == nil or _REASONS.index_of(reason) < _REASONS.index_of(known) {
+      found[id] = reason
+    }
+  }
+}
+
+# The people and team members that a text mentions, with their reason.
+def _mentioned(context, people, teams) {
+  var found = {}
+
+  _put(
+    found,
+    references.people_of(context, people).map(@(account) => account.id),
+    'mention',
+  )
+
+  var ids = references
+      .teams_of(context, teams)
+      .compact()
+      .map(@(team) => team.id)
+
+  if !ids.is_empty() {
+    # Members of the teams below them too.
+    _put(
+      found,
+      context.db.fetch_column(
+        'select distinct account_id from team_members ' +
+            'join team_ancestors on team_ancestors.team_id = team_members.team_id ' +
+            'where ancestor_id in (${", ".join(["?"] * ids.length())})',
+        ids,
+      ),
+      'team_mention',
+    )
+  }
+
+  return found
+}
+
+# The watches of a repository: the people who ignore it, and the ones who want
+# to know about a kind of event.
+def _watchers(context, repository, event) {
+  var found = { ignoring: [], watching: [] }
+
+  for watch in context.db.model(Watch).where({
+    repository_id: repository.id,
+  }).all() {
+    if watch.level == 'ignore' {
+      found.ignoring.append(watch.account_id)
+    } else if watch.level == 'all' or
+        (watch.events != nil and watch.events.contains(event)) {
+      found.watching.append(watch.account_id)
+    }
+  }
+
+  return found
+}
+
+# Removes people who can't or don't want to get a message, and returns the
+# accounts of the others.
+def _allowed(context, repository, actor, ids) {
+  if ids.is_empty() {
+    return []
+  }
+
+  var blocking = actor == nil ? [] : blocks.blocking(context, ids, actor.id)
+
+  return context.db
+      .model(Account)
+      .where({ id: ids, kind: 'person', suspended_at: nil })
+      .order('id')
+      .all()
+      .filter(
+        @(account) => !blocking.contains(account.id) and
+            (repository.visibility != 'private' or
+                access.can(context.acting(account), repository, 'read')),
+      )
+}
+
+/**
+ * The job that tells people about a change of an issue.
+ *
+ * @param JobContext context
+ * @param dict payload: from `send_later()`
+ */
+def send(context, payload: dict) {
+  import .comments { Comment }
+  import .issues
+
+  var issue = issues.by_id(context, payload.issue)
+
+  # It may have been deleted.
+  if issue == nil or issue.repository.is_deleted() {
+    return
+  }
+
+  var comment = payload.get('comment', nil) == nil
+      ? nil
+      : context.db.model(Comment).find_by({ id: payload.comment })
+
+  if payload.get('comment', nil) != nil and comment == nil {
+    return
+  }
+
+  var actor = payload.actor == nil ? nil : accounts.find(context, payload.actor)
+  var as_actor = context.acting(actor)
+  var found = {}
+
+  if payload.what == 'assigned' {
+    _put(found, payload.people, 'assign')
+  } else if payload.what == 'edited' {
+    found = _mentioned(as_actor, payload.mentions, payload.teams)
+  } else {
+    var text = comment != nil
+        ? comment.body
+        : payload.what == 'opened'
+        ? issue.body
+        : nil
+    var named = references.read(context, text)
+
+    found = _mentioned(as_actor, named.people, named.teams)
+  }
+
+  var watchers = _watchers(context, issue.repository, issue.kind + 's')
+  var mentioned = found.clone()
+
+  if payload.what != 'assigned' and payload.what != 'edited' {
+    for row in context.db.fetch_all(
+      'select account_id, reason, case when is_on = true then 1 else 0 end as is_on ' +
+          'from subscriptions where issue_id = ?',
+      [issue.id],
+    ) {
+      if row.is_on == 1 {
+        _put(found, [row.account_id], row.reason)
+      } else if !mentioned.contains(row.account_id) {
+        # Unsubscribed, so watching the repository doesn't count either.
+        watchers.ignoring.append(row.account_id)
+      }
+    }
+
+    _put(found, watchers.watching, 'subscribed')
+  }
+
+  for id in watchers.ignoring {
+    found.remove(id)
+  }
+
+  var people = _allowed(context, issue.repository, actor, found.keys())
+
+  _deliver(context, payload.once, people, {
+    actor,
+    repository: issue.repository,
+    subject: 'issue:${issue.id}',
+    reasons: found,
+    columns: {
+      issue_id: issue.id,
+      comment_id: comment == nil ? nil : comment.id,
+    },
+    subscribe: @(conn, account) {
+      if mentioned.contains(account.id) {
+        watches.subscribe(conn, issue.id, account.id, mentioned[account.id])
+      }
+    },
+    write: @{
+      return _issue_mail(context, payload, issue, comment, actor)
+    },
+    token: ['issue', issue.id],
+  })
+}
+
+/**
+ * The job that tells the people who watch a repository about a release.
+ *
+ * @param JobContext context
+ * @param dict payload: from `release_later()`
+ */
+def send_release(context, payload: dict) {
+  import .releases { Release }
+
+  var release = context.db.model(Release).find_by({ id: payload.release })
+  var repository = release == nil
+      ? nil
+      : repositories.by_id(context, release.repository_id)
+
+  if repository == nil or release.is_draft {
+    return
+  }
+
+  var actor = payload.actor == nil ? nil : accounts.find(context, payload.actor)
+  var found = {}
+
+  _put(found, _watchers(context, repository, 'releases').watching, 'subscribed')
+
+  _deliver(
+    context,
+    payload.once,
+    _allowed(context, repository, actor, found.keys()),
+    {
+      actor,
+      repository,
+      subject: 'release:${release.id}',
+      reasons: found,
+      columns: { release_id: release.id },
+      subscribe: nil,
+      write: @{
+        return _release_mail(context, repository, release, actor)
+      },
+      token: ['repository', repository.id],
+    },
+  )
+}
+
+# Adds the notifications and emails for some people. Each group is told in one
+# transaction, and remembered, so the job can continue where it stopped.
+def _deliver(context, once, people, given) {
+  var groups = {}
+  var message = nil
+
+  for account in people {
+    # The same people are always in the same group.
+    var group = account.id // _AT_ONCE
+
+    groups.set(group, groups.get(group, []) + [account])
+  }
+
+  for group, accounts in groups {
+    var choices = settings_of(context, accounts.map(@(account) => account.id))
+    var wanting = mail.is_set_up(context.config)
+        ? accounts.filter(
+            @(account) => _wants_mail(
+              choices[account.id],
+              given.reasons[account.id],
+              given.actor != nil and given.actor.id == account.id,
+            ),
+          )
+        : []
+    var addresses = _addresses(context, wanting)
+
+    if !addresses.is_empty() and message == nil {
+      var write = given.write
+
+      message = write()
+    }
+
+    db.write(context.db, @(conn) {
+      if !db.add_if_missing(conn, 'deliveries', {
+        once: '${once}:${group}',
+        created_at: db.now_ms(),
+      }) {
+        return
+      }
+
+      for account in accounts {
+        if given.actor == nil or given.actor.id != account.id {
+          _notify(conn, account, given)
+        }
+      }
+
+      for account in wanting {
+        if addresses.contains(account.id) {
+          mail.post(
+            context,
+            addresses[account.id],
+            _for_one(context, message, account, given),
+          )
+        }
+      }
+    })
+    context.renew()
+  }
+}
+
+def _notify(conn, account, given) {
+  var values = {
+    repository_id: given.repository.id,
+    issue_id: nil,
+    release_id: nil,
+    comment_id: nil,
+    reason: given.reasons[account.id],
+    is_unread: true,
+    is_done: false,
+    updated_at: db.now_ms(),
+  }
+  var subscribe = given.subscribe
+
+  values.extend(given.columns)
+  db.put(conn, 'notifications', {
+    account_id: account.id,
+    subject: given.subject,
+  }, values)
+
+  if subscribe != nil {
+    subscribe(conn, account)
+  }
+}
+
+# The confirmed primary addresses by account.
+def _addresses(context, people) {
+  var found = {}
+
+  if people.is_empty() {
+    return found
+  }
+
+  for email in context.db
+      .model(emails.Email)
+      .where({
+        account_id: people.map(@(account) => account.id),
+        is_primary: true,
+      })
+      .where('confirmed_address is not null')
+      .all() {
+    found[email.account_id] = email.address
+  }
+
+  return found
+}
+
+def _wants_mail(choices, reason, is_own) {
+  if is_own {
+    return choices.mail_own
+  }
+
+  return reason == 'subscribed'
+      ? choices.mail_watching
+      : choices.mail_participating
+}
+
+/**
+ * The choices for people who haven't changed them.
+ *
+ * @type dict
+ */
+var DEFAULTS = {
+  mail_participating: true,
+  mail_watching: true,
+  mail_own: false,
+  watches_own: true,
+}
+
+/**
+ * What some people chose in their notification settings.
+ *
+ * @param Context context
+ * @param list ids: the IDs of accounts
+ * @returns dict: `mail_participating`, `mail_watching`, `mail_own` and
+ *    `watches_own` by the ID, for all of them
+ */
+def settings_of(context, ids: list) {
+  var found = {}
+
+  for id in ids {
+    found[id] = DEFAULTS
+  }
+
+  if ids.is_empty() {
+    return found
+  }
+
+  var columns = ', '.join(
+    DEFAULTS.keys().map(
+      @(name) => 'case when ${name} = true then 1 else 0 end as ${name}',
+    ),
+  )
+
+  for row in context.db.fetch_all(
+    'select account_id, ${columns} from notice_settings ' +
+        'where account_id in (${", ".join(["?"] * ids.length())})',
+    ids,
+  ) {
+    var choices = {}
+
+    for name in DEFAULTS.keys() {
+      choices[name] = row[name] == 1
+    }
+
+    found[row.account_id] = choices
+  }
+
+  return found
+}
+
+# Renders a text for an email. Links are resolved for someone without an
+# account, because the email goes to several people.
+def _rendered(context, repository, text) {
+  import ..render.documents
+
+  if text == nil {
+    return ''
+  }
+
+  return documents
+      .render(text, {
+        breaks: true,
+        references: references.links_in(context, repository, [text]),
+        proxy: @(address) => address,
+      })
+      .replace(
+        '/ (href|src)="\\/(?!\\/)/',
+        ' $1="${context.config.url().replace("/\\/$/", "")}/',
+      )
+}
+
+# The sentences about a change of the state.
+var _AS = {
+  completed: ' as completed',
+  not_planned: ' as not planned',
+  duplicate: ' as a duplicate',
+}
+
+def _state_line(issue, state, commit) {
+  if state == 'open' {
+    return 'Reopened #${issue.number}.'
+  }
+
+  var line = 'Closed #${issue.number}${_AS.get(issue.reason, "")}'
+
+  return commit == nil
+      ? '${line}.'
+      : '${line} with ${commit.path}@${commit.id[0, 7]}.'
+}
+
+# The email about a change of an issue, for everyone.
+def _issue_mail(context, payload, issue, comment, actor) {
+  var text = nil
+  var line = nil
+
+  using payload.what {
+    when 'opened' {
+      text = issue.body == nil ? 'No description provided.' : issue.body
+    }
+
+    when 'closed' {
+      line = _state_line(issue, 'closed', payload.get('commit', nil))
+    }
+
+    when 'reopened' {
+      line = _state_line(issue, 'open')
+    }
+
+    when 'assigned' {
+      line = '${actor == nil ? "Someone" : actor.title()} assigned you to #${issue.number}.'
+    }
+
+    default {
+      text = comment == nil ? issue.body : comment.body
+
+      if payload.get('state', nil) != nil {
+        line = _state_line(issue, payload.state)
+      }
+    }
+  }
+
+  var host = context.config.host()
+  var first = '<issue-${issue.id}@${host}>'
+  var is_first = payload.what == 'opened'
+  var id = is_first
+      ? first
+      : payload.what == 'commented'
+      ? '<comment-${comment.id}@${host}>'
+      : '<issue-${issue.id}-${payload.once}@${host}>'
+
+  return messages.conversation(context.config, {
+    repository: issue.repository,
+    title: '${issue.title} (#${issue.number})',
+    path: issue.path() + (comment == nil ? '' : '#comment-${comment.id}'),
+    text,
+    html: _rendered(context, issue.repository, text),
+    line,
+    sender: actor,
+    id,
+    thread: is_first ? nil : first,
+    can_reply: true,
+  })
+}
+
+def _release_mail(context, repository, release, actor) {
+  var title = release.title == nil ? release.tag : release.title
+
+  return messages.conversation(context.config, {
+    repository,
+    title: 'Release ${title}',
+    path: '/${repository.path()}/releases/tag/${release.tag}',
+    text: release.notes,
+    html: _rendered(context, repository, release.notes),
+    line: release.title == nil or release.title == release.tag
+        ? '${release.tag} was published.'
+        : '${title} (${release.tag}) was published.',
+    sender: actor,
+    id: '<release-${release.id}@${context.config.host()}>',
+    thread: nil,
+    can_reply: false,
+  })
+}
+
+# Adds why this person gets the email, and the link to unsubscribe.
+def _for_one(context, message, account, given) {
+  var token = @(purpose) => mail_tokens.create(
+    context,
+    purpose,
+    account.id,
+    given.token[0],
+    given.token[1],
+  )
+
+  return messages.conversation_for(context.config, message, {
+    reason: given.reasons[account.id],
+    unsubscribe: context.config.url('/unsubscribe/${token("unsubscribe")}'),
+    reply_token: token('reply'),
+  })
+}
+
+/**
+ * Forgets old messages.
+ *
+ * @param Connection conn
+ */
+def sweep(conn) {
+  conn.exec('delete from deliveries where created_at < ?', [
+    db.now_ms() - _REMEMBERED,
+  ])
+}

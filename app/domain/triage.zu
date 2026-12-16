@@ -1,0 +1,669 @@
+/**
+ * @module app.domain.triage
+ *
+ * Organizing issues and pull requests: labels, assignees, milestones and due
+ * dates, for one or for many at once.
+ */
+
+import ..dates
+import ..db
+import ..errors { Conflict, Invalid, NotFound }
+import .accounts { Account }
+import .labels
+import .milestones
+import .notices
+import .timeline
+import .watches
+
+/**
+ * How many people can be assigned to an issue.
+ *
+ * @type number
+ */
+var MOST_ASSIGNEES = 10
+
+# The most labels on an issue, and the most issues that can be changed at once.
+var _MOST_LABELS = 100
+var _MOST_AT_ONCE = 100
+
+/**
+ * How many people a menu shows.
+ *
+ * @type number
+ */
+var MOST_SHOWN = 200
+
+# A condition for the people who can be assigned: the owner, people and teams
+# with access, members of the organization, and whoever takes part in the issue.
+var _ASSIGNABLE = 'id = ? ' +
+    'or id in (select account_id from collaborators where repository_id = ?) ' +
+    'or id in (select account_id from team_members ' +
+    'join team_ancestors on team_ancestors.team_id = team_members.team_id ' +
+    'join team_repositories on team_repositories.team_id = ancestor_id ' +
+    'where repository_id = ?) ' +
+    'or id in (select org_members.account_id from org_members join org_settings ' +
+    'on org_settings.account_id = org_id where org_id = ? ' +
+    "and (role = 'owner' or base_level <> 'none' or ? <> 'private')) " +
+    'or id in (select author_id from issues where id = ?) ' +
+    'or id in (select author_id from comments where issue_id = ?)'
+
+/**
+ * The assignees of several issues.
+ *
+ * @param Context context
+ * @param list issues
+ * @returns dict: a list of accounts by the ID of the issue, for all of them
+ */
+def assignees_of(context, issues: list) {
+  var found = {}
+
+  if issues.is_empty() {
+    return found
+  }
+
+  var rows = context.db.fetch_all(
+    'select issue_id, account_id from issue_assignees ' +
+        'where issue_id in (${", ".join(["?"] * issues.length())}) order by id',
+    issues.map(@(issue) => issue.id),
+  )
+  var people = {}
+
+  if !rows.is_empty() {
+    for account in context.db.model(Account).where({
+      id: rows.map(@(row) => row.account_id).unique(),
+    }).all() {
+      people[account.id] = account
+    }
+  }
+
+  for issue in issues {
+    found[issue.id] = []
+  }
+
+  for row in rows {
+    found[row.issue_id].append(people[row.account_id])
+  }
+
+  return found
+}
+
+def _assignable(context, repository, issue) {
+  return context.db
+      .model(Account)
+      .where({ kind: 'person', suspended_at: nil })
+      .where(_ASSIGNABLE, [
+        repository.owner_id,
+        repository.id,
+        repository.id,
+        repository.owner_id,
+        repository.visibility,
+        issue == nil ? 0 : issue.id,
+        issue == nil ? 0 : issue.id,
+      ])
+}
+
+/**
+ * The people who can be assigned to an issue, by name.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param ?Issue issue: people who take part in it can be assigned too
+ * @param ?number page: without one, it's a list for a menu
+ * @param ?number size
+ * @returns list|dict: accounts, or with a page, `records`, `page`, `pages` and
+ *    `total`
+ */
+def assignable(context, repository, issue, page: ?number, size: ?number) {
+  var found = _assignable(context, repository, issue).order('lower_name')
+
+  return page == nil ? found.limit(MOST_SHOWN).all() : found.page(page, size)
+}
+
+# Finds people to assign by their usernames.
+def _people(context, repository, issue, names) {
+  var wanted = names.map(@(name) => name.trim().lower()).unique()
+
+  if wanted.is_empty() {
+    return []
+  }
+
+  if wanted.length() > MOST_ASSIGNEES {
+    raise Invalid('You can assign up to ${MOST_ASSIGNEES} people.', 'assignees')
+  }
+
+  var found = {}
+
+  for account in _assignable(
+    context,
+    repository,
+    issue,
+  ).where({ lower_name: wanted }).all() {
+    found[account.lower_name] = account
+  }
+
+  for name in names {
+    if !found.contains(name.trim().lower()) {
+      raise Invalid("${name.trim()} can't be assigned.", 'assignees')
+    }
+  }
+
+  return wanted.map(@(name) => found[name])
+}
+
+def _milestone(context, repository, number) {
+  catch {
+    return milestones.numbered(context, repository, number)
+  } as problem {
+    if instance_of(problem, NotFound) {
+      raise Invalid("The milestone doesn't exist.", 'milestone')
+    }
+
+    raise problem
+  }
+}
+
+def _due_date(value) {
+  if value == nil or (is_string(value) and value.trim().is_empty()) {
+    return nil
+  }
+
+  var day = dates.read(value)
+
+  if day == nil {
+    raise Invalid('Enter a date such as 2026-12-31.', 'due_on')
+  }
+
+  return day
+}
+
+/**
+ * Reads the labels, assignees, the milestone and the due date of a new issue.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param dict given: as in `issues.create()`
+ * @param bool can_triage: whether to use the choices of the current user. The
+ *    ones of an issue form always apply.
+ * @returns dict: `labels`, `assignees`, `milestone` and `due_on`
+ * @throws Invalid
+ */
+def read_for_new(context, repository, given: dict, can_triage: bool) {
+  var form = given.get('form', nil)
+  var found = { labels: [], assignees: [], milestone: nil, due_on: nil }
+
+  if can_triage {
+    var number = given.get('milestone', nil)
+
+    found.labels = labels.with_names(
+      context,
+      repository,
+      given.get('labels', []),
+    )
+    found.assignees = _people(
+      context,
+      repository,
+      nil,
+      given.get('assignees', []),
+    )
+    found.milestone = number == nil
+        ? nil
+        : _milestone(context, repository, number)
+    found.due_on = _due_date(given.get('due_on', nil))
+  }
+
+  if form != nil {
+    # A form can name labels and people that don't exist anymore.
+    var known = labels.of(context, repository)
+    var names = form.labels.map(@(name) => name.lower())
+    var people = form.assignees.map(@(name) => name.lower())
+
+    found.labels = _unique(
+      found.labels + known.filter(@(label) => names.contains(label.lower_name)),
+    )
+
+    if !people.is_empty() {
+      found.assignees = _unique(
+        found.assignees +
+            _assignable(
+              context,
+              repository,
+            ).where({ lower_name: people }).all(),
+      )
+          .take(MOST_ASSIGNEES)
+    }
+  }
+
+  return found
+}
+
+def _unique(records) {
+  var found = {}
+
+  for record in records {
+    found[record.id] = record
+  }
+
+  return found.values()
+}
+
+/**
+ * Applies them to the new issue. Call this in `db.write()`.
+ *
+ * @param Context context
+ * @param Issue issue
+ * @param dict chosen: from `read_for_new()`
+ */
+def apply_to_new(context, issue, chosen: dict) {
+  _set_labels(context, issue, chosen.labels)
+  _set_assignees(context, issue, chosen.assignees)
+  _set_milestone(context, issue, chosen.milestone)
+
+  if chosen.due_on != nil {
+    _set_due_date(context, issue, chosen.due_on)
+  }
+}
+
+# Checks the access and runs `body` in a transaction. Returns what it returns.
+def _change(context, issue, body) {
+  import .issues
+
+  issues.check(context, issue.repository, issue, 'triage')
+
+  return db.write(context.db, @(conn) {
+    var has_changed = body(conn)
+
+    if has_changed {
+      issues.touch(conn, issue)
+    }
+
+    return has_changed
+  })
+}
+
+# Replaces the labels. Returns whether anything changed.
+def _set_labels(context, issue, wanted) {
+  var conn = context.db
+  var before = labels.on(context, [issue])[issue.id]
+  var known = before.map(@(label) => label.id)
+  var ids = wanted.map(@(label) => label.id)
+  var added = wanted.filter(@(label) => !known.contains(label.id))
+  var removed = before.filter(@(label) => !ids.contains(label.id))
+
+  if wanted.length() > _MOST_LABELS {
+    raise Invalid(
+      "An issue can't have more than ${_MOST_LABELS} labels.",
+      'labels',
+    )
+  }
+
+  for label in added {
+    if db.add_if_missing(conn, 'issue_labels', {
+      issue_id: issue.id,
+      label_id: label.id,
+    }) {
+      timeline.add(context, issue.id, 'labeled', _about(label))
+    }
+  }
+
+  for label in removed {
+    if conn.delete('issue_labels', { issue_id: issue.id, label_id: label.id }) >
+        0 {
+      timeline.add(context, issue.id, 'unlabeled', _about(label))
+    }
+  }
+
+  issue.labels = labels.on(context, [issue])[issue.id]
+
+  return !added.is_empty() or !removed.is_empty()
+}
+
+def _about(label) {
+  return { name: label.name, color: label.color }
+}
+
+/**
+ * Replaces the labels of an issue.
+ *
+ * @param Context context
+ * @param Issue issue
+ * @param list names
+ * @throws Invalid if a label doesn't exist
+ */
+def set_labels(context, issue, names: list) {
+  _change(
+    context,
+    issue,
+    @(_conn) => _set_labels(
+      context,
+      issue,
+      labels.with_names(context, issue.repository, names),
+    ),
+  )
+}
+
+/**
+ * Adds and removes labels.
+ *
+ * @param Context context
+ * @param Issue issue
+ * @param list added: names
+ * @param list removed: names. The ones it doesn't have are skipped.
+ * @throws Invalid if a label to add doesn't exist
+ */
+def change_labels(context, issue, added: list, removed: list) {
+  _change(context, issue, @(_conn) {
+    var gone = removed.map(@(name) => name.trim().lower())
+    var kept = labels
+        .on(context, [issue])[issue.id]
+        .filter(@(label) => !gone.contains(label.lower_name))
+
+    return _set_labels(
+      context,
+      issue,
+      _unique(kept + labels.with_names(context, issue.repository, added)),
+    )
+  })
+}
+
+def _set_assignees(context, issue, wanted) {
+  var conn = context.db
+  var before = assignees_of(context, [issue])[issue.id]
+  var known = before.map(@(account) => account.id)
+  var ids = wanted.map(@(account) => account.id)
+  var added = wanted.filter(@(account) => !known.contains(account.id))
+  var removed = before.filter(@(account) => !ids.contains(account.id))
+  var told = []
+
+  if wanted.length() > MOST_ASSIGNEES {
+    raise Invalid('You can assign up to ${MOST_ASSIGNEES} people.', 'assignees')
+  }
+
+  for account in added {
+    if db.add_if_missing(conn, 'issue_assignees', {
+      issue_id: issue.id,
+      account_id: account.id,
+    }) {
+      timeline.add(context, issue.id, 'assigned', _about_person(account))
+      watches.subscribe(conn, issue.id, account.id, 'assign')
+      told.append(account.id)
+    }
+  }
+
+  for account in removed {
+    if conn.delete('issue_assignees', {
+          issue_id: issue.id,
+          account_id: account.id,
+        }) >
+        0 {
+      timeline.add(context, issue.id, 'unassigned', _about_person(account))
+    }
+  }
+
+  issue.assignees = assignees_of(context, [issue])[issue.id]
+
+  if !told.is_empty() {
+    notices.send_later(context, 'assigned', issue, { people: told })
+  }
+
+  return !added.is_empty() or !removed.is_empty()
+}
+
+def _about_person(account) {
+  return { account_id: account.id, name: account.name }
+}
+
+/**
+ * Replaces the people assigned to an issue.
+ *
+ * @param Context context
+ * @param Issue issue
+ * @param list names: usernames
+ * @throws Invalid if someone can't be assigned
+ */
+def set_assignees(context, issue, names: list) {
+  change_assignees(
+    context,
+    issue,
+    names,
+    issue.assignees
+        .map(@(account) => account.name)
+        .filter(
+          @(name) => !names.some(@(each) => each.lower() == name.lower()),
+        ),
+  )
+}
+
+/**
+ * Assigns people and removes others.
+ *
+ * @param Context context
+ * @param Issue issue
+ * @param list added: usernames
+ * @param list removed: usernames. The ones who aren't assigned are skipped.
+ * @throws Invalid if someone can't be assigned
+ */
+def change_assignees(context, issue, added: list, removed: list) {
+  _change(context, issue, @(_conn) {
+    var gone = removed.map(@(name) => name.trim().lower())
+    var current = assignees_of(context, [issue])[issue.id]
+    var known = current.map(@(account) => account.lower_name)
+    var fresh = added.filter(@(name) => !known.contains(name.trim().lower()))
+
+    return _set_assignees(
+      context,
+      issue,
+      current.filter(@(account) => !gone.contains(account.lower_name)) +
+          _people(context, issue.repository, issue, fresh),
+    )
+  })
+}
+
+def _set_milestone(context, issue, milestone) {
+  var before = issue.milestone
+  var id = milestone == nil ? nil : milestone.id
+
+  if issue.milestone_id == id {
+    return false
+  }
+
+  # Saving copies the key of the loaded milestone.
+  issue.milestone = milestone
+  db.change(context.db, issue, { milestone_id: id })
+
+  if before != nil {
+    timeline.add(context, issue.id, 'demilestoned', {
+      title: before.title,
+      number: before.number,
+    })
+  }
+
+  if milestone != nil {
+    timeline.add(context, issue.id, 'milestoned', {
+      title: milestone.title,
+      number: milestone.number,
+    })
+  }
+
+  return true
+}
+
+/**
+ * Adds an issue to a milestone, or removes it.
+ *
+ * @param Context context
+ * @param Issue issue
+ * @param ?number number: `nil` to remove it from its milestone
+ * @throws Invalid if the milestone doesn't exist
+ */
+def set_milestone(context, issue, number: ?number) {
+  _change(
+    context,
+    issue,
+    @(_conn) => _set_milestone(
+      context,
+      issue,
+      number == nil ? nil : _milestone(context, issue.repository, number),
+    ),
+  )
+}
+
+def _set_due_date(context, issue, day) {
+  var before = issue.due_on
+
+  if before == day {
+    return false
+  }
+
+  db.change(context.db, issue, { due_on: day })
+  timeline.add(context, issue.id, 'due_date_changed', { before, after: day })
+
+  return true
+}
+
+/**
+ * Changes the due date.
+ *
+ * @param Context context
+ * @param Issue issue
+ * @param ?string day: such as `2026-12-31`, or `nil` to remove it
+ * @throws Invalid
+ */
+def set_due_date(context, issue, day: ?string) {
+  var wanted = _due_date(day)
+
+  _change(context, issue, @(_conn) => _set_due_date(context, issue, wanted))
+}
+
+/**
+ * Changes several issues at once.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param list numbers
+ * @param dict given: any of `state`, which is `open` or `closed`, `reason`,
+ *    `add_labels`, `remove_labels`, `add_assignees`, `remove_assignees` and
+ *    `milestone`, a number, or 0 for none
+ * @returns number: how many were found
+ * @throws Invalid
+ */
+def change_many(context, repository, numbers: list, given: dict) {
+  import .issues
+  import .issues { Issue }
+
+  var wanted = numbers.unique()
+
+  if wanted.is_empty() {
+    raise Invalid('Select at least one issue.')
+  }
+
+  if wanted.length() > _MOST_AT_ONCE {
+    raise Conflict(
+      "You can't change more than ${_MOST_AT_ONCE} issues at once.",
+    )
+  }
+
+  var found = context.db
+      .model(Issue)
+      .include(['author', 'milestone'])
+      .where({ repository_id: repository.id, number: wanted })
+      .order('number')
+      .all()
+
+  for issue in found {
+    issue.repository = repository
+  }
+
+  issues.add_details(context, found)
+
+  return db.write(context.db, @(_conn) {
+    for issue in found {
+      _change_one(context, issue, given)
+    }
+
+    return found.length()
+  })
+}
+
+def _change_one(context, issue, given) {
+  import .issues
+
+  var state = given.get('state', nil)
+  var number = given.get('milestone', nil)
+  var names = @(field) => given.get(field, [])
+
+  if !names('add_labels').is_empty() or !names('remove_labels').is_empty() {
+    change_labels(context, issue, names('add_labels'), names('remove_labels'))
+  }
+
+  if !names('add_assignees').is_empty() or
+      !names('remove_assignees').is_empty() {
+    change_assignees(
+      context,
+      issue,
+      names('add_assignees'),
+      names('remove_assignees'),
+    )
+  }
+
+  if number != nil {
+    set_milestone(context, issue, number == 0 ? nil : number)
+  }
+
+  if state == 'closed' and issue.is_open() {
+    issues.close(context, issue, given.get('reason', nil))
+  } else if state == 'open' and !issue.is_open() {
+    issues.reopen(context, issue)
+  }
+}
+
+/**
+ * Keeps the labels, the milestone and the assignees that also exist in another
+ * repository, and removes the others. Call this in `db.write()`, before the
+ * issue gets its new repository.
+ *
+ * @param Context context
+ * @param Issue issue
+ * @param Repository target
+ */
+def prepare_move(context, issue, target) {
+  var names = issue.labels.map(@(label) => label.lower_name)
+  var same = labels
+      .of(context, target)
+      .filter(@(label) => names.contains(label.lower_name))
+  var milestone = issue.milestone == nil
+      ? nil
+      : context.db.model(milestones.Milestone).find_by({
+          repository_id: target.id,
+          title: issue.milestone.title,
+        })
+  var people = issue.assignees.map(@(account) => account.id)
+  var conn = context.db
+
+  # These aren't in the timeline, because no one chose them.
+  conn.delete('issue_labels', { issue_id: issue.id })
+
+  for label in same {
+    conn.insert_many('issue_labels', [
+      { issue_id: issue.id, label_id: label.id },
+    ])
+  }
+
+  issue.milestone = milestone
+  db.change(conn, issue, {
+    milestone_id: milestone == nil ? nil : milestone.id,
+  })
+
+  if !people.is_empty() {
+    var kept = _assignable(
+      context,
+      target,
+      issue,
+    ).where({ id: people }).pluck('id')
+
+    for id in people {
+      if !kept.contains(id) {
+        conn.delete('issue_assignees', { issue_id: issue.id, account_id: id })
+      }
+    }
+  }
+}

@@ -1,0 +1,331 @@
+/**
+ * @module app.domain.mail_replies
+ *
+ * Replies to notification emails, which become comments.
+ *
+ * Each notification has its own reply address with a signed token for the user
+ * and the issue. A job reads the mailbox for these addresses every minute and
+ * deletes the replies it has read. Other emails in the mailbox stay as they are.
+ */
+
+import hash
+import url
+
+import ..db
+import ..errors { Forbidden, GitangoError, Invalid }
+import ..mail
+import ..mail.messages
+import ..mail.replies
+import ..words { file_size }
+import .access
+import .accounts
+import .comments
+import .emails
+import .issues
+import .mail_tokens
+
+# How many replies are read at once. The next ones follow a minute later.
+var _MOST = 50
+
+# Maximum size of an email with its attachments, in bytes.
+var _LARGEST = 26214400
+
+# Timeout for each step, in milliseconds.
+var _TIMEOUT = 30000
+
+# The headers that can contain the address a reply was sent to.
+var _RECIPIENTS = ['To', 'Cc', 'Delivered-To', 'X-Original-To', 'Envelope-To']
+
+/**
+ * Whether users can reply by email.
+ *
+ * @param Config config
+ * @returns bool
+ */
+def is_set_up(config) {
+  return config.get('mail.inbox_url') != nil
+}
+
+# Opens the mailbox.
+def _open(config) {
+  # Imported here so that other isolates don't have to load it.
+  import mail.imap { ImapClient }
+
+  var where = url.parse(config.get('mail.inbox_url'))
+  var decoded = @(text) => url.decode(text.replace('+', '%2B', false))
+  var options = { tls: config.get('mail.tls'), timeout: _TIMEOUT }
+
+  if where.username != nil and !where.username.is_empty() {
+    options['username'] = decoded(where.username)
+    options['password'] = decoded(where.password)
+  }
+
+  var client = ImapClient.connect(
+    '${where.scheme}://${where.host}' +
+        (where.port == nil ? '' : ':${where.port}'),
+    options,
+  )
+  var path = where.path == nil ? '' : decoded(where.path.trim('/'))
+
+  catch {
+    client.select(path.is_empty() ? 'INBOX' : path)
+  } as problem
+
+  if problem != nil {
+    client.close()
+
+    raise problem
+  }
+
+  return client
+}
+
+# Runs `action` with the open mailbox, and closes it afterwards.
+def _with_mailbox(config, action) {
+  var client = _open(config)
+  var result = nil
+
+  catch {
+    result = action(client)
+  } as problem
+
+  client.close()
+
+  if problem != nil {
+    raise problem
+  }
+
+  return result
+}
+
+# The part of the reply address before and after the token.
+def _parts(config) {
+  return config.get('mail.reply_address').lower().split('@')
+}
+
+# The emails for the reply addresses. Servers compare parts of the header, and
+# not all of them can search for both at once.
+def _waiting(client, config) {
+  var name = _parts(config)[0]
+      .replace('\\', '\\\\', false)
+      .replace('"', '\\"', false)
+  var found = client.search('UNDELETED TO "${name}+"', true)
+
+  found.extend(client.search('UNDELETED CC "${name}+"', true))
+
+  return found.unique().sort()
+}
+
+/**
+ * Connects to the mailbox to check the configuration.
+ *
+ * @param Config config
+ * @returns number: how many replies are waiting
+ */
+def check(config) {
+  return _with_mailbox(config, @(client) => _waiting(client, config).length())
+}
+
+/**
+ * The job that adds the replies in the mailbox as comments.
+ */
+def collect(context, payload) {
+  if !is_set_up(context.config) {
+    return
+  }
+
+  _with_mailbox(context.config, @(client) => _read_all(context, client))
+}
+
+def _read_all(context, client) {
+  import mail as mail_package
+
+  var ids = _waiting(client, context.config).take(_MOST)
+
+  if ids.is_empty() {
+    return
+  }
+
+  for info in client.fetch(ids, 'UID RFC822.SIZE', true) {
+    if info.size > _LARGEST {
+      # The headers are enough to tell the user.
+      var parts = client.fetch(info.uid, 'BODY.PEEK[HEADER]', true)[0].parts
+
+      take(context, mail_package.parse(parts.HEADER), true)
+    } else {
+      take(context, client.fetch_message(info.uid, true, false))
+    }
+
+    # Only deleted once it's done, so a problem doesn't lose a reply.
+    client.mark_deleted(info.uid, true)
+    client.expunge()
+    context.renew()
+  }
+}
+
+# What the reply address of an email stands for, or `nil`.
+def _token_in(context, message) {
+  var parts = _parts(context.config)
+
+  for header in _RECIPIENTS {
+    for value in message.headers.get_all(header) {
+      var text = value.lower()
+      var start = text.index_of('${parts[0]}+')
+
+      while start > -1 {
+        var rest = text[start + parts[0].length() + 1, text.length()]
+        var end = rest.index_of('@${parts[1]}')
+
+        if end > 0 {
+          var found = mail_tokens.read(context, 'reply', rest[0, end])
+
+          if found != nil {
+            return found
+          }
+        }
+
+        start = text.index_of('${parts[0]}+', start + 1)
+      }
+    }
+  }
+
+  return nil
+}
+
+# Out of office messages, delivery reports and other emails that nobody wrote.
+def _is_automatic(message) {
+  var headers = message.headers
+
+  return headers.get('Auto-Submitted', 'no').trim().lower() != 'no' or
+      headers.contains('X-Autoreply') or
+      headers.contains('X-Autorespond') or
+      headers.get('Return-Path', '').trim() == '<>' or
+      [
+        'auto_reply',
+        'bulk',
+        'junk',
+      ].contains(headers.get('Precedence', '').trim().lower()) or
+      message.content_type().mime_type() == 'multipart/report'
+}
+
+/**
+ * Adds a reply as a comment, or tells the user why that isn't possible.
+ *
+ * @param JobContext context
+ * @param Message message
+ * @param ?bool is_too_large: `message` only has the headers then
+ * @returns ?Comment
+ */
+def take(context, message, is_too_large: ?bool) {
+  var token = _token_in(context, message)
+
+  if token == nil or token.kind != 'issue' or _is_automatic(message) {
+    context.log.info('ignored an email in the reply mailbox')
+
+    return nil
+  }
+
+  var account = accounts.find(context, token.account_id)
+
+  if account == nil or account.suspended_at != nil {
+    return nil
+  }
+
+  var issue = issues.by_id(context, token.id)
+  var as_author = context.acting(account)
+
+  # A reply can be read twice if the connection is lost before it's deleted.
+  var once = 'reply:' +
+      hash.sha256(
+        '${token.id} ${account.id} ${message.message_id()} ${message.headers.get("Date", "")}',
+      )
+
+  catch {
+    var sender = message.sender()
+    var owner = sender == nil ? nil : emails.owner_of(context, sender.address)
+
+    if owner == nil or owner.id != account.id {
+      raise Forbidden(
+        'It was sent from ${sender == nil ? "an unknown address" : sender.address}. ' +
+            'Use one of the confirmed email addresses of your account.',
+      )
+    }
+
+    if issue == nil or !access.can(as_author, issue.repository, 'read') {
+      raise Forbidden(
+        "The conversation doesn't exist anymore, or you don't have access to it.",
+      )
+    }
+
+    if is_too_large {
+      raise Invalid(
+        'The email is larger than ${file_size(_LARGEST)}. Send it without attachments.',
+      )
+    }
+
+    var body = replies.text_of(message, _own_addresses(context.config))
+
+    if body.is_empty() {
+      raise Invalid(
+        "The email doesn't contain any text above the quoted email.",
+      )
+    }
+
+    return db.write(context.db, @(conn) {
+      if !_is_first(conn, once) {
+        return nil
+      }
+
+      return comments.add(as_author, issue, { body, via: 'mail' })
+    })
+  } as problem
+
+  if !instance_of(problem, GitangoError) {
+    raise problem
+  }
+
+  _reject(context, account, issue, problem.message, once)
+
+  return nil
+}
+
+def _is_first(conn, once) {
+  return db.add_if_missing(conn, 'deliveries', {
+    once,
+    created_at: db.now_ms(),
+  })
+}
+
+# The addresses that only the quoted email contains.
+def _own_addresses(config) {
+  import mail as mail_package
+
+  return [
+    mail_package.address.parse(mail.sender(config)).address.lower(),
+    '${_parts(config)[0]}+',
+  ]
+}
+
+# Tells the user, at their own address and never at the one of the sender.
+def _reject(context, account, issue, reason, once) {
+  var is_visible = issue != nil and
+      access.can(context.acting(account), issue.repository, 'read')
+
+  db.write(context.db, @(conn) {
+    if _is_first(conn, once) {
+      mail.post(
+        context,
+        emails.primary(context, account).address,
+        messages.reply_rejected(
+          context.config,
+          account,
+          is_visible
+              ? '${issue.title} (${issue.repository.path()}#${issue.number})'
+              : nil,
+          is_visible ? issue.path() : nil,
+          reason,
+        ),
+      )
+    }
+  })
+}

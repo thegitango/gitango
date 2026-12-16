@@ -1,0 +1,465 @@
+/**
+ * @module app.domain.labels
+ *
+ * Labels of repositories, and the ones that an organization adds to its new
+ * repositories.
+ */
+
+import sql { UniqueViolation }
+import sql.model { Definition, Model }
+
+import ..db
+import ..errors { Conflict, Invalid, NotFound }
+import .access
+import .accounts { Account }
+import .checks { Checks }
+
+/**
+ * A label.
+ */
+class Label < Model {
+  var id
+  var repository_id
+  var org_id
+  var name
+  var lower_name
+
+  # Six hexadecimal digits.
+  var color
+  var description
+  var created_at
+
+  static define(model: Definition) {
+    model.table('labels')
+  }
+}
+
+/**
+ * The labels of a new repository.
+ *
+ * @type list
+ */
+var DEFAULTS = [
+  { name: 'bug', color: 'd73a4a', description: "Something isn't working" },
+  {
+    name: 'documentation',
+    color: '0075ca',
+    description: 'Improvements or additions to documentation',
+  },
+  {
+    name: 'duplicate',
+    color: 'cfd3d7',
+    description: 'This issue or pull request already exists',
+  },
+  {
+    name: 'enhancement',
+    color: 'a2eeef',
+    description: 'New feature or request',
+  },
+  {
+    name: 'good first issue',
+    color: '7057ff',
+    description: 'Good for newcomers',
+  },
+  {
+    name: 'help wanted',
+    color: '008672',
+    description: 'Extra attention is needed',
+  },
+  { name: 'invalid', color: 'e4e669', description: "This doesn't seem right" },
+  {
+    name: 'question',
+    color: 'd876e3',
+    description: 'Further information is requested',
+  },
+  {
+    name: 'wontfix',
+    color: 'ffffff',
+    description: 'This will not be worked on',
+  },
+]
+
+/**
+ * The maximum length of a name.
+ *
+ * @type number
+ */
+var LONGEST = 50
+
+# The most labels a repository or an organization can have.
+var _MOST = 1000
+
+# The columns that say where a label belongs. `place` is a repository or an
+# organization.
+def _key_of(place) {
+  return instance_of(place, Account)
+      ? { org_id: place.id }
+      : { repository_id: place.id }
+}
+
+def _all(context, place) {
+  return context.db.model(Label).where(_key_of(place))
+}
+
+/**
+ * The labels of a repository or an organization, by name.
+ *
+ * @param Context context
+ * @param Repository|Account place
+ * @param ?string words: only labels with this in their name or description
+ * @returns list
+ */
+def of(context, place, words: ?string) {
+  var found = _all(context, place)
+
+  if words != nil and !words.trim().is_empty() {
+    var part = '%' + words.trim().lower().replace('/([%_!])/', '!$1') + '%'
+
+    found = found.where(
+      "lower_name like ? escape '!' or lower(description) like ? escape '!'",
+      [part, part],
+    )
+  }
+
+  return found.order('lower_name').all()
+}
+
+/**
+ * The same in pages.
+ *
+ * @param Context context
+ * @param Repository|Account place
+ * @param number page
+ * @param number size
+ * @returns dict: `records`, `page`, `pages` and `total`
+ */
+def listed(context, place, page: number, size: number) {
+  return _all(context, place).order('lower_name').page(page, size)
+}
+
+/**
+ * Finds a label by its name, ignoring case.
+ *
+ * @param Context context
+ * @param Repository|Account place
+ * @param string name
+ * @returns Label
+ * @throws NotFound
+ */
+def named(context, place, name: string) {
+  var label = _all(context, place).find_by({ lower_name: name.lower() })
+
+  if label == nil {
+    raise NotFound('Label ${name} not found.')
+  }
+
+  return label
+}
+
+/**
+ * Finds several labels by their names.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param list names
+ * @returns list: in the order of the names, without duplicates
+ * @throws Invalid if one doesn't exist
+ */
+def with_names(context, repository, names: list) {
+  var wanted = names.map(@(name) => name.trim().lower()).unique()
+  var found = {}
+
+  if wanted.is_empty() {
+    return []
+  }
+
+  for label in _all(context, repository).where({ lower_name: wanted }).all() {
+    found[label.lower_name] = label
+  }
+
+  for name in names {
+    if !found.contains(name.trim().lower()) {
+      raise Invalid("The label ${name.trim()} doesn't exist.", 'labels')
+    }
+  }
+
+  return wanted.map(@(name) => found[name])
+}
+
+/**
+ * The labels of several issues.
+ *
+ * @param Context context
+ * @param list issues
+ * @returns dict: a list of labels by the ID of the issue, for all of them
+ */
+def on(context, issues: list) {
+  var found = {}
+
+  if issues.is_empty() {
+    return found
+  }
+
+  for issue in issues {
+    found[issue.id] = []
+  }
+
+  for row in context.db.fetch_all(
+    'select issue_id, labels.id as id, name, lower_name, color, description ' +
+        'from issue_labels join labels on labels.id = label_id ' +
+        'where issue_id in (${", ".join(["?"] * issues.length())}) ' +
+        'order by lower_name',
+    issues.map(@(issue) => issue.id),
+  ) {
+    found[row.issue_id].append(row)
+  }
+
+  return found
+}
+
+/**
+ * The number of open issues and pull requests with each label.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string kind: `issue` or `pull`
+ * @returns dict: the number by the ID of the label, without labels that aren't
+ *    used
+ */
+def counts(context, repository, kind: string) {
+  var found = {}
+
+  for row in context.db.fetch_all(
+    'select label_id, count(*) as number from issue_labels ' +
+        'join issues on issues.id = issue_id ' +
+        "where repository_id = ? and kind = ? and state = 'open' " +
+        'group by label_id',
+    [repository.id, kind],
+  ) {
+    found[row.label_id] = row.number
+  }
+
+  return found
+}
+
+/**
+ * Raises an error unless the current user can change the labels.
+ *
+ * @param Context context
+ * @param Repository|Account place
+ * @throws Forbidden
+ */
+def check_change(context, place) {
+  if instance_of(place, Account) {
+    access.check_owner(context, place)
+
+    return
+  }
+
+  access.check(context, place, 'write')
+
+  if place.is_archived() {
+    raise Conflict('This repository is archived and read only.')
+  }
+}
+
+/**
+ * Reads a color, with or without `#`. Three digits are a short form of six.
+ *
+ * @param any value
+ * @returns ?string: six digits in lowercase, or `nil` if it isn't valid
+ */
+def color_in(value) {
+  if !is_string(value) {
+    return nil
+  }
+
+  var digits = value.trim().lower().replace('/^#/', '')
+
+  if digits.match('/^[0-9a-f]{3}$/') {
+    return ''.join(digits.to_list().map(@(digit) => digit * 2))
+  }
+
+  return digits.match('/^[0-9a-f]{6}$/') ? digits : nil
+}
+
+# Reads the fields that are in `given`.
+def _read(given, is_new) {
+  var checks = Checks(given)
+  var values = {}
+
+  if is_new or given.contains('name') {
+    var name = checks.line(
+      'name',
+      'The label name',
+      LONGEST,
+      'Enter a label name.',
+    )
+
+    if name != nil {
+      # Filters and the API separate names with commas.
+      if name.contains(',') {
+        checks.add('name', "Label names can't contain commas.")
+      }
+
+      values['name'] = name
+      values['lower_name'] = name.lower()
+    }
+  }
+
+  if is_new or given.contains('color') {
+    var color = color_in(given.get('color', nil))
+
+    if color == nil {
+      checks.add('color', 'Enter a color such as #d73a4a.')
+    }
+
+    values['color'] = color
+  }
+
+  if is_new or given.contains('description') {
+    values['description'] = checks.line('description', 'The description', 100)
+  }
+
+  checks.done()
+
+  return values
+}
+
+def _with_name(name, body) {
+  catch {
+    return body()
+  } as problem {
+    if instance_of(problem, UniqueViolation) {
+      raise Invalid('The label ${name} already exists.', 'name')
+    }
+
+    raise problem
+  }
+}
+
+/**
+ * Creates a label.
+ *
+ * @param Context context
+ * @param Repository|Account place
+ * @param dict given: `name`, `color` and `description`
+ * @returns Label
+ * @throws Invalid
+ */
+def create(context, place, given: dict) {
+  check_change(context, place)
+
+  var values = _read(given, true)
+
+  if _all(context, place).count() >= _MOST {
+    raise Conflict("You can't have more than ${_MOST} labels.")
+  }
+
+  values.extend(_key_of(place))
+  values['created_at'] = db.now_ms()
+
+  return _with_name(values.name, @{
+    return context.db.model(Label).create(values)
+  })
+}
+
+/**
+ * Changes a label. Missing fields stay unchanged.
+ *
+ * @param Context context
+ * @param Repository|Account place
+ * @param Label label
+ * @param dict given: as in `create()`
+ * @throws Invalid
+ */
+def edit(context, place, label, given: dict) {
+  check_change(context, place)
+
+  var values = _read(given, false)
+
+  if values.is_empty() {
+    return
+  }
+
+  _with_name(values.get('name', label.name), @{
+    db.change(context.db, label, values)
+  })
+}
+
+/**
+ * Deletes a label and removes it from all issues.
+ *
+ * @param Context context
+ * @param Repository|Account place
+ * @param Label label
+ */
+def delete(context, place, label) {
+  check_change(context, place)
+  label.delete(context.db)
+}
+
+def _insert(conn, key, all) {
+  var now = db.now_ms()
+
+  conn.insert_many(
+    'labels',
+    all.map(@(label) {
+      var row = {
+        name: label.name,
+        lower_name: label.name.lower(),
+        color: label.color,
+        description: label.description,
+        created_at: now,
+      }
+
+      row.extend(key)
+
+      return row
+    }),
+  )
+}
+
+/**
+ * Adds the labels of a new repository: the ones of the organization, or
+ * `DEFAULTS` if it has none.
+ *
+ * @param Context context
+ * @param Repository repository
+ */
+def add_first(context, repository) {
+  var own = repository.owner.is_organization()
+      ? of(context, repository.owner)
+      : []
+
+  _insert(context.db, {
+    repository_id: repository.id,
+  }, own.is_empty() ? DEFAULTS : own)
+}
+
+/**
+ * Adds the default labels that are missing.
+ *
+ * @param Context context
+ * @param Repository|Account place
+ * @returns number: how many were added
+ */
+def add_defaults(context, place) {
+  check_change(context, place)
+
+  return db.write(context.db, @(conn) {
+    var known = of(context, place).map(@(label) => label.lower_name)
+    var wanted = !instance_of(place, Account) and place.owner.is_organization()
+        ? of(context, place.owner)
+        : []
+    var missing = (wanted.is_empty() ? DEFAULTS : wanted).filter(
+      @(label) => !known.contains(label.name.lower()),
+    )
+
+    if !missing.is_empty() {
+      _insert(conn, _key_of(place), missing)
+    }
+
+    return missing.length()
+  })
+}

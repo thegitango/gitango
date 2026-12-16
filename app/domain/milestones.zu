@@ -1,0 +1,360 @@
+/**
+ * @module app.domain.milestones
+ *
+ * Milestones: groups of issues and pull requests with a due date and their
+ * progress.
+ */
+
+import sql.model { Definition, Model }
+
+import ..dates
+import ..db
+import ..errors { Conflict, Invalid, NotFound }
+import ..pages
+import .access
+import .accounts { Account }
+import .checks { Checks }
+import .texts
+
+/**
+ * A milestone.
+ */
+class Milestone < Model {
+  var id
+  var repository_id
+  var number
+  var title
+  var description
+
+  # A date such as `2026-12-31`.
+  var due_on
+  var closed_at
+  var author_id
+  var created_at
+  var updated_at
+
+  /**
+   * @type ?Account
+   */
+  var author
+
+  # The number of open and closed issues. Set by `listed()` and `numbered()`.
+  var open_issues = 0
+  var closed_issues = 0
+
+  static define(model: Definition) {
+    model.table('milestones')
+    model.transient(['open_issues', 'closed_issues'])
+    model.belongs_to('author', Account)
+  }
+
+  /**
+   * @returns bool
+   */
+  is_closed() {
+    return self.closed_at != nil
+  }
+
+  /**
+   * @returns bool
+   */
+  is_overdue() {
+    return !self.is_closed() and dates.is_past(self.due_on)
+  }
+
+  /**
+   * How much is done, in percent. It's only 100 if everything is closed.
+   *
+   * @returns number
+   */
+  progress() {
+    var total = self.open_issues + self.closed_issues
+
+    return total == 0 ? 0 : (self.closed_issues * 100 / total).floor()
+  }
+}
+
+# Milestones without a due date come last.
+def _by_date(a, b) {
+  if a.due_on == b.due_on {
+    return a.number - b.number
+  }
+
+  return a.due_on == nil ? 1 : b.due_on == nil ? -1 : a.due_on.compare(b.due_on)
+}
+
+/**
+ * The sort orders of a list.
+ *
+ * @type dict
+ */
+var ORDERS = {
+  due: _by_date,
+  latest: @(a, b) => _by_date(b, a),
+  updated: @(a, b) => b.updated_at - a.updated_at,
+  title: @(a, b) => a.title.lower().compare(b.title.lower()),
+  complete: @(a, b) => b.progress() - a.progress(),
+  incomplete: @(a, b) => a.progress() - b.progress(),
+  issues: @(a, b) => b.open_issues +
+      b.closed_issues -
+      a.open_issues -
+      a.closed_issues,
+}
+
+def _all(context, repository) {
+  return context.db.model(Milestone).where({ repository_id: repository.id })
+}
+
+# Sets the number of issues of each milestone.
+def _count(context, milestones) {
+  if milestones.is_empty() {
+    return
+  }
+
+  var found = {}
+
+  for milestone in milestones {
+    found[milestone.id] = milestone
+    milestone.open_issues = 0
+    milestone.closed_issues = 0
+  }
+
+  for row in context.db.fetch_all(
+    'select milestone_id, state, count(*) as number from issues ' +
+        'where milestone_id in (${", ".join(["?"] * milestones.length())}) ' +
+        'group by milestone_id, state',
+    milestones.map(@(milestone) => milestone.id),
+  ) {
+    if row.state == 'open' {
+      found[row.milestone_id].open_issues = row.number
+    } else {
+      found[row.milestone_id].closed_issues = row.number
+    }
+  }
+}
+
+/**
+ * Lists the milestones of a repository with the number of their issues.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param ?dict given: `state`, which is `open`, `closed` or `all`, `order`, one
+ *    of `ORDERS`, `page` and `size`
+ * @returns dict: `records`, `page`, `pages` and `total`
+ */
+def listed(context, repository, given: ?dict) {
+  var wanted = given == nil ? {} : given
+  var state = wanted.get('state', 'open')
+  var found = _all(context, repository)
+
+  if state == 'open' {
+    found = found.where({ closed_at: nil })
+  } else if state == 'closed' {
+    found = found.where('closed_at is not null')
+  }
+
+  var all = found.order('number').all()
+
+  _count(context, all)
+
+  return pages.page_of(
+    all.sort(ORDERS[wanted.get('order', 'due')]),
+    wanted.get('page', 1),
+    wanted.get('size', 30),
+  )
+}
+
+/**
+ * The open milestones for a menu, with the closest due date first.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns list
+ */
+def open(context, repository) {
+  return _all(
+    context,
+    repository,
+  ).where({ closed_at: nil }).order('number').all().sort(_by_date)
+}
+
+/**
+ * The number of open and closed milestones.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns dict: `open` and `closed`
+ */
+def totals(context, repository) {
+  var all = _all(context, repository)
+  var open = all.where({ closed_at: nil }).count()
+
+  return { open, closed: all.count() - open }
+}
+
+/**
+ * Finds a milestone by its number.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param number number
+ * @returns Milestone
+ * @throws NotFound
+ */
+def numbered(context, repository, number: number) {
+  var milestone = _all(
+    context,
+    repository,
+  ).include('author').find_by({ number })
+
+  if milestone == nil {
+    raise NotFound('Milestone not found.')
+  }
+
+  _count(context, [milestone])
+
+  return milestone
+}
+
+def _check_change(context, repository) {
+  access.check(context, repository, 'write')
+
+  if repository.is_archived() {
+    raise Conflict('This repository is archived and read only.')
+  }
+}
+
+/**
+ * Reads a due date from a form.
+ *
+ * @param Checks checks
+ * @param dict given
+ * @returns ?string
+ */
+def due_date_in(checks, given: dict) {
+  var value = given.get('due_on', nil)
+
+  if value == nil or (is_string(value) and value.trim().is_empty()) {
+    return nil
+  }
+
+  var day = dates.read(value)
+
+  if day == nil {
+    checks.add('due_on', 'Enter a date such as 2026-12-31.')
+  }
+
+  return day
+}
+
+def _read(context, repository, given, milestone) {
+  var checks = Checks(given)
+  var is_new = milestone == nil
+  var values = {}
+
+  if is_new or given.contains('title') {
+    var title = checks.line('title', 'The title', 255, 'Enter a title.')
+
+    if title != nil and
+        _all(context, repository)
+                .where('lower(title) = ?', [title.lower()])
+                .where('id <> ?', [is_new ? 0 : milestone.id])
+                .count() >
+            0 {
+      checks.add('title', 'The milestone ${title} already exists.')
+    }
+
+    values['title'] = title
+  }
+
+  if is_new or given.contains('description') {
+    values['description'] = texts.read(checks, 'description', 'The description')
+  }
+
+  if is_new or given.contains('due_on') {
+    values['due_on'] = due_date_in(checks, given)
+  }
+
+  checks.done()
+
+  return values
+}
+
+/**
+ * Creates a milestone.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param dict given: `title`, `description` and `due_on`
+ * @returns Milestone
+ * @throws Invalid
+ */
+def create(context, repository, given: dict) {
+  _check_change(context, repository)
+
+  var values = _read(context, repository, given)
+  var now = db.now_ms()
+
+  values['repository_id'] = repository.id
+  values['author_id'] = context.actor.id
+  values['created_at'] = now
+  values['updated_at'] = now
+
+  return db.write(context.db, @(conn) {
+    # Locks the repository, so two milestones can't get the same number.
+    conn.exec('update repositories set id = id where id = ?', [repository.id])
+    values['number'] = (conn.fetch_value(
+              'select max(number) from milestones where repository_id = ?',
+              [repository.id],
+            ) or
+            0) +
+        1
+
+    var milestone = conn.model(Milestone).create(values)
+
+    milestone.author = context.actor
+
+    return milestone
+  })
+}
+
+/**
+ * Changes a milestone. Missing fields stay unchanged.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param Milestone milestone
+ * @param dict given: as in `create()`, and `state`, which is `open` or `closed`
+ * @throws Invalid
+ */
+def edit(context, repository, milestone, given: dict) {
+  _check_change(context, repository)
+
+  var values = _read(context, repository, given, milestone)
+  var state = given.get('state', nil)
+
+  if state != nil and state != 'open' and state != 'closed' {
+    raise Invalid('The state must be open or closed.', 'state')
+  }
+
+  if state != nil and (state == 'closed') != milestone.is_closed() {
+    values['closed_at'] = state == 'closed' ? db.now_ms() : nil
+  }
+
+  if !values.is_empty() {
+    values['updated_at'] = db.now_ms()
+    db.change(context.db, milestone, values)
+  }
+}
+
+/**
+ * Deletes a milestone. Its issues stay.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param Milestone milestone
+ */
+def delete(context, repository, milestone) {
+  _check_change(context, repository)
+  milestone.delete(context.db)
+}

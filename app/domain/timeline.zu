@@ -1,0 +1,243 @@
+/**
+ * @module app.domain.timeline
+ *
+ * What happened to an issue or a pull request, between its comments.
+ *
+ * The kinds of events have the same names as on GitHub, such as `labeled`,
+ * because the API returns them.
+ */
+
+import sql.model { Definition, Model }
+
+import ..db
+import .accounts { Account }
+import .repositories
+
+/**
+ * An event.
+ */
+class Event < Model {
+  var id
+  var issue_id
+  var actor_id
+  var kind
+  var details
+  var source_id
+  var source_key
+  var created_at
+
+  /**
+   * Who did it. `nil` if the account was deleted or Gitango did it.
+   * @type ?Account
+   */
+  var actor
+
+  /**
+   * The other issue: one that mentions this one, its parent or a duplicate. Set
+   * by `read()`.
+   * @type ?dict
+   */
+  var source
+
+  static define(model: Definition) {
+    model.table('timeline_events')
+    model.cast('details', 'json')
+    model.transient(['source'])
+    model.belongs_to('actor', Account, { foreign_key: 'actor_id' })
+  }
+}
+
+/**
+ * Adds an event. Call this in the same `db.write()` as the change.
+ *
+ * @param Context context
+ * @param number issue_id
+ * @param string kind
+ * @param ?dict details
+ * @param ?dict given: `source_id`, the ID of another issue, and `key`. An event
+ *    is only added once for each key.
+ * @returns bool: whether it was added
+ */
+def add(context, issue_id: number, kind: string, details: ?dict, given: ?dict) {
+  var row = {
+    issue_id,
+    actor_id: context.actor == nil ? nil : context.actor.id,
+    kind,
+    details: details == nil ? {} : details,
+    source_id: given == nil ? nil : given.get('source_id', nil),
+    source_key: given == nil ? nil : given.get('key', nil),
+    created_at: db.now_ms(),
+  }
+
+  if row.source_key == nil {
+    context.db.insert_many('timeline_events', [row])
+
+    return true
+  }
+
+  return db.add_if_missing(context.db, 'timeline_events', row)
+}
+
+/**
+ * The number of comments and events of an issue.
+ *
+ * @param Context context
+ * @param number issue_id
+ * @returns number
+ */
+def count(context, issue_id: number) {
+  return context.db.count('comments', { issue_id }) +
+      context.db.count('timeline_events', { issue_id })
+}
+
+/**
+ * The number of entries up to a moment.
+ *
+ * @param Context context
+ * @param number issue_id
+ * @param number moment: in milliseconds since 1970
+ * @returns number
+ */
+def count_until(context, issue_id: number, moment: number) {
+  return context.db.fetch_value(
+    'select (select count(*) from comments where issue_id = ? and created_at <= ?) + ' +
+        '(select count(*) from timeline_events where issue_id = ? and created_at <= ?)',
+    [issue_id, moment, issue_id, moment],
+  )
+}
+
+/**
+ * Reads a part of the timeline, with the oldest entry first.
+ *
+ * @param Context context
+ * @param number issue_id
+ * @param number start: how many entries to skip
+ * @param number most
+ * @returns list: comments, as `Comment`, and events. Events about other issues
+ *    and repositories that the current user can't see are left out, so there can
+ *    be fewer entries than `most`.
+ */
+def read(context, issue_id: number, start: number, most: number) {
+  import .comments { Comment }
+
+  var rows = context.db.fetch_all(
+    'select id, created_at, 0 as is_event from comments where issue_id = ? ' +
+        'union all ' +
+        'select id, created_at, 1 as is_event from timeline_events where issue_id = ? ' +
+        'order by created_at, is_event, id limit ? offset ?',
+    [issue_id, issue_id, most, start],
+  )
+  var of_kind = @(is_event) => rows
+      .filter(@(row) => row.is_event == is_event)
+      .map(@(row) => row.id)
+  var comments = _by_id(context.db.model(Comment).include('author'), of_kind(0))
+  var events = _by_id(context.db.model(Event).include('actor'), of_kind(1))
+
+  _find_sources(context, events)
+
+  return rows
+      .map(
+        @(row) => row.is_event == 1
+            ? events.get(row.id, nil)
+            : comments.get(row.id, nil),
+      )
+      .compact()
+}
+
+# Reads records in one query. Returns them by their ID.
+def _by_id(query, ids) {
+  var found = {}
+
+  if !ids.is_empty() {
+    for record in query.where({ id: ids }).all() {
+      found[record.id] = record
+    }
+  }
+
+  return found
+}
+
+/**
+ * Lists only the events, in pages.
+ *
+ * @param Context context
+ * @param number issue_id
+ * @param number page
+ * @param number size
+ * @returns dict: `records`, `page`, `pages` and `total`
+ */
+def listed(context, issue_id: number, page: number, size: number) {
+  var found = context.db
+      .model(Event)
+      .include('actor')
+      .where({ issue_id })
+      .order(['created_at', 'id'])
+      .page(page, size)
+  var events = {}
+
+  for event in found.records {
+    events[event.id] = event
+  }
+
+  _find_sources(context, events)
+  found.records = found.records.filter(@(event) => events.contains(event.id))
+
+  return found
+}
+
+# Sets the other issue of each event, and removes events that the current user
+# can't see.
+def _find_sources(context, events) {
+  var ids = events.values().map(@(event) => event.source_id).compact().unique()
+  var sources = {}
+  var places = {}
+
+  if !ids.is_empty() {
+    for row in context.db.fetch_all(
+      'select id, repository_id, number, title, kind, state, reason from issues ' +
+          'where id in (${", ".join(["?"] * ids.length())})',
+      ids,
+    ) {
+      sources[row.id] = row
+      places[row.repository_id] = nil
+    }
+  }
+
+  for event in events.values() {
+    var id = event.details.get('repository_id', nil)
+
+    if id != nil {
+      places[id] = nil
+    }
+  }
+
+  if places.is_empty() {
+    return
+  }
+
+  for repository in repositories.visible_of(context, places.keys()) {
+    places[repository.id] = repository
+  }
+
+  for id, event in events {
+    var place = event.details.get('repository_id', nil)
+
+    if event.source_id != nil {
+      event.source = sources.get(event.source_id, nil)
+
+      if event.source == nil or places[event.source.repository_id] == nil {
+        events.remove(id)
+        continue
+      }
+
+      event.source['repository'] = places[event.source.repository_id]
+    } else if place != nil {
+      if places[place] == nil {
+        events.remove(id)
+        continue
+      }
+
+      event.details['repository'] = places[place]
+    }
+  }
+}

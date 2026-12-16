@@ -1,0 +1,711 @@
+/**
+ * @module app.domain.references
+ *
+ * People, teams, issues and commits that a text refers to: `@ada`,
+ * `@acme/design`, `#12`, `ada/engine#12`, a commit hash, and the addresses of
+ * their pages.
+ *
+ * Only targets that the reader can see become links. For everyone else, the text
+ * stays as it was written.
+ */
+
+import highlight
+import sql.model { Definition, Model }
+
+import ..errors { GitangoError }
+import ..git.refs
+import ..git.store
+import .accounts { Account }
+import .repositories
+import .teams
+
+# The words before an issue that a commit or a pull request closes.
+var _CLOSING = '(?i:close[sd]?|fix(?:e[sd])?|resolve[sd]?)'
+
+# A name, an issue or a commit. Names can follow a period, so a comment can start
+# with `.@ada`.
+var _TARGET = '/(?<![\\p{L}\\w@\\/&#-])@([A-Za-z0-9](?:-?[A-Za-z0-9])*)(?:\\/([A-Za-z0-9](?:[\\w.-]*[\\w-])?))?(?!-*[\\w@\\/])' +
+    '|(?<![\\p{L}\\w\\/&#.-])(?:(${_CLOSING})(\\s*:?\\s+))?(?:([A-Za-z0-9-]+)\\/([\\w.-]+))?#(\\d{1,10})(?!\\w)' +
+    '|(?<![\\p{L}\\w\\/&#@.-])(?:([A-Za-z0-9-]+)\\/([\\w.-]+)@)?([0-9a-f]{7,40})(?![\\w@#\\/-])/'
+
+# Such a word at the end of a text, before a link.
+var _CLOSING_AT_END = '/(?<![\\w-])${_CLOSING}\\s*:?\\s+$/'
+
+# An address in plain text, after a closing word or not.
+var _ADDRESS = '/(?:(?<![\\w-])(${_CLOSING})\\s*:?\\s+)?(https?:\\/\\/[^\\s<>"\']*[^\\s<>"\'.,;:!?)\\]])/'
+
+# The path of an issue, a pull request or a commit on this server.
+var _PATH = '/^\\/([A-Za-z0-9-]+)\\/([\\w.-]+)\\/(issues|pull|commit)\\/([0-9a-f]+)(#[\\w-]+)?$/'
+
+# How many different targets of one kind are looked up. The rest stays text.
+var _MOST = 200
+var _MOST_REPOSITORIES = 20
+
+# Where a page for a kind of issue is.
+var _FOLDERS = { issue: 'issues', pull: 'pull' }
+
+/**
+ * The old place of an issue that was moved to another repository.
+ */
+class Redirect < Model {
+  var id
+  var repository_id
+  var number
+  var issue_id
+
+  static define(model: Definition) {
+    model.table('issue_redirects')
+  }
+}
+
+/**
+ * The path of an issue or a pull request.
+ *
+ * @param string repository: such as `ada/engine`
+ * @param string kind: `issue` or `pull`
+ * @param number number
+ * @returns string
+ */
+def path_to(repository: string, kind: string, number: number) {
+  return '/${repository}/${_FOLDERS[kind]}/${number}'
+}
+
+# Escapes a value in double quotes.
+def _quoted(text) {
+  return highlight.escape(text).replace('"', '&quot;')
+}
+
+# The targets of a text, as they were written.
+class _Targets {
+  var people = {}
+  var teams = {}
+  var issues = {}
+  var commits = {}
+
+  @new() {
+    self.people = {}
+    self.teams = {}
+    self.issues = {}
+    self.commits = {}
+  }
+
+  # Adds the parts of one match.
+  add(parts) {
+    if parts[2] != nil {
+      _put(self.teams, '${parts[1]}/${parts[2]}'.lower(), [parts[1], parts[2]])
+    } else if parts[1] != nil {
+      _put(self.people, parts[1].lower(), parts[1])
+    } else if parts[7] != nil {
+      self.add_issue(parts[5], parts[6], parts[7].to_number(), parts[3] != nil)
+    } else {
+      self.add_commit(parts[8], parts[9], parts[10])
+    }
+  }
+
+  add_issue(owner, name, number, is_closing) {
+    var key = _key(owner, name, '#', number)
+
+    _put(self.issues, key, { owner, name, number, is_closing: false })
+
+    if is_closing and self.issues.contains(key) {
+      self.issues[key].is_closing = true
+    }
+  }
+
+  add_commit(owner, name, id) {
+    _put(self.commits, _key(owner, name, '@', id), { owner, name, id })
+  }
+
+  # Adds the page that an address leads to.
+  add_address(home, address, is_closing) {
+    var found = _parts_of(home, address)
+
+    if found == nil {
+      return
+    }
+
+    if found.kind == 'commit' {
+      self.add_commit(found.owner, found.name, found.id)
+    } else {
+      self.add_issue(found.owner, found.name, found.id.to_number(), is_closing)
+    }
+  }
+}
+
+def _put(found, key, value) {
+  if !found.contains(key) and found.length() < _MOST {
+    found[key] = value
+  }
+}
+
+def _key(owner, name, mark, id) {
+  return (owner == nil ? '' : '${owner}/${name}'.lower()) + mark + id
+}
+
+# What an address on this server leads to, or `nil`.
+def _parts_of(home, address) {
+  if !address.starts_with(home + '/') {
+    return nil
+  }
+
+  var found = address[home.length(),].match(_PATH)
+
+  if !found or
+      (found[3] != 'commit' and !found[4].match('/^[0-9]{1,10}$/')) or
+      (found[3] == 'commit' and !found[4].match('/^[0-9a-f]{7,40}$/')) {
+    return nil
+  }
+
+  return {
+    owner: found[1],
+    name: found[2],
+    kind: found[3],
+    id: found[4],
+    anchor: found.get(5, nil),
+  }
+}
+
+# The address of this server without a slash at the end.
+def _home(context) {
+  return context.config.url().replace('/\\/$/', '')
+}
+
+# Finds the targets in plain text.
+def _scan(targets, text) {
+  text.replace_with(_TARGET, @(...parts) {
+    targets.add(parts)
+
+    return ''
+  })
+}
+
+# Finds the targets in a Markdown tree. Code and the text of links don't count,
+# and names in quotes have been told already.
+def _walk(targets, home, node, is_quoted) {
+  var before = ''
+
+  for child in node.children {
+    if child.type == 'text' {
+      if is_quoted {
+        var only = _Targets()
+
+        _scan(only, child.literal)
+        targets.issues.extend(only.issues)
+        targets.commits.extend(only.commits)
+      } else {
+        _scan(targets, child.literal)
+      }
+
+      before = child.literal
+    } else if child.type == 'link' {
+      targets.add_address(
+        home,
+        child.destination,
+        before.match(_CLOSING_AT_END) != false,
+      )
+      before = ''
+    } else {
+      _walk(targets, home, child, is_quoted or child.type == 'block_quote')
+      before = ''
+    }
+  }
+}
+
+/**
+ * The targets of a Markdown text, without checking whether they exist.
+ *
+ * @param Context context
+ * @param ?string text
+ * @returns dict: `people`, a list of usernames, `teams`, a list of `[organization,
+ *    team]`, `issues`, a list of `{ owner, name, number, is_closing }`, and
+ *    `commits`, a list of `{ owner, name, id }`. `owner` and `name` are `nil` for
+ *    the same repository.
+ */
+def read(context, text: ?string) {
+  var targets = _Targets()
+
+  if text != nil and text.match('/[@#]|[0-9a-f]{7}|:\\/\\//') {
+    import ..render.documents
+
+    _walk(targets, _home(context), documents.parse(text), false)
+  }
+
+  return _listed(targets)
+}
+
+/**
+ * The same for plain text, such as a commit message.
+ */
+def read_plain(context, text: string) {
+  var targets = _Targets()
+  var home = _home(context)
+
+  _scan(
+    targets,
+    text.replace_with(_ADDRESS, @(...parts) {
+      targets.add_address(home, parts[2], parts[1] != nil)
+
+      return ' '
+    }),
+  )
+
+  return _listed(targets)
+}
+
+def _listed(targets) {
+  return {
+    people: targets.people.values(),
+    teams: targets.teams.values(),
+    issues: targets.issues.values(),
+    commits: targets.commits.values(),
+  }
+}
+
+/**
+ * Finds a repository by the parts of its address.
+ *
+ * @param Context context
+ * @param dict entry: `owner` and `name`
+ * @returns ?Repository: `nil` if it doesn't exist or the current user can't see
+ *    it
+ */
+def repository_named(context, entry: dict) {
+  var found = nil
+
+  catch {
+    found = repositories.named(context, entry.owner, entry.name)
+  } as problem
+
+  if problem != nil and !instance_of(problem, GitangoError) {
+    raise problem
+  }
+
+  return found
+}
+
+# The repositories that a text names, by their address in lowercase. The ones
+# that don't exist or that the current user can't see are missing.
+def _repositories(context, repository, entries) {
+  var found = { '': repository }
+  var wanted = {}
+
+  for entry in entries {
+    if entry.owner != nil and wanted.length() < _MOST_REPOSITORIES {
+      wanted['${entry.owner}/${entry.name}'.lower()] = entry
+    }
+  }
+
+  for path, entry in wanted {
+    if repository != nil and path == repository.path().lower() {
+      found[path] = repository
+      continue
+    }
+
+    var other = repository_named(context, entry)
+
+    if other != nil {
+      found[path] = other
+    }
+  }
+
+  return found
+}
+
+def _path_of(entry) {
+  return entry.owner == nil ? '' : '${entry.owner}/${entry.name}'.lower()
+}
+
+/**
+ * Finds the issues and pull requests that a text refers to.
+ *
+ * @param Context context
+ * @param ?Repository repository: the one that `#12` belongs to
+ * @param list entries: `issues` from `read()`
+ * @returns list: for each, `nil` if it doesn't exist or the current user can't
+ *    see it, or `id`, `number`, `title`, `kind`, `state`, `reason` and
+ *    `repository`
+ */
+def issues_of(context, repository, entries: list) {
+  if entries.is_empty() {
+    return []
+  }
+
+  var known = _repositories(context, repository, entries)
+  var numbers = {}
+  var by_id = {}
+
+  for entry in entries {
+    var place = known.get(_path_of(entry), nil)
+
+    if place != nil {
+      by_id[place.id] = place
+      numbers.set(place.id, numbers.get(place.id, []) + [entry.number])
+    }
+  }
+
+  var found = {}
+
+  for id, wanted in numbers {
+    for row in _rows(
+      context,
+      'repository_id = ? and number in (${", ".join(["?"] * wanted.length())})',
+      [id] + wanted,
+    ) {
+      row['repository'] = by_id[id]
+      found['${id}#${row.number}'] = row
+    }
+
+    var moved = wanted.filter(@(number) => !found.contains('${id}#${number}'))
+
+    if !moved.is_empty() {
+      _follow(context, id, moved, found)
+    }
+  }
+
+  return entries.map(@(entry) {
+    var place = known.get(_path_of(entry), nil)
+
+    return place == nil ? nil : found.get('${place.id}#${entry.number}', nil)
+  })
+}
+
+def _rows(context, condition, values) {
+  return context.db.fetch_all(
+    'select id, repository_id, number, title, kind, state, reason from issues where ${condition}',
+    values,
+  )
+}
+
+# Finds issues that were moved to another repository.
+def _follow(context, repository_id, numbers, found) {
+  import .access
+
+  for row in context.db.model(Redirect).where({
+    repository_id,
+    number: numbers,
+  }).all() {
+    var issue = _rows(context, 'id = ?', [row.issue_id])[0]
+    var place = repositories.by_id(context, issue.repository_id)
+
+    if place != nil and access.can(context, place, 'read') {
+      issue['repository'] = place
+      found['${repository_id}#${row.number}'] = issue
+    }
+  }
+}
+
+# Finds users and organizations. Returns them by their name in lowercase.
+def _accounts(context, names) {
+  var found = {}
+
+  if !names.is_empty() {
+    for account in context.db.model(Account).where({
+      lower_name: names,
+      suspended_at: nil,
+    }).all() {
+      found[account.lower_name] = account
+    }
+  }
+
+  return found
+}
+
+/**
+ * Finds the users that a text mentions.
+ *
+ * @param Context context
+ * @param list names: `people` from `read()`
+ * @returns list: accounts of users
+ */
+def people_of(context, names: list) {
+  return _accounts(
+    context,
+    names.map(@(name) => name.lower()),
+  ).values().filter(@(account) => !account.is_organization())
+}
+
+/**
+ * Finds the teams that a text mentions and that the current user can see.
+ *
+ * @param Context context
+ * @param list entries: `teams` from `read()`
+ * @returns list: for each, the `Team` or `nil`
+ */
+def teams_of(context, entries: list) {
+  if entries.is_empty() or context.actor == nil {
+    return entries.map(@(_entry) => nil)
+  }
+
+  var organizations = _accounts(
+    context,
+    entries.map(@(entry) => entry[0].lower()).unique(),
+  )
+
+  return entries.map(@(entry) {
+    var organization = organizations.get(entry[0].lower(), nil)
+    var team = nil
+
+    if organization == nil or !organization.is_organization() {
+      return nil
+    }
+
+    catch {
+      team = teams.named(context, organization, entry[1])
+    } as problem
+
+    if problem != nil and !instance_of(problem, GitangoError) {
+      raise problem
+    }
+
+    return team
+  })
+}
+
+/**
+ * The links in some texts.
+ */
+class Links {
+  var _home
+  var _repository
+  var _people
+  var _teams
+  var _issues
+  var _commits
+
+  @new(home, repository, found) {
+    self._home = home
+    self._repository = repository
+    self._people = found.people
+    self._teams = found.teams
+    self._issues = found.issues
+    self._commits = found.commits
+  }
+
+  /**
+   * Replaces what a plain text refers to with links.
+   *
+   * @param string text
+   * @param function(1) keep: receives the HTML of a link and returns the text to
+   *    put in its place
+   * @returns string
+   */
+  marked(text: string, keep) {
+    return text.replace_with(_TARGET, @(...parts) {
+      if parts[1] != nil {
+        return self._name(parts, keep)
+      }
+
+      if parts[7] != nil {
+        return self._number(parts, keep)
+      }
+
+      var commit = self._commits.get(
+        _key(parts[8], parts[9], '@', parts[10]),
+        nil,
+      )
+
+      return commit == nil
+          ? parts[0]
+          : keep(self._commit_link(commit, commit.repository))
+    })
+  }
+
+  /**
+   * The link for the address of an issue or a commit on this server.
+   *
+   * @param string address
+   * @returns ?string: HTML, or `nil` for any other address
+   */
+  address(address: string) {
+    var found = _parts_of(self._home, address)
+
+    if found == nil {
+      return nil
+    }
+
+    var mark = found.kind == 'commit' ? '@' : '#'
+    var key = _key(found.owner, found.name, mark, found.id)
+
+    if found.kind == 'commit' {
+      var commit = self._commits.get(key, nil)
+
+      return commit == nil
+          ? nil
+          : self._commit_link(commit, commit.repository, found.anchor)
+    }
+
+    var issue = self._issues.get(key, nil)
+
+    return issue == nil ? nil : self._issue_link(issue, nil, found.anchor)
+  }
+
+  _name(parts, keep) {
+    if parts[2] != nil {
+      var team = self._teams.get('${parts[1]}/${parts[2]}'.lower(), nil)
+
+      return team == nil
+          ? parts[0]
+          : keep(
+              '<a class="mention" href="/orgs/${team.organization.name}/teams/${team.slug}">${parts[0]}</a>',
+            )
+    }
+
+    var account = self._people.get(parts[1].lower(), nil)
+
+    return account == nil
+        ? parts[0]
+        : keep(
+            '<a class="mention${account.is_reader ? " mine" : ""}" href="/${account.name}">${parts[0]}</a>',
+          )
+  }
+
+  _number(parts, keep) {
+    var issue = self._issues.get(_key(parts[5], parts[6], '#', parts[7]), nil)
+    var before = parts[3] == nil ? '' : parts[3] + parts[4]
+
+    return issue == nil
+        ? parts[0]
+        : before +
+              keep(self._issue_link(issue, parts[0][before.length(),], nil))
+  }
+
+  # The name of a target, with its repository if it's another one.
+  _label(repository, rest) {
+    return self._repository != nil and repository.id == self._repository.id
+        ? rest
+        : repository.path() + rest
+  }
+
+  _issue_link(issue, label, anchor) {
+    var shown = label == nil
+        ? self._label(issue.repository, '#${issue.number}')
+        : label
+    var path = path_to(issue.repository.path(), issue.kind, issue.number)
+
+    if anchor != nil and anchor.starts_with('#comment-') {
+      shown += ' (comment)'
+    }
+
+    return '<a class="issue-link" href="${path}${anchor == nil ? "" : anchor}" ' +
+        'title="${_quoted(issue.title)}">${shown}</a>'
+  }
+
+  _commit_link(commit, repository, anchor) {
+    var name = commit.id[0, 7]
+    var shown = self._repository != nil and repository.id == self._repository.id
+        ? name
+        : '${repository.path()}@${name}'
+
+    return '<a class="commit-link" href="/${repository.path()}/commit/${commit.id}${anchor == nil ? "" : anchor}"><code>${shown}</code></a>'
+  }
+}
+
+/**
+ * Finds everything that some texts refer to, with as few queries as possible.
+ *
+ * @param Context context
+ * @param ?Repository repository: the one the texts belong to
+ * @param list texts: `nil` is skipped
+ * @returns ?Links: for `documents.render()` and `messages.linked()`, or `nil` if
+ *    there's nothing to link
+ */
+def links_in(context, repository, texts: list) {
+  var targets = _Targets()
+  var home = _home(context)
+
+  for text in texts {
+    if text != nil {
+      # Text in code is included, but the renderer doesn't turn it into links.
+      _scan(targets, text)
+
+      if text.contains(home + '/') {
+        text.replace_with(_ADDRESS, @(...parts) {
+          targets.add_address(home, parts[2])
+
+          return ''
+        })
+      }
+    }
+  }
+
+  var found = _listed(targets)
+
+  if found.values().every(@(list) => list.is_empty()) {
+    return nil
+  }
+
+  var people = {}
+  var by_team = {}
+  var issues = {}
+
+  for name, account in _accounts(
+    context,
+    found.people.map(@(name) => name.lower()),
+  ) {
+    people[name] = {
+      name: account.name,
+      is_reader: context.actor != nil and context.actor.id == account.id,
+    }
+  }
+
+  for position, team in teams_of(context, found.teams) {
+    if team != nil {
+      by_team['/'.join(found.teams[position]).lower()] = team
+    }
+  }
+
+  for position, issue in issues_of(context, repository, found.issues) {
+    if issue != nil {
+      var entry = found.issues[position]
+
+      issues[_key(entry.owner, entry.name, '#', entry.number)] = issue
+    }
+  }
+
+  return Links(home, repository, {
+    people,
+    teams: by_team,
+    issues,
+    commits: _commits(context, repository, found.commits),
+  })
+}
+
+# Finds commits by their hashes, which can be shortened. Returns them by the key
+# of the entry.
+def _commits(context, repository, entries) {
+  var found = {}
+
+  if entries.is_empty() {
+    return found
+  }
+
+  var known = _repositories(context, repository, entries)
+  var groups = {}
+
+  for entry in entries {
+    var place = known.get(_path_of(entry), nil)
+
+    if place != nil and !place.is_empty() {
+      groups.set(place.id, groups.get(place.id, []) + [entry])
+    }
+  }
+
+  for _id, group in groups {
+    var place = known[_path_of(group[0])]
+    var ids = refs.full_ids(
+      store.path_of(context.config, place.id),
+      group.map(@(entry) => entry.id),
+    )
+
+    for position, entry in group {
+      if ids[position] != nil {
+        found[_key(entry.owner, entry.name, '@', entry.id)] = {
+          id: ids[position],
+          repository: place,
+        }
+      }
+    }
+  }
+
+  return found
+}

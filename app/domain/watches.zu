@@ -1,0 +1,333 @@
+/**
+ * @module app.domain.watches
+ *
+ * Who wants notifications about a repository and about a single issue.
+ *
+ * Without a watch, someone only gets notifications about issues they take part
+ * in or are mentioned in.
+ */
+
+import sql.model { Definition, Model }
+
+import ..db
+import ..errors { Invalid, SignInNeeded }
+import .access
+import .accounts { Account }
+import .repositories { Repository }
+
+/**
+ * What someone wants to know about a repository.
+ */
+class Watch < Model {
+  var id
+  var account_id
+  var repository_id
+
+  # `all`, `custom` or `ignore`.
+  var level
+  var events
+  var created_at
+
+  /**
+   * @type Account
+   */
+  var account
+
+  /**
+   * @type Repository
+   */
+  var repository
+
+  static define(model: Definition) {
+    model.table('watches')
+    model.cast('events', 'json')
+    model.belongs_to('account', Account)
+    model.belongs_to('repository', Repository)
+  }
+}
+
+/**
+ * The levels and their descriptions.
+ *
+ * @type dict
+ */
+var LEVELS = {
+  participating: 'Only issues you take part in or are mentioned in',
+  all: 'All activity in this repository',
+  custom: 'The events you select, and issues you take part in',
+  ignore: 'No notifications from this repository',
+}
+
+/**
+ * The events that can be selected with `custom`.
+ *
+ * @type dict
+ */
+var EVENTS = { issues: 'Issues', releases: 'Releases' }
+
+def _check_signed_in(context) {
+  if context.actor == nil {
+    raise SignInNeeded()
+  }
+}
+
+/**
+ * How the current user watches a repository.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns dict: `level`, one of `LEVELS`, `events` and `created_at`
+ */
+def of(context, repository) {
+  var watch = context.actor == nil
+      ? nil
+      : context.db.model(Watch).find_by({
+          account_id: context.actor.id,
+          repository_id: repository.id,
+        })
+
+  return watch == nil
+      ? { level: 'participating', events: [], created_at: nil }
+      : {
+          level: watch.level,
+          events: watch.events == nil ? [] : watch.events,
+          created_at: watch.created_at,
+        }
+}
+
+/**
+ * Changes how the current user watches a repository.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string level: one of `LEVELS`
+ * @param ?list events: for `custom`
+ * @throws Invalid
+ */
+def set(context, repository, level: string, events: ?list) {
+  _check_signed_in(context)
+  access.check_visible(context, repository)
+
+  if !LEVELS.contains(level) {
+    raise Invalid('Select an option.', 'level')
+  }
+
+  var chosen = events == nil ? [] : events.unique()
+
+  for event in chosen {
+    if !EVENTS.contains(event) {
+      raise Invalid('Unknown event: ${event}.', 'events')
+    }
+  }
+
+  # Without any event, it's the same as the default.
+  if level == 'participating' or (level == 'custom' and chosen.is_empty()) {
+    context.db.delete('watches', {
+      account_id: context.actor.id,
+      repository_id: repository.id,
+    })
+
+    return
+  }
+
+  put(
+    context.db,
+    repository.id,
+    context.actor.id,
+    level,
+    level == 'custom' ? chosen : nil,
+  )
+}
+
+/**
+ * Saves how an account watches a repository.
+ *
+ * @param Connection conn
+ * @param number repository_id
+ * @param number account_id
+ * @param string level
+ * @param ?list events
+ */
+def put(
+  conn,
+  repository_id: number,
+  account_id: number,
+  level: string,
+  events: ?list,
+) {
+  db.write(conn, @(tx) {
+    var key = { account_id, repository_id }
+    var watch = tx.model(Watch).find_by(key)
+
+    if watch != nil {
+      db.change(tx, watch, { level, events })
+    } else {
+      key.extend({ level, events, created_at: db.now_ms() })
+      tx.model(Watch).create(key)
+    }
+  })
+}
+
+def _watching(context) {
+  return context.db
+      .model(Watch)
+      .where("level <> 'ignore'")
+      .where(
+        'account_id in (select id from accounts where suspended_at is null)',
+      )
+}
+
+/**
+ * The number of people who watch a repository.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns number
+ */
+def count(context, repository) {
+  return _watching(context).where({ repository_id: repository.id }).count()
+}
+
+/**
+ * The people who watch a repository.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param number page
+ * @param number size
+ * @returns dict: `records`, a list of `Watch` with their `account`, `page`,
+ *    `pages` and `total`
+ */
+def watchers(context, repository, page: number, size: number) {
+  return _watching(context)
+      .include('account')
+      .where({ repository_id: repository.id })
+      .order('id')
+      .page(page, size)
+}
+
+/**
+ * The repositories that the current user watches or ignores.
+ *
+ * @param Context context
+ * @param number page
+ * @param number size
+ * @param ?bool with_ignored
+ * @returns dict: `records`, a list of `Watch` with their `repository`, `page`,
+ *    `pages` and `total`
+ */
+def watched(context, page: number, size: number, with_ignored: ?bool) {
+  _check_signed_in(context)
+
+  return watched_by(context, context.actor, page, size, with_ignored)
+}
+
+/**
+ * The same for another account. Repositories that the current user can't see
+ * are left out.
+ */
+def watched_by(
+  context,
+  account,
+  page: number,
+  size: number,
+  with_ignored: ?bool,
+) {
+  var seen = access.visible(context)
+  var found = context.db
+      .model(Watch)
+      .include('repository.owner')
+      .where({ account_id: account.id })
+      .where(
+        'repository_id in (select id from repositories where deleted_at is null and (${seen[0]}))',
+        seen[1],
+      )
+
+  if with_ignored != true {
+    found = found.where("level <> 'ignore'")
+  }
+
+  return found.order('id desc').page(page, size)
+}
+
+/**
+ * Starts notifications about an issue, because someone takes part in it or was
+ * mentioned. This also undoes an earlier unsubscribe.
+ *
+ * @param Connection conn
+ * @param number issue_id
+ * @param number account_id
+ * @param string reason: `author`, `assign`, `mention`, `team_mention`, `comment`
+ *    or `manual`
+ */
+def subscribe(conn, issue_id: number, account_id: number, reason: string) {
+  if !db.add_if_missing(conn, 'subscriptions', {
+    issue_id,
+    account_id,
+    is_on: true,
+    reason,
+    created_at: db.now_ms(),
+  }) {
+    conn.update(
+      'subscriptions',
+      { is_on: true, reason },
+      { issue_id, account_id, is_on: false },
+    )
+  }
+}
+
+/**
+ * Whether the current user gets notifications about an issue, and why.
+ *
+ * @param Context context
+ * @param Issue issue
+ * @returns dict: `is_on` and `reason`, which is `subscribed` if it's because
+ *    they watch the repository, and `nil` if notifications are off
+ */
+def standing(context, issue) {
+  if context.actor == nil {
+    return { is_on: false, reason: nil }
+  }
+
+  var row = context.db.fetch_one(
+    'select reason, case when is_on = true then 1 else 0 end as is_on ' +
+        'from subscriptions where issue_id = ? and account_id = ?',
+    [issue.id, context.actor.id],
+  )
+
+  if row != nil {
+    return row.is_on == 1
+        ? { is_on: true, reason: row.reason }
+        : { is_on: false, reason: nil }
+  }
+
+  var watch = of(context, issue.repository)
+
+  return watch.level == 'all' or
+          (watch.level == 'custom' and watch.events.contains(issue.kind + 's'))
+      ? { is_on: true, reason: 'subscribed' }
+      : { is_on: false, reason: nil }
+}
+
+/**
+ * Turns notifications about an issue on or off.
+ *
+ * @param Context context
+ * @param Issue issue
+ * @param bool is_on
+ */
+def set_subscription(context, issue, is_on: bool) {
+  _check_signed_in(context)
+  access.check_visible(context, issue.repository)
+
+  if is_on {
+    subscribe(context.db, issue.id, context.actor.id, 'manual')
+  } else {
+    db.put(
+      context.db,
+      'subscriptions',
+      { issue_id: issue.id, account_id: context.actor.id },
+      { is_on: false, reason: 'manual', created_at: db.now_ms() },
+    )
+  }
+}

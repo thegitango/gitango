@@ -1,0 +1,273 @@
+/**
+ * @module app.domain.reactions
+ *
+ * Reactions to issues and comments.
+ */
+
+import sql.model { Definition, Model }
+
+import ..db
+import ..errors { Forbidden, Invalid, NotFound }
+import .accounts { Account }
+import .blocks
+
+/**
+ * A reaction of one person.
+ */
+class Reaction < Model {
+  var id
+  var issue_id
+  var comment_id
+  var commit_comment_id
+  var account_id
+  var name
+  var created_at
+
+  /**
+   * @type Account
+   */
+  var account
+
+  static define(model: Definition) {
+    model.table('reactions')
+    model.belongs_to('account', Account)
+  }
+}
+
+/**
+ * The reactions, with the names of the API and their emoji.
+ *
+ * @type dict
+ */
+var EMOJI = {
+  '+1': '👍',
+  '-1': '👎',
+  laugh: '😄',
+  hooray: '🎉',
+  confused: '😕',
+  heart: '❤️',
+  rocket: '🚀',
+  eyes: '👀',
+}
+
+# The column and the ID for a subject, such as `['issue_id', 12]`.
+def _column_of(subject) {
+  var key = subject.own_key()
+  var name = key.keys()[0]
+
+  return [name, key[name]]
+}
+
+/**
+ * The reactions to several issues or comments.
+ *
+ * @param Context context
+ * @param list subjects: all of the same class
+ * @returns dict: a list for each ID, in the order of `EMOJI`, of `name`, `emoji`,
+ *    `count`, `people`, the first names for a tooltip, and `is_mine`
+ */
+def of(context, subjects: list) {
+  var found = {}
+
+  if subjects.is_empty() {
+    return found
+  }
+
+  var column = _column_of(subjects[0])[0]
+  var ids = subjects.map(@(subject) => subject.id)
+  var by_name = {}
+
+  for id in ids {
+    found[id] = []
+    by_name[id] = {}
+  }
+
+  for row in context.db.fetch_all(
+    'select ${column} as subject_id, reactions.name as name, account_id, accounts.name as account_name ' +
+        'from reactions join accounts on accounts.id = account_id ' +
+        'where ${column} in (${", ".join(["?"] * ids.length())}) order by reactions.id',
+    ids,
+  ) {
+    var groups = by_name[row.subject_id]
+
+    if !groups.contains(row.name) {
+      groups[row.name] = {
+        name: row.name,
+        emoji: EMOJI[row.name],
+        count: 0,
+        people: [],
+        is_mine: false,
+      }
+    }
+
+    var group = groups[row.name]
+
+    group.count++
+
+    if group.people.length() < 10 {
+      group.people.append(row.account_name)
+    }
+
+    if context.actor != nil and row.account_id == context.actor.id {
+      group.is_mine = true
+    }
+  }
+
+  for id in ids {
+    for name in EMOJI.keys() {
+      if by_name[id].contains(name) {
+        found[id].append(by_name[id][name])
+      }
+    }
+  }
+
+  return found
+}
+
+/**
+ * Lists the single reactions, for the API.
+ *
+ * @param Context context
+ * @param Issue|Comment|CommitComment subject
+ * @param ?string name: only this reaction
+ * @param number page
+ * @param number size
+ * @returns dict: `records`, a list of `Reaction`, `page`, `pages` and `total`
+ */
+def listed(context, subject, name: ?string, page: number, size: number) {
+  var found = context.db
+      .model(Reaction)
+      .include('account')
+      .where(subject.own_key())
+
+  return (name == nil ? found : found.where({ name }))
+      .order('id')
+      .page(page, size)
+}
+
+# Checks that the current user can react. Everyone who can comment can.
+def _check(context, repository, issue, subject) {
+  if issue == nil {
+    import .commit_comments
+
+    commit_comments.check_open(context, repository)
+  } else {
+    import .issues
+
+    issues.check(context, repository, issue, 'comment')
+  }
+
+  var author = _column_of(subject)[0] == 'commit_comment_id'
+      ? subject.account_id
+      : subject.author_id
+
+  if blocks.has_blocked(context, [author], context.actor.id) {
+    raise Forbidden("You can't do this because you've been blocked.")
+  }
+}
+
+# Changes the number of reactions of an issue, which lists can be sorted by.
+def _count(conn, subject, change) {
+  var column = _column_of(subject)
+
+  if column[0] == 'issue_id' {
+    conn.exec('update issues set reactions = reactions + ? where id = ?', [
+      change,
+      column[1],
+    ])
+  }
+}
+
+/**
+ * Adds a reaction.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param ?Issue issue: `nil` for a comment on a commit
+ * @param Issue|Comment|CommitComment subject
+ * @param string name: one of `EMOJI`
+ * @returns dict: the `reaction` and `is_new`, which is `false` if the current
+ *    user had already reacted with it
+ * @throws Invalid
+ */
+def add(context, repository, issue, subject, name: string) {
+  if !EMOJI.contains(name) {
+    raise Invalid('Select a reaction.', 'content')
+  }
+
+  _check(context, repository, issue, subject)
+
+  var key = subject.own_key()
+
+  key.extend({ account_id: context.actor.id, name })
+
+  return db.write(context.db, @(conn) {
+    var row = key.clone()
+
+    row['created_at'] = db.now_ms()
+
+    var is_new = db.add_if_missing(conn, 'reactions', row)
+
+    if is_new {
+      _count(conn, subject, 1)
+    }
+
+    var reaction = conn.model(Reaction).find_by(key)
+
+    reaction.account = context.actor
+
+    return { reaction, is_new }
+  })
+}
+
+/**
+ * Removes a reaction of the current user.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param ?Issue issue
+ * @param Issue|Comment|CommitComment subject
+ * @param string name
+ */
+def remove(context, repository, issue, subject, name: string) {
+  _check(context, repository, issue, subject)
+
+  var key = subject.own_key()
+
+  key.extend({ account_id: context.actor.id, name })
+  _delete(context, subject, key)
+}
+
+/**
+ * Removes a reaction of the current user by its ID.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param ?Issue issue
+ * @param Issue|Comment|CommitComment subject
+ * @param number id
+ * @throws NotFound
+ */
+def remove_by_id(context, repository, issue, subject, id: number) {
+  _check(context, repository, issue, subject)
+
+  var key = subject.own_key()
+
+  key.extend({ account_id: context.actor.id, id })
+
+  if !_delete(context, subject, key) {
+    raise NotFound('Reaction not found.')
+  }
+}
+
+def _delete(context, subject, key) {
+  return db.write(context.db, @(conn) {
+    var is_gone = conn.delete('reactions', key) > 0
+
+    if is_gone {
+      _count(conn, subject, -1)
+    }
+
+    return is_gone
+  })
+}

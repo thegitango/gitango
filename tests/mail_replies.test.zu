@@ -1,0 +1,298 @@
+import mail
+import test { * }
+
+import ..app.domain.comments
+import ..app.domain.issues
+import ..app.domain.mail_replies
+import ..app.domain.mail_tokens
+import ..app.domain.repositories
+import ..app.jobs.queue
+import ..app.mail.replies
+import ._support.databases { TestDatabase }
+import ._support.inbox { Inbox }
+import ._support.people { make, sent_mail, visitor, with_mail }
+import ._support.work { finish_jobs }
+
+# The text of an email with a plain text body.
+def read(body, type: ?string) {
+  return replies.text_of(
+    mail.parse(
+      'Content-Type: ${type == nil ? "text/plain; charset=utf-8" : type}\r\n\r\n' +
+          body.replace('\n', '\r\n', false),
+    ),
+    ['gitango@git.example.com', 'reply+'],
+  )
+}
+
+describe('The text of a reply', @{
+  it('has no quoted email from Gmail', @{
+    expect(
+      read(
+        'Works for me.\n\nThanks!\n\n' +
+            'On Wed, Dec 16, 2026 at 10:00 AM Ben Ortiz <gitango@git.example.com>\nwrote:\n\n' +
+            '> It crashes\n> on start\n>\n> --\n> Reply to this email\n>\n',
+      ),
+    )
+        .to_be('Works for me.\n\nThanks!')
+  })
+
+  it('has no quoted email from Outlook', @{
+    expect(
+      read(
+        'Works for me.\n\nAda\n\n________________________________\n' +
+            'Von: Ben Ortiz <gitango@git.example.com>\nGesendet: Mittwoch, 16. Dezember 2026 10:00\n' +
+            'An: ada/engine <reply+i1-2-ab@git.example.com>\nBetreff: Re: [ada/engine] Crash (#1)\n\nIt crashes\n',
+      ),
+    )
+        .to_be('Works for me.\n\nAda')
+    expect(
+      read(
+        'Works.\n\n-----Original Message-----\nFrom: Ben Ortiz <gitango@git.example.com>\nSent: Wednesday\n\nIt crashes\n',
+      ),
+    )
+        .to_be('Works.')
+  })
+
+  it('has no quoted email from Apple Mail', @{
+    expect(
+      read(
+        'Works for me.\n\nSent from my iPhone\n\n> On 16 Dec 2026, at 10:00, Ben Ortiz <gitango@git.example.com> wrote:\n> \n> It crashes\n',
+      ),
+    )
+        .to_be('Works for me.')
+  })
+
+  it('can be below the quoted email', @{
+    expect(
+      read(
+        'On 16/12/2026 10:00, Ben Ortiz wrote:\n> It crashes\n>\n> on start\n\nWorks for me.\n\n-- \nAda Lovelace\nAcme\n',
+      ),
+    )
+        .to_be('Works for me.')
+  })
+
+  it('keeps quotes with answers in between', @{
+    expect(
+      read(
+        'Am 16.12.2026 um 10:00 schrieb Ben Ortiz:\n> Which version?\n\n2.1\n\n> Which system?\n\nmacOS\n\n> Reply to this email\n',
+      ),
+    )
+        .to_be('> Which version?\n\n2.1\n\n> Which system?\n\nmacOS')
+    expect(read('> Which version?\n\n2.1\n')).to_be('> Which version?\n\n2.1')
+  })
+
+  it('keeps Markdown', @{
+    var text = 'Two things:\n\n* one\n* two\n\n```\na  b\n```\n\nSee https://example.com'
+
+    expect(read(text)).to_be(text)
+  })
+
+  it('joins the lines of a paragraph', @{
+    expect(
+      read(
+        'This is a long \nparagraph.\n\n  indented\n-- \nAda\n',
+        'text/plain; charset=utf-8; format=flowed',
+      ),
+    )
+        .to_be('This is a long paragraph.\n\n indented')
+    expect(read('Donau \ndampfer\n', 'text/plain; format=flowed; delsp=yes'))
+        .to_be('Donaudampfer')
+  })
+
+  it('can come from HTML', @{
+    expect(
+      read(
+        '<html><head><style>p { color: red }</style></head><body><div>Works <b>for</b>\n me.</div>' +
+            '<div><br></div><ul><li>one</li><li>two</li></ul><p>See <a href="https://example.com/a">this</a></p>' +
+            '<pre>a\n  b</pre><div class="gmail_quote"><div>On Wednesday Ben wrote:</div><blockquote>It crashes</blockquote></div></body></html>',
+        'text/html; charset=utf-8',
+      ),
+    )
+        .to_be(
+          'Works for me.\n\n* one\n* two\nSee [this](https://example.com/a)\n\na\n  b',
+        )
+    expect(
+      read(
+        '<div>Yes</div><div id="appendonsend"></div><hr><div id="divRplyFwdMsg">From: Ben</div><div>It crashes</div>',
+        'text/html',
+      ),
+    )
+        .to_be('Yes')
+  })
+
+  it('can be empty', @{
+    expect(read('\n\n> It crashes\n')).to_be('')
+    expect(read('-- \nAda')).to_be('')
+  })
+})
+
+describe('Replies by email', @{
+  var database = nil
+  var conn = nil
+  var settings = nil
+  var inbox = nil
+  var ada = nil
+  var ben = nil
+  var issue = nil
+
+  before_each(@{
+    database = TestDatabase()
+    inbox = Inbox(database.folder())
+    conn = database.open()
+    settings = with_mail(database, {
+      url: 'https://git.example.com',
+      'mail.reply_address': 'Reply@example.com',
+      'mail.inbox_url': inbox.url,
+      'mail.tls': 'disable',
+    })
+
+    var context = visitor(conn, settings)
+
+    ada = context.acting(make(context, 'ada'))
+    ben = context.acting(make(context, 'ben'))
+    issue = issues.create(
+      ben,
+      repositories.create(ada, { name: 'engine', visibility: 'public' }),
+      { title: 'It crashes' },
+    )
+  })
+
+  after_each(@{
+    inbox.stop()
+    conn.close()
+    database.remove()
+  })
+
+  def token(context) {
+    return mail_tokens.create(
+      context,
+      'reply',
+      context.actor.id,
+      'issue',
+      issue.id,
+    )
+  }
+
+  def add(given: dict) {
+    inbox.add(
+      'From: ${given.get("from", "Ada <ada@example.com>")}\n' +
+          'To: ${given.get("to", "ada/engine <REPLY+${token(ada)}@example.com>")}\n' +
+          'Subject: Re: [ada/engine] It crashes (#1)\nMessage-ID: <${given.get("id", "1@laptop")}>\n' +
+          given.get('headers', '') +
+          '\n${given.get("body", "Works for me.")}\n',
+    )
+  }
+
+  def collect() {
+    conn.exec('delete from mails')
+    conn.exec('delete from jobs')
+    queue.enqueue(conn, 'mail.replies')
+    finish_jobs(conn, settings)
+
+    return comments
+        .of(ada, issue, 1, 20)
+        .records
+        .map(@(each) => [each.author.name, each.body, each.via])
+  }
+
+  it('become comments', @{
+    add({ id: '1@laptop' })
+    add({
+      id: '2@laptop',
+      from: 'ben@example.com',
+      to: 'someone@example.com',
+      headers: 'Cc: Reply+${token(ben)}@example.com\n',
+      body: 'Not for me.',
+    })
+    inbox.add('From: x@example.com\nTo: team@example.com\n\nHello\n')
+    expect(mail_replies.check(settings)).to_be(2)
+    expect(collect())
+        .to_be([
+          ['ada', 'Works for me.', 'mail'],
+          ['ben', 'Not for me.', 'mail'],
+        ])
+
+    # Other emails aren't touched.
+    expect(inbox.count()).to_be(1)
+    expect(mail_replies.check(settings)).to_be(0)
+  })
+
+  it('are only added once', @{
+    add({})
+    add({})
+    expect(collect().length()).to_be(1)
+    expect(inbox.count()).to_be(0)
+  })
+
+  it('need a valid address', @{
+    add({ to: 'reply+i${issue.id}-1-${"0" * 24}@example.com' })
+    add({ to: 'reply+${token(ada)}@elsewhere.com' })
+    expect(collect()).to_be([])
+    expect(sent_mail(conn)).to_be([])
+  })
+
+  it('need to come from the same user', @{
+    add({ from: 'ben@example.com' })
+    expect(collect()).to_be([])
+
+    var sent = sent_mail(conn)
+
+    expect(sent.length()).to_be(1)
+    expect(sent[0].recipient).to_be('ada@example.com')
+    expect(sent[0].subject).to_be("Your reply wasn't posted")
+    expect(sent[0].body_text).to_contain('It was sent from ben@example.com.')
+  })
+
+  it('tell the user why a reply was rejected', @{
+    add({ id: '1@laptop', body: '> It crashes' })
+    issues.lock(ada, issue, nil)
+    add({
+      id: '2@laptop',
+      from: 'ben@example.com',
+      to: 'reply+${token(ben)}@example.com',
+    })
+    expect(collect()).to_be([])
+
+    var sent = sent_mail(conn)
+
+    expect(sent.map(@(each) => each.recipient))
+        .to_be(['ada@example.com', 'ben@example.com'])
+    expect(sent[0].body_text).to_contain("doesn't contain any text")
+    expect(sent[0].body_text)
+        .to_contain('https://git.example.com/ada/engine/issues/1')
+    expect(sent[1].body_text).to_contain('This conversation is locked.')
+  })
+
+  it("don't reveal private repositories", @{
+    repositories.set_visibility(ada, issue.repository, 'private')
+    add({ from: 'ben@example.com', to: 'reply+${token(ben)}@example.com' })
+    expect(collect()).to_be([])
+
+    var sent = sent_mail(conn)
+
+    expect(sent.length()).to_be(1)
+    expect(sent[0].body_text).to_contain("you don't have access to it")
+    expect(sent[0].body_text).not.to_contain('crashes')
+  })
+
+  it('ignore automatic emails', @{
+    add({ id: '1@laptop', headers: 'Auto-Submitted: auto-replied\n' })
+    add({ id: '2@laptop', headers: 'Precedence: bulk\n' })
+    add({ id: '3@laptop', headers: 'Return-Path: <>\n' })
+    expect(collect()).to_be([])
+    expect(sent_mail(conn)).to_be([])
+    expect(inbox.count()).to_be(0)
+  })
+
+  it('reports problems with the mailbox', @{
+    var wrong = with_mail(database, {
+      'mail.reply_address': 'reply@example.com',
+      'mail.inbox_url': inbox.url.replace('p%2Fw', 'other', false),
+      'mail.tls': 'disable',
+    })
+
+    expect(@{
+      mail_replies.check(wrong)
+    }).to_raise()
+  })
+})

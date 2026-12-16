@@ -1,0 +1,462 @@
+/**
+ * @module app.domain.issue_forms
+ *
+ * Issue templates of a repository: forms in YAML, Markdown templates and the
+ * links of `config.yml`, in the same format as on GitHub.
+ *
+ * They're read from `.github/ISSUE_TEMPLATE` or `.gitango/ISSUE_TEMPLATE` in the
+ * default branch. Without any, the ones in the `.github` repository of the owner
+ * are used.
+ */
+
+import ..errors { Invalid }
+import ..git.refs
+import ..git.store
+import ..git.trees
+import .access
+import .repositories
+
+# Where templates can be.
+var _FOLDERS = ['.gitango/ISSUE_TEMPLATE', '.github/ISSUE_TEMPLATE']
+
+# The single template of older repositories.
+var _SINGLE = [
+  '.gitango/ISSUE_TEMPLATE.md',
+  '.github/ISSUE_TEMPLATE.md',
+  'ISSUE_TEMPLATE.md',
+  'docs/ISSUE_TEMPLATE.md',
+]
+
+# The repository with the templates for all others of the same owner.
+var _SHARED = '.github'
+
+# Limits that keep the pages fast.
+var _MOST_FILES = 50
+var _LARGEST = 65536
+var _MOST_FIELDS = 100
+
+var _KINDS = ['markdown', 'textarea', 'input', 'dropdown', 'checkboxes']
+
+/**
+ * The text for a field without an answer.
+ *
+ * @type string
+ */
+var EMPTY = '_No response_'
+
+/**
+ * Reads the templates of a repository.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns dict: `templates`, a list of `{ file, name, about, title, labels,
+ *    assignees, body, fields }`, where either `body` or `fields` is set, `links`,
+ *    a list of `{ name, about, url }`, `allows_blank`, whether issues can be opened
+ *    without a template, and `problems`, a list of `{ file, message }`
+ */
+def of(context, repository) {
+  var found = _read(context, repository)
+
+  if found != nil {
+    return found
+  }
+
+  if repository.lower_name != _SHARED {
+    var shared = repositories.with_name(context, repository.owner, _SHARED)
+
+    # Private templates would show up in public repositories.
+    if shared != nil and
+        (shared.visibility == 'public' or access.can(context, shared, 'read')) {
+      found = _read(context, shared)
+    }
+  }
+
+  return found == nil
+      ? { templates: [], links: [], allows_blank: true, problems: [] }
+      : found
+}
+
+# Reads the templates in one repository. Returns `nil` if it has none.
+def _read(context, repository) {
+  if repository.is_empty() or repository.state != 'ready' {
+    return nil
+  }
+
+  var folder = store.path_of(context.config, repository.id)
+  var ref = refs.branch(folder, repository.default_branch)
+
+  if ref == nil {
+    return nil
+  }
+
+  for path in _FOLDERS {
+    var place = trees.find(folder, ref.commit, path)
+
+    if place != nil and place.is_folder() {
+      var found = _read_folder(folder, trees.entries(folder, place))
+
+      if found != nil {
+        return found
+      }
+    }
+  }
+
+  for path in _SINGLE {
+    var entry = trees.find(folder, ref.commit, path)
+
+    if entry != nil and entry.kind == 'file' and entry.size <= _LARGEST {
+      var text = trees.content(folder, entry.id).to_string()
+      var template = _markdown(entry.name, text)
+
+      # It's used for every new issue, so there's nothing to choose.
+      return {
+        templates: [],
+        links: [],
+        allows_blank: true,
+        problems: [],
+        body: template.body,
+      }
+    }
+  }
+
+  return nil
+}
+
+def _read_folder(folder, entries) {
+  var found = { templates: [], links: [], allows_blank: true, problems: [] }
+  var is_used = false
+
+  for entry in entries.take(_MOST_FILES) {
+    var name = entry.name.lower()
+
+    if entry.kind != 'file' or
+        entry.size > _LARGEST or
+        !name.match('/\\.(?:md|ya?ml)$/') {
+      continue
+    }
+
+    var text = trees.content(folder, entry.id).to_string()
+
+    is_used = true
+
+    catch {
+      if name == 'config.yml' or name == 'config.yaml' {
+        _read_config(found, text)
+      } else {
+        found.templates.append(
+          name.ends_with('.md')
+              ? _markdown(entry.name, text)
+              : _form(entry.name, text),
+        )
+      }
+    } as problem
+
+    if problem != nil {
+      found.problems.append({ file: entry.name, message: problem.message })
+    }
+  }
+
+  return is_used ? found : nil
+}
+
+def _yaml(text) {
+  import yaml
+
+  var value = yaml.parse(text)
+
+  if !is_dict(value) {
+    raise Invalid('The file is not a list of settings.')
+  }
+
+  return value
+}
+
+def _text_in(values, name, missing) {
+  var value = values.get(name, nil)
+
+  if value == nil or value == '' {
+    if missing != nil {
+      raise Invalid(missing)
+    }
+
+    return nil
+  }
+
+  return '${value}'.trim()
+}
+
+# Reads a list, which can also be text with commas.
+def _list_in(values, name) {
+  var value = values.get(name, nil)
+
+  if value == nil {
+    return []
+  }
+
+  return (is_list(value) ? value : '${value}'.split(','))
+      .map(@(each) => '${each}'.trim())
+      .filter(@(each) => !each.is_empty())
+}
+
+def _read_config(found, text) {
+  var values = _yaml(text)
+
+  found.allows_blank = values.get('blank_issues_enabled', true) != false
+
+  for link in values.get('contact_links', []) {
+    var address = _text_in(link, 'url', 'A contact link needs a url.')
+
+    if !address.match('/^(?:https?:\\/\\/|mailto:)/i') {
+      raise Invalid("${address} isn't a valid address for a contact link.")
+    }
+
+    found.links.append({
+      name: _text_in(link, 'name', 'A contact link needs a name.'),
+      about: _text_in(link, 'about'),
+      url: address,
+    })
+  }
+}
+
+# Reads a Markdown template. The settings at the start are optional.
+def _markdown(file, text) {
+  var parts = text.match(
+    '/^\\x{FEFF}?---[ \\t]*\\r?\\n([\\s\\S]*?)\\r?\\n---[ \\t]*(?:\\r?\\n|$)([\\s\\S]*)$/',
+  )
+  var values = parts ? _yaml(parts[1]) : {}
+
+  return {
+    file,
+    name: _text_in(values, 'name') or file.replace('/\\.md$/i', ''),
+    about: _text_in(values, 'about'),
+    title: _text_in(values, 'title'),
+    labels: _list_in(values, 'labels'),
+    assignees: _list_in(values, 'assignees'),
+    body: (parts ? parts[2] : text).replace('\r\n', '\n', false).trim(),
+    fields: nil,
+  }
+}
+
+def _form(file, text) {
+  var values = _yaml(text)
+  var body = values.get('body', nil)
+
+  if !is_list(body) or body.is_empty() {
+    raise Invalid('A form needs a body with at least one field.')
+  }
+
+  if body.length() > _MOST_FIELDS {
+    raise Invalid("A form can't have more than ${_MOST_FIELDS} fields.")
+  }
+
+  var ids = {}
+  var fields = body.map(@(field, position) {
+    var found = _field(field, position)
+
+    if ids.contains(found.id) {
+      raise Invalid('The id ${found.id} is used twice.')
+    }
+
+    ids[found.id] = true
+
+    return found
+  })
+
+  if fields.every(@(field) => field.kind == 'markdown') {
+    raise Invalid('A form needs at least one field that can be filled in.')
+  }
+
+  return {
+    file,
+    name: _text_in(values, 'name', 'A form needs a name.'),
+    about: _text_in(values, 'description', 'A form needs a description.'),
+    title: _text_in(values, 'title'),
+    labels: _list_in(values, 'labels'),
+    assignees: _list_in(values, 'assignees'),
+    body: nil,
+    fields,
+  }
+}
+
+def _field(field, position) {
+  var number = position + 1
+
+  if !is_dict(field) or !_KINDS.contains(field.get('type', nil)) {
+    raise Invalid('Field ${number} needs a type: ${", ".join(_KINDS)}.')
+  }
+
+  var kind = field['type']
+  var about = field.get('attributes', nil)
+  var rules = field.get('validations', nil)
+
+  if !is_dict(about) {
+    raise Invalid('Field ${number} needs attributes.')
+  }
+
+  var found = {
+    kind,
+    id: _text_in(field, 'id') or 'field-${number}',
+    label: nil,
+    about: _text_in(about, 'description'),
+    placeholder: _text_in(about, 'placeholder'),
+    value: _text_in(about, 'value'),
+    language: _text_in(about, 'render'),
+    options: [],
+    is_multiple: about.get('multiple', false) == true,
+    is_required: is_dict(rules) and rules.get('required', false) == true,
+  }
+
+  if !found.id.match('/^[\\w-]+$/') {
+    raise Invalid(
+      'The id ${found.id} can only have letters, numbers, hyphens and underscores.',
+    )
+  }
+
+  if kind == 'markdown' {
+    if found.value == nil {
+      raise Invalid('Field ${number} needs a value.')
+    }
+
+    return found
+  }
+
+  found.label = _text_in(about, 'label', 'Field ${number} needs a label.')
+
+  if kind == 'dropdown' or kind == 'checkboxes' {
+    var options = about.get('options', nil)
+
+    if !is_list(options) or options.is_empty() {
+      raise Invalid('Field ${number} needs options.')
+    }
+
+    found.options = options.map(@(option) {
+      return kind == 'dropdown'
+          ? { label: '${option}', is_required: false }
+          : {
+              label: _text_in(
+                is_dict(option) ? option : {},
+                'label',
+                'Each option of field ${number} needs a label.',
+              ),
+              is_required: option.get('required', false) == true,
+            }
+    })
+  }
+
+  if kind == 'dropdown' and is_number(about.get('default', nil)) {
+    var chosen = about.get('default')
+
+    if chosen >= 0 and chosen < found.options.length() {
+      found.value = found.options[chosen].label
+    }
+  }
+
+  return found
+}
+
+/**
+ * Finds a template by the name of its file.
+ *
+ * @param dict found: from `of()`
+ * @param string file
+ * @returns ?dict
+ */
+def named(found: dict, file: string) {
+  return found.templates.find(@(template) => template.file == file)
+}
+
+/**
+ * Turns the answers of a form into Markdown.
+ *
+ * @param dict template: from `of()`
+ * @param dict answers: text by the ID of the field. Dropdowns with several
+ *    choices and checkboxes have a list: the labels, or the positions of the
+ *    checked options.
+ * @returns string
+ * @throws Invalid if a required field is empty
+ */
+def filled(template: dict, answers: dict) {
+  var problems = []
+  var parts = []
+
+  for field in template.fields {
+    if field.kind == 'markdown' {
+      continue
+    }
+
+    var answer = answers.get(field.id, nil)
+    var text = field.kind == 'checkboxes'
+        ? _checked(field, answer, problems)
+        : _answered(field, answer, problems)
+
+    parts.append('### ${field.label}\n\n${text}')
+  }
+
+  if !problems.is_empty() {
+    raise Invalid(problems)
+  }
+
+  return '\n\n'.join(parts)
+}
+
+def _answered(field, answer, problems) {
+  var chosen = is_list(answer) ? answer : answer == nil ? [] : [answer]
+
+  chosen = chosen
+      .map(@(each) => each.replace('\r\n', '\n', false).trim())
+      .filter(@(each) => !each.is_empty())
+
+  if field.kind == 'dropdown' {
+    var known = field.options.map(@(option) => option.label)
+
+    chosen = chosen.filter(@(each) => known.contains(each))
+  }
+
+  if chosen.is_empty() {
+    if field.is_required {
+      problems.append({
+        field: field.id,
+        message: field.kind == 'dropdown'
+            ? 'Select an option.'
+            : 'Fill in this field.',
+      })
+    }
+
+    return EMPTY
+  }
+
+  var text = ', '.join(chosen)
+
+  if field.language == nil {
+    return text
+  }
+
+  # The fence has to be longer than any in the text.
+  var fences = text.matches('/`{3,}/')
+  var mark = '`' *
+      (fences ? fences[0].map(@(each) => each.length()).sort().last() + 1 : 3)
+
+  return '${mark}${field.language}\n${text}\n${mark}'
+}
+
+def _checked(field, answer, problems) {
+  var checked = answer == nil ? [] : is_list(answer) ? answer : [answer]
+  var lines = []
+
+  for position, option in field.options {
+    var is_checked = checked.contains('${position}')
+
+    if option.is_required and
+        !is_checked and
+        !problems.some(@(each) => each.field == field.id) {
+      problems.append({
+        field: field.id,
+        message: 'Check all required options.',
+      })
+    }
+
+    lines.append('- [${is_checked ? "x" : " "}] ${option.label}')
+  }
+
+  return '\n'.join(lines)
+}

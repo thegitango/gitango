@@ -1,0 +1,626 @@
+/**
+ * @module app.domain.issue_search
+ *
+ * Finds issues and pull requests with the same search language as on GitHub,
+ * such as `is:open label:bug author:ada sort:updated-desc crash`.
+ */
+
+import ..dates
+import ..db
+import .access
+import .accounts
+import .issues
+import .issues { Issue }
+import .references
+import .repositories
+
+/**
+ * The columns that a list can be sorted by. Each can end with `-asc` or `-desc`.
+ *
+ * @type dict
+ */
+var ORDERS = {
+  created: 'created_at',
+  updated: 'updated_at',
+  comments: 'comments',
+  reactions: 'reactions',
+  due: 'due_on',
+}
+
+/**
+ * The order of a list that has none.
+ *
+ * @type string
+ */
+var DEFAULT_ORDER = 'created-desc'
+
+# The terms that limit a search. Others are part of the text to search for.
+var _NAMES = [
+  'assignee',
+  'author',
+  'closed',
+  'commenter',
+  'comments',
+  'created',
+  'due',
+  'in',
+  'involves',
+  'is',
+  'label',
+  'mentions',
+  'milestone',
+  'no',
+  'org',
+  'parent-issue',
+  'reactions',
+  'reason',
+  'repo',
+  'sort',
+  'state',
+  'type',
+  'updated',
+  'user',
+]
+
+# A term or a word. Values and words can be in quotes.
+var _PART = '/(-)?(?:([a-z][a-z-]*):)?("(?:[^"\\\\]|\\\\.)*"|[^\\s"]\\S*)/i'
+
+# The longest search, and the most words in one.
+var _LONGEST = 1000
+var _MOST_WORDS = 10
+
+# Conditions for people who have something to do with an issue. `?` is the ID of
+# the account.
+var _PEOPLE = {
+  author: 'author_id = ?',
+  assignee: 'id in (select issue_id from issue_assignees where account_id = ?)',
+  mentions: 'id in (select issue_id from issue_mentions where account_id = ?)',
+  commenter: 'id in (select issue_id from comments where author_id = ?)',
+}
+
+# Conditions for `no:`.
+var _WITHOUT = {
+  assignee: 'id not in (select issue_id from issue_assignees)',
+  label: 'id not in (select issue_id from issue_labels)',
+  milestone: 'milestone_id is null',
+  due: 'due_on is null',
+  'parent-issue': "id not in (select target_id from issue_links where kind = 'parent')",
+}
+
+# Conditions for `is:`. An issue is only blocked by open issues.
+var _IS = {
+  open: "state = 'open'",
+  closed: "state = 'closed'",
+  issue: "kind = 'issue'",
+  pr: "kind = 'pull'",
+  pull: "kind = 'pull'",
+  'pull-request': "kind = 'pull'",
+  locked: 'locked_at is not null',
+  unlocked: 'locked_at is null',
+  pinned: 'pinned_at is not null',
+  blocked:
+      'id in (select target_id from issue_links ' +
+      'join issues as blockers on blockers.id = issue_id ' +
+      "where issue_links.kind = 'blocks' and blockers.state = 'open')",
+  blocking:
+      "state = 'open' and " +
+      "id in (select issue_id from issue_links where kind = 'blocks')",
+}
+
+# A condition that no issue matches.
+var _NOTHING = ['1 = 0', []]
+
+/**
+ * Reads a search.
+ *
+ * @param string text
+ * @returns dict: `terms`, a list of `{ name, value, is_not }`, and `words`, a list
+ *    of `{ value, is_not }`
+ */
+def parse(text: string) {
+  var found = { terms: [], words: [] }
+
+  text[0, text.length().min(_LONGEST)].replace_with(_PART, @(...parts) {
+    var name = parts[2] == nil ? nil : parts[2].lower()
+    var value = _unquoted(parts[3])
+    var is_not = parts[1] != nil
+
+    if name != nil and _NAMES.contains(name) {
+      if !value.is_empty() {
+        found.terms.append({ name, value, is_not })
+      }
+    } else if found.words.length() < _MOST_WORDS and !value.is_empty() {
+      found.words.append({
+        value: name == nil ? value : '${parts[2]}:${value}',
+        is_not,
+      })
+    }
+
+    return ''
+  })
+
+  return found
+}
+
+def _unquoted(text) {
+  return text.starts_with('"')
+      ? text[1, text.length() - 1].replace('/\\\\(.)/', '$1')
+      : text
+}
+
+def _quoted(value) {
+  return value.match('/[\\s"]/')
+      ? '"${value.replace_with("/[\"\\\\]/", @(mark) => "\\" + mark)}"'
+      : value
+}
+
+/**
+ * Writes a search, the opposite of `parse()`.
+ *
+ * @param dict search
+ * @returns string
+ */
+def write(search: dict) {
+  return ' '.join(
+    search.terms.map(
+          @(
+            term,
+          ) => '${term.is_not ? "-" : ""}${term.name}:${_quoted(term.value)}',
+        ) +
+        search.words.map(
+          @(word) => '${word.is_not ? "-" : ""}${_quoted(word.value)}',
+        ),
+  )
+}
+
+/**
+ * Changes a term of a search, for the links and menus above a list.
+ *
+ * @param dict search
+ * @param list names: the terms to remove, such as `['is:open', 'is:closed']` or
+ *    `['author']`
+ * @param ?string term: the one to add, such as `is:open`, or `nil`
+ * @returns string: the new search
+ */
+def replaced(search: dict, names: list, term: ?string) {
+  var terms = search.terms.filter(
+    @(each) => !names.contains(each.name) and
+        !names.contains('${each.name}:${each.value}'),
+  )
+
+  if term != nil {
+    var end = term.index_of(':')
+
+    terms.append({ name: term[0, end], value: term[end + 1,], is_not: false })
+  }
+
+  return write({ terms, words: search.words })
+}
+
+/**
+ * The values of a term.
+ *
+ * @param dict search
+ * @param string name
+ * @returns list
+ */
+def values_of(search: dict, name: string) {
+  return search.terms
+      .filter(@(term) => term.name == name and !term.is_not)
+      .map(@(term) => term.value)
+}
+
+# The ID of an account, or `nil` if it doesn't exist. `@me` is the current user.
+def _account_id(context, name) {
+  if name.lower() == '@me' {
+    return context.actor == nil ? nil : context.actor.id
+  }
+
+  var account = accounts.by_name(context, name.replace('/^@/', ''))
+
+  return account == nil ? nil : account.id
+}
+
+# The condition for a person, such as `author:ada`.
+def _person(context, name, value) {
+  if name == 'assignee' and (value == '*' or value.lower() == 'none') {
+    return [
+      value == '*'
+          ? 'id in (select issue_id from issue_assignees)'
+          : _WITHOUT.assignee,
+      [],
+    ]
+  }
+
+  var id = _account_id(context, value)
+
+  if id == nil {
+    return _NOTHING
+  }
+
+  return name == 'involves'
+      ? [
+          '(${" or ".join(_PEOPLE.values())})',
+          [id] * _PEOPLE.length(),
+        ]
+      : [
+          _PEOPLE[name],
+          [id],
+        ]
+}
+
+# The condition for labels. Any of several names separated by commas matches.
+def _label(value) {
+  var names = value.lower().split(',').map(@(name) => name.trim())
+
+  return [
+    'id in (select issue_id from issue_labels join labels on labels.id = label_id ' +
+        'where lower_name in (${", ".join(["?"] * names.length())}))',
+    names,
+  ]
+}
+
+def _milestone(value) {
+  if value == '*' {
+    return ['milestone_id is not null', []]
+  }
+
+  if value.lower() == 'none' {
+    return [_WITHOUT.milestone, []]
+  }
+
+  return [
+    'milestone_id in (select id from milestones where lower(title) = ?)',
+    [value.lower()],
+  ]
+}
+
+# Reads a comparison such as `>=5`, `2026-01-01..2026-02-01` or `5`. Returns the
+# lowest and the highest value with whether they're included, or `nil`.
+def _range(value, read) {
+  var between = value.match('/^(.+?)\\.\\.(.+)$/')
+
+  if between {
+    var low = between[1] == '*' ? nil : read(between[1])
+    var high = between[2] == '*' ? nil : read(between[2])
+
+    if (low == nil and between[1] != '*') or
+        (high == nil and between[2] != '*') {
+      return nil
+    }
+
+    return { low, high, has_low: true, has_high: true }
+  }
+
+  var parts = value.match('/^(>=|<=|>|<)?(.+)$/')
+  var limit = parts ? read(parts[2]) : nil
+
+  if limit == nil {
+    return nil
+  }
+
+  var sign = parts[1] == nil ? '' : parts[1]
+
+  return {
+    low: sign.starts_with('<') ? nil : limit,
+    high: sign.starts_with('>') ? nil : limit,
+    has_low: sign != '>',
+    has_high: sign != '<',
+  }
+}
+
+def _compare(column, range) {
+  var conditions = []
+  var values = []
+
+  if range.low != nil {
+    conditions.append('${column} ${range.has_low ? ">=" : ">"} ?')
+    values.append(range.low)
+  }
+
+  if range.high != nil {
+    conditions.append('${column} ${range.has_high ? "<=" : "<"} ?')
+    values.append(range.high)
+  }
+
+  return conditions.is_empty()
+      ? ['1 = 1', []]
+      : [' and '.join(conditions), values]
+}
+
+# Reads a date, which can be relative: `@today`, `@today-7d`, `-2w`, `-3m` and
+# `-1y`.
+def _day(text) {
+  var relative = text.lower().match('/^@today(?:([+-]\\d{1,4})([dwmy]))?$/')
+
+  if !relative {
+    return dates.read(text)
+  }
+
+  if relative.get(1, nil) == nil {
+    return dates.today()
+  }
+
+  var days = relative[1].to_number() *
+      { d: 1, w: 7, m: 30, y: 365 }[relative[2]]
+
+  return dates.of(db.now_ms() + days * 86400000)
+}
+
+# The condition for a date. The columns with a time are compared with the start
+# and the end of a day.
+def _date(name, value) {
+  var range = _range(value, _day)
+
+  if range == nil {
+    return _NOTHING
+  }
+
+  if name == 'due' {
+    return _compare('due_on', range)
+  }
+
+  var next = @(day) => dates.start_of(day) + 86400000
+
+  return _compare('${name}_at', {
+    low: range.low == nil
+        ? nil
+        : range.has_low
+        ? dates.start_of(range.low)
+        : next(range.low),
+    high: range.high == nil
+        ? nil
+        : range.has_high
+        ? next(range.high)
+        : dates.start_of(range.high),
+    has_low: true,
+    has_high: false,
+  })
+}
+
+def _number(name, value) {
+  var range = _range(
+    value,
+    @(text) => text.match('/^\\d{1,9}$/') ? text.to_number() : nil,
+  )
+
+  return range == nil ? _NOTHING : _compare(name, range)
+}
+
+def _repository(context, value) {
+  var parts = value.split('/')
+  var found = nil
+
+  if parts.length() == 2 {
+    var entry = { owner: parts[0], name: parts[1] }
+
+    found = references.repository_named(context, entry)
+  }
+
+  return found == nil
+      ? _NOTHING
+      : [
+          'repository_id = ?',
+          [found.id],
+        ]
+}
+
+def _owner(context, value) {
+  var id = _account_id(context, value)
+
+  return id == nil
+      ? _NOTHING
+      : [
+          'repository_id in (select id from repositories where owner_id = ?)',
+          [id],
+        ]
+}
+
+def _child_of(context, repository, value) {
+  var entries = references
+      .read_plain(context, value.match('/^[0-9]{1,10}$/') ? '#${value}' : value)
+      .issues
+  var found = entries.is_empty() or
+          (repository == nil and entries[0].owner == nil)
+      ? nil
+      : references.issues_of(context, repository, [entries[0]])[0]
+
+  return found == nil
+      ? _NOTHING
+      : [
+          "id in (select target_id from issue_links where kind = 'parent' and issue_id = ?)",
+          [found.id],
+        ]
+}
+
+# The condition for a term, or `nil` if it doesn't limit the list.
+def _condition(context, repository, term) {
+  var value = term.value
+  var lower = value.lower()
+
+  using term.name {
+    when 'is', 'type' {
+      return _IS.contains(lower) ? [_IS[lower], []] : nil
+    }
+
+    when 'state' {
+      return lower == 'open' or lower == 'closed' ? [_IS[lower], []] : nil
+    }
+
+    when 'reason' {
+      return [
+        'reason = ?',
+        [lower.replace('/[\\s-]/', '_')],
+      ]
+    }
+
+    when 'author', 'assignee', 'mentions', 'commenter', 'involves' {
+      return _person(context, term.name, value)
+    }
+
+    when 'label' return _label(value)
+    when 'milestone' return _milestone(value)
+
+    when 'no' {
+      return _WITHOUT.contains(lower) ? [_WITHOUT[lower], []] : nil
+    }
+
+    when 'created', 'updated', 'closed', 'due' {
+      return _date(term.name, value)
+    }
+    when 'comments', 'reactions' {
+      return _number(term.name, value)
+    }
+    when 'repo' return _repository(context, value)
+    when 'org', 'user' return _owner(context, value)
+    when 'parent-issue' {
+      return _child_of(context, repository, value)
+    }
+  }
+
+  return nil
+}
+
+# The condition for a word, in the places that `in:` names.
+def _word(value, places) {
+  var part = '%' + value.lower().replace('/([%_!])/', '!$1') + '%'
+  var conditions = []
+  var values = []
+
+  if places.is_empty() or places.contains('title') {
+    conditions.append("lower(title) like ? escape '!'")
+    values.append(part)
+  }
+
+  if places.is_empty() or places.contains('body') {
+    conditions.append("lower(body) like ? escape '!'")
+    values.append(part)
+  }
+
+  if places.is_empty() or places.contains('comments') {
+    conditions.append(
+      'exists (select 1 from comments where comments.issue_id = issues.id ' +
+          "and lower(comments.body) like ? escape '!')",
+    )
+    values.append(part)
+  }
+
+  # A number finds the issue itself too.
+  var number = value.match('/^#?(\\d{1,10})$/')
+
+  if number {
+    conditions.append('number = ?')
+    values.append(number[1].to_number())
+  }
+
+  return ['(${" or ".join(conditions)})', values]
+}
+
+# The order of a search. Issues without a due date come last.
+def _order(search) {
+  var wanted = values_of(search, 'sort')
+  var found = wanted.is_empty()
+      ? false
+      : wanted.last().lower().match('/^([a-z]+)(?:-(asc|desc))?$/')
+
+  if !found or !ORDERS.contains(found[1]) {
+    found = DEFAULT_ORDER.match('/^([a-z]+)-(asc|desc)$/')
+  }
+
+  var direction = found.get(2, nil) == nil ? 'desc' : found[2]
+
+  return ['${ORDERS[found[1]]} ${direction}', 'id ${direction}']
+}
+
+/**
+ * Finds issues and pull requests.
+ *
+ * @param Context context
+ * @param ?Repository repository: `nil` to search everything the current user can
+ *    see
+ * @param dict search: from `parse()`
+ * @param number page
+ * @param number size
+ * @returns dict: `records`, with their labels and assignees, `page`, `pages`,
+ *    `total`, and the number of `open` and `closed` ones without the state of the
+ *    search
+ */
+def find(context, repository, search: dict, page: number, size: number) {
+  var all = context.db.model(Issue)
+  var includes = ['author', 'milestone']
+
+  if repository != nil {
+    all = all.where({ repository_id: repository.id })
+  } else {
+    var seen = access.visible(context)
+
+    includes.append('repository.owner')
+    all = all.where(
+      'repository_id in (select id from repositories where deleted_at is null ' +
+          "and (has_issues = true or issues.kind = 'pull') and (${seen[0]}))",
+      seen[1],
+    )
+  }
+
+  var states = []
+  var places = values_of(search, 'in').map(@(value) => value.lower())
+
+  for term in search.terms {
+    var condition = _condition(context, repository, term)
+
+    if condition == nil {
+      continue
+    }
+
+    if term.is_not {
+      condition = ['not (${condition[0]})', condition[1]]
+    }
+
+    if (term.name == 'is' or term.name == 'state') and
+        ['open', 'closed'].contains(term.value.lower()) {
+      states.append(condition)
+    } else {
+      all = all.where(condition[0], condition[1])
+    }
+  }
+
+  for word in search.words {
+    var condition = _word(word.value, places)
+
+    all = all.where(
+      word.is_not ? 'not ${condition[0]}' : condition[0],
+      condition[1],
+    )
+  }
+
+  var counts = { open: 0, closed: 0 }
+
+  for state in counts.keys() {
+    counts[state] = all.where({ state }).count()
+  }
+
+  var found = all
+
+  for condition in states {
+    found = found.where(condition[0], condition[1])
+  }
+
+  if search.terms.some(
+    @(term) => term.name == 'sort' and term.value.lower().starts_with('due'),
+  ) {
+    found = found.where('due_on is not null')
+  }
+
+  var result = found.include(includes).order(_order(search)).page(page, size)
+
+  if repository != nil {
+    for issue in result.records {
+      issue.repository = repository
+    }
+  }
+
+  issues.add_details(context, result.records)
+  result.extend(counts)
+
+  return result
+}

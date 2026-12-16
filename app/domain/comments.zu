@@ -1,0 +1,442 @@
+/**
+ * @module app.domain.comments
+ *
+ * Comments on issues and pull requests.
+ */
+
+import sql.model { Definition, Model }
+
+import ..db
+import ..errors { Forbidden, Invalid, NotFound }
+import .accounts { Account }
+import .checks { Checks }
+import .collaborators { Collaborator }
+import .issues
+import .notices
+import .texts
+import .timeline
+import .watches
+
+/**
+ * A comment.
+ */
+class Comment < Model {
+  var id
+  var issue_id
+  var author_id
+  var body
+
+  # `web`, `api` or `mail`.
+  var via = 'web'
+
+  # Why it's collapsed, one of `HIDDEN`.
+  var hidden_as
+  var created_at
+  var edited_at
+
+  /**
+   * `nil` if the account was deleted.
+   * @type ?Account
+   */
+  var author
+
+  static define(model: Definition) {
+    model.table('comments')
+    model.belongs_to('author', Account, { foreign_key: 'author_id' })
+  }
+
+  /**
+   * The column and ID that other tables refer to it with.
+   *
+   * @returns dict
+   */
+  own_key() {
+    return { comment_id: self.id }
+  }
+}
+
+/**
+ * Why a comment can be hidden.
+ *
+ * @type dict
+ */
+var HIDDEN = {
+  outdated: 'Outdated',
+  resolved: 'Resolved',
+  duplicate: 'Duplicate',
+  off_topic: 'Off topic',
+  spam: 'Spam',
+  abuse: 'Abuse',
+}
+
+/**
+ * Lists the comments of an issue, with the oldest first.
+ *
+ * @param Context context
+ * @param Issue issue
+ * @param number page
+ * @param number size
+ * @param ?number since: only comments that were added or changed after this
+ *    moment, in milliseconds since 1970
+ * @returns dict: `records`, `page`, `pages` and `total`
+ */
+def of(context, issue, page: number, size: number, since: ?number) {
+  var found = context.db.model(Comment).include('author').where({
+    issue_id: issue.id,
+  })
+
+  if since != nil {
+    found = found.where('created_at >= ? or edited_at >= ?', [since, since])
+  }
+
+  return found.order(['created_at', 'id']).page(page, size)
+}
+
+/**
+ * Lists the comments of all issues in a repository.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param dict given: `order`, which is `created` or `updated`, `is_up` for the
+ *    oldest first, `since`, `page` and `size`
+ * @returns dict: `records`, `page`, `pages` and `total`
+ */
+def in_repository(context, repository, given: dict) {
+  var found = context.db.model(Comment).include('author').where(
+    'issue_id in (select id from issues where repository_id = ?)',
+    [repository.id],
+  )
+  var since = given.get('since', nil)
+
+  if since != nil {
+    found = found.where('created_at >= ? or edited_at >= ?', [since, since])
+  }
+
+  # Comments that weren't edited have no time for it.
+  return found
+      .order(
+        given.get('is_up', true)
+            ? ['created_at', 'id']
+            : ['created_at desc', 'id desc'],
+      )
+      .page(given.page, given.size)
+}
+
+/**
+ * Finds a comment by its ID.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param number id
+ * @returns dict: `comment` and its `issue`
+ * @throws NotFound
+ */
+def find(context, repository, id: number) {
+  var comment = context.db.model(Comment).include('author').find_by({ id })
+  var issue = comment == nil ? nil : issues.by_id(context, comment.issue_id)
+
+  if issue == nil or issue.repository_id != repository.id {
+    raise NotFound('Comment not found.')
+  }
+
+  issue.repository = repository
+
+  return { comment, issue }
+}
+
+def _body_in(given) {
+  var checks = Checks(given)
+  var body = texts.read(checks, 'body', 'The comment', 'Enter a comment.')
+
+  checks.done()
+
+  return body
+}
+
+# Changes the number of comments of an issue.
+def _count(conn, issue, change) {
+  conn.exec(
+    'update issues set comments = comments + ?, updated_at = ? where id = ?',
+    [change, db.now_ms(), issue.id],
+  )
+  issues.refresh(conn, issue)
+}
+
+/**
+ * Adds a comment.
+ *
+ * @param Context context
+ * @param Issue issue
+ * @param dict given: `body`, `via`, by default `web`, and `then`, which is `close`
+ *    or `reopen`, with the `reason`
+ * @returns Comment
+ * @throws Invalid
+ */
+def add(context, issue, given: dict) {
+  issues.check(context, issue.repository, issue, 'comment')
+
+  var body = _body_in(given)
+  var next = given.get('then', nil)
+  var reason = given.get('reason', nil)
+
+  if next != nil {
+    issues.check(context, issue.repository, issue, 'close')
+  }
+
+  if reason != nil and !issues.REASONS.contains(reason) {
+    raise Invalid('Select a reason.', 'reason')
+  }
+
+  issues.take_from_limit(context)
+
+  return db.write(context.db, @(conn) {
+    var comment = conn.model(Comment).create({
+      issue_id: issue.id,
+      author_id: context.actor.id,
+      body,
+      via: given.get('via', 'web'),
+      created_at: db.now_ms(),
+    })
+
+    comment.author = context.actor
+    _count(conn, issue, 1)
+    watches.subscribe(conn, issue.id, context.actor.id, 'comment')
+    issues.refer(context, issue, body)
+
+    var has_changed = next != nil and
+        issues.set_state(
+          context,
+          issue,
+          next == 'close' ? 'closed' : 'open',
+          reason,
+        )
+
+    # One message for both.
+    notices.send_later(context, 'commented', issue, {
+      comment: comment.id,
+      state: has_changed ? issue.state : nil,
+    })
+
+    return comment
+  })
+}
+
+/**
+ * What the current user can do with the comments of an issue.
+ *
+ * @param Context context
+ * @param dict rights: from `issues.rights()`
+ * @param Comment comment
+ * @returns dict: `edit`, `delete` and `hide`
+ */
+def rights_for(context, rights: dict, comment) {
+  var is_own = context.actor != nil and
+      comment.author_id == context.actor.id and
+      !rights.is_blocked
+
+  # `close` is only set for people with triage access and for authors, and
+  # `comment` for everyone who can take part.
+  return {
+    edit: rights.moderate or (is_own and rights.comment),
+    delete: rights.moderate or (is_own and rights.comment),
+    hide: rights.triage,
+  }
+}
+
+/**
+ * Raises an error unless the current user has a right.
+ *
+ * @param Context context
+ * @param Issue issue
+ * @param Comment comment
+ * @param string right: one of the names in `rights_for()`
+ * @throws Forbidden
+ */
+def check(context, issue, comment, right: string) {
+  var rights = issues.rights(context, issue.repository, issue)
+
+  if rights_for(context, rights, comment)[right] {
+    return
+  }
+
+  # Explains why not, if it's the repository or the conversation.
+  issues.check(context, issue.repository, issue, 'comment')
+
+  raise Forbidden('You can only change your own comments.')
+}
+
+/**
+ * Changes the text of a comment.
+ *
+ * @param Context context
+ * @param Issue issue
+ * @param Comment comment
+ * @param dict given: `body`
+ * @throws Invalid
+ */
+def edit(context, issue, comment, given: dict) {
+  check(context, issue, comment, 'edit')
+
+  var body = _body_in(given)
+  var before = comment.body
+
+  if body == before {
+    return
+  }
+
+  db.write(context.db, @(conn) {
+    texts.keep_version(context, comment)
+    db.change(conn, comment, { body, edited_at: db.now_ms() })
+    issues.touch(conn, issue)
+    issues.refer(context, issue, body)
+    notices.send_later(context, 'edited', issue, {
+      comment: comment.id,
+      before,
+    })
+  })
+}
+
+/**
+ * Checks or unchecks a task in a comment.
+ *
+ * @param Context context
+ * @param Issue issue
+ * @param Comment comment
+ * @param number position: the number of the task, starting at 0
+ * @param bool is_done
+ * @throws Conflict if there's no such task
+ */
+def set_task(context, issue, comment, position: number, is_done: bool) {
+  check(context, issue, comment, 'edit')
+  db.write(context.db, @(conn) {
+    var author = comment.author
+
+    comment.reload(conn)
+    comment.author = author
+
+    var body = texts.with_task(comment.body, position, is_done)
+
+    if body != comment.body {
+      texts.keep_version(context, comment)
+      db.change(conn, comment, { body, edited_at: db.now_ms() })
+      issues.touch(conn, issue)
+    }
+  })
+}
+
+/**
+ * Hides a comment, or shows it again. Hidden comments are collapsed.
+ *
+ * @param Context context
+ * @param Issue issue
+ * @param Comment comment
+ * @param ?string reason: one of `HIDDEN`, or `nil` to show it
+ * @throws Invalid
+ */
+def hide(context, issue, comment, reason: ?string) {
+  check(context, issue, comment, 'hide')
+
+  if reason != nil and !HIDDEN.contains(reason) {
+    raise Invalid('Select a reason.', 'reason')
+  }
+
+  db.change(context.db, comment, { hidden_as: reason })
+}
+
+/**
+ * Deletes a comment.
+ *
+ * @param Context context
+ * @param Issue issue
+ * @param Comment comment
+ */
+def delete(context, issue, comment) {
+  check(context, issue, comment, 'delete')
+  db.write(context.db, @(conn) {
+    var is_own = comment.author_id == context.actor.id
+
+    comment.delete(conn)
+    _count(conn, issue, -1)
+
+    # People can remove their own comments without a trace.
+    if !is_own {
+      timeline.add(context, issue.id, 'comment_deleted', {
+        author: comment.author == nil ? nil : comment.author.name,
+      })
+    }
+  })
+}
+
+/**
+ * The people who take part in an issue: the author, the assignees and everyone
+ * who commented, in that order.
+ *
+ * @param Context context
+ * @param Issue issue
+ * @param number most
+ * @returns list: accounts
+ */
+def participants(context, issue, most: number) {
+  var found = {}
+
+  if issue.author != nil {
+    found[issue.author.id] = issue.author
+  }
+
+  for account in issue.assignees {
+    found[account.id] = account
+  }
+
+  for account in context.db
+      .model(Account)
+      .where('id in (select author_id from comments where issue_id = ?)', [
+        issue.id,
+      ])
+      .order('id')
+      .limit(most)
+      .all() {
+    found[account.id] = account
+  }
+
+  return found.values().take(most)
+}
+
+/**
+ * The access level of the authors of comments, to show next to their names.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param list ids: the IDs of accounts
+ * @returns dict: `owner`, `member` or `collaborator` by the ID. Others are
+ *    missing.
+ */
+def badges(context, repository, ids: list) {
+  var found = {}
+  var wanted = ids.compact().unique()
+
+  if wanted.is_empty() {
+    return found
+  }
+
+  for account_id in context.db
+      .model(Collaborator)
+      .where({ repository_id: repository.id, account_id: wanted })
+      .pluck('account_id') {
+    found[account_id] = 'collaborator'
+  }
+
+  # Members can hide that they belong to the organization.
+  for row in context.db.fetch_all(
+    'select account_id from org_members where org_id = ? and is_public = ? ' +
+        'and account_id in (${", ".join(["?"] * wanted.length())})',
+    [repository.owner_id, true] + wanted,
+  ) {
+    found[row.account_id] = 'member'
+  }
+
+  if wanted.contains(repository.owner_id) {
+    found[repository.owner_id] = 'owner'
+  }
+
+  return found
+}

@@ -1,0 +1,1140 @@
+import os
+import test { * }
+
+import ..app.dates
+import ..app.domain.accounts
+import ..app.domain.blocks
+import ..app.domain.collaborators
+import ..app.domain.comments
+import ..app.domain.edits
+import ..app.domain.issue_links
+import ..app.domain.issue_search
+import ..app.domain.issues
+import ..app.domain.labels
+import ..app.domain.milestones
+import ..app.domain.notifications
+import ..app.domain.organizations
+import ..app.domain.reactions
+import ..app.domain.releases
+import ..app.domain.repositories
+import ..app.domain.saved_replies
+import ..app.domain.saved_searches
+import ..app.domain.teams
+import ..app.domain.texts
+import ..app.domain.timeline
+import ..app.domain.triage
+import ..app.domain.watches
+import ..app.errors { Conflict, Forbidden, Invalid, NotFound, SignInNeeded }
+import ._support.databases { TestDatabase, label, servers }
+import ._support.people { make, problems_of, sent_mail, visitor, with_mail }
+import ._support.work { finish_jobs }
+
+for each in servers() {
+  var server = each
+
+  describe('Issues on ${label(server)}', @{
+    var database = nil
+    var conn = nil
+    var settings = nil
+
+    # A context for each user, by username, and one without a user.
+    var by = nil
+    var as_visitor = nil
+    var engine = nil
+
+    before_all(@{
+      database = TestDatabase(server)
+      conn = database.open()
+      settings = with_mail(database, {
+        url: 'https://git.example.com',
+        'mail.reply_address': 'reply@example.com',
+        'mail.inbox_url': 'imap://reply:secret@127.0.0.1:1/INBOX',
+      })
+    })
+
+    after_all(@{
+      if conn != nil {
+        conn.close()
+      }
+
+      database.remove()
+    })
+
+    # Ada owns the repository, Ben can write, Cy can triage, and Dee can only
+    # read.
+    before_each(@{
+      for table in ['mails', 'jobs', 'rate_limits', 'held_names', 'accounts'] {
+        conn.delete(table)
+      }
+
+      as_visitor = visitor(conn, settings)
+      by = {}
+
+      for name in ['ada', 'ben', 'cy', 'dee'] {
+        by[name] = as_visitor.acting(make(as_visitor, name))
+      }
+
+      engine = repositories.create(by.ada, {
+        name: 'engine',
+        visibility: 'public',
+        readme: true,
+      })
+      collaborators.put(by.ada, engine, by.ben.actor, 'write', by.ada.actor)
+      collaborators.put(by.ada, engine, by.cy.actor, 'triage', by.ada.actor)
+      forget()
+    })
+
+    # Deletes the queued jobs and emails.
+    def forget() {
+      conn.delete('jobs')
+      conn.delete('mails')
+    }
+
+    def open(name, title, more) {
+      var given = { title }
+
+      if more != nil {
+        given.extend(more)
+      }
+
+      return issues.create(by[name], engine, given)
+    }
+
+    def again(issue) {
+      return issues.numbered(as_visitor, engine, issue.number)
+    }
+
+    # The kinds of the events in a timeline, as seen by someone.
+    def events(issue, context) {
+      return timeline
+          .read(context == nil ? by.ada : context, issue.id, 0, 100)
+          .filter(@(entry) => instance_of(entry, timeline.Event))
+          .map(@(event) => event.kind)
+    }
+
+    # Sends everything and returns the recipients of the emails, by name.
+    def told() {
+      finish_jobs(conn, settings)
+
+      var found = sent_mail(conn)
+          .map(@(message) => message.recipient.split('@')[0])
+
+      conn.delete('mails')
+
+      return found.sort()
+    }
+
+    # The notification of someone about an issue.
+    def notice(name, issue) {
+      return conn.find_one('notifications', {
+        account_id: by[name].actor.id,
+        subject: 'issue:${issue.id}',
+      })
+    }
+
+    def find(context, text) {
+      return issue_search
+          .find(context, engine, issue_search.parse(text), 1, 30)
+          .records
+          .map(@(issue) => issue.title)
+    }
+
+    it('numbers issues and keeps what was entered', @{
+      var first = open('dee', ' Crash on start ', { body: 'It stops.\r\n' })
+      var second = open('ada', 'Add a search')
+
+      expect([first.number, second.number]).to_be([1, 2])
+      expect(first.title).to_be('Crash on start')
+      expect(first.body).to_be('It stops.')
+      expect(first.state).to_be('open')
+      expect(second.body).to_be_nil()
+      expect(first.path()).to_be('/ada/engine/issues/1')
+      expect(issues.count_open(by.ada, engine, 'issue')).to_be(2)
+    })
+
+    it('requires a title', @{
+      expect(
+        problems_of(@{
+          open('ada', '  ')
+        }),
+      ).to_be({ title: 'Enter a title.' })
+    })
+
+    it('needs an account', @{
+      expect(@{
+        issues.create(as_visitor, engine, { title: 'Hi' })
+      }).to_raise_instance_of(SignInNeeded)
+    })
+
+    it('are only for people who can see the repository', @{
+      var secret = repositories.create(by.ada, { name: 'secret' })
+
+      expect(@{
+        issues.create(by.dee, secret, { title: 'Hi' })
+      }).to_raise_instance_of(NotFound)
+    })
+
+    it('can be turned off', @{
+      repositories.edit(by.ada, engine, { has_issues: false })
+
+      expect(@{
+        open('ada', 'Hi')
+      }).to_raise_instance_of(NotFound)
+    })
+
+    it('are read only in an archived repository', @{
+      var issue = open('ada', 'Hi')
+
+      repositories.set_archived(by.ada, engine, true)
+
+      expect(@{
+        open('ada', 'Again')
+      }).to_raise_instance_of(Conflict)
+      expect(@{
+        comments.add(by.ada, issue, { body: 'Hi' })
+      }).to_raise_instance_of(Conflict)
+    })
+
+    it('ignores labels and people chosen without triage access', @{
+      var more = {
+        labels: ['bug'],
+        assignees: ['ben'],
+        due_on: '2030-01-31',
+      }
+      var plain = open('dee', 'One', more)
+      var full = open('cy', 'Two', more)
+
+      expect(plain.labels).to_be([])
+      expect(plain.assignees).to_be([])
+      expect(plain.due_on).to_be_nil()
+      expect(full.labels.map(@(each) => each.name)).to_be(['bug'])
+      expect(full.assignees.map(@(each) => each.name)).to_be(['ben'])
+      expect(full.due_on).to_be('2030-01-31')
+      expect(events(full)).to_be(['labeled', 'assigned', 'due_date_changed'])
+    })
+
+    it('lets authors and people with write access edit the text', @{
+      var issue = open('dee', 'Crsh', { body: 'Old' })
+
+      issues.edit(by.dee, issue, { title: 'Crash', body: 'New' })
+      issues.edit(by.ben, issue, { body: 'Newer' })
+
+      expect(@{
+        issues.edit(by.cy, issue, { title: 'No' })
+      }).to_raise_instance_of(Forbidden)
+
+      var versions = texts.versions(by.ada, again(issue))
+
+      expect(versions.map(@(each) => each.body)).to_be(['Newer', 'New', 'Old'])
+      expect(versions.map(@(each) => each.account.name))
+          .to_be(['ben', 'dee', 'dee'])
+      expect(events(issue)).to_be(['renamed'])
+
+      texts.forget_version(by.ada, issue, versions[2].id)
+      expect(texts.versions(by.ada, issue)[2].body).to_be_nil()
+    })
+
+    it('checks tasks in the text', @{
+      var issue = open('dee', 'Plan', { body: '- [ ] one\n- [ ] two' })
+
+      issues.set_task(by.dee, issue, 1, true)
+
+      expect(again(issue).body).to_be('- [ ] one\n- [x] two')
+      expect(texts.progress(issue.body))
+          .to_be({ total: 2, done: 1, percent: 50 })
+      expect(@{
+        issues.set_task(by.dee, issue, 2, true)
+      }).to_raise_instance_of(Conflict)
+      expect(@{
+        issues.set_task(by.cy, issue, 0, true)
+      }).to_raise_instance_of(Forbidden)
+    })
+
+    it('can be closed and opened again', @{
+      var issue = open('dee', 'Crash')
+
+      issues.close(by.dee, issue)
+      expect([issue.state, issue.reason]).to_be(['closed', 'completed'])
+      expect(issue.closed_by).to_be(by.dee.actor.id)
+
+      # Closing it again only changes the reason.
+      issues.close(by.cy, issue, 'not_planned')
+      expect(again(issue).reason).to_be('not_planned')
+
+      issues.reopen(by.cy, issue)
+      expect([issue.state, issue.reason]).to_be(['open', 'reopened'])
+      expect(issue.closed_at).to_be_nil()
+      expect(events(issue)).to_be(['closed', 'closed', 'reopened'])
+
+      var other = open('ada', 'Other')
+
+      expect(@{
+        issues.close(by.dee, other)
+      }).to_raise_instance_of(Forbidden)
+      expect(@{
+        issues.close(by.ada, other, 'bored')
+      }).to_raise_instance_of(Invalid)
+    })
+
+    it('can be locked', @{
+      var issue = open('dee', 'Crash')
+
+      issues.lock(by.ben, issue, 'too_heated')
+
+      expect(@{
+        comments.add(by.dee, issue, { body: 'But' })
+      }).to_raise_instance_of(Forbidden)
+      expect(@{
+        comments.add(by.cy, issue, { body: 'But' })
+      }).to_raise_instance_of(Forbidden)
+
+      comments.add(by.ben, issue, { body: 'Closed for now' })
+      issues.unlock(by.ben, issue)
+      comments.add(by.dee, issue, { body: 'Thanks' })
+      expect(events(issue)).to_be(['locked', 'unlocked'])
+      expect(@{
+        issues.lock(by.cy, issue)
+      }).to_raise_instance_of(Forbidden)
+    })
+
+    it('can be pinned up to three times', @{
+      var all = [1, 2, 3, 4].map(@(number) => open('ada', 'Issue ${number}'))
+
+      for issue in all.take(3) {
+        issues.pin(by.cy, issue)
+      }
+
+      expect(@{
+        issues.pin(by.cy, all[3])
+      }).to_raise_instance_of(Conflict)
+
+      issues.unpin(by.cy, all[0])
+      issues.pin(by.cy, all[3])
+      expect(issues.pinned(by.ada, engine).map(@(issue) => issue.number))
+          .to_be([2, 3, 4])
+    })
+
+    it('can be deleted by administrators', @{
+      var issue = open('dee', 'Spam')
+
+      comments.add(by.dee, issue, { body: 'More' })
+      expect(@{
+        issues.delete(by.ben, issue)
+      }).to_raise_instance_of(Forbidden)
+
+      issues.delete(by.ada, issue)
+      expect(@{
+        again(issue)
+      }).to_raise_instance_of(NotFound)
+      expect(conn.count('comments', { issue_id: issue.id })).to_be(0)
+
+      # Numbers aren't used twice.
+      expect(open('ada', 'Next').number).to_be(2)
+    })
+
+    it('can be moved to another repository', @{
+      var target = repositories.create(by.ada, {
+        name: 'site',
+        visibility: 'public',
+      })
+
+      milestones.create(by.ada, engine, { title: 'v1' })
+      milestones.create(by.ada, target, { title: 'v1' })
+      labels.create(by.ada, engine, { name: 'motor', color: '#abc' })
+
+      var issue = open('ada', 'Crash', {
+        labels: ['bug', 'motor'],
+        assignees: ['ben', 'ada'],
+        milestone: 1,
+      })
+
+      comments.add(by.dee, issue, { body: 'Same here' })
+      expect(issues.possible_homes(by.ada, issue).map(@(each) => each.name))
+          .to_be(['site'])
+      issues.transfer(by.ada, issue, target)
+
+      expect(issue.path()).to_be('/ada/site/issues/1')
+      expect(issue.labels.map(@(each) => each.name)).to_be(['bug'])
+      expect(issue.assignees.map(@(each) => each.name)).to_be(['ada'])
+      expect(issue.milestone.repository_id).to_be(target.id)
+      expect(issue.comments).to_be(1)
+      expect(@{
+        issues.numbered(by.ada, engine, 1)
+      }).to_raise_instance_of(NotFound)
+      expect(issues.moved(by.dee, engine, 1).path()).to_be('/ada/site/issues/1')
+      expect(issues.moved(by.dee, engine, 7)).to_be_nil()
+    })
+
+    it("can't be moved where more people see them", @{
+      var target = repositories.create(by.ada, { name: 'secret' })
+      var issue = issues.create(by.ada, target, { title: 'Key' })
+
+      expect(issues.possible_homes(by.ada, issue)).to_be([])
+      expect(@{
+        issues.transfer(by.ada, issue, engine)
+      }).to_raise_instance_of(Invalid)
+    })
+
+    it('keeps comments with their author and number', @{
+      var issue = open('dee', 'Crash')
+      var comment = comments.add(by.ben, issue, { body: ' Thanks ' })
+
+      expect(comment.body).to_be('Thanks')
+      expect(again(issue).comments).to_be(1)
+
+      comments.edit(by.ben, issue, comment, { body: 'Thank you' })
+      expect(texts.versions(by.ada, comment).length()).to_be(2)
+      expect(@{
+        comments.edit(by.dee, issue, comment, { body: 'No' })
+      }).to_raise_instance_of(Forbidden)
+      expect(@{
+        comments.edit(by.cy, issue, comment, { body: 'No' })
+      }).to_raise_instance_of(Forbidden)
+
+      comments.hide(by.cy, issue, comment, 'outdated')
+      expect(comments.find(by.ada, engine, comment.id).comment.hidden_as)
+          .to_be('outdated')
+      comments.delete(by.ada, issue, comment)
+      expect(again(issue).comments).to_be(0)
+      expect(events(issue)).to_be(['comment_deleted'])
+    })
+
+    it('can be closed with a comment', @{
+      var issue = open('dee', 'Crash')
+
+      forget()
+      comments.add(by.ben, issue, {
+        body: "Can't repeat it",
+        then: 'close',
+        reason: 'not_planned',
+      })
+
+      expect([issue.state, issue.reason]).to_be(['closed', 'not_planned'])
+      expect(told()).to_be(['dee'])
+      expect(@{
+        comments.add(by.dee, open('ada', 'Other'), {
+          body: 'Done',
+          then: 'close',
+        })
+      }).to_raise_instance_of(Forbidden)
+    })
+
+    it('reads the timeline in order', @{
+      var issue = open('dee', 'Crash')
+
+      comments.add(by.ben, issue, { body: 'One' })
+      os.sleep(0.002)
+      triage.set_labels(by.ben, issue, ['bug'])
+      os.sleep(0.002)
+      comments.add(by.ben, issue, { body: 'Two' })
+
+      var all = timeline.read(by.ada, issue.id, 0, 10)
+
+      expect(
+        all.map(
+          @(entry) => instance_of(entry, timeline.Event)
+              ? entry.kind
+              : entry.body,
+        ),
+      )
+          .to_be(['One', 'labeled', 'Two'])
+      expect(timeline.count(by.ada, issue.id)).to_be(3)
+      expect(timeline.read(by.ada, issue.id, 1, 1)[0].details)
+          .to_be({ name: 'bug', color: 'd73a4a' })
+    })
+
+    it('adds and removes labels', @{
+      var issue = open('dee', 'Crash')
+
+      triage.change_labels(by.cy, issue, ['bug', 'Help Wanted'], [])
+      triage.change_labels(by.cy, issue, ['bug'], ['help wanted', 'wontfix'])
+      expect(issue.labels.map(@(each) => each.name)).to_be(['bug'])
+      expect(events(issue)).to_be(['labeled', 'labeled', 'unlabeled'])
+      expect(@{
+        triage.set_labels(by.cy, issue, ['nope'])
+      }).to_raise_instance_of(Invalid)
+      expect(@{
+        triage.set_labels(by.dee, issue, ['bug'])
+      }).to_raise_instance_of(Forbidden)
+    })
+
+    it('assigns people with access or who take part', @{
+      var issue = open('ada', 'Crash')
+
+      expect(
+        problems_of(@{
+          triage.change_assignees(by.cy, issue, ['dee'], [])
+        }),
+      ).to_be({ assignees: "dee can't be assigned." })
+
+      comments.add(by.dee, issue, { body: 'I can do it' })
+      triage.change_assignees(by.cy, issue, ['dee', 'Ben'], [])
+      triage.set_assignees(by.cy, issue, ['dee'])
+      expect(issue.assignees.map(@(each) => each.name)).to_be(['dee'])
+      expect(events(issue)).to_be(['assigned', 'assigned', 'unassigned'])
+    })
+
+    it('changes many at once', @{
+      var first = open('dee', 'One')
+      var second = open('dee', 'Two')
+
+      milestones.create(by.ada, engine, { title: 'v1' })
+      triage.change_many(
+        by.cy,
+        engine,
+        [1, 2, 9],
+        {
+          state: 'closed',
+          reason: 'not_planned',
+          add_labels: ['bug'],
+          add_assignees: ['ben'],
+          milestone: 1,
+        },
+      )
+
+      for issue in [again(first), again(second)] {
+        expect(issue.state).to_be('closed')
+        expect(issue.labels.length()).to_be(1)
+        expect(issue.assignees.length()).to_be(1)
+        expect(issue.milestone.title).to_be('v1')
+      }
+
+      expect(@{
+        triage.change_many(
+          by.dee,
+          engine,
+          [1],
+          {
+            add_labels: ['bug'],
+          },
+        )
+      }).to_raise_instance_of(Forbidden)
+    })
+
+    it('gives new repositories the default labels', @{
+      expect(labels.of(by.ada, engine).map(@(each) => each.name)).to_be([
+        'bug',
+        'documentation',
+        'duplicate',
+        'enhancement',
+        'good first issue',
+        'help wanted',
+        'invalid',
+        'question',
+        'wontfix',
+      ])
+      labels.delete(by.ben, engine, labels.named(by.ben, engine, 'BUG'))
+      expect(labels.add_defaults(by.ben, engine)).to_be(1)
+    })
+
+    it('gives repositories of an organization its own labels', @{
+      var acme = organizations.create(by.ada, by.ada.actor, { name: 'acme' })
+
+      labels.create(by.ada, acme, { name: 'Ready', color: '0f0' })
+      expect(@{
+        labels.create(by.ben, acme, { name: 'No', color: '0f0' })
+      }).to_raise_instance_of(NotFound)
+
+      var site = repositories.create(by.ada, { owner: acme, name: 'site' })
+
+      expect(
+        labels.of(by.ada, site).map(@(each) => '${each.name} ${each.color}'),
+      ).to_be(['Ready 00ff00'])
+    })
+
+    it('checks labels', @{
+      expect(
+        problems_of(@{
+          labels.create(by.ada, engine, { name: 'a,b', color: 'red' })
+        }),
+      ).to_be({ name: "Label names can't contain commas.", color: 'Enter a color such as #d73a4a.' })
+      expect(
+        problems_of(@{
+          labels.create(by.ada, engine, { name: 'Bug', color: 'ff0000' })
+        }),
+      ).to_be({ name: 'The label Bug already exists.' })
+      expect(@{
+        labels.create(by.cy, engine, { name: 'x', color: 'ff0000' })
+      }).to_raise_instance_of(Forbidden)
+    })
+
+    it('shows the progress of milestones', @{
+      var milestone = milestones.create(by.ben, engine, {
+        title: 'v1',
+        due_on: '2020-01-31',
+      })
+
+      for number in 1..4 {
+        var issue = open('ada', 'Issue ${number}', { milestone: 1 })
+
+        if number == 1 {
+          issues.close(by.ada, issue)
+        }
+      }
+
+      var found = milestones.numbered(by.dee, engine, 1)
+
+      expect([found.open_issues, found.closed_issues]).to_be([2, 1])
+      expect(found.progress()).to_be(33)
+      expect(found.is_overdue()).to_be_true()
+      milestones.edit(by.ben, engine, found, { state: 'closed' })
+      expect(milestones.totals(by.ada, engine)).to_be({ open: 0, closed: 1 })
+      expect(
+        problems_of(@{
+          milestones.create(by.ben, engine, {
+            title: 'V1',
+            due_on: '2026-02-30',
+          })
+        }),
+      ).to_be({ title: 'The milestone V1 already exists.', due_on: 'Enter a date such as 2026-12-31.' })
+      milestones.delete(by.ben, engine, milestone)
+      expect(issues.numbered(by.ada, engine, 2).milestone).to_be_nil()
+    })
+
+    it('counts reactions', @{
+      var issue = open('dee', 'Crash')
+      var comment = comments.add(by.ben, issue, { body: 'Hm' })
+
+      reactions.add(by.ada, engine, issue, issue, '+1')
+      expect(reactions.add(by.ada, engine, issue, issue, '+1').is_new)
+          .to_be_false()
+      reactions.add(by.ben, engine, issue, issue, '+1')
+      reactions.add(by.ben, engine, issue, issue, 'heart')
+      reactions.add(by.dee, engine, issue, comment, 'eyes')
+
+      var found = reactions.of(by.ada, [again(issue)])[issue.id]
+
+      expect(found.map(@(each) => [each.name, each.count, each.is_mine]))
+          .to_be([
+            ['+1', 2, true],
+            ['heart', 1, false],
+          ])
+      expect(again(issue).reactions).to_be(3)
+      reactions.remove(by.ada, engine, issue, issue, '+1')
+      expect(again(issue).reactions).to_be(2)
+      expect(@{
+        reactions.add(by.ada, engine, issue, issue, 'shrug')
+      }).to_raise_instance_of(Invalid)
+    })
+
+    it('connects parents and children', @{
+      var all = [1, 2, 3].map(@(number) => open('ada', 'Issue ${number}'))
+
+      issue_links.add_child(by.cy, all[0], all[1])
+      issue_links.add_child(by.cy, all[0], all[2])
+      issues.close(by.ada, all[1])
+      issue_links.move_child(by.cy, all[0], all[2], nil)
+
+      var found = issue_links.of(by.dee, all[0])
+
+      expect(found.children.map(@(each) => each.number)).to_be([3, 2])
+      expect(issue_links.of(by.dee, all[1]).above.number).to_be(1)
+      expect(issue_links.progress(by.dee, all)[all[0].id])
+          .to_be({ total: 2, done: 1, percent: 50 })
+      expect(@{
+        issue_links.add_child(by.cy, all[1], all[0])
+      }).to_raise_instance_of(Conflict)
+      expect(@{
+        issue_links.add_child(by.cy, all[0], all[0])
+      }).to_raise_instance_of(Invalid)
+      issue_links.remove_child(by.cy, all[0], all[1])
+      expect(issue_links.of(by.dee, all[1]).above).to_be_nil()
+      expect(events(all[1]))
+          .to_be(['parent_issue_added', 'closed', 'parent_issue_removed'])
+    })
+
+    it('knows what blocks an issue', @{
+      var first = open('ada', 'First')
+      var second = open('ada', 'Second')
+
+      issue_links.add_blocker(by.cy, second, first)
+      expect(issue_links.of(by.ada, second).blocked_by[0].number).to_be(1)
+      expect(find(by.ada, 'is:blocked')).to_be(['Second'])
+      expect(find(by.ada, 'is:blocking')).to_be(['First'])
+      issues.close(by.ada, first)
+      expect(find(by.ada, 'is:blocked')).to_be([])
+      issue_links.remove_blocker(by.cy, second, first)
+      expect(issue_links.of(by.ada, second).blocked_by).to_be([])
+    })
+
+    it('can be a duplicate of another issue', @{
+      var first = open('ada', 'First')
+      var second = open('dee', 'Second')
+
+      issues.close(
+        by.cy,
+        second,
+        nil,
+        issue_links.written_as(by.cy, engine, '#1'),
+      )
+      expect(second.reason).to_be('duplicate')
+      expect(issue_links.of(by.ada, second).duplicate_of.number).to_be(1)
+      expect(events(second)).to_be(['marked_as_duplicate', 'closed'])
+      expect(events(first)).to_be(['duplicate_added'])
+    })
+
+    it('shows where an issue was mentioned', @{
+      var secret = repositories.create(by.ada, { name: 'secret' })
+      var first = open('ada', 'First')
+
+      open('dee', 'Second', { body: 'Like #1 and #1, but not `#1`' })
+      comments.add(by.dee, open('dee', 'Third'), {
+        body: 'See https://git.example.com/ada/engine/issues/1#comment-3.',
+      })
+      issues.create(by.ada, secret, {
+        title: 'Hidden',
+        body: 'From ada/engine#1',
+      })
+
+      expect(events(first))
+          .to_be(['cross-referenced', 'cross-referenced', 'cross-referenced'])
+      expect(events(first, by.dee))
+          .to_be(['cross-referenced', 'cross-referenced'])
+      expect(timeline.read(by.dee, first.id, 0, 1)[0].source.title)
+          .to_be('Second')
+    })
+
+    it('finds issues', @{
+      var first = open('dee', 'Crash on start', { body: 'On Linux, cc @ben' })
+
+      open('ada', 'Add a search', {
+        labels: ['enhancement'],
+        assignees: ['ben'],
+        due_on: '2030-05-01',
+      })
+      comments.add(by.cy, first, { body: 'Also on macOS' })
+      triage.set_labels(by.cy, first, ['bug', 'good first issue'])
+      open('ada', 'Closed one')
+      issues.close(by.ada, issues.numbered(by.ada, engine, 3), 'not_planned')
+
+      for text, wanted in {
+        '': ['Closed one', 'Add a search', 'Crash on start'],
+        'is:open': ['Add a search', 'Crash on start'],
+        'is:closed': ['Closed one'],
+        'state:closed reason:"not planned"': ['Closed one'],
+        'sort:created-asc is:open': ['Crash on start', 'Add a search'],
+        'label:bug': ['Crash on start'],
+        'label:BUG label:"good first issue"': ['Crash on start'],
+        'label:bug,enhancement': ['Add a search', 'Crash on start'],
+        '-label:bug is:open': ['Add a search'],
+        'no:label is:open': [],
+        'no:assignee is:open': ['Crash on start'],
+        'author:dee': ['Crash on start'],
+        'author:@me is:open': ['Add a search'],
+        'author:nobody': [],
+        'assignee:ben': ['Add a search'],
+        'assignee:*': ['Add a search'],
+        'mentions:ben': ['Crash on start'],
+        'commenter:cy': ['Crash on start'],
+        'involves:ben': ['Add a search', 'Crash on start'],
+        'due:<2031-01-01': ['Add a search'],
+        'due:2030-05-02..*': [],
+        'created:<2020-01-01': [],
+        'created:>=@today-1d is:closed': ['Closed one'],
+        'comments:>0': ['Crash on start'],
+        'linux': ['Crash on start'],
+        'MACOS': ['Crash on start'],
+        'macos in:title': [],
+        'crash linux': ['Crash on start'],
+        '"on start"': ['Crash on start'],
+        '"start on"': [],
+        '#2': ['Add a search'],
+        '100%': [],
+      } {
+        expect([text, find(by.ada, text)]).to_be([text, wanted])
+      }
+
+      var all = issue_search.find(
+        by.ada,
+        engine,
+        issue_search.parse('is:open'),
+        1,
+        1,
+      )
+
+      expect([all.total, all.pages, all.open, all.closed]).to_be([2, 2, 2, 1])
+    })
+
+    it('finds issues in all repositories that someone can see', @{
+      var secret = repositories.create(by.ada, { name: 'secret' })
+
+      open('dee', 'Public')
+      issues.create(by.ada, secret, { title: 'Private' })
+
+      def all(context, text) {
+        return issue_search
+            .find(context, nil, issue_search.parse(text), 1, 30)
+            .records
+            .map(@(issue) => issue.repository.path())
+      }
+
+      expect(all(by.ada, '')).to_be(['ada/secret', 'ada/engine'])
+      expect(all(by.dee, '')).to_be(['ada/engine'])
+      expect(all(as_visitor, '')).to_be(['ada/engine'])
+      expect(all(by.ada, 'repo:ada/secret')).to_be(['ada/secret'])
+      expect(all(by.dee, 'repo:ada/secret')).to_be([])
+      expect(all(by.ada, 'user:ada -repo:ada/engine')).to_be(['ada/secret'])
+    })
+
+    it('tells the people who should know', @{
+      watches.set(by.cy, engine, 'all')
+
+      var issue = open('dee', 'Crash', { body: 'Hi @ben and `@ada`' })
+
+      expect(told()).to_be(['ben', 'cy'])
+      expect(notice('ben', issue).reason).to_be('mention')
+      expect(notice('cy', issue).reason).to_be('subscribed')
+      expect(notice('dee', issue)).to_be_nil()
+      comments.add(by.ben, issue, { body: 'Looking' })
+      expect(told()).to_be(['cy', 'dee'])
+      expect(notice('dee', issue).reason).to_be('author')
+      triage.change_assignees(by.cy, issue, ['ada'], [])
+      expect(told()).to_be(['ada'])
+      expect(notice('ada', issue).reason).to_be('assign')
+      issues.close(by.ada, issue)
+      expect(told()).to_be(['ben', 'cy', 'dee'])
+      expect(conn.count('notifications', { account_id: by.cy.actor.id }))
+          .to_be(1)
+    })
+
+    it('tells only people who are newly mentioned after an edit', @{
+      var issue = open('dee', 'Crash', { body: '@ben' })
+
+      told()
+      issues.edit(by.dee, issue, { body: '@ben and @cy' })
+      expect(told()).to_be(['cy'])
+      issues.edit(by.dee, issue, { body: '@ben and @cy!' })
+      expect(told()).to_be([])
+    })
+
+    it('respects unsubscribing, ignoring and blocking', @{
+      var issue = open('dee', 'Crash')
+
+      told()
+      watches.set(by.ben, engine, 'all')
+      watches.set_subscription(by.ben, issue, false)
+      comments.add(by.ada, issue, { body: 'Hm' })
+      expect(told()).to_be(['dee'])
+      expect(watches.standing(by.ben, issue).is_on).to_be_false()
+
+      # A mention starts it again.
+      comments.add(by.ada, issue, { body: '@ben?' })
+      expect(told()).to_be(['ben', 'dee'])
+      expect(watches.standing(by.ben, issue))
+          .to_be({ is_on: true, reason: 'mention' })
+      watches.set(by.ben, engine, 'ignore')
+      comments.add(by.ada, issue, { body: '@ben??' })
+      expect(told()).to_be(['dee'])
+      blocks.add(by.dee, by.dee.actor, by.ben.actor)
+      comments.add(by.ben, issue, { body: 'Hi @dee' })
+      expect(told()).to_be(['ada'])
+    })
+
+    it('tells nobody who lost their access', @{
+      var secret = repositories.create(by.ada, { name: 'secret' })
+
+      collaborators.put(by.ada, secret, by.ben.actor, 'read', by.ada.actor)
+      forget()
+
+      var issue = issues.create(by.ben, secret, { title: 'Hi' })
+
+      finish_jobs(conn, settings)
+      forget()
+      collaborators.remove(by.ada, secret, by.ben.actor)
+      comments.add(by.ada, issue, { body: '@ben @dee' })
+      expect(told()).to_be([])
+      expect(notice('ben', issue)).to_be_nil()
+    })
+
+    it('tells the members of a team and of the teams below it', @{
+      var acme = organizations.create(by.ada, by.ada.actor, { name: 'acme' })
+      var site = repositories.create(by.ada, {
+        owner: acme,
+        name: 'site',
+        visibility: 'public',
+      })
+
+      for name in ['ben', 'cy'] {
+        import ..app.domain.members
+
+        members.put(by.ada, acme, by[name].actor, 'member')
+      }
+
+      var design = teams.create(by.ada, acme, { name: 'Design' })
+      var icons = teams.create(by.ada, acme, { name: 'Icons', above: design })
+
+      teams.add_member(by.ada, design, by.ben.actor, 'member')
+      teams.add_member(by.ada, icons, by.cy.actor, 'member')
+      forget()
+      issues.create(by.ada, site, { title: 'Logo', body: '@acme/design' })
+      expect(told()).to_be(['ben', 'cy'])
+
+      # People outside of the organization can't mention its teams.
+      issues.create(by.dee, site, { title: 'Logo', body: '@acme/design' })
+      expect(told()).to_be([])
+    })
+
+    it('writes emails that belong together', @{
+      var issue = open('dee', 'Crash', { body: 'On **start**, @ben' })
+
+      finish_jobs(conn, settings)
+
+      var first = sent_mail(conn)[0]
+      var headers = conn.model(import_mail()).find_by({ id: first.id }).headers
+
+      expect(first.subject).to_be('[ada/engine] Crash (#1)')
+      expect(first.sender).to_be('dee')
+      expect(first.body_text).to_contain('On **start**, @ben')
+      expect(first.body_text)
+          .to_contain('https://git.example.com/ada/engine/issues/1')
+      expect(first.body_html).to_contain('<strong>start</strong>')
+      expect(first.body_html).to_contain('href="https://git.example.com/ben"')
+      expect(headers['Message-ID']).to_be('<issue-${issue.id}@git.example.com>')
+      expect(headers['List-ID'])
+          .to_be('ada/engine <engine.ada.git.example.com>')
+      expect(headers['Reply-To'])
+          .to_match('/<reply\\+i\\d+-\\d+-[0-9a-f]+@example\\.com>$/')
+      conn.delete('mails')
+      comments.add(by.ben, issue, { body: 'Fixed', then: 'close' })
+      finish_jobs(conn, settings)
+
+      var second = sent_mail(conn)[0]
+
+      headers = conn.model(import_mail()).find_by({ id: second.id }).headers
+      expect(second.subject).to_be('Re: [ada/engine] Crash (#1)')
+      expect(second.body_text).to_contain('Closed #1 as completed.')
+      expect(headers['In-Reply-To'])
+          .to_be('<issue-${issue.id}@git.example.com>')
+
+      # The link in the email works without signing in.
+      var token = headers['List-Unsubscribe'].match(
+        '/unsubscribe\\/([^>]+)>/',
+      )[1]
+
+      notifications.unsubscribe_with(as_visitor, token, true)
+      expect(watches.standing(by.dee, issue).is_on).to_be_false()
+      expect(@{
+        notifications.unsubscribe_with(as_visitor, token + '0', true)
+      }).to_raise_instance_of(NotFound)
+    })
+
+    def import_mail() {
+      import ..app.mail { Mail }
+
+      return Mail
+    }
+
+    it('closes issues from commits and tells everyone once', @{
+      var issue = open('dee', 'Crash')
+      var other = open('dee', 'Other')
+
+      told()
+
+      def commit(message, branch, name) {
+        edits.commit(by[name], engine, {
+          branch,
+          changes: [
+            { path: '${message.length()}.txt', content: message.to_bytes() },
+          ],
+          message,
+        })
+      }
+
+      edits.create_branch(by.ben, engine, { name: 'fix', from: 'main' })
+      commit('Fixes #1 for good', 'fix', 'ben')
+      expect(told()).to_be([])
+      expect(again(issue).state).to_be('open')
+      expect(events(issue)).to_be(['referenced'])
+
+      # The same commit in the default branch.
+      var tip = git_tip('fix')
+
+      edits.update_ref(by.ben, engine, 'refs/heads/main', tip, false)
+      expect(told()).to_be(['dee'])
+      expect(again(issue).state).to_be('closed')
+      expect(events(issue)).to_be(['referenced', 'closed'])
+      expect(timeline.read(by.ada, issue.id, 1, 1)[0].details.commit).to_be(tip)
+      expect(notice('dee', issue).reason).to_be('author')
+
+      # A reopened issue isn't closed by the same commit again.
+      issues.reopen(by.dee, issue)
+      edits.create_branch(by.ben, engine, { name: 'again', from: 'fix' })
+      told()
+      expect(again(issue).state).to_be('open')
+      commit('Mention #2', 'main', 'ben')
+      expect(told()).to_be([])
+      expect(again(other).state).to_be('open')
+    })
+
+    def git_tip(branch) {
+      import ..app.git.refs
+      import ..app.git.store
+
+      return refs.branch(store.path_of(settings, engine.id), branch).commit
+    }
+
+    it("doesn't close issues elsewhere without access", @{
+      var mine = repositories.create(by.dee, { name: 'mine', readme: true })
+      var issue = open('ada', 'Crash')
+      var own = open('dee', 'Own')
+
+      edits.commit(by.dee, mine, {
+        branch: 'main',
+        changes: [
+          { path: 'a.txt', content: 'a'.to_bytes() },
+        ],
+        message: 'Try\n\nFixes ada/engine#1, closes https://git.example.com/ada/engine/issues/2.',
+      })
+      told()
+      expect(again(issue).state).to_be('open')
+      expect(again(own).state).to_be('closed')
+      expect(events(issue, by.dee)).to_be(['referenced'])
+
+      # The other repository is private.
+      expect(events(issue, by.ben)).to_be([])
+    })
+
+    it('tells people who watch releases', @{
+      watches.set(by.cy, engine, 'custom', ['releases'])
+      watches.set(by.dee, engine, 'custom', ['issues'])
+      releases.create(by.ada, engine, { tag: 'v1.0', notes: 'All **new**' })
+      expect(told()).to_be(['cy'])
+
+      var found = notifications.listed(by.cy, {}).records[0]
+
+      expect(found.title()).to_be('v1.0')
+      expect(found.path()).to_be('/ada/engine/releases/tag/v1.0')
+    })
+
+    it('keeps an inbox', @{
+      var first = open('dee', 'One', { body: '@ben' })
+
+      told()
+      os.sleep(0.002)
+
+      var second = open('dee', 'Two', { body: '@ben' })
+
+      told()
+
+      def titles(given) {
+        return notifications
+            .listed(by.ben, given)
+            .records
+            .map(@(each) => each.title())
+      }
+
+      expect(notifications.count_unread(by.ben)).to_be(2)
+      expect(titles({})).to_be(['Two', 'One'])
+      expect(titles({ filter: 'assigned' })).to_be([])
+      expect(titles({ filter: 'mentioned', repository: engine }))
+          .to_be(['Two', 'One'])
+      expect(
+        notifications
+            .by_repository(by.ben)
+            .map(@(each) => [each.repository.name, each.count]),
+      )
+          .to_be([
+            ['engine', 2],
+          ])
+      notifications.mark_seen(by.ben, 'issue:${first.id}')
+      expect(titles({ view: 'unread' })).to_be(['Two'])
+
+      var ids = notifications.listed(by.ben, {}).records.map(@(each) => each.id)
+
+      notifications.change(by.ben, ids, 'save')
+      notifications.change(by.ben, [ids[0]], 'done')
+
+      # The ones of someone else stay as they are.
+      notifications.change(by.dee, ids, 'done')
+      expect(titles({})).to_be(['One'])
+      expect(titles({ view: 'done' })).to_be(['Two'])
+      expect(titles({ view: 'saved' })).to_be(['Two', 'One'])
+
+      # A new comment brings it back.
+      comments.add(by.dee, second, { body: 'More' })
+      told()
+      expect(titles({})).to_be(['Two', 'One'])
+      notifications.change_all(by.ben, 'done')
+      expect(titles({})).to_be([])
+    })
+
+    it('sends no emails to people who turned them off', @{
+      notifications.change_settings(by.ben, { mail_participating: false })
+      notifications.change_settings(by.dee, { mail_own: true })
+
+      var issue = open('dee', 'One', { body: '@ben' })
+
+      expect(told()).to_be(['dee'])
+      expect(notice('ben', issue).reason).to_be('mention')
+      expect(notice('dee', issue)).to_be_nil()
+    })
+
+    it('keeps blocked users away', @{
+      var issue = open('dee', 'One')
+
+      blocks.add(by.ada, by.ada.actor, by.dee.actor)
+
+      for action in [
+        @{
+          open('dee', 'Two')
+        },
+        @{
+          comments.add(by.dee, issue, { body: 'Hi' })
+        },
+        @{
+          issues.close(by.dee, issue)
+        },
+        @{
+          reactions.add(by.dee, engine, issue, issue, '+1')
+        },
+      ] {
+        expect(action).to_raise_instance_of(Forbidden)
+      }
+
+      blocks.remove(by.ada, by.ada.actor, by.dee.actor)
+      comments.add(by.dee, issue, { body: 'Hi' })
+    })
+
+    it('saves replies and searches', @{
+      var reply = saved_replies.add(by.ben, {
+        title: 'Thanks',
+        body: 'Thank you!',
+      })
+
+      saved_replies.edit(by.ben, reply.id, { title: 'Bye', body: 'Bye!' })
+      expect(saved_replies.all(by.ben).map(@(each) => each.title))
+          .to_be(['Bye'])
+      expect(@{
+        saved_replies.delete(by.ada, reply.id)
+      }).to_raise_instance_of(NotFound)
+
+      var search = saved_searches.add(by.ben, engine, {
+        name: 'Bugs',
+        query: 'is:open label:bug',
+      })
+
+      expect(saved_searches.all(by.ben, engine).length()).to_be(1)
+      expect(saved_searches.all(by.ben).length()).to_be(0)
+      saved_searches.delete(by.ben, engine, search.id)
+      expect(saved_searches.all(by.ben, engine)).to_be([])
+    })
+  })
+}
+
+describe('Dates', @{
+  it('are read from forms', @{
+    for text, wanted in {
+      '2026-12-31': '2026-12-31',
+      ' 2024-02-29 ': '2024-02-29',
+      '2025-02-29': nil,
+      '2026-13-01': nil,
+      '31.12.2026': nil,
+      '2026-12-31T23:59:59Z': '2026-12-31',
+    } {
+      expect(dates.read(text)).to_be(wanted)
+    }
+
+    expect(dates.of(dates.start_of('2026-03-01'))).to_be('2026-03-01')
+    expect(dates.written('2026-03-01')).to_be('1 March 2026')
+  })
+})

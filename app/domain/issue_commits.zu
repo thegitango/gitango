@@ -1,0 +1,153 @@
+/**
+ * @module app.domain.issue_commits
+ *
+ * Issues that pushed commits mention or close, such as with `Fixes #12` in the
+ * message.
+ *
+ * A commit can be pushed several times, for example when its branch is merged.
+ * Each one is only added once to the timeline of an issue, and closes it only
+ * once.
+ */
+
+import ..db
+import ..git.commits
+import ..git.refs
+import ..git.store
+import .accounts
+import .issues
+import .notices
+import .references
+import .timeline
+
+var _BRANCHES = 'refs/heads/'
+
+# How many commits of a push are read, and how many branches are compared with a
+# new one.
+var _MOST = 1000
+var _MOST_BRANCHES = 500
+
+# How much of a commit's message an event keeps.
+var _LONGEST = 200
+
+/**
+ * Adds references to the issues that the commits of a push mention, and closes
+ * the ones they name with a closing word. Only commits in the default branch
+ * close issues.
+ *
+ * @param JobContext context
+ * @param Repository repository
+ * @param Push push
+ */
+def process(context, repository, push) {
+  var folder = store.path_of(context.config, repository.id)
+  var actor = push.account_id == nil
+      ? nil
+      : accounts.find(context, push.account_id)
+  var as_actor = context.acting(actor)
+  var home = _BRANCHES + repository.default_branch
+
+  for change in push.refs {
+    if !change.ref.starts_with(_BRANCHES) or change.after == store.NOTHING {
+      continue
+    }
+
+    var is_home = change.ref == home
+
+    for commit in _new_commits(folder, change) {
+      _read(as_actor, repository, commit, is_home)
+    }
+
+    context.renew()
+  }
+}
+
+# The commits that a push added to a branch, with the oldest first.
+def _new_commits(folder, change) {
+  var known = change.before == store.NOTHING
+      ? refs
+            .branches(folder)
+            .filter(@(branch) => _BRANCHES + branch.name != change.ref)
+            .take(_MOST_BRANCHES)
+            .map(@(branch) => branch.commit)
+      : [change.before]
+
+  # A later push may have removed them.
+  var found = refs.full_ids(folder, [change.after] + known)
+
+  if found[0] == nil {
+    return []
+  }
+
+  return commits
+      .log(
+        folder,
+        [change.after],
+        { 'not': found[1,].compact().unique(), limit: _MOST },
+      )
+      .commits
+      .reverse()
+}
+
+def _read(context, repository, commit, is_home) {
+  var entries = references.read_plain(context, commit.message()).issues
+
+  if entries.is_empty() {
+    return
+  }
+
+  var details = {
+    commit: commit.id,
+    message: commit.subject[0, commit.subject.length().min(_LONGEST)],
+    repository_id: repository.id,
+  }
+
+  for position, target in references.issues_of(context, repository, entries) {
+    if target == nil {
+      continue
+    }
+
+    db.write(context.db, @(_conn) {
+      timeline.add(context, target.id, 'referenced', details, {
+        key: 'commit:${commit.id}',
+      })
+
+      if is_home and entries[position].is_closing {
+        _close(context, repository, target, commit, details)
+      }
+    })
+  }
+}
+
+# Closes an issue, unless the same commit has closed it before.
+def _close(context, repository, target, commit, details) {
+  var key = 'close:${commit.id}'
+
+  if target.kind != 'issue' or
+      target.state != 'open' or
+      context.db.count('timeline_events', {
+            issue_id: target.id,
+            source_key: key,
+          }) >
+          0 {
+    return
+  }
+
+  var issue = issues.by_id(context, target.id)
+
+  # A push needs write access, so it can close issues of the same repository.
+  # For another one, the rules are the same as on the website.
+  if issue.repository_id != repository.id and
+      !issues.rights(context, issue.repository, issue).close {
+    return
+  }
+
+  if issue.repository.is_archived() {
+    return
+  }
+
+  if issues.set_state(context, issue, 'closed', 'completed', details, key) {
+    notices.send_later(context, 'closed', issue, {
+      commit: { path: repository.path(), id: commit.id },
+    })
+  }
+}

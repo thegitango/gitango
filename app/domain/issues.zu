@@ -1,0 +1,949 @@
+/**
+ * @module app.domain.issues
+ *
+ * Issues: opening, editing, closing, locking, pinning and deleting them.
+ *
+ * Pull requests share the table and the numbers, so their comments, labels and
+ * notifications work the same way.
+ */
+
+import sql.model { Definition, Model }
+
+import ..db
+import ..errors { Conflict, Forbidden, Invalid, NotFound, SignInNeeded }
+import .access
+import .accounts { Account }
+import .audit
+import .blocks
+import .checks { Checks }
+import .limits
+import .milestones { Milestone }
+import .notices
+import .references
+import .references { Redirect }
+import .repositories { Repository }
+import .texts
+import .timeline
+import .triage
+import .watches
+
+/**
+ * An issue or a pull request.
+ */
+class Issue < Model {
+  var id
+  var repository_id
+
+  # `issue` or `pull`.
+  var kind = 'issue'
+  var number
+  var title
+  var body
+  var author_id
+
+  # `open` or `closed`.
+  var state = 'open'
+
+  # `completed`, `not_planned` or `duplicate` for a closed issue, and `reopened`
+  # for one that was opened again.
+  var reason
+  var milestone_id
+
+  # A date such as `2026-12-31`.
+  var due_on
+
+  # The number of comments and reactions.
+  var comments = 0
+  var reactions = 0
+  var locked_at
+  var lock_reason
+  var pinned_at
+  var closed_at
+  var closed_by
+  var edited_at
+  var created_at
+  var updated_at
+
+  /**
+   * @type Repository
+   */
+  var repository
+
+  /**
+   * `nil` if the account was deleted.
+   * @type ?Account
+   */
+  var author
+
+  /**
+   * @type ?Milestone
+   */
+  var milestone
+
+  /**
+   * The labels, as `{ id, name, color, description }`. Set by `add_details()`.
+   * @type list
+   */
+  var labels = []
+
+  /**
+   * The accounts of the assignees. Set by `add_details()`.
+   * @type list
+   */
+  var assignees = []
+
+  static define(model: Definition) {
+    model.table('issues')
+    model.transient(['labels', 'assignees'])
+    model.belongs_to('repository', Repository)
+    model.belongs_to('author', Account, { foreign_key: 'author_id' })
+    model.belongs_to('milestone', Milestone)
+  }
+
+  /**
+   * @returns bool
+   */
+  is_open() {
+    return self.state == 'open'
+  }
+
+  /**
+   * @returns bool
+   */
+  is_locked() {
+    return self.locked_at != nil
+  }
+
+  /**
+   * @returns bool
+   */
+  is_pinned() {
+    return self.pinned_at != nil
+  }
+
+  /**
+   * The path of its page.
+   *
+   * @returns string
+   */
+  path() {
+    return references.path_to(self.repository.path(), self.kind, self.number)
+  }
+
+  /**
+   * The column and ID that other tables refer to it with.
+   *
+   * @returns dict
+   */
+  own_key() {
+    return { issue_id: self.id }
+  }
+}
+
+/**
+ * Why an issue can be closed, and what each reason means.
+ *
+ * @type dict
+ */
+var REASONS = {
+  completed: 'Done, closed, fixed, resolved',
+  not_planned: "Won't fix, can't repro, stale",
+  duplicate: 'Duplicate of another issue',
+}
+
+/**
+ * Why a conversation can be locked.
+ *
+ * @type dict
+ */
+var LOCK_REASONS = {
+  off_topic: 'Off topic',
+  too_heated: 'Too heated',
+  resolved: 'Resolved',
+  spam: 'Spam',
+}
+
+/**
+ * How many issues can be pinned.
+ *
+ * @type number
+ */
+var MOST_PINNED = 3
+
+# How many issues and comments someone can write per hour.
+var _PER_HOUR = 300
+
+# The access level for each right, and the rights that authors have without it.
+var _NEEDS = {
+  comment: 'read',
+  close: 'triage',
+  triage: 'triage',
+  edit: 'write',
+  moderate: 'write',
+  delete: 'admin',
+}
+var _AUTHORS = ['close', 'edit']
+
+/**
+ * Raises an error if issues are turned off for a repository.
+ *
+ * @param Repository repository
+ * @throws NotFound
+ */
+def check_enabled(repository) {
+  if !repository.has_issues {
+    raise NotFound('Issues are turned off for this repository.')
+  }
+}
+
+/**
+ * What the current user can do with an issue.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param ?Issue issue: `nil` for a new one
+ * @returns dict: `comment`, `close`, to close and open it again, `triage`, to
+ *    change labels, assignees and milestones, `edit`, to change the text,
+ *    `moderate`, to lock, hide and transfer, `delete`, and `is_blocked`
+ */
+def rights(context, repository, issue) {
+  var actor = context.actor
+  var level = actor == nil or repository.is_archived()
+      ? nil
+      : access.level_of(context, repository)
+  var found = { is_blocked: false }
+
+  # Someone with access to the issues can't be blocked by their authors.
+  if level == 'read' {
+    found.is_blocked = blocks.has_blocked(context, [
+      repository.owner_id,
+      issue == nil ? nil : issue.author_id,
+    ], actor.id)
+  }
+
+  var is_author = level != nil and
+      issue != nil and
+      issue.author_id == actor.id and
+      !found.is_blocked
+
+  for right, least in _NEEDS {
+    found[right] = access.includes(level, least) or
+        (is_author and _AUTHORS.contains(right))
+  }
+
+  if found.is_blocked or
+      (issue != nil and issue.is_locked() and !found.moderate) {
+    found.comment = false
+  }
+
+  return found
+}
+
+/**
+ * Raises an error unless the current user has a right.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param ?Issue issue
+ * @param string right: one of the names in `rights()`
+ * @throws NotFound
+ * @throws Forbidden
+ * @throws Conflict
+ */
+def check(context, repository, issue, right: string) {
+  access.check_visible(context, repository)
+
+  if context.actor == nil {
+    raise SignInNeeded()
+  }
+
+  if repository.is_archived() {
+    raise Conflict('This repository is archived and read only.')
+  }
+
+  var found = rights(context, repository, issue)
+
+  if found[right] {
+    return
+  }
+
+  if found.is_blocked {
+    raise Forbidden("You can't do this because you've been blocked.")
+  }
+
+  # Explains the level that's missing.
+  access.check(context, repository, _NEEDS[right])
+
+  raise Forbidden(
+    'This conversation is locked. Only people with write access can comment.',
+  )
+}
+
+/**
+ * Counts an issue or a comment against the limit of the current user.
+ *
+ * @param Context context
+ */
+def take_from_limit(context) {
+  limits.take(
+    context,
+    'issues and comments by ${context.actor.id}',
+    _PER_HOUR,
+    3600,
+  )
+}
+
+# All issues and pull requests, with what their pages need.
+def _all(context) {
+  return context.db.model(Issue).include(['author', 'milestone'])
+}
+
+/**
+ * Finds an issue or a pull request by its ID, without checking permissions.
+ *
+ * @param Context context
+ * @param number id
+ * @returns ?Issue
+ */
+def by_id(context, id: number) {
+  return _all(context).include('repository.owner').find_by({ id })
+}
+
+/**
+ * Finds an issue by its number.
+ *
+ * @param Context context
+ * @param Repository repository: which the current user can see
+ * @param number number
+ * @param ?string kind: `issue` or `pull`, or `nil` for both
+ * @returns Issue: with its labels and assignees
+ * @throws NotFound
+ */
+def numbered(context, repository, number: number, kind: ?string) {
+  var found = _all(context).where({ repository_id: repository.id, number })
+
+  if kind != nil {
+    found = found.where({ kind })
+  }
+
+  var issue = found.first()
+
+  if issue == nil {
+    raise NotFound('Issue not found.')
+  }
+
+  issue.repository = repository
+  add_details(context, [issue])
+
+  return issue
+}
+
+/**
+ * Finds an issue that was moved to another repository.
+ *
+ * @param Context context
+ * @param Repository repository: the old one
+ * @param number number
+ * @returns ?Issue: `nil` if there's none or the current user can't see it
+ */
+def moved(context, repository, number: number) {
+  var redirect = context.db.model(Redirect).find_by({
+    repository_id: repository.id,
+    number,
+  })
+  var issue = redirect == nil ? nil : by_id(context, redirect.issue_id)
+
+  return issue == nil or
+          issue.repository.is_deleted() or
+          !access.can(context, issue.repository, 'read')
+      ? nil
+      : issue
+}
+
+/**
+ * Sets the labels and assignees of several issues.
+ *
+ * @param Context context
+ * @param list issues
+ */
+def add_details(context, issues: list) {
+  import .labels
+
+  var by_issue = labels.on(context, issues)
+  var people = triage.assignees_of(context, issues)
+
+  for issue in issues {
+    issue.labels = by_issue[issue.id]
+    issue.assignees = people[issue.id]
+  }
+}
+
+/**
+ * The number of open issues in a repository.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string kind: `issue` or `pull`
+ * @returns number
+ */
+def count_open(context, repository, kind: string) {
+  return context.db.count('issues', {
+    repository_id: repository.id,
+    kind,
+    state: 'open',
+  })
+}
+
+/**
+ * Takes the next number of a repository. Call this in `db.write()`.
+ *
+ * @param Connection conn
+ * @param number repository_id
+ * @returns number
+ */
+def next_number(conn, repository_id: number) {
+  # The update comes first, so it locks the row for other transactions.
+  conn.exec(
+    'update repositories set next_number = next_number + 1 where id = ?',
+    [repository_id],
+  )
+
+  return conn.fetch_value('select next_number from repositories where id = ?', [
+        repository_id,
+      ]) -
+      1
+}
+
+# Reads the fields that are in `given`.
+def _read(given, is_new) {
+  var checks = Checks(given)
+  var values = {}
+
+  if is_new or given.contains('title') {
+    values['title'] = checks.line('title', 'The title', 255, 'Enter a title.')
+  }
+
+  if is_new or given.contains('body') {
+    values['body'] = texts.read(checks, 'body', 'The description')
+  }
+
+  checks.done()
+
+  return values
+}
+
+/**
+ * Opens an issue.
+ *
+ * People without triage access can't choose labels, assignees, a milestone or a
+ * due date. These are ignored, as on GitHub. The ones of an issue form always
+ * apply.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param dict given: `title`, `body`, `labels`, a list of names, `assignees`, a
+ *    list of usernames, `milestone`, a number, `due_on`, and `form`, the `labels`
+ *    and `assignees` of the issue form
+ * @returns Issue
+ * @throws Invalid
+ */
+def create(context, repository, given: dict) {
+  check(context, repository, nil, 'comment')
+  check_enabled(repository)
+
+  var values = _read(given, true)
+  var can_triage = rights(context, repository).triage
+  var chosen = triage.read_for_new(context, repository, given, can_triage)
+
+  take_from_limit(context)
+
+  var now = db.now_ms()
+
+  values.extend({
+    repository_id: repository.id,
+    kind: 'issue',
+    author_id: context.actor.id,
+    state: 'open',
+    created_at: now,
+    updated_at: now,
+  })
+
+  return db.write(context.db, @(conn) {
+    values['number'] = next_number(conn, repository.id)
+
+    var issue = conn.model(Issue).create(values)
+
+    issue.repository = repository
+    issue.author = context.actor
+    triage.apply_to_new(context, issue, chosen)
+    watches.subscribe(conn, issue.id, context.actor.id, 'author')
+    refer(context, issue, issue.body)
+    notices.send_later(context, 'opened', issue)
+
+    return issue
+  })
+}
+
+/**
+ * Records who and what a text mentions: people, so searches find it, and other
+ * issues, which get an event in their timeline. Each issue gets only one event
+ * for all texts of the same issue. Call this in `db.write()`.
+ *
+ * @param Context context
+ * @param Issue issue: the one with the text
+ * @param ?string text
+ */
+def refer(context, issue, text: ?string) {
+  var found = references.read(context, text)
+
+  for account in references.people_of(context, found.people) {
+    db.add_if_missing(context.db, 'issue_mentions', {
+      issue_id: issue.id,
+      account_id: account.id,
+    })
+  }
+
+  for target in references.issues_of(context, issue.repository, found.issues) {
+    if target != nil and target.id != issue.id {
+      timeline.add(context, target.id, 'cross-referenced', nil, {
+        source_id: issue.id,
+        key: 'issue:${issue.id}',
+      })
+    }
+  }
+}
+
+/**
+ * Changes the title and the text. Missing fields stay unchanged.
+ *
+ * @param Context context
+ * @param Issue issue
+ * @param dict given: `title` and `body`
+ * @throws Invalid
+ */
+def edit(context, issue, given: dict) {
+  check(context, issue.repository, issue, 'edit')
+
+  var values = _read(given, false)
+
+  for name in values.keys() {
+    if getprop(issue, name) == values[name] {
+      values.remove(name)
+    }
+  }
+
+  if values.is_empty() {
+    return
+  }
+
+  var now = db.now_ms()
+  var before = { title: issue.title, body: issue.body }
+
+  values['updated_at'] = now
+
+  db.write(context.db, @(conn) {
+    if values.contains('body') {
+      texts.keep_version(context, issue)
+      values['edited_at'] = now
+    }
+
+    db.change(conn, issue, values)
+
+    if values.contains('title') {
+      timeline.add(context, issue.id, 'renamed', {
+        before: before.title,
+        after: issue.title,
+      })
+    }
+
+    if values.contains('body') {
+      refer(context, issue, issue.body)
+      notices.send_later(context, 'edited', issue, { before: before.body })
+    }
+  })
+}
+
+/**
+ * Checks or unchecks a task in the description.
+ *
+ * @param Context context
+ * @param Issue issue
+ * @param number position: the number of the task, starting at 0
+ * @param bool is_done
+ * @throws Conflict if there's no such task
+ */
+def set_task(context, issue, position: number, is_done: bool) {
+  check(context, issue.repository, issue, 'edit')
+  db.write(context.db, @(conn) {
+    refresh(conn, issue)
+
+    var body = texts.with_task(
+      issue.body == nil ? '' : issue.body,
+      position,
+      is_done,
+    )
+    var now = db.now_ms()
+
+    if body != issue.body {
+      texts.keep_version(context, issue)
+      db.change(conn, issue, { body, edited_at: now, updated_at: now })
+    }
+  })
+}
+
+/**
+ * Reads an issue again, because someone else may have changed it, and keeps its
+ * repository and author.
+ *
+ * @param Connection conn
+ * @param Issue issue
+ */
+def refresh(conn, issue) {
+  var repository = issue.repository
+  var author = issue.author
+
+  issue.reload(conn)
+  issue.repository = repository
+  issue.author = author
+
+  if issue.milestone_id != nil {
+    issue.load(conn, 'milestone')
+  }
+}
+
+/**
+ * Changes when an issue was last updated.
+ *
+ * @param Connection conn
+ * @param Issue issue
+ */
+def touch(conn, issue) {
+  db.change(conn, issue, { updated_at: db.now_ms() })
+}
+
+/**
+ * Closes or opens an issue. Doesn't check permissions and sends no notifications.
+ * Call this in `db.write()`.
+ *
+ * @param Context context
+ * @param Issue issue
+ * @param string state: `open` or `closed`
+ * @param ?string reason: one of `REASONS`
+ * @param ?dict details: more details for the timeline, such as the commit
+ * @param ?string key: as in `timeline.add()`
+ * @returns bool: `false` if it already had this state
+ */
+def set_state(
+  context,
+  issue,
+  state: string,
+  reason: ?string,
+  details: ?dict,
+  key: ?string,
+) {
+  var now = db.now_ms()
+  var is_closed = state == 'closed'
+  var why = is_closed ? (reason == nil ? 'completed' : reason) : 'reopened'
+  var values = {
+    state,
+    reason: why,
+    closed_at: is_closed ? now : nil,
+    closed_by: is_closed and context.actor != nil ? context.actor.id : nil,
+    updated_at: now,
+  }
+
+  # Someone else may have closed it at the same time.
+  if context.db.update('issues', values, {
+        id: issue.id,
+        state: is_closed ? 'open' : 'closed',
+      }) ==
+      0 {
+    refresh(context.db, issue)
+
+    return false
+  }
+
+  refresh(context.db, issue)
+
+  var noted = details == nil ? {} : details.clone()
+
+  if is_closed {
+    noted['reason'] = why
+  }
+
+  timeline.add(context, issue.id, is_closed ? 'closed' : 'reopened', noted, {
+    key,
+  })
+
+  return true
+}
+
+def _check_reason(reason) {
+  if reason != nil and !REASONS.contains(reason) {
+    raise Invalid('Select a reason.', 'reason')
+  }
+}
+
+/**
+ * Closes an issue.
+ *
+ * @param Context context
+ * @param Issue issue
+ * @param ?string reason: one of `REASONS`, by default `completed`
+ * @param ?Issue original: the issue it's a duplicate of
+ * @throws Invalid
+ */
+def close(context, issue, reason: ?string, original) {
+  check(context, issue.repository, issue, 'close')
+  _check_reason(reason)
+
+  db.write(context.db, @(conn) {
+    if original != nil {
+      import .issue_links
+
+      issue_links.mark_duplicate(context, issue, original)
+    }
+
+    if set_state(
+      context,
+      issue,
+      'closed',
+      original == nil ? reason : 'duplicate',
+    ) {
+      notices.send_later(context, 'closed', issue)
+    } else if reason != nil and issue.reason != reason {
+      db.change(conn, issue, { reason, updated_at: db.now_ms() })
+      timeline.add(context, issue.id, 'closed', { reason })
+    }
+  })
+}
+
+/**
+ * Opens a closed issue again.
+ *
+ * @param Context context
+ * @param Issue issue
+ */
+def reopen(context, issue) {
+  check(context, issue.repository, issue, 'close')
+
+  db.write(context.db, @(_conn) {
+    if set_state(context, issue, 'open') {
+      notices.send_later(context, 'reopened', issue)
+    }
+  })
+}
+
+/**
+ * Locks a conversation. Only people with write access can comment then.
+ *
+ * @param Context context
+ * @param Issue issue
+ * @param ?string reason: one of `LOCK_REASONS`
+ * @throws Invalid
+ */
+def lock(context, issue, reason: ?string) {
+  check(context, issue.repository, issue, 'moderate')
+
+  if reason != nil and !LOCK_REASONS.contains(reason) {
+    raise Invalid('Select a reason.', 'reason')
+  }
+
+  if issue.is_locked() {
+    return
+  }
+
+  db.write(context.db, @(conn) {
+    db.change(conn, issue, { locked_at: db.now_ms(), lock_reason: reason })
+    timeline.add(context, issue.id, 'locked', { reason })
+  })
+}
+
+/**
+ * Unlocks a conversation.
+ *
+ * @param Context context
+ * @param Issue issue
+ */
+def unlock(context, issue) {
+  check(context, issue.repository, issue, 'moderate')
+
+  if !issue.is_locked() {
+    return
+  }
+
+  db.write(context.db, @(conn) {
+    db.change(conn, issue, { locked_at: nil, lock_reason: nil })
+    timeline.add(context, issue.id, 'unlocked')
+  })
+}
+
+/**
+ * The pinned issues of a repository.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns list
+ */
+def pinned(context, repository) {
+  var found = _all(context)
+      .where({ repository_id: repository.id, kind: 'issue' })
+      .where('pinned_at is not null')
+      .order('pinned_at')
+      .all()
+
+  for issue in found {
+    issue.repository = repository
+  }
+
+  return found
+}
+
+/**
+ * Pins an issue to the top of the list.
+ *
+ * @param Context context
+ * @param Issue issue
+ * @throws Conflict if too many issues are pinned
+ */
+def pin(context, issue) {
+  check(context, issue.repository, issue, 'triage')
+
+  if issue.is_pinned() {
+    return
+  }
+
+  db.write(context.db, @(conn) {
+    if pinned(context, issue.repository).length() >= MOST_PINNED {
+      raise Conflict(
+        'You can pin up to ${MOST_PINNED} issues. Unpin another one first.',
+      )
+    }
+
+    db.change(conn, issue, { pinned_at: db.now_ms() })
+    timeline.add(context, issue.id, 'pinned')
+  })
+}
+
+/**
+ * Unpins an issue.
+ *
+ * @param Context context
+ * @param Issue issue
+ */
+def unpin(context, issue) {
+  check(context, issue.repository, issue, 'triage')
+
+  if !issue.is_pinned() {
+    return
+  }
+
+  db.write(context.db, @(conn) {
+    db.change(conn, issue, { pinned_at: nil })
+    timeline.add(context, issue.id, 'unpinned')
+  })
+}
+
+/**
+ * Deletes an issue with its comments.
+ *
+ * @param Context context
+ * @param Issue issue
+ */
+def delete(context, issue) {
+  check(context, issue.repository, issue, 'delete')
+
+  db.write(context.db, @(conn) {
+    issue.delete(conn)
+    audit.record(context, 'issue.delete', issue.repository.owner, {
+      issue: '${issue.repository.path()}#${issue.number}',
+      title: issue.title,
+    })
+  })
+}
+
+/**
+ * The repositories that an issue can be moved to: other ones of the same owner.
+ * A private repository can't move issues to one that more people can see.
+ *
+ * @param Context context
+ * @param Issue issue
+ * @returns list
+ */
+def possible_homes(context, issue) {
+  import .repositories
+
+  var home = issue.repository
+  var found = repositories
+      .listed(context, { owner: home.owner, order: 'name', size: 500 })
+      .records
+      .filter(
+        @(each) => each.id != home.id and
+            each.has_issues and
+            !each.is_archived() and
+            (home.visibility != 'private' or each.visibility == 'private') and
+            (home.visibility != 'internal' or each.visibility != 'public'),
+      )
+  var levels = access.levels_of(context, found)
+
+  return found.filter(
+    @(_each, position) => access.includes(levels[position], 'write'),
+  )
+}
+
+/**
+ * Moves an issue to another repository of the same owner. The old address
+ * redirects to the new one. Labels and the milestone stay if the other
+ * repository has ones with the same name.
+ *
+ * @param Context context
+ * @param Issue issue
+ * @param Repository target
+ * @throws Invalid if it can't be moved there
+ */
+def transfer(context, issue, target) {
+  check(context, issue.repository, issue, 'moderate')
+
+  if issue.kind != 'issue' or
+      !possible_homes(context, issue).some(@(each) => each.id == target.id) {
+    raise Invalid("This issue can't be moved there.", 'repository')
+  }
+
+  var before = issue.repository
+  var number = issue.number
+
+  db.write(context.db, @(conn) {
+    triage.prepare_move(context, issue, target)
+
+    # Saving copies the key of the loaded repository.
+    issue.repository = target
+    db.change(conn, issue, {
+      repository_id: target.id,
+      number: next_number(conn, target.id),
+      pinned_at: nil,
+      updated_at: db.now_ms(),
+    })
+    conn.insert_many('issue_redirects', [
+      { repository_id: before.id, number, issue_id: issue.id },
+    ])
+    conn.update(
+      'notifications',
+      { repository_id: target.id },
+      { issue_id: issue.id },
+    )
+
+    import .uploads
+
+    uploads.move(context, issue, before, target)
+    timeline.add(context, issue.id, 'transferred', {
+      from: before.path(),
+      number,
+      repository_id: before.id,
+    })
+    audit.record(context, 'issue.transfer', target.owner, {
+      before: '${before.path()}#${number}',
+      issue: '${target.path()}#${issue.number}',
+    })
+  })
+  add_details(context, [issue])
+}

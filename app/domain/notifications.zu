@@ -1,0 +1,470 @@
+/**
+ * @module app.domain.notifications
+ *
+ * The notifications of the current user, and their notification settings.
+ *
+ * There's one notification for each issue or release. A new comment marks it as
+ * unread again.
+ */
+
+import sql.model { Definition, Model }
+
+import ..db
+import ..errors { Invalid, NotFound, SignInNeeded }
+import .access
+import .issues { Issue }
+import .notices
+import .releases { Release }
+import .repositories { Repository }
+import .watches
+
+/**
+ * A notification.
+ */
+class Notification < Model {
+  var id
+  var account_id
+  var repository_id
+
+  # What it's about, such as `issue:12`.
+  var subject
+  var issue_id
+  var release_id
+
+  # The latest comment.
+  var comment_id
+
+  # Why they got it, such as `mention`.
+  var reason
+  var is_unread = true
+  var is_done = false
+  var saved_at
+  var read_at
+  var updated_at
+
+  /**
+   * @type Repository
+   */
+  var repository
+
+  /**
+   * @type ?Issue
+   */
+  var issue
+
+  /**
+   * @type ?Release
+   */
+  var release
+
+  static define(model: Definition) {
+    model.table('notifications')
+    model.cast('is_unread', 'bool')
+    model.cast('is_done', 'bool')
+    model.belongs_to('repository', Repository)
+    model.belongs_to('issue', Issue)
+    model.belongs_to('release', Release)
+  }
+
+  /**
+   * The title of the issue or release.
+   *
+   * @returns string
+   */
+  title() {
+    if self.issue != nil {
+      return self.issue.title
+    }
+
+    return self.release.title == nil ? self.release.tag : self.release.title
+  }
+
+  /**
+   * The path of the page it's about, at the latest comment.
+   *
+   * @returns string
+   */
+  path() {
+    if self.release != nil {
+      return '/${self.repository.path()}/releases/tag/${self.release.tag}'
+    }
+
+    self.issue.repository = self.repository
+
+    return self.issue.path() +
+        (self.comment_id == nil ? '' : '#comment-${self.comment_id}')
+  }
+}
+
+/**
+ * Which notifications a list shows.
+ *
+ * @type dict
+ */
+var VIEWS = { inbox: 'Inbox', unread: 'Unread', saved: 'Saved', done: 'Done' }
+
+/**
+ * The groups of reasons that a list can be filtered by.
+ *
+ * @type dict
+ */
+var FILTERS = {
+  assigned: ['assign'],
+  mentioned: ['mention', 'team_mention'],
+  participating: ['assign', 'mention', 'team_mention', 'author', 'comment'],
+  subscribed: ['subscribed', 'manual'],
+}
+
+# How long finished notifications are kept, in milliseconds.
+var _KEPT_FOR = 150 * 86400000
+
+def _check_signed_in(context) {
+  if context.actor == nil {
+    raise SignInNeeded()
+  }
+}
+
+# The notifications of the current user about repositories they can still see.
+def _mine(context) {
+  _check_signed_in(context)
+
+  var seen = access.visible(context)
+
+  return context.db
+      .model(Notification)
+      .where({ account_id: context.actor.id })
+      .where(
+        'repository_id in (select id from repositories where deleted_at is null and (${seen[0]}))',
+        seen[1],
+      )
+}
+
+# Limits a query to one view.
+def _in_view(found, view) {
+  using view {
+    when 'inbox' return found.where({ is_done: false })
+    when 'unread' {
+      return found.where({ is_done: false, is_unread: true })
+    }
+    when 'saved' return found.where('saved_at is not null')
+    when 'done' return found.where({ is_done: true })
+  }
+
+  raise Invalid('Unknown view: ${view}.', 'view')
+}
+
+/**
+ * Lists notifications, with the latest first.
+ *
+ * @param Context context
+ * @param dict given: `view`, one of `VIEWS`, `filter`, one of `FILTERS`,
+ *    `repository`, a `Repository`, `since` and `before`, moments in milliseconds
+ *    since 1970, `page` and `size`
+ * @returns dict: `records`, `page`, `pages` and `total`
+ */
+def listed(context, given: dict) {
+  var found = _in_view(_mine(context), given.get('view', 'inbox'))
+  var filter = given.get('filter', nil)
+  var place = given.get('repository', nil)
+
+  if filter != nil {
+    found = found.where({ reason: FILTERS[filter] })
+  }
+
+  if place != nil {
+    found = found.where({ repository_id: place.id })
+  }
+
+  if given.get('since', nil) != nil {
+    found = found.where('updated_at >= ?', [given.since])
+  }
+
+  if given.get('before', nil) != nil {
+    found = found.where('updated_at < ?', [given.before])
+  }
+
+  var page = found
+      .include(['repository.owner', 'issue', 'release'])
+      .order(['updated_at desc', 'id desc'])
+      .page(given.get('page', 1), given.get('size', 50))
+
+  return page
+}
+
+/**
+ * The number of unread notifications.
+ *
+ * @param Context context
+ * @returns number
+ */
+def count_unread(context) {
+  return context.actor == nil
+      ? 0
+      : context.db.count('notifications', {
+          account_id: context.actor.id,
+          is_done: false,
+          is_unread: true,
+        })
+}
+
+/**
+ * The repositories with notifications in the inbox, and how many each has.
+ *
+ * @param Context context
+ * @returns list: `{ repository, count }`, with the most first
+ */
+def by_repository(context) {
+  _check_signed_in(context)
+
+  var rows = context.db.fetch_all(
+    'select repository_id, count(*) as number from notifications ' +
+        'where account_id = ? and is_done = ? group by repository_id ' +
+        'order by number desc, repository_id limit 30',
+    [context.actor.id, false],
+  )
+  var places = {}
+
+  import .repositories
+
+  for repository in repositories.visible_of(
+    context,
+    rows.map(@(row) => row.repository_id),
+  ) {
+    places[repository.id] = repository
+  }
+
+  return rows.filter(@(row) => places.contains(row.repository_id)).map(@(row) {
+    return { repository: places[row.repository_id], count: row.number }
+  })
+}
+
+/**
+ * Finds a notification.
+ *
+ * @param Context context
+ * @param number id
+ * @returns Notification
+ * @throws NotFound
+ */
+def find(context, id: number) {
+  var found = _mine(context)
+      .include(['repository.owner', 'issue', 'release'])
+      .find_by({ id })
+
+  if found == nil {
+    raise NotFound('Notification not found.')
+  }
+
+  return found
+}
+
+/**
+ * What can be done with notifications.
+ *
+ * @type list
+ */
+var ACTIONS = [
+  'read',
+  'unread',
+  'done',
+  'undone',
+  'save',
+  'unsave',
+  'unsubscribe',
+]
+
+/**
+ * Changes some notifications.
+ *
+ * @param Context context
+ * @param list ids: the ones of other users are skipped
+ * @param string action: one of `ACTIONS`
+ * @throws Invalid
+ */
+def change(context, ids: list, action: string) {
+  _check_signed_in(context)
+
+  if !ACTIONS.contains(action) {
+    raise Invalid('Select an action.', 'action')
+  }
+
+  if ids.is_empty() {
+    return
+  }
+
+  var now = db.now_ms()
+  var mine = { id: ids, account_id: context.actor.id }
+
+  db.write(context.db, @(conn) {
+    if action == 'unsubscribe' {
+      for found in conn.model(Notification).include('issue').where(mine).all() {
+        if found.issue != nil {
+          _unsubscribe(conn, found.issue_id, context.actor.id)
+        }
+      }
+    }
+
+    conn.model(Notification).where(mine).update(_changes_for(action, now))
+  })
+}
+
+def _changes_for(action, now) {
+  using action {
+    when 'read' return { is_unread: false, read_at: now }
+    when 'unread' return { is_unread: true, is_done: false }
+    when 'undone' return { is_done: false }
+    when 'save' return { saved_at: now }
+    when 'unsave' return { saved_at: nil }
+  }
+
+  # Done and unsubscribed.
+  return { is_done: true, is_unread: false, read_at: now }
+}
+
+/**
+ * Marks all notifications in the inbox as read or done.
+ *
+ * @param Context context
+ * @param string action: `read` or `done`
+ * @param ?Repository repository: only the ones about this repository
+ * @param ?number until: only the ones updated before this moment, so newer ones
+ *    aren't missed
+ */
+def change_all(context, action: string, repository, until: ?number) {
+  _check_signed_in(context)
+
+  var found = context.db.model(Notification).where({
+    account_id: context.actor.id,
+    is_done: false,
+  })
+
+  if repository != nil {
+    found = found.where({ repository_id: repository.id })
+  }
+
+  if until != nil {
+    found = found.where('updated_at <= ?', [until])
+  }
+
+  found.update(_changes_for(action, db.now_ms()))
+}
+
+/**
+ * Marks the notification about an issue or a release as read, because the
+ * current user has opened its page.
+ *
+ * @param Context context
+ * @param string subject: such as `issue:12`
+ */
+def mark_seen(context, subject: string) {
+  if context.actor == nil {
+    return
+  }
+
+  var key = { account_id: context.actor.id, subject, is_unread: true }
+
+  # Most pages are opened without one, and reading doesn't lock the database.
+  if context.db.count('notifications', key) > 0 {
+    context.db.update('notifications', {
+      is_unread: false,
+      read_at: db.now_ms(),
+    }, key)
+  }
+}
+
+def _unsubscribe(conn, issue_id, account_id) {
+  db.put(
+    conn,
+    'subscriptions',
+    { issue_id, account_id },
+    { is_on: false, reason: 'manual', created_at: db.now_ms() },
+  )
+}
+
+/**
+ * Stops the notifications that an email was about, with the token of its link.
+ *
+ * @param Context context
+ * @param string token
+ * @param bool is_confirmed: `false` to only find out what it's about
+ * @returns dict: `issue`, or `repository` for emails about releases
+ * @throws NotFound if the link isn't valid
+ */
+def unsubscribe_with(context, token: string, is_confirmed: bool) {
+  import .accounts
+  import .issues
+  import .mail_tokens
+  import .repositories
+
+  var found = mail_tokens.read(context, 'unsubscribe', token)
+  var account = found == nil ? nil : accounts.find(context, found.account_id)
+  var issue = account == nil or found.kind != 'issue'
+      ? nil
+      : issues.by_id(context, found.id)
+  var repository = account == nil or found.kind != 'repository'
+      ? nil
+      : repositories.by_id(context, found.id)
+
+  if issue == nil and repository == nil {
+    raise NotFound("This link isn't valid anymore.")
+  }
+
+  if is_confirmed {
+    if issue != nil {
+      _unsubscribe(context.db, issue.id, account.id)
+    } else {
+      context.db.delete('watches', {
+        account_id: account.id,
+        repository_id: repository.id,
+      })
+    }
+  }
+
+  return { issue, repository }
+}
+
+/**
+ * The notification settings of the current user.
+ *
+ * @param Context context
+ * @returns dict: `mail_participating`, `mail_watching`, `mail_own` and
+ *    `watches_own`
+ */
+def settings(context) {
+  _check_signed_in(context)
+
+  return notices.settings_of(context, [context.actor.id])[context.actor.id]
+}
+
+/**
+ * Changes the notification settings of the current user.
+ *
+ * @param Context context
+ * @param dict given: any of the names in `settings()`
+ */
+def change_settings(context, given: dict) {
+  var values = settings(context).clone()
+
+  for name in notices.DEFAULTS.keys() {
+    if given.contains(name) {
+      values[name] = given[name]
+    }
+  }
+
+  values['updated_at'] = db.now_ms()
+  db.put(context.db, 'notice_settings', {
+    account_id: context.actor.id,
+  }, values)
+}
+
+/**
+ * Deletes notifications that were done a long time ago, unless they're saved.
+ *
+ * @param Connection conn
+ */
+def sweep(conn) {
+  conn.exec(
+    'delete from notifications where is_done = ? and saved_at is null and updated_at < ?',
+    [true, db.now_ms() - _KEPT_FOR],
+  )
+}
