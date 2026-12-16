@@ -143,6 +143,7 @@ or commit than the default branch, add `?ref=`.
 | `PUT /contents/:path` | Create, change or rename a file |
 | `DELETE /contents/:path` | Delete a file |
 | `GET /raw/:path` | Download a file |
+| `GET /blame/:path` | Get the commit that last changed each line of a file |
 | `GET /readme` | Get the README |
 | `GET /license` | Get the license |
 | `GET /languages` | Get the languages and their size in bytes |
