@@ -1,0 +1,978 @@
+import http
+import json
+import test { * }
+
+import ..app.db
+import ..app.domain.access_tokens
+import ..app.domain.org_invitations
+import ..app.domain.organizations
+import ..app.domain.settings
+import ._support.api { check_answer }
+import ._support.databases { TestDatabase, label, servers }
+import ._support.gitango { Gitango }
+import ._support.people { make, visitor, with_mail }
+
+# The smallest valid PNG image.
+var PICTURE = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='
+
+for each in servers() {
+  var server = each
+
+  describe('The organization API on ${label(server)}', @{
+
+    var database = nil
+    var gitango = nil
+    var conn = nil
+    var context = nil
+    var client = nil
+    var people = {}
+    var tokens = {}
+
+    var token_for = @(account, scopes) {
+      return access_tokens.make(context.acting(account), account, {
+        name: 'Test',
+        scopes,
+        days: 7,
+      }).token
+    }
+
+    # Sends a request as a user, or as a visitor if `who` is nil, and checks
+    # the response against the description.
+    var ask = @(who, method, path, body) {
+      var sent = {
+        headers: who == nil ? {} : { authorization: 'Bearer ${tokens[who]}' },
+      }
+
+      if body != nil {
+        sent['json'] = body
+      }
+
+      var answer = client.request(method, '/api/v1${path}', sent)
+
+      check_answer(method, path, answer)
+
+      return answer
+    }
+
+    # The status of a request, with the response if it's not the wanted one.
+    var expect_status = @(status, who, method, path, body) {
+      var answer = ask(who, method, path, body)
+
+      expect([
+        method,
+        path,
+        answer.status,
+        answer.status == status ? '' : answer.as_text(),
+      ])
+          .to_equal([method, path, status, ''])
+
+      return answer
+    }
+
+    var list = @(answer, field) {
+      return json.decode(answer.as_text()).map(@(each) => each[field]).sort()
+    }
+
+    before_all(@{
+      database = TestDatabase(server)
+      gitango = Gitango(
+        database.settings({
+          'mail.url': 'smtp://127.0.0.1:1',
+          'api.limit': '0',
+          'api.anonymous_limit': '0',
+        }),
+      )
+      conn = db.open(database.config())
+      client = http.HttpClient(gitango.url)
+    })
+
+    after_all(@{
+      if client != nil {
+        client.close()
+      }
+
+      if conn != nil {
+        conn.close()
+      }
+
+      if gitango != nil {
+        gitango.stop()
+      }
+
+      database.remove()
+    })
+
+    before_each(@{
+      for table in [
+        'sessions',
+        'settings',
+        'rate_limits',
+        'mails',
+        'held_names',
+        'audit_log',
+        'jobs',
+        'accounts',
+      ] {
+        conn.delete(table)
+      }
+
+      context = visitor(conn, with_mail(database))
+      people = {}
+      tokens = {}
+
+      # `ada` is the administrator of the server.
+      for name in ['ada', 'brook', 'casey', 'devon'] {
+        people[name] = make(context, name)
+        tokens[name] = token_for(people[name], [
+          'account:write',
+          'org:admin',
+          'repo:admin',
+        ])
+      }
+
+      organizations.create(context.acting(people.brook), people.brook, {
+        name: 'acme',
+      })
+    })
+
+    it('creates, shows, updates and deletes organizations', @{
+      var made = expect_status(201, 'casey', 'POST', '/orgs', {
+        login: 'lumen',
+        name: 'Lumen Labs',
+        description: 'Lighting controls',
+      })
+          .as_dict()
+
+      expect(
+        [made.login, made.name, made.description, made.type],
+      ).to_equal(['lumen', 'Lumen Labs', 'Lighting controls', 'Organization'])
+      expect([made.members_count, made.repos_count]).to_equal([1, 0])
+      expect(made.default_repository_permission).to_be('read')
+      expect(made.members_can_create_repositories).to_be_true()
+      expect(made.two_factor_requirement_enabled).to_be_false()
+
+      var changed = expect_status(200, 'casey', 'PATCH', '/orgs/lumen', {
+        login: 'lumen-labs',
+        location: 'Oslo',
+        blog: 'https://lumen.example.com',
+        default_repository_permission: 'none',
+        members_can_create_repositories: false,
+      })
+          .as_dict()
+
+      expect([changed.login, changed.location, changed.blog])
+          .to_equal(['lumen-labs', 'Oslo', 'https://lumen.example.com'])
+      expect(changed.description).to_be('Lighting controls')
+      expect(changed.default_repository_permission).to_be('none')
+      expect(changed.members_can_create_repositories).to_be_false()
+
+      # The old name still works, and visitors don't see the settings.
+      var seen = expect_status(200, nil, 'GET', '/orgs/lumen').as_dict()
+
+      expect(seen.login).to_be('lumen-labs')
+      expect(seen.members_count).to_be(0)
+      expect(seen.default_repository_permission).to_be(nil)
+
+      expect_status(204, 'casey', 'DELETE', '/orgs/lumen-labs')
+      expect_status(404, 'casey', 'GET', '/orgs/lumen-labs')
+    })
+
+    it('explains invalid fields with the names in the request', @{
+      for body, field in {
+        '{"login": "acme"}': 'login',
+        '{"login": "not a name"}': 'login',
+        '{"name": "Lumen"}': 'login',
+      } {
+        var refused = expect_status(
+          422,
+          'casey',
+          'POST',
+          '/orgs',
+          json.decode(body),
+        ).as_dict()
+
+        expect([body, refused.errors[0].field]).to_equal([body, field])
+      }
+
+      # A change is made completely or not at all.
+      for body, field in {
+        '{"description": "New", "login": "casey"}': 'login',
+        '{"description": "New", "default_repository_permission": "all"}': 'default_repository_permission',
+        '{"description": "New", "blog": "nowhere"}': 'blog',
+      } {
+        var refused = expect_status(
+          422,
+          'brook',
+          'PATCH',
+          '/orgs/acme',
+          json.decode(body),
+        ).as_dict()
+
+        expect([body, refused.errors[0].field]).to_equal([body, field])
+      }
+
+      expect(ask(nil, 'GET', '/orgs/acme').as_dict().description).to_be(nil)
+    })
+
+    it('updates the avatar', @{
+      expect_status(204, 'brook', 'PUT', '/orgs/acme/avatar', {
+        image: PICTURE,
+      })
+      expect(ask(nil, 'GET', '/orgs/acme').as_dict().avatar_url)
+          .to_contain('/avatars/')
+      expect_status(422, 'brook', 'PUT', '/orgs/acme/avatar', { image: '?' })
+      expect_status(404, 'casey', 'PUT', '/orgs/acme/avatar', {
+        image: PICTURE,
+      })
+      expect_status(204, 'brook', 'DELETE', '/orgs/acme/avatar')
+      expect(ask(nil, 'GET', '/orgs/acme').as_dict().avatar_url).to_be(nil)
+    })
+
+    it('lists organizations', @{
+      organizations.create(context, people.casey, { name: 'lumen' })
+
+      expect(
+        list(expect_status(200, 'devon', 'GET', '/organizations'), 'login'),
+      ).to_equal(['acme', 'lumen'])
+      expect(list(ask('devon', 'GET', '/organizations?q=lum'), 'login'))
+          .to_equal(['lumen'])
+      expect_status(401, nil, 'GET', '/organizations')
+      expect(list(expect_status(200, 'brook', 'GET', '/user/orgs'), 'login'))
+          .to_equal(['acme'])
+
+      # A membership is private until the member makes it public.
+      expect(list(ask(nil, 'GET', '/users/brook/orgs'), 'login')).to_equal([])
+      expect(list(ask('brook', 'GET', '/users/brook/orgs'), 'login'))
+          .to_equal(['acme'])
+      expect_status(204, 'brook', 'PUT', '/orgs/acme/public_members/brook')
+      expect(list(ask(nil, 'GET', '/users/brook/orgs'), 'login'))
+          .to_equal(['acme'])
+    })
+
+    it('shows organizations as owners but not as users', @{
+      var shown = expect_status(200, nil, 'GET', '/users/acme').as_dict()
+
+      expect([shown.login, shown.type, shown.followers_url])
+          .to_equal(['acme', 'Organization', nil])
+      expect(shown.url).to_end_with('/orgs/acme')
+      expect_status(200, nil, 'GET', '/users/acme/repos')
+
+      for path in [
+        '/users/acme/followers',
+        '/users/acme/keys',
+        '/users/acme/orgs',
+        '/orgs/brook',
+        '/orgs/brook/repos',
+      ] {
+        expect_status(404, 'casey', 'GET', path)
+      }
+
+      expect_status(404, 'casey', 'PUT', '/user/following/acme')
+      expect(list(ask('casey', 'GET', '/users'), 'login'))
+          .to_equal(['ada', 'brook', 'casey', 'devon'])
+    })
+
+    it('invites, changes and removes members', @{
+      # An invitation is pending until the user accepts it.
+      var sent = expect_status(
+        200,
+        'brook',
+        'PUT',
+        '/orgs/acme/memberships/casey',
+        { role: 'admin' },
+      ).as_dict()
+
+      expect([sent.state, sent.role, sent.user.login])
+          .to_equal(['pending', 'admin', 'casey'])
+      expect(
+        expect_status(
+          200,
+          'brook',
+          'GET',
+          '/orgs/acme/memberships/casey',
+        ).as_dict().state,
+      )
+          .to_be('pending')
+      expect_status(404, 'devon', 'GET', '/orgs/acme/memberships/casey')
+      expect_status(404, 'brook', 'GET', '/orgs/acme/members/casey')
+
+      var mine = expect_status(200, 'casey', 'GET', '/user/memberships/orgs')
+
+      expect(list(mine, 'state')).to_equal(['pending'])
+      expect_status(422, 'casey', 'PATCH', '/user/memberships/orgs/acme', {
+        state: 'pending',
+      })
+
+      var joined = expect_status(
+        200,
+        'casey',
+        'PATCH',
+        '/user/memberships/orgs/acme',
+        { state: 'active' },
+      ).as_dict()
+
+      expect([joined.state, joined.role]).to_equal(['active', 'admin'])
+      expect_status(204, 'brook', 'GET', '/orgs/acme/members/casey')
+      expect(list(ask('brook', 'GET', '/orgs/acme/members'), 'login'))
+          .to_equal(['brook', 'casey'])
+
+      # Accepting again changes nothing.
+      expect_status(200, 'casey', 'PATCH', '/user/memberships/orgs/acme', {
+        state: 'active',
+      })
+
+      var demoted = expect_status(
+        200,
+        'brook',
+        'PUT',
+        '/orgs/acme/memberships/casey',
+        { role: 'member' },
+      ).as_dict()
+
+      expect([demoted.state, demoted.role]).to_equal(['active', 'member'])
+      expect_status(403, 'casey', 'DELETE', '/orgs/acme/members/brook')
+      expect_status(409, 'brook', 'DELETE', '/orgs/acme/members/brook')
+      expect_status(409, 'brook', 'PUT', '/orgs/acme/memberships/brook', {
+        role: 'member',
+      })
+      expect_status(204, 'brook', 'DELETE', '/orgs/acme/members/casey')
+      expect_status(404, 'brook', 'DELETE', '/orgs/acme/members/casey')
+
+      # An invitation can be revoked or declined.
+      for who in ['brook', 'casey'] {
+        ask('brook', 'PUT', '/orgs/acme/memberships/casey')
+        expect_status(204, who, 'DELETE', '/orgs/acme/memberships/casey')
+        expect_status(404, 'brook', 'GET', '/orgs/acme/memberships/casey')
+      }
+    })
+
+    it('shows private members only to other members', @{
+      var acme = organizations.named(context, 'acme')
+
+      for name in ['casey', 'devon'] {
+        conn.insert('org_members', {
+          org_id: acme.id,
+          account_id: people[name].id,
+          role: 'member',
+          is_public: name == 'devon',
+          created_at: db.now_ms(),
+        })
+      }
+
+      var shown = @(who, query) {
+        return json.decode(
+          ask(
+            who,
+            'GET',
+            '/orgs/acme/members${query == nil ? "" : query}',
+          ).as_text(),
+        )
+      }
+
+      expect(shown('brook').map(@(each) => [each.login, each.role]))
+          .to_equal([
+            ['brook', 'admin'],
+            ['casey', 'member'],
+            ['devon', 'member'],
+          ])
+      expect(shown('brook', '?role=admin').map(@(each) => each.login))
+          .to_equal(['brook'])
+      expect_status(422, 'brook', 'GET', '/orgs/acme/members?role=boss')
+      expect(shown(nil).map(@(each) => [each.login, each.role]))
+          .to_equal([
+            ['devon', nil],
+          ])
+      expect(shown('ada').map(@(each) => each.login)).to_equal(['devon'])
+
+      # Only owners see who uses two factor authentication.
+      expect(shown('brook')[0].two_factor_authentication).to_be_false()
+      expect(shown('casey')[0].two_factor_authentication).to_be(nil)
+      expect(list(ask('brook', 'GET', '/orgs/acme/public_members'), 'login'))
+          .to_equal(['devon'])
+      expect_status(204, nil, 'GET', '/orgs/acme/public_members/devon')
+      expect_status(404, 'brook', 'GET', '/orgs/acme/public_members/casey')
+
+      # Others can hide a membership but not show it.
+      expect_status(403, 'brook', 'PUT', '/orgs/acme/public_members/casey')
+      expect_status(204, 'brook', 'DELETE', '/orgs/acme/public_members/devon')
+      expect(shown(nil)).to_equal([])
+
+      # Without the permission, a token only shows what everyone can see.
+      tokens['casey'] = token_for(people.casey, ['repo:admin'])
+      expect(shown('casey').map(@(each) => each.login)).to_equal(['casey'])
+      expect_status(403, 'casey', 'GET', '/user/orgs')
+    })
+
+    it('invites people by ID and email address', @{
+      var team = expect_status(
+        201,
+        'brook',
+        'POST',
+        '/orgs/acme/teams',
+        { name: 'Platform' },
+      ).as_dict()
+      var first = expect_status(
+        201,
+        'brook',
+        'POST',
+        '/orgs/acme/invitations',
+        {
+          invitee_id: people.casey.id,
+          team_ids: [team.id],
+        },
+      )
+          .as_dict()
+
+      expect([first.login, first.email, first.role, first.team_count])
+          .to_equal(['casey', nil, 'member', 1])
+      expect(first.inviter.login).to_be('brook')
+      expect(first.accept_url).to_contain('/join/')
+
+      var second = expect_status(
+        201,
+        'brook',
+        'POST',
+        '/orgs/acme/invitations',
+        { email: 'devon@example.com', role: 'admin' },
+      ).as_dict()
+
+      # The address may be private, so its user isn't named.
+      expect([second.login, second.email]).to_equal([nil, 'devon@example.com'])
+      expect_status(404, 'brook', 'GET', '/orgs/acme/memberships/devon')
+      expect(ask('devon', 'GET', '/user/memberships/orgs/acme').as_dict().state)
+          .to_be('pending')
+
+      expect(list(ask('brook', 'GET', '/orgs/acme/invitations'), 'id'))
+          .to_equal([first.id, second.id].sort())
+      expect(
+        list(
+          ask('brook', 'GET', '/orgs/acme/invitations/${first.id}/teams'),
+          'slug',
+        ),
+      )
+          .to_equal(['platform'])
+      expect_status(404, 'casey', 'GET', '/orgs/acme/invitations')
+      expect_status(
+        204,
+        'brook',
+        'DELETE',
+        '/orgs/acme/invitations/${second.id}',
+      )
+      expect_status(
+        404,
+        'brook',
+        'DELETE',
+        '/orgs/acme/invitations/${second.id}',
+      )
+
+      # The teams come with the invitation.
+      ask('casey', 'PATCH', '/user/memberships/orgs/acme', { state: 'active' })
+      expect(list(ask('casey', 'GET', '/user/teams'), 'slug'))
+          .to_equal(['platform'])
+
+      for body, field in {
+        '{}': 'email',
+        '{"email": "casey"}': 'email',
+        '{"email": "casey@example.com"}': 'email',
+        '{"invitee_id": 999999}': 'invitee_id',
+        '{"invitee_id": ${people.casey.id}}': 'invitee_id',
+        '{"invitee_id": ${people.devon.id}, "role": "boss"}': 'role',
+        '{"invitee_id": ${people.devon.id}, "team_ids": [999999]}': 'team_ids',
+        '{"invitee_id": ${people.devon.id}, "team_ids": ["a"]}': 'team_ids',
+      } {
+        var refused = expect_status(
+          422,
+          'brook',
+          'POST',
+          '/orgs/acme/invitations',
+          json.decode(body),
+        ).as_dict()
+
+        expect([body, refused.errors[0].field]).to_equal([body, field])
+      }
+    })
+
+    it('pages through memberships and invitations together', @{
+      for name in ['one', 'two', 'three'] {
+        organizations.create(context, people.casey, { name })
+      }
+
+      for name in ['acme', 'four'] {
+        if name == 'four' {
+          organizations.create(context, people.brook, { name })
+        }
+
+        org_invitations.invite(
+          context.acting(people.brook),
+          organizations.named(context, name),
+          'casey',
+          'member',
+        )
+      }
+
+      var pages = [1, 2, 3, 4].map(@(page) {
+        return json
+            .decode(
+              ask(
+                'casey',
+                'GET',
+                '/user/memberships/orgs?per_page=2&page=${page}',
+              ).as_text(),
+            )
+            .map(@(each) => each.organization.login)
+      })
+
+      expect(pages)
+          .to_equal([
+            ['one', 'two'],
+            ['three', 'four'],
+            ['acme'],
+            [],
+          ])
+      expect(
+        list(
+          ask('casey', 'GET', '/user/memberships/orgs?state=active'),
+          'role',
+        ),
+      )
+          .to_equal(['admin', 'admin', 'admin'])
+      expect(
+        list(
+          ask('casey', 'GET', '/user/memberships/orgs?state=pending'),
+          'role',
+        ),
+      )
+          .to_equal(['member', 'member'])
+      expect_status(422, 'casey', 'GET', '/user/memberships/orgs?state=gone')
+    })
+
+    it('manages teams and nested teams', @{
+      var platform = expect_status(
+        201,
+        'brook',
+        'POST',
+        '/orgs/acme/teams',
+        { name: 'Web Platform', description: 'Servers and deployments' },
+      ).as_dict()
+
+      expect([platform.slug, platform.privacy, platform['parent']])
+          .to_equal(['web-platform', 'closed', nil])
+      expect(platform.organization.login).to_be('acme')
+
+      var api = expect_status(
+        201,
+        'brook',
+        'POST',
+        '/orgs/acme/teams',
+        { name: 'API', parent_team_id: platform.id },
+      ).as_dict()
+
+      expect(api['parent'].slug).to_be('web-platform')
+      expect(list(ask('brook', 'GET', '/orgs/acme/teams'), 'slug'))
+          .to_equal(['api', 'web-platform'])
+      expect(list(ask('brook', 'GET', '/orgs/acme/teams?q=deploy'), 'slug'))
+          .to_equal(['web-platform'])
+      expect(
+        list(
+          ask('brook', 'GET', '/orgs/acme/teams/web-platform/teams'),
+          'slug',
+        ),
+      )
+          .to_equal(['api'])
+
+      var moved = expect_status(
+        200,
+        'brook',
+        'PATCH',
+        '/orgs/acme/teams/api',
+        { name: 'Public API', parent_team_id: nil, privacy: 'secret' },
+      ).as_dict()
+
+      expect([moved.slug, moved.privacy, moved['parent']])
+          .to_equal(['public-api', 'secret', nil])
+      expect_status(404, 'brook', 'GET', '/orgs/acme/teams/api')
+
+      for body, field in {
+        '{"name": ""}': 'name',
+        '{"name": "web platform"}': 'name',
+        '{"name": "New", "privacy": "open"}': 'privacy',
+        '{"name": "New", "parent_team_id": 999999}': 'parent_team_id',
+        '{"name": "New", "parent_team_id": ${platform.id}, "privacy": "secret"}': 'parent_team_id',
+      } {
+        var refused = expect_status(
+          422,
+          'brook',
+          'POST',
+          '/orgs/acme/teams',
+          json.decode(body),
+        ).as_dict()
+
+        expect([body, refused.errors[0].field]).to_equal([body, field])
+      }
+
+      expect_status(204, 'brook', 'DELETE', '/orgs/acme/teams/public-api')
+      expect(list(ask('brook', 'GET', '/orgs/acme/teams'), 'slug'))
+          .to_equal(['web-platform'])
+
+      # Others can't see the teams of an organization.
+      expect_status(404, 'casey', 'GET', '/orgs/acme/teams')
+      expect_status(404, 'ada', 'GET', '/orgs/acme/teams/web-platform')
+    })
+
+    it('manages the members and repositories of a team', @{
+      ask('brook', 'POST', '/orgs/acme/teams', { name: 'Platform' })
+      expect_status(201, 'brook', 'POST', '/orgs/acme/repos', {
+        name: 'engine',
+      })
+      expect_status(201, 'brook', 'POST', '/user/repos', { name: 'notes' })
+      ask('brook', 'PATCH', '/orgs/acme', {
+        default_repository_permission: 'none',
+      })
+
+      # Only members of the organization can be in a team.
+      expect_status(
+        422,
+        'brook',
+        'PUT',
+        '/orgs/acme/teams/platform/memberships/casey',
+      )
+      ask('brook', 'PUT', '/orgs/acme/memberships/casey')
+      ask('casey', 'PATCH', '/user/memberships/orgs/acme', { state: 'active' })
+      expect_status(404, 'casey', 'GET', '/repos/acme/engine')
+
+      var added = expect_status(
+        200,
+        'brook',
+        'PUT',
+        '/orgs/acme/teams/platform/memberships/casey',
+        { role: 'maintainer' },
+      ).as_dict()
+
+      expect([added.role, added.state]).to_equal(['maintainer', 'active'])
+      expect(
+        expect_status(
+          200,
+          'casey',
+          'GET',
+          '/orgs/acme/teams/platform/memberships/casey',
+        ).as_dict().role,
+      )
+          .to_be('maintainer')
+      expect(
+        list(ask('brook', 'GET', '/orgs/acme/teams/platform/members'), 'login'),
+      ).to_equal(['casey'])
+      expect(
+        list(
+          ask('brook', 'GET', '/orgs/acme/teams/platform/members?role=member'),
+          'login',
+        ),
+      )
+          .to_equal([])
+
+      var place = '/orgs/acme/teams/platform/repos'
+
+      expect_status(404, 'brook', 'GET', '${place}/acme/engine')
+      expect_status(204, 'brook', 'PUT', '${place}/acme/engine', {
+        permission: 'push',
+      })
+      expect_status(204, 'brook', 'GET', '${place}/acme/engine')
+      expect_status(422, 'brook', 'PUT', '${place}/brook/notes')
+      expect_status(422, 'brook', 'PUT', '${place}/acme/engine', {
+        permission: 'all',
+      })
+
+      var shared = json.decode(ask('casey', 'GET', place).as_text())
+
+      expect(shared.map(@(each) => [each.full_name, each.role_name]))
+          .to_equal([
+            ['acme/engine', 'write'],
+          ])
+      expect([shared[0].permissions.push, shared[0].permissions.admin])
+          .to_equal([true, false])
+      expect(
+        ask('casey', 'GET', '/repos/acme/engine').as_dict().permissions.push,
+      ).to_be_true()
+
+      var teams = json.decode(
+        expect_status(
+          200,
+          'brook',
+          'GET',
+          '/repos/acme/engine/teams',
+        ).as_text(),
+      )
+
+      expect(teams.map(@(each) => [each.slug, each.role_name]))
+          .to_equal([
+            ['platform', 'write'],
+          ])
+      expect_status(403, 'casey', 'GET', '/repos/acme/engine/teams')
+      expect_status(204, 'brook', 'DELETE', '${place}/acme/engine')
+      expect_status(404, 'casey', 'GET', '/repos/acme/engine')
+      expect_status(
+        204,
+        'casey',
+        'DELETE',
+        '/orgs/acme/teams/platform/memberships/casey',
+      )
+      expect_status(
+        404,
+        'brook',
+        'GET',
+        '/orgs/acme/teams/platform/memberships/casey',
+      )
+    })
+
+    it('creates repositories for an organization', @{
+      var made = expect_status(201, 'brook', 'POST', '/orgs/acme/repos', {
+        name: 'engine',
+        visibility: 'public',
+        auto_init: true,
+        is_template: true,
+      })
+          .as_dict()
+
+      expect([made.full_name, made.owner.type])
+          .to_equal(['acme/engine', 'Organization'])
+      expect(list(ask(nil, 'GET', '/orgs/acme/repos'), 'full_name'))
+          .to_equal(['acme/engine'])
+      expect_status(422, 'casey', 'POST', '/orgs/acme/repos', { name: 'b' })
+      expect_status(
+        204,
+        'brook',
+        'GET',
+        '/repos/acme/engine/collaborators/brook',
+      )
+      expect_status(
+        404,
+        'brook',
+        'GET',
+        '/repos/acme/engine/collaborators/casey',
+      )
+
+      organizations.create(context, people.casey, { name: 'lumen' })
+
+      var fork = expect_status(
+        202,
+        'casey',
+        'POST',
+        '/repos/acme/engine/forks',
+        { organization: 'lumen' },
+      ).as_dict()
+
+      expect(fork.full_name).to_be('lumen/engine')
+
+      var copy = expect_status(
+        201,
+        'casey',
+        'POST',
+        '/repos/acme/engine/generate',
+        { owner: 'lumen', name: 'copy' },
+      ).as_dict()
+
+      expect(copy.full_name).to_be('lumen/copy')
+
+      for owner in ['acme', 'nobody'] {
+        expect(
+          expect_status(
+            422,
+            'casey',
+            'POST',
+            '/repos/acme/engine/forks',
+            { organization: owner },
+          ).as_dict().errors[0].field,
+        )
+            .to_be('organization')
+        expect(
+          expect_status(
+            422,
+            'casey',
+            'POST',
+            '/repos/acme/engine/generate',
+            { owner, name: 'more' },
+          ).as_dict().errors[0].field,
+        )
+            .to_be('owner')
+      }
+    })
+
+    it('transfers repositories', @{
+      ask('brook', 'POST', '/user/repos', { name: 'engine' })
+
+      # The owner of the organization can do it immediately.
+      var moved = expect_status(
+        200,
+        'brook',
+        'POST',
+        '/repos/brook/engine/transfer',
+        { new_owner: 'acme' },
+      ).as_dict()
+
+      expect(moved.full_name).to_be('acme/engine')
+
+      # Other people have to accept it.
+      var waiting = expect_status(
+        202,
+        'brook',
+        'POST',
+        '/repos/acme/engine/transfer',
+        { new_owner: 'casey' },
+      ).as_dict()
+
+      expect(waiting.full_name).to_be('acme/engine')
+      expect(
+        expect_status(
+          200,
+          'brook',
+          'GET',
+          '/repos/acme/engine/transfer',
+        ).as_dict().new_owner.login,
+      )
+          .to_be('casey')
+
+      var offered = json.decode(
+        expect_status(
+          200,
+          'casey',
+          'GET',
+          '/user/repository_transfers',
+        ).as_text(),
+      )[0]
+
+      expect([offered.repository.full_name, offered.sender.login])
+          .to_equal(['acme/engine', 'brook'])
+      expect_status(
+        404,
+        'devon',
+        'PATCH',
+        '/user/repository_transfers/${offered.id}',
+      )
+      expect_status(
+        204,
+        'casey',
+        'DELETE',
+        '/user/repository_transfers/${offered.id}',
+      )
+      expect_status(404, 'brook', 'GET', '/repos/acme/engine/transfer')
+
+      ask('brook', 'POST', '/repos/acme/engine/transfer', {
+        new_owner: 'casey',
+      })
+      expect_status(204, 'brook', 'DELETE', '/repos/acme/engine/transfer')
+      expect_status(404, 'brook', 'DELETE', '/repos/acme/engine/transfer')
+
+      ask('brook', 'POST', '/repos/acme/engine/transfer', {
+        new_owner: 'casey',
+      })
+      offered = json.decode(
+        ask('casey', 'GET', '/user/repository_transfers').as_text(),
+      )[0]
+      expect_status(
+        204,
+        'casey',
+        'PATCH',
+        '/user/repository_transfers/${offered.id}',
+      )
+      expect(ask('casey', 'GET', '/repos/casey/engine').status).to_be(200)
+      expect(
+        expect_status(
+          422,
+          'casey',
+          'POST',
+          '/repos/casey/engine/transfer',
+          { new_owner: 'nobody' },
+        ).as_dict().errors[0].field,
+      )
+          .to_be('new_owner')
+    })
+
+    it('invites people without an account to a repository', @{
+      settings.change(context.acting(people.ada), { 'signup.mode': 'open' })
+      ask('brook', 'POST', '/user/repos', { name: 'engine' })
+
+      var place = '/repos/brook/engine/invitations'
+      var sent = expect_status(
+        201,
+        'brook',
+        'POST',
+        place,
+        { email: 'river@example.com', permission: 'read' },
+      ).as_dict()
+
+      expect([sent.email, sent.permissions, sent.repository.full_name])
+          .to_equal(['river@example.com', 'read', 'brook/engine'])
+      expect(sent.accept_url).to_contain('/join/')
+      expect(list(expect_status(200, 'brook', 'GET', place), 'id'))
+          .to_equal([sent.id])
+      expect_status(404, 'casey', 'GET', place)
+
+      for body, field in {
+        '{}': 'email',
+        '{"email": "river"}': 'email',
+        '{"email": "x@example.com", "permission": "all"}': 'permission',
+      } {
+        var refused = expect_status(
+          422,
+          'brook',
+          'POST',
+          place,
+          json.decode(body),
+        ).as_dict()
+
+        expect([body, refused.errors[0].field]).to_equal([body, field])
+      }
+
+      # Users are added as collaborators.
+      expect_status(409, 'brook', 'POST', place, { email: 'casey@example.com' })
+
+      tokens['river'] = token_for(make(context, 'river'), ['repo:admin'])
+
+      var mine = '/user/repository_invitations'
+
+      expect(list(expect_status(200, 'river', 'GET', mine), 'id'))
+          .to_equal([sent.id])
+      expect_status(404, 'river', 'GET', '/repos/brook/engine')
+      expect_status(404, 'casey', 'PATCH', '${mine}/${sent.id}')
+      expect_status(204, 'river', 'PATCH', '${mine}/${sent.id}')
+      expect_status(200, 'river', 'GET', '/repos/brook/engine')
+
+      for who, path in { brook: place, sky: mine } {
+        sent = ask(
+          'brook',
+          'POST',
+          place,
+          { email: 'sky@example.com' },
+        ).as_dict()
+
+        if who == 'sky' {
+          tokens['sky'] = token_for(make(context, 'sky'), ['repo:admin'])
+        }
+
+        expect_status(204, who, 'DELETE', '${path}/${sent.id}')
+        expect(list(ask('brook', 'GET', place), 'id')).to_equal([])
+      }
+    })
+
+    it('shows the audit log to owners', @{
+      ask('brook', 'PUT', '/orgs/acme/memberships/casey')
+      ask('casey', 'PATCH', '/user/memberships/orgs/acme', { state: 'active' })
+
+      var entries = json.decode(
+        expect_status(200, 'brook', 'GET', '/orgs/acme/audit-log').as_text(),
+      )
+
+      expect(entries.map(@(each) => [each.action, each.actor, each.user]))
+          .to_equal([
+            ['member.add', 'casey', 'casey'],
+            ['member.invite', 'brook', 'casey'],
+            ['organization.create', 'brook', 'brook'],
+          ])
+      expect(entries[0].message).to_contain('casey joined as member')
+      expect(
+        list(ask('brook', 'GET', '/orgs/acme/audit-log?actor=casey'), 'id'),
+      ).to_have_length(1)
+      expect_status(403, 'casey', 'GET', '/orgs/acme/audit-log')
+      expect_status(404, 'devon', 'GET', '/orgs/acme/audit-log')
+    })
+  })
+}

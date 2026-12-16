@@ -1,0 +1,803 @@
+/**
+ * @module app.api.organizations
+ *
+ * Endpoints for organizations, their members and invitations.
+ */
+
+import base64
+
+import ..db
+import ..domain.access
+import ..domain.accounts
+import ..domain.audit
+import ..domain.members
+import ..domain.org_invitations
+import ..domain.organizations
+import ..domain.repositories
+import ..domain.roster
+import ..domain.teams
+import ..errors { Invalid, NotFound }
+import .endpoint { Endpoint }
+import .org_shapes
+import .people { person_in }
+import .shapes
+
+# The roles in requests. GitHub calls owners admins.
+var _ROLES = { admin: 'owner', owner: 'owner', member: 'member' }
+
+/**
+ * The organization in the path. Old names work too.
+ *
+ * @param Call call
+ * @returns Account
+ * @throws NotFound
+ */
+def organization_in(call) {
+  return organizations.named(call.context(), call.param('org'))
+}
+
+def _role_in(given) {
+  var name = given.get('role', nil)
+
+  if name == nil {
+    return 'member'
+  }
+
+  if !_ROLES.contains(name) {
+    raise Invalid('role must be admin or member.', 'role')
+  }
+
+  return _ROLES[name]
+}
+
+def _give(call, organization) {
+  var context = call.context()
+  var is_member = members.sees_all(context, organization)
+
+  call.give({
+    organization,
+    repositories: repositories.count_of(context, organization),
+    members: members.count(context, organization),
+    settings: is_member
+        ? organizations.settings_of(context, organization)
+        : nil,
+  })
+}
+
+def _create(call) {
+  _give(call, organizations.create(call.context(), call.account, call.given))
+}
+
+# All changes are made together or not at all.
+def _edit(call) {
+  var context = call.context()
+  var organization = organization_in(call)
+  var given = call.given
+  var changes = {}
+  var can_create = given.get('members_can_create_repositories', nil)
+
+  if can_create != nil {
+    changes['creators'] = can_create ? 'members' : 'owners'
+  }
+
+  for name in ['base_level', 'needs_two_factor'] {
+    if given.get(name, nil) != nil {
+      changes[name] = given[name]
+    }
+  }
+
+  if changes.contains('base_level') and
+      !organizations.BASE_LEVELS.contains(changes.base_level) {
+    raise Invalid(
+      'default_repository_permission must be none, read, write or admin.',
+      'base_level',
+    )
+  }
+
+  db.write(context.db, @(conn) {
+    organizations.edit(context, organization, given)
+    organizations.change_settings(context, organization, changes)
+
+    if given.get('name', nil) != nil {
+      organizations.rename(context, organization, given.name)
+    }
+  })
+
+  _give(call, accounts.find(context, organization.id))
+}
+
+def _set_picture(call) {
+  var picture = nil
+
+  catch {
+    picture = base64.decode(call.given.avatar)
+  } as _garbled {
+    raise Invalid('The image must be Base64 encoded.', 'avatar')
+  }
+
+  organizations.set_picture(call.context(), organization_in(call), picture)
+  call.give_nothing()
+}
+
+# Responds with a page of members.
+def _give_members(call, given) {
+  var context = call.context()
+  var organization = organization_in(call)
+  var role = call.query('role')
+
+  if !role.is_empty() and role != 'all' {
+    given['role'] = _role_in({ role })
+  }
+
+  given['page'] = call.page()
+  given['size'] = call.page_size()
+
+  var list = members.of(context, organization, given)
+  var own_role = members.sees_all(context, organization)
+      ? access.role_in(context, organization)
+      : nil
+  var about = own_role == 'owner'
+      ? roster.rows(context, list.records.map(@(each) => each.account))
+      : nil
+
+  list['records'] = list.records.map(@(member, i) {
+    return {
+      account: member.account,
+      role: own_role == nil ? nil : member.role,
+      is_protected: about == nil ? nil : about[i].is_protected,
+    }
+  })
+  call.give_page(list)
+}
+
+def _membership(organization, account, role, state) {
+  return { organization, account, role, state }
+}
+
+# The pending invitation of a user. Invitations to an email address are only
+# shown to its user, because the address may be private.
+def _pending(call, organization, account) {
+  var context = call.context()
+
+  if account.id == call.account.id {
+    return org_invitations.for_account(context, organization, account)
+  }
+
+  return access.role_in(context, organization) == 'owner'
+      ? org_invitations.sent_to(context, organization, account)
+      : nil
+}
+
+def _give_membership(call, organization, account) {
+  var context = call.context()
+
+  if members.includes(context, organization, account) {
+    var member = members.find(context, organization, account)
+
+    call.give(_membership(organization, account, member.role, 'active'))
+
+    return
+  }
+
+  var invitation = _pending(call, organization, account)
+
+  if invitation == nil {
+    raise NotFound("${account.name} isn't a member of ${organization.name}.")
+  }
+
+  call.give(_membership(organization, account, invitation.role, 'pending'))
+}
+
+# Changes the role of a member, or invites someone who isn't one yet.
+def _set_membership(call) {
+  var context = call.context()
+  var organization = organization_in(call)
+  var account = person_in(call)
+  var role = _role_in(call.given)
+
+  if members.includes(context, organization, account) {
+    members.set_role(context, organization, account, role)
+  } else {
+    org_invitations.invite(context, organization, account.name, role)
+  }
+
+  _give_membership(call, organization, account)
+}
+
+def _remove_membership(call) {
+  var context = call.context()
+  var organization = organization_in(call)
+  var account = person_in(call)
+
+  if !members.includes(context, organization, account) {
+    var invitation = _pending(call, organization, account)
+
+    if invitation != nil {
+      if account.id == call.account.id {
+        org_invitations.decline(context, invitation)
+      } else {
+        org_invitations.revoke(context, organization, invitation.id)
+      }
+
+      call.give_nothing()
+
+      return
+    }
+  }
+
+  members.remove(context, organization, account)
+  call.give_nothing()
+}
+
+# The organizations of the caller and the ones that invited them.
+def _give_mine(call) {
+  var context = call.context()
+  var state = call.query('state')
+
+  if !state.is_empty() and !['active', 'pending'].contains(state) {
+    raise Invalid('state must be active or pending.', 'state')
+  }
+
+  var page = call.page()
+  var size = call.page_size()
+  var joined = state == 'pending'
+      ? { records: [], total: 0 }
+      : members.memberships_of(context, call.account, page, size)
+  var invited = state == 'active'
+      ? []
+      : org_invitations
+            .mine(context)
+            .filter(@(invitation) => invitation.organization != nil)
+  var from = ((page - 1) * size - joined.total).max(0).min(invited.length())
+  var until = (from + size - joined.records.length()).min(invited.length())
+  var records = joined.records.map(
+    @(member) => _membership(
+      member.organization,
+      call.account,
+      member.role,
+      'active',
+    ),
+  )
+
+  for invitation in invited[from, until] {
+    records.append(
+      _membership(
+        invitation.organization,
+        call.account,
+        invitation.role,
+        'pending',
+      ),
+    )
+  }
+
+  call.give_page({
+    records,
+    page,
+    pages: ((joined.total + invited.length()) / size).ceil().max(1),
+  })
+}
+
+# Accepts the invitation to an organization.
+def _join(call) {
+  if call.given.state != 'active' {
+    raise Invalid('state must be active.', 'state')
+  }
+
+  var context = call.context()
+  var organization = organization_in(call)
+
+  if !members.includes(context, organization, call.account) {
+    var invitation = org_invitations.for_account(
+      context,
+      organization,
+      call.account,
+    )
+
+    if invitation == nil {
+      raise NotFound("You don't have an invitation to ${organization.name}.")
+    }
+
+    org_invitations.accept(context, invitation)
+  }
+
+  _give_membership(call, organization, call.account)
+}
+
+# Responds with a page of invitations and the number of their teams.
+def _give_invitations(call) {
+  var context = call.context()
+  var list = org_invitations.of(
+    context,
+    organization_in(call),
+    call.page(),
+    call.page_size(),
+  )
+  var counts = org_invitations.team_counts(context, list.records)
+
+  list['records'] = list.records.map(@(invitation, i) {
+    return { invitation, teams: counts[i] }
+  })
+  call.give_page(list)
+}
+
+def _invite(call) {
+  var context = call.context()
+  var organization = organization_in(call)
+  var given = call.given
+  var field = 'email'
+  var name = given.get('email', nil)
+
+  access.check_owner(context, organization)
+
+  if given.get('invitee_id', nil) != nil {
+    var account = accounts.find(context, given.invitee_id)
+
+    if account == nil or account.is_organization() or account.is_suspended() {
+      raise Invalid('User not found.', 'invitee_id')
+    }
+
+    field = 'invitee_id'
+    name = account.name
+  } else if name == nil {
+    raise Invalid('Send invitee_id or email.', 'email')
+  } else if !name.contains('@') {
+    raise Invalid('Enter a valid email address.', 'email')
+  }
+
+  catch {
+    var ids = given.get('teams', nil)
+    var sent = org_invitations.invite(
+      context,
+      organization,
+      name,
+      _role_in(given),
+      ids,
+    )
+
+    sent['teams'] = org_invitations.team_counts(context, [sent.invitation])[0]
+    call.give(sent)
+  } as problem {
+    if !instance_of(problem, Invalid) {
+      raise problem
+    }
+
+    raise Invalid(
+      problem.errors.map(@(error) {
+        return {
+          field: error.field == 'name' ? field : error.field,
+          message: error.message,
+        }
+      }),
+    )
+  }
+}
+
+def _give_log(call) {
+  var context = call.context()
+  var organization = organization_in(call)
+
+  access.check_owner(context, organization)
+  call.give_page(
+    audit.about(
+      context,
+      organization,
+      call.page(),
+      call.query('actor'),
+      call.page_size(),
+    ),
+  )
+}
+
+var _PROFILE = {
+  name: { type: 'string', about: 'Display name', known_as: 'display_name' },
+  description: { type: 'string', about: 'Description' },
+}
+
+var _NEW = {
+  login: {
+    type: 'string',
+    about: 'Name, used in URLs',
+    needed: true,
+    known_as: 'name',
+  },
+}
+
+_NEW.extend(_PROFILE)
+
+var _CHANGES = {
+  login: {
+    type: 'string',
+    about: 'New name. Links to the old one redirect.',
+    known_as: 'name',
+  },
+}
+
+_CHANGES.extend(_PROFILE)
+_CHANGES.extend({
+  location: { type: 'string', about: 'Location' },
+  blog: { type: 'string', about: 'Website URL', known_as: 'website' },
+  default_repository_permission: {
+    type: 'string',
+    about: 'What members can do in all repositories: none, read, write or admin',
+    known_as: 'base_level',
+  },
+  members_can_create_repositories: {
+    type: 'boolean',
+    about: 'Set to false to let only owners create repositories',
+  },
+  two_factor_requirement_enabled: {
+    type: 'boolean',
+    about: 'Set to true to require two factor authentication',
+    known_as: 'needs_two_factor',
+  },
+})
+
+var _ROLE = {
+  type: 'string',
+  about: 'admin for owners, or member. Defaults to member.',
+}
+
+/**
+ * @type list
+ */
+var ENDPOINTS = [
+  Endpoint('GET', '/organizations', {
+    about: 'List all organizations',
+    query: { q: 'Search by name' },
+    gives: org_shapes.ORGANIZATION_BRIEF,
+    is_list: true,
+    is_paged: true,
+    run: @(call) {
+      call.give_page(
+        organizations.listed(call.context(), {
+          words: call.query('q'),
+          page: call.page(),
+          size: call.page_size(),
+        }),
+      )
+    },
+  }),
+
+  Endpoint('GET', '/user/orgs', {
+    about: 'List your organizations',
+    scope: 'org:read',
+    gives: org_shapes.ORGANIZATION_BRIEF,
+    is_list: true,
+    is_paged: true,
+    run: @(call) {
+      call.give_page(
+        organizations.listed(call.context(), {
+          member: call.account,
+          page: call.page(),
+          size: call.page_size(),
+        }),
+      )
+    },
+  }),
+
+  Endpoint('GET', '/users/:name/orgs', {
+    about: 'List the organizations of a user that you can see',
+    is_open: true,
+    gives: org_shapes.ORGANIZATION_BRIEF,
+    is_list: true,
+    is_paged: true,
+    run: @(call) {
+      var list = members.memberships_of(
+        call.context(),
+        person_in(call),
+        call.page(),
+        call.page_size(),
+      )
+
+      list['records'] = list.records.map(@(member) => member.organization)
+      call.give_page(list)
+    },
+  }),
+
+  Endpoint('POST', '/orgs', {
+    about: 'Create an organization',
+    scope: 'org:admin',
+    takes: _NEW,
+    gives: org_shapes.ORGANIZATION,
+    status: 201,
+    run: _create,
+  }),
+
+  Endpoint('GET', '/orgs/:org', {
+    about: 'Get an organization',
+    is_open: true,
+    gives: org_shapes.ORGANIZATION,
+    run: @(call) => _give(call, organization_in(call)),
+  }),
+
+  Endpoint('PATCH', '/orgs/:org', {
+    about: 'Update an organization',
+    scope: 'org:admin',
+    takes: _CHANGES,
+    gives: org_shapes.ORGANIZATION,
+    run: _edit,
+  }),
+
+  Endpoint('DELETE', '/orgs/:org', {
+    about: 'Delete an organization with its repositories and teams',
+    scope: 'org:admin',
+    status: 204,
+    run: @(call) {
+      organizations.delete(call.context(), organization_in(call))
+      call.give_nothing()
+    },
+  }),
+
+  Endpoint('PUT', '/orgs/:org/avatar', {
+    about: 'Update the avatar of an organization',
+    scope: 'org:admin',
+    takes: {
+      image: {
+        type: 'string',
+        about: 'Base64 encoded PNG, JPEG, GIF or WebP image, up to 5 MB',
+        needed: true,
+        known_as: 'avatar',
+      },
+    },
+    status: 204,
+    run: _set_picture,
+  }),
+
+  Endpoint('DELETE', '/orgs/:org/avatar', {
+    about: 'Delete the avatar of an organization',
+    scope: 'org:admin',
+    status: 204,
+    run: @(call) {
+      organizations.set_picture(call.context(), organization_in(call), nil)
+      call.give_nothing()
+    },
+  }),
+
+  Endpoint('GET', '/orgs/:org/members', {
+    about: 'List members. Only members can see the ones who are private.',
+    is_open: true,
+    query: {
+      q: 'Search by name or username',
+      role: 'admin or member. Defaults to all.',
+    },
+    gives: org_shapes.MEMBER,
+    is_list: true,
+    is_paged: true,
+    run: @(call) => _give_members(call, { words: call.query('q') }),
+  }),
+
+  Endpoint('GET', '/orgs/:org/members/:name', {
+    about: 'Check if a user is a member',
+    is_open: true,
+    status: 204,
+    run: @(call) {
+      members.find(call.context(), organization_in(call), person_in(call))
+      call.give_nothing()
+    },
+  }),
+
+  Endpoint('DELETE', '/orgs/:org/members/:name', {
+    about: 'Remove a member from the organization and its teams',
+    scope: 'org:write',
+    status: 204,
+    run: @(call) {
+      members.remove(call.context(), organization_in(call), person_in(call))
+      call.give_nothing()
+    },
+  }),
+
+  Endpoint('GET', '/orgs/:org/public_members', {
+    about: 'List the members who made their membership public',
+    is_open: true,
+    gives: org_shapes.MEMBER,
+    is_list: true,
+    is_paged: true,
+    run: @(call) => _give_members(call, { is_public: true }),
+  }),
+
+  Endpoint('GET', '/orgs/:org/public_members/:name', {
+    about: 'Check if the membership of a user is public',
+    is_open: true,
+    status: 204,
+    run: @(call) {
+      var organization = organization_in(call)
+      var account = person_in(call)
+
+      if !members.find(call.context(), organization, account).is_public {
+        raise NotFound("The membership of ${account.name} isn't public.")
+      }
+
+      call.give_nothing()
+    },
+  }),
+
+  Endpoint('PUT', '/orgs/:org/public_members/:name', {
+    about: 'Make your own membership public',
+    scope: 'org:write',
+    status: 204,
+    run: @(call) {
+      members.set_public(
+        call.context(),
+        organization_in(call),
+        person_in(call),
+        true,
+      )
+      call.give_nothing()
+    },
+  }),
+
+  Endpoint('DELETE', '/orgs/:org/public_members/:name', {
+    about: 'Make a membership private',
+    scope: 'org:write',
+    status: 204,
+    run: @(call) {
+      members.set_public(
+        call.context(),
+        organization_in(call),
+        person_in(call),
+        false,
+      )
+      call.give_nothing()
+    },
+  }),
+
+  Endpoint('GET', '/orgs/:org/memberships/:name', {
+    about: 'Get the role of a user, or their pending invitation',
+    scope: 'org:read',
+    gives: org_shapes.MEMBERSHIP,
+    run: @(call) {
+      _give_membership(call, organization_in(call), person_in(call))
+    },
+  }),
+
+  Endpoint('PUT', '/orgs/:org/memberships/:name', {
+    about: 'Change the role of a member, or invite a user',
+    scope: 'org:write',
+    takes: { role: _ROLE },
+    gives: org_shapes.MEMBERSHIP,
+    run: _set_membership,
+  }),
+
+  Endpoint('DELETE', '/orgs/:org/memberships/:name', {
+    about: 'Remove a member, or revoke their invitation',
+    scope: 'org:write',
+    status: 204,
+    run: _remove_membership,
+  }),
+
+  Endpoint('GET', '/user/memberships/orgs', {
+    about: 'List your memberships and pending invitations',
+    scope: 'org:read',
+    query: { state: 'active or pending. Defaults to both.' },
+    gives: org_shapes.MEMBERSHIP,
+    is_list: true,
+    is_paged: true,
+    run: _give_mine,
+  }),
+
+  Endpoint('GET', '/user/memberships/orgs/:org', {
+    about: 'Get your membership in an organization',
+    scope: 'org:read',
+    gives: org_shapes.MEMBERSHIP,
+    run: @(call) => _give_membership(call, organization_in(call), call.account),
+  }),
+
+  Endpoint('PATCH', '/user/memberships/orgs/:org', {
+    about: 'Accept an invitation to an organization',
+    scope: 'org:write',
+    takes: {
+      state: { type: 'string', about: 'Always active', needed: true },
+    },
+    gives: org_shapes.MEMBERSHIP,
+    run: _join,
+  }),
+
+  Endpoint('GET', '/orgs/:org/invitations', {
+    about: 'List pending invitations',
+    scope: 'org:read',
+    gives: org_shapes.INVITATION,
+    is_list: true,
+    is_paged: true,
+    run: _give_invitations,
+  }),
+
+  Endpoint('POST', '/orgs/:org/invitations', {
+    about: 'Invite someone by user ID or email address',
+    scope: 'org:write',
+    takes: {
+      invitee_id: { type: 'integer', about: 'ID of the user to invite' },
+      email: {
+        type: 'string',
+        about: 'Email address to invite. Ignored if invitee_id is set.',
+      },
+      role: _ROLE,
+      team_ids: {
+        type: 'integer[]',
+        about: 'IDs of the teams they will join',
+        known_as: 'teams',
+      },
+    },
+    gives: org_shapes.NEW_INVITATION,
+    status: 201,
+    run: _invite,
+  }),
+
+  Endpoint('GET', '/orgs/:org/invitations/:id/teams', {
+    about: 'List the teams of an invitation',
+    scope: 'org:read',
+    gives: org_shapes.TEAM,
+    is_list: true,
+    is_paged: true,
+    run: @(call) {
+      var context = call.context()
+      var found = org_invitations.teams_of(
+        context,
+        org_invitations.find(context, organization_in(call), call.id('id')),
+      )
+      var counts = teams.counts(context, found)
+
+      call.give_part_of(
+        found.map(@(team, i) {
+          return { team, counts: counts[i] }
+        }),
+      )
+    },
+  }),
+
+  Endpoint('DELETE', '/orgs/:org/invitations/:id', {
+    about: 'Revoke an invitation',
+    scope: 'org:write',
+    status: 204,
+    run: @(call) {
+      org_invitations.revoke(
+        call.context(),
+        organization_in(call),
+        call.id('id'),
+      )
+      call.give_nothing()
+    },
+  }),
+
+  Endpoint('GET', '/orgs/:org/outside_collaborators', {
+    about: 'List the people who are not members but have access to repositories',
+    scope: 'org:read',
+    gives: shapes.PERSON_BRIEF,
+    is_list: true,
+    is_paged: true,
+    run: @(call) {
+      var list = members.outsiders(
+        call.context(),
+        organization_in(call),
+        call.page(),
+        call.page_size(),
+      )
+
+      list['records'] = list.records.map(@(each) => each.account)
+      call.give_page(list)
+    },
+  }),
+
+  Endpoint('DELETE', '/orgs/:org/outside_collaborators/:name', {
+    about: 'Remove someone from all repositories of the organization',
+    scope: 'org:write',
+    status: 204,
+    run: @(call) {
+      members.remove_outsider(
+        call.context(),
+        organization_in(call),
+        person_in(call),
+      )
+      call.give_nothing()
+    },
+  }),
+
+  Endpoint('GET', '/orgs/:org/audit-log', {
+    about: 'List the events in the audit log, newest first',
+    scope: 'org:admin',
+    query: { actor: 'Only events of this user' },
+    gives: org_shapes.AUDIT_ENTRY,
+    is_list: true,
+    is_paged: true,
+    run: _give_log,
+  }),
+]
