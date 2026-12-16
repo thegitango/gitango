@@ -7,6 +7,7 @@
  * checked, like Git does during a push.
  */
 
+import convert
 import os
 
 import ..git
@@ -19,10 +20,108 @@ import ..git
 var EXECUTABLE = '100755'
 var FILE = '100644'
 
+/**
+ * The modes of a folder, a symbolic link and a commit of another repository.
+ *
+ * @type string
+ */
+var FOLDER = '040000'
+var LINK = '120000'
+var SUBMODULE = '160000'
+
+# The first digit of the mode of a folder. All others start with 1.
+var _FOUR = 52
+
+# Problems that a push can have too, as in `git/config`.
+var _ALLOWED = 'badTimezone=ignore,missingSpaceBeforeDate=ignore,' +
+    'zeroPaddedFilemode=ignore,missingTaggerEntry=ignore'
+
 var _NOTHING = '0' * 40
 
+# The path of the folder that contains a file or folder.
+def _above(path) {
+  var slash = path.last_index_of('/')
+
+  return slash < 0 ? '' : path[0, slash]
+}
+
+# Adds a folder and the ones above it to the folders that change.
+def _add_folder(folders, levels, path) {
+  if !folders.contains(path) {
+    folders.set(path, {})
+    _add_folder(folders, levels, _above(path))
+
+    var depth = path.split('/').length()
+
+    while levels.length() <= depth {
+      levels.append([])
+    }
+
+    levels[depth].append(path)
+  }
+
+  return path
+}
+
+# Changes the entries of a folder. Both the old and the new ones are in the
+# format of Git: the mode, the name and the 20 bytes of the hash of each. The
+# entries that don't change are copied without reading them, because their names
+# don't have to be UTF-8.
+def _changed(data, changes) {
+  var found = bytes(0)
+  var added = []
+
+  for name, change in changes {
+    if change.get('id', nil) != nil {
+      var entry = '${change.mode.replace("/^0+/", "")} ${name}\x00'.to_bytes()
+
+      entry.extend(convert.hex_to_bytes(change.id))
+      added.append({ key: change.mode == FOLDER ? name + '/' : name, entry })
+    }
+  }
+
+  # Git sorts folders as if their names ended with a slash.
+  added.sort(@(one, other) => one.key.compare(other.key))
+
+  var next = 0
+  var copied = 0
+  var at = 0
+
+  while at < data.length() {
+    var end = data.index_of(0, at)
+    var is_folder = data[at] == _FOUR
+    var name = data[data.index_of(32, at) + 1, end].to_string()
+    var key = is_folder ? name + '/' : name
+    var after = end + 21
+
+    while next < added.length() and added[next].key.compare(key) <= 0 {
+      found.extend(data[copied, at])
+      found.extend(added[next].entry)
+      copied = at
+      next++
+    }
+
+    var change = changes.get(name, nil)
+
+    if change != nil and (is_folder or !change.get('is_folder', false)) {
+      found.extend(data[copied, at])
+      copied = after
+    }
+
+    at = after
+  }
+
+  found.extend(data[copied,])
+
+  for each in added[next,] {
+    found.extend(each.entry)
+  }
+
+  return found
+}
+
 /**
- * New objects for a repository, and an index to create folders with.
+ * New objects for a repository.
  */
 class CommitBuilder {
 
@@ -57,7 +156,6 @@ class CommitBuilder {
     return {
       GIT_OBJECT_DIRECTORY: self.fresh,
       GIT_ALTERNATE_OBJECT_DIRECTORIES: self.known,
-      GIT_INDEX_FILE: os.join_paths(self._place, 'index'),
     }
   }
 
@@ -94,35 +192,132 @@ class CommitBuilder {
   }
 
   /**
-   * Creates a tree from another one and a list of changes.
+   * Adds the content of several files with a single process.
+   *
+   * @param list contents: as bytes
+   * @returns list: their hashes, in the same order
+   */
+  add_all(contents: list) {
+    return self._add_many('blob', contents)
+  }
+
+  _add_many(type, contents) {
+    if contents.is_empty() {
+      return []
+    }
+
+    var place = os.join_paths(self._place, 'content')
+
+    os.create_dir(place, 0c700, true)
+
+    var paths = contents.map(@(content, i) {
+      var path = os.join_paths(place, '${i}')
+      var copy = file(path, 'wb')
+
+      copy.write(content)
+      copy.close()
+
+      return path
+    })
+
+    # Git would refuse folders with the modes that were common many years ago.
+    var ids = self
+        ._run([
+          'hash-object',
+          '-w',
+          '--literally',
+          '--no-filters',
+          '-t',
+          type,
+          '--stdin-paths',
+        ], ''.join(paths.map(@(path) => path + '\n')))
+        .split('\n')
+
+    os.remove_dir(place, true)
+
+    return ids
+  }
+
+  /**
+   * Creates a tree from another one and a list of changes. Only the folders
+   * that change are read.
    *
    * @param ?string base: a commit or tree, or `nil` to start without files
-   * @param list changes: `{ path, id, mode }` for a new or changed file, and
-   *    `{ path }` for a deleted one
+   * @param list changes: `{ path, id, mode }` for a new or changed file or
+   *    folder, and `{ path }` for a deleted one. A folder without files is
+   *    deleted too.
    * @returns string: the hash of the tree
    */
   write_tree(base: ?string, changes: list) {
-    self._run(base == nil ? ['read-tree', '--empty'] : ['read-tree', base], nil)
-    self._run(
-      ['update-index', '-z', '--index-info'],
-      ''.join(
-        changes.map(@(change) {
-          return change.get('id', nil) == nil
-              ? '0 ${_NOTHING}\t${change.path}\x00'
-              : '${change.mode} ${change.id}\t${change.path}\x00'
-        }),
-      ),
-    )
+    # The changes of each folder by name, and the folders by how deep they are.
+    var folders = { '': {} }
+    var levels = [
+      [''],
+    ]
 
-    return self._run(['write-tree'], nil)
+    for change in changes {
+      var above = _above(change.path)
+
+      folders[_add_folder(folders, levels, above)].set(
+        change.path.split('/').last(),
+        change,
+      )
+    }
+
+    var paths = folders.keys()
+    var old = base == nil
+        ? []
+        : git.objects(
+            self._folder,
+            paths.map(@(path) => '${base}:${path}'),
+            self._env(),
+          )
+    var entries = {}
+
+    for position, object in old {
+      if object != nil and object.type == 'tree' {
+        entries.set(paths[position], object.data)
+      }
+    }
+
+    # A folder contains the hashes of the folders in it, so the deepest ones come
+    # first.
+    for level in levels[1,].reverse() {
+      var kept = []
+
+      for path in level {
+        var data = _changed(entries.get(path, bytes(0)), folders[path])
+        var name = path.split('/').last()
+        var siblings = folders[_above(path)]
+
+        if !data.is_empty() {
+          kept.append({ siblings, name, data })
+        } else if siblings.get(name, nil) == nil {
+          siblings.set(name, { is_folder: true })
+        }
+      }
+
+      for position, id in self._add_many(
+        'tree',
+        kept.map(@(each) => each.data),
+      ) {
+        kept[position].siblings.set(kept[position].name, { id, mode: FOLDER })
+      }
+    }
+
+    return self._add_many('tree', [
+      _changed(entries.get('', bytes(0)), folders['']),
+    ])[0]
   }
 
   /**
    * Creates a commit.
    *
    * @param dict details: `tree`, `parents`, `author` and `committer`, each with
-   *    `name` and `email`, `at`, in milliseconds, and `message`. The author can
-   *    also have `at` and `zone`, such as `+0200`, if the change is older.
+   *    `name` and `email`, `at`, in milliseconds, and `message`. The author and
+   *    the committer can also have their own `at` and `zone`, such as `+0200`.
+   *    With `is_exact`, the message is stored as it is, without removing spaces
+   *    around it.
    * @param ?function(1) sign: receives the content of the commit and returns
    *    the signature
    * @returns string: its hash
@@ -138,7 +333,10 @@ class CommitBuilder {
     lines.append('committer ${_signed_at(details.committer, details.at)}')
 
     var head = '\n'.join(lines) + '\n'
-    var body = '\n' + details.message.trim() + '\n'
+    var body = '\n' +
+        (details.get('is_exact', false)
+            ? details.message
+            : details.message.trim() + '\n')
     var content = (head + body).to_bytes()
 
     if sign != nil {
@@ -151,6 +349,81 @@ class CommitBuilder {
     }
 
     return self._run(['hash-object', '-w', '--stdin', '-t', 'commit'], content)
+  }
+
+  /**
+   * Creates a tag with a message.
+   *
+   * @param dict details: `name`, `message`, stored as it is, `target`, the hash
+   *    of an object, its `type`, `tagger`, with `name` and `email` and optionally
+   *    `at` and `zone`, and `at`, in milliseconds
+   * @returns string: its hash
+   */
+  tag(details: dict) {
+    return self._run([
+      'hash-object',
+      '-w',
+      '--stdin',
+      '-t',
+      'tag',
+    ], 'object ${details.target}\ntype ${details.type}\ntag ${details.name}\n' + 'tagger ${_signed_at(details.tagger, details.at)}\n\n' + details.message)
+  }
+
+  /**
+   * Checks the new files, folders and commits like Git does during a push.
+   *
+   * @returns ?string: the first problem in Git's words, or `nil`
+   */
+  problem() {
+    var ids = []
+
+    for group in os.read_dir(self.fresh) {
+      if group.match('/^[0-9a-f]{2}$/') {
+        for name in os.read_dir(os.join_paths(self.fresh, group)) {
+          if name.match('/^[0-9a-f]{38}$/') {
+            ids.append(group + name)
+          }
+        }
+      }
+    }
+
+    if ids.is_empty() {
+      return nil
+    }
+
+    var place = os.join_paths(self._place, 'check')
+
+    os.create_dir(place, 0c700, true)
+
+    var name = self._run([
+      'pack-objects',
+      '--quiet',
+      os.join_paths(place, 'new'),
+    ], ''.join(ids.map(@(id) => id + '\n')))
+    var checked = git.run(
+      [
+        'index-pack',
+        '--strict=${_ALLOWED}',
+        '-o',
+        os.join_paths(place, 'check.idx'),
+        os.join_paths(place, 'new-${name}.pack'),
+      ],
+      {
+        folder: self._folder,
+        env: self._env(),
+        allow: [1, 128],
+      },
+    )
+
+    os.remove_dir(place, true)
+
+    if checked.status == 0 {
+      return nil
+    }
+
+    var found = checked.complaint.match('/^error: object \\S+ \\w+: (.+)$/m')
+
+    return found ? found[1] : checked.complaint.trim().split('\n').last()
   }
 
   /**

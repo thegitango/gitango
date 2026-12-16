@@ -1,0 +1,462 @@
+/**
+ * @module app.domain.git_objects
+ *
+ * Creates files, folders, commits and tags one by one, as Git stores them. They
+ * become part of the history when a branch or tag points to them. Git deletes
+ * the ones that nothing uses after two weeks.
+ */
+
+import ..db
+import ..errors { Invalid }
+import ..git.refs
+import ..git.store
+import ..git.writer
+import ..secrets
+import ..words { file_size }
+import .commit_people
+import .edits
+import .lfs
+import .pushes
+import .signatures
+
+# The type of the object for each mode that an entry of a folder can have.
+var _TYPES = {
+  '100644': 'blob',
+  '100755': 'blob',
+  '120000': 'blob',
+  '040000': 'tree',
+  '160000': 'commit',
+}
+
+# How many problems with the entries of a folder are in an error.
+var _MOST_ERRORS = 20
+
+# How many parents a commit can have.
+var _MOST_PARENTS = 100
+
+# Adds what `body` creates to the repository.
+def _build(context, repository, body) {
+  var made = writer.build(
+    store.path_of(context.config, repository.id),
+    context.config.path('tmp', 'objects-${secrets.token()}'),
+    @(builder) {
+      var made = body(builder)
+
+      pushes.check_format(builder)
+      builder.keep()
+
+      return made
+    },
+  )
+
+  pushes.clean_later(context, repository.id)
+
+  return made
+}
+
+# Checks the content of new files. `fields` has the name of each in an error.
+def _check_contents(context, repository, contents, fields) {
+  var limit = context.config.get('git.max_file_size')
+  var pointers = {}
+
+  for i, content in contents {
+    if limit > 0 and content.length() > limit {
+      raise Invalid(
+        "Files can't be larger than ${file_size(limit)}.",
+        fields[i],
+      )
+    }
+
+    var oid = lfs.pointer_in(content)
+
+    if oid != nil {
+      pointers[oid] = fields[i]
+    }
+  }
+
+  var missing = lfs.missing(context, repository, pointers.keys())
+
+  if !missing.is_empty() {
+    raise Invalid(
+      "The content of this file wasn't uploaded to Git LFS: ${missing[0]}",
+      pointers[missing[0]],
+    )
+  }
+}
+
+def _is_hash(text) {
+  return text.match('/^[0-9a-f]{40}$/') != false
+}
+
+/**
+ * Stores the content of a file.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param bytes content
+ * @returns string: its hash
+ * @throws Invalid
+ */
+def create_blob(context, repository, content: bytes) {
+  edits.check(context, repository)
+  _check_contents(context, repository, [content], ['content'])
+
+  return _build(context, repository, @(builder) => builder.add(content))
+}
+
+# The problem with an entry of a folder as `{ field, message }`, or `nil`. The
+# hashes are checked later, all at once.
+def _problem_with(entry, paths) {
+  var path = entry.path
+  var problem = edits.problem_with(path)
+
+  if problem != nil {
+    return { field: 'path', message: problem }
+  }
+
+  var slash = path.last_index_of('/')
+
+  while slash > 0 {
+    var above = path[0, slash]
+
+    if paths.contains(above) {
+      return {
+        field: 'path',
+        message: "${above} and ${path} can't both be in the tree.",
+      }
+    }
+
+    slash = above.last_index_of('/')
+  }
+
+  var content = entry.get('content', nil)
+  var id = entry.get('sha', nil)
+
+  if content != nil and id != nil {
+    return { field: 'content', message: "An entry can't have content and sha." }
+  }
+
+  if content == nil and id == nil {
+    return entry.contains('sha')
+        ? nil
+        : { field: 'sha', message: 'sha or content is required.' }
+  }
+
+  var mode = entry.get('mode', nil)
+
+  if mode == nil or !_TYPES.contains(mode) {
+    return {
+      field: 'mode',
+      message: 'mode must be one of ${", ".join(_TYPES.keys())}.',
+    }
+  }
+
+  var type = _TYPES[mode]
+
+  if ![nil, type].contains(entry.get('type', nil)) {
+    return { field: 'type', message: 'type must be ${type} for mode ${mode}.' }
+  }
+
+  if content != nil and type != 'blob' {
+    return { field: 'content', message: 'Only files can have content.' }
+  }
+
+  return id == nil or _is_hash(id)
+      ? nil
+      : { field: 'sha', message: 'sha must be the full hash of an object.' }
+}
+
+# Checks that the objects in a folder exist, and the paths that are deleted.
+def _check_entries(folder, base, entries) {
+  var names = []
+  var wanted = []
+
+  for i, entry in entries {
+    var id = entry.get('sha', nil)
+
+    if entry.get('content', nil) != nil or
+        (id != nil and _TYPES[entry.mode] == 'commit') {
+      continue
+    }
+
+    names.append(id == nil ? '${base}:${entry.path}' : id)
+    wanted.append({ position: i, entry, id })
+  }
+
+  var problems = []
+
+  for i, type in refs.types(folder, names) {
+    var entry = wanted[i].entry
+    var start = 'tree[${wanted[i].position}]'
+
+    if wanted[i].id == nil {
+      if base == nil or type == nil {
+        problems.append({
+          field: '${start}.path',
+          message: "${entry.path} doesn't exist in base_tree.",
+        })
+      }
+    } else if type != _TYPES[entry.mode] {
+      problems.append({
+        field: '${start}.sha',
+        message: 'There is no ${_TYPES[entry.mode]} with the hash ${entry.sha}.',
+      })
+    }
+  }
+
+  if !problems.is_empty() {
+    raise Invalid(problems.take(_MOST_ERRORS))
+  }
+}
+
+/**
+ * Creates a folder.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param ?string base: the hash of a folder or commit to start from, or `nil`
+ *    for an empty one
+ * @param list entries: `path` and `mode` of each, and either `sha`, the hash of
+ *    an existing object, or `content`, the text of a new file. Entries where
+ *    `sha` is `nil` are deleted.
+ * @returns string: its hash
+ * @throws Invalid
+ */
+def create_tree(context, repository, base: ?string, entries: list) {
+  edits.check(context, repository)
+
+  var folder = store.path_of(context.config, repository.id)
+
+  if entries.is_empty() {
+    raise Invalid('tree must have at least one entry.', 'tree')
+  }
+
+  if base != nil and
+      (!_is_hash(base) or
+          !['tree', 'commit'].contains(refs.types(folder, [base])[0])) {
+    raise Invalid('There is no tree with the hash ${base}.', 'base_tree')
+  }
+
+  var paths = {}
+  var problems = []
+
+  for i, entry in entries {
+    if paths.contains(entry.path) {
+      problems.append({
+        field: 'tree[${i}].path',
+        message: '${entry.path} is in the tree twice.',
+      })
+    }
+
+    paths.set(entry.path, true)
+  }
+
+  for i, entry in entries {
+    var problem = problems.length() < _MOST_ERRORS
+        ? _problem_with(entry, paths)
+        : nil
+
+    if problem != nil {
+      problem.field = 'tree[${i}].${problem.field}'
+      problems.append(problem)
+    }
+  }
+
+  if !problems.is_empty() {
+    raise Invalid(problems.take(_MOST_ERRORS))
+  }
+
+  _check_entries(folder, base, entries)
+
+  var contents = []
+  var fields = []
+  var places = {}
+
+  for i, entry in entries {
+    if entry.get('content', nil) != nil {
+      places.set(entry.path, contents.length())
+      contents.append(entry.content.to_bytes())
+      fields.append('tree[${i}].content')
+    }
+  }
+
+  _check_contents(context, repository, contents, fields)
+
+  return _build(context, repository, @(builder) {
+    var ids = builder.add_all(contents)
+
+    return builder.write_tree(
+      base,
+      entries.map(@(entry) {
+        var id = places.contains(entry.path)
+            ? ids[places[entry.path]]
+            : entry.get('sha', nil)
+
+        return id == nil
+            ? { path: entry.path }
+            : { path: entry.path, id, mode: entry.mode }
+      }),
+    )
+  })
+}
+
+# Reads a signature that was made elsewhere.
+def _signature_in(given) {
+  var signature = given.get('signature', nil)
+
+  if signature == nil {
+    return nil
+  }
+
+  signature = signature.replace('\r\n', '\n', false).trim()
+
+  if !signature.match(
+    '/^-----BEGIN (PGP|SSH) SIGNATURE-----\\n[\\x20-\\x7e\\n]+\\n-----END \\1 SIGNATURE-----$/',
+  ) {
+    raise Invalid('signature must be a GPG or SSH signature.', 'signature')
+  }
+
+  return signature
+}
+
+# The text of a commit or tag.
+def _message_in(given) {
+  if given.message.trim().is_empty() {
+    raise Invalid('message is required.', 'message')
+  }
+
+  if given.message.contains('\x00') {
+    raise Invalid("message can't contain null characters.", 'message')
+  }
+
+  return given.message
+}
+
+/**
+ * Creates a commit.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param dict given: `message`, stored as it is, `tree`, the hash of a folder,
+ *    and optionally `parents`, the hashes of commits, `author` and `committer`,
+ *    as in `commit_people.read()`, and `signature`. Without any of the last
+ *    three, the commit is by the current user and signed with the key of this
+ *    site.
+ * @returns string: its hash
+ * @throws Invalid
+ */
+def create_commit(context, repository, given: dict) {
+  edits.check(context, repository)
+
+  var folder = store.path_of(context.config, repository.id)
+  var parents = given.get('parents', nil) == nil ? [] : given.parents
+  var message = _message_in(given)
+  var signature = _signature_in(given)
+  var author = commit_people.read(given, 'author')
+  var committer = commit_people.read(given, 'committer')
+
+  if parents.length() > _MOST_PARENTS {
+    raise Invalid(
+      'A commit can have up to ${_MOST_PARENTS} parents.',
+      'parents',
+    )
+  }
+
+  if parents.unique().length() != parents.length() {
+    raise Invalid("parents can't contain a commit twice.", 'parents')
+  }
+
+  var types = [given.tree] + parents
+
+  types = refs.types(
+    folder,
+    types.map(@(id) => _is_hash(id) ? id : store.NOTHING),
+  )
+
+  if types[0] != 'tree' {
+    raise Invalid('There is no tree with the hash ${given.tree}.', 'tree')
+  }
+
+  for i, type in types[1,] {
+    if type != 'commit' {
+      raise Invalid(
+        'There is no commit with the hash ${parents[i]}.',
+        'parents',
+      )
+    }
+  }
+
+  var is_by_site = author == nil and committer == nil and signature == nil
+
+  if author == nil {
+    author = commit_people.current(context)
+  }
+
+  if committer == nil {
+    committer = is_by_site ? signatures.committer(context.config) : author
+  }
+
+  return _build(
+    context,
+    repository,
+    @(builder) => builder.commit({
+      tree: given.tree,
+      parents,
+      author,
+      committer,
+      at: db.now_ms(),
+      message,
+      is_exact: true,
+    }, is_by_site ? signatures.signer(context.config) : signature == nil ? nil : @(_) => signature),
+  )
+}
+
+/**
+ * Creates a tag with a message. It isn't visible until a ref points to it.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param dict given: `tag`, its name, `message`, stored as it is, `object`, the
+ *    hash of what it points to, `type`, and optionally `tagger`, as in
+ *    `commit_people.read()`
+ * @returns string: its hash
+ * @throws Invalid
+ */
+def create_tag(context, repository, given: dict) {
+  edits.check(context, repository)
+
+  var message = _message_in(given)
+  var tagger = commit_people.read(given, 'tagger')
+
+  if !refs.is_valid(given.tag) {
+    raise Invalid("This tag name isn't valid.", 'tag')
+  }
+
+  if !['commit', 'tree', 'blob'].contains(given.type) {
+    raise Invalid('type must be commit, tree or blob.', 'type')
+  }
+
+  if !_is_hash(given.object) or
+      refs.types(store.path_of(context.config, repository.id), [
+            given.object,
+          ])[0] !=
+          given.type {
+    raise Invalid(
+      'There is no ${given.type} with the hash ${given.object}.',
+      'object',
+    )
+  }
+
+  return _build(
+    context,
+    repository,
+    @(builder) => builder.tag({
+      name: given.tag,
+      message,
+      target: given.object,
+      type: given.type,
+      tagger: tagger == nil ? commit_people.current(context) : tagger,
+      at: db.now_ms(),
+    }),
+  )
+}

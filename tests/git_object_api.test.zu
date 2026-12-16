@@ -1,0 +1,609 @@
+import base64
+import os
+import test { * }
+
+import ..app.db
+import ..app.domain.access_tokens
+import ..app.domain.collaborators
+import ..app.domain.repositories
+import ..app.git
+import ..app.git.store
+import ._support.api { Api }
+import ._support.databases { TestDatabase, label, servers }
+import ._support.git { Client }
+import ._support.gitango { Gitango }
+import ._support.people { make, visitor, with_mail }
+import ._support.work { finish_jobs }
+
+var NOTHING = '0' * 40
+
+for each in servers() {
+  var server = each
+
+  describe('The API for Git objects on ${label(server)}', @{
+    var database = nil
+    var gitango = nil
+    var api = nil
+    var conn = nil
+    var settings = nil
+    var by = {}
+    var engine = nil
+    var here = '/repos/ada/engine'
+
+    before_all(@{
+      database = TestDatabase(server)
+      gitango = Gitango(
+        database.settings({ 'git.max_file_size': '5000', 'api.limit': '0' }),
+      )
+      api = Api(gitango)
+      conn = db.open(database.config())
+      settings = with_mail(database, { url: gitango.url })
+    })
+
+    after_all(@{
+      if api != nil {
+        api.close()
+      }
+
+      if conn != nil {
+        conn.close()
+      }
+
+      if gitango != nil {
+        gitango.stop()
+      }
+
+      database.remove()
+    })
+
+    # Ada owns the repository, Ben can write and Cleo can only read.
+    before_each(@{
+      for table in ['jobs', 'mails', 'repositories', 'accounts'] {
+        conn.delete(table)
+      }
+
+      by = {}
+
+      var context = visitor(conn, settings)
+
+      for name in ['ada', 'ben', 'cleo'] {
+        by[name] = context.acting(make(context, name))
+        api.tokens[name] = access_tokens.make(by[name], by[name].actor, {
+          name: 'Test',
+          scopes: ['repo:write'],
+          days: 7,
+        }).token
+      }
+
+      engine = repositories.create(by.ada, {
+        name: 'engine',
+        visibility: 'public',
+        readme: true,
+      })
+      collaborators.put(by.ada, engine, by.ben.actor, 'write', by.ada.actor)
+    })
+
+    var folder_of = @(repository) => store.path_of(settings, repository.id)
+
+    def tip(branch) {
+      return api.got('ada', 'GET', '${here}/git/ref/heads/${branch}').object.sha
+    }
+
+    def post(kind, body) {
+      return api.got('ada', 'POST', '${here}/git/${kind}', body)
+    }
+
+    def refused(kind, body) {
+      return api.refused(422, 'ada', 'POST', '${here}/git/${kind}', body)
+    }
+
+    # The text of a file on a branch.
+    def content(path, branch) {
+      return base64
+          .decode(
+            api
+                .got('ada', 'GET', '${here}/contents/${path}?ref=${branch}')
+                .content,
+          )
+          .to_string()
+    }
+
+    it('creates a commit step by step', @{
+      var blob = post('blobs', { content: 'Grüße\n' })
+      var image = post('blobs', {
+        content: base64.encode(bytes([0, 255, 10, 13])),
+        encoding: 'base64',
+      })
+
+      expect(blob.sha).to_be(
+        git
+            .run(
+              ['hash-object', '--stdin'],
+              { folder: folder_of(engine), input: 'Grüße\n' },
+            )
+            .output
+            .to_string()
+            .trim(),
+      )
+      expect(
+        base64.decode(
+          api.got(nil, 'GET', '${here}/git/blobs/${image.sha}').content,
+        ),
+      )
+          .to_be(bytes([0, 255, 10, 13]))
+
+      var main = tip('main')
+      var tree = post('trees', {
+        base_tree: api.got(nil, 'GET', '${here}/git/commits/${main}').tree.sha,
+        tree: [
+          {
+            path: 'docs/hello.txt',
+            mode: '100644',
+            type: 'blob',
+            sha: blob.sha,
+          },
+          { path: 'docs/logo.png', mode: '100644', sha: image.sha },
+          { path: 'run.sh', mode: '100755', content: '#!/bin/sh\n' },
+          { path: 'link', mode: '120000', content: 'run.sh' },
+          { path: 'module', mode: '160000', type: 'commit', sha: '1' * 40 },
+        ],
+      })
+
+      expect(tree.tree.map(@(entry) => '${entry.mode} ${entry.path}')).to_be([
+        '100644 README.md',
+        '040000 docs',
+        '120000 link',
+        '160000 module',
+        '100755 run.sh',
+      ])
+
+      var commit = post('commits', {
+        message: 'Add docs\n\nWith a logo.',
+        tree: tree.sha,
+        parents: [main],
+      })
+
+      expect(commit.message).to_be('Add docs\n\nWith a logo.')
+      expect(commit.author.name).to_be(by.ada.actor.title())
+      expect(commit.parents.map(@(each) => each.sha)).to_be([main])
+      expect([commit.verification.verified, commit.verification.reason])
+          .to_be([true, 'valid'])
+
+      # It isn't in the history until a branch points to it.
+      expect(tip('main')).to_be(main)
+      api.got('ada', 'PATCH', '${here}/git/refs/heads/main', {
+        sha: commit.sha,
+      })
+      expect(tip('main')).to_be(commit.sha)
+      expect(content('docs/hello.txt', 'main')).to_be('Grüße\n')
+      expect(api.list(nil, '${here}/commits', 'sha')).to_be([commit.sha, main])
+      expect(
+        git.run(['fsck', '--strict'], { folder: folder_of(engine) }).status,
+      ).to_be(0)
+    })
+
+    it('deletes, replaces and copies files and folders', @{
+      var base = post('trees', {
+        tree: [
+          { path: 'src/a.txt', mode: '100644', content: 'a' },
+          { path: 'src/deep/b.txt', mode: '100644', content: 'b' },
+          { path: 'old/c.txt', mode: '100644', content: 'c' },
+          { path: 'd.txt', mode: '100644', content: 'd' },
+        ],
+      })
+      var source = base.tree.filter(@(entry) => entry.path == 'src')[0]
+      var made = post('trees', {
+        base_tree: base.sha,
+        tree: [
+          { path: 'copy/src', mode: '040000', type: 'tree', sha: source.sha },
+          { path: 'src/deep/b.txt', sha: nil },
+          { path: 'old', mode: '040000', type: 'tree', sha: nil },
+          { path: 'd.txt', mode: '100755', content: 'new' },
+        ],
+      })
+
+      expect(
+        api
+            .got('ada', 'GET', '${here}/git/trees/${made.sha}?recursive=1')
+            .tree
+            .filter(@(entry) => entry.type == 'blob')
+            .map(@(entry) => '${entry.mode} ${entry.path}'),
+      )
+          .to_be([
+            '100644 copy/src/a.txt',
+            '100644 copy/src/deep/b.txt',
+            '100755 d.txt',
+            '100644 src/a.txt',
+          ])
+    })
+
+    it('creates the first commit of an empty repository', @{
+      var empty = repositories.create(by.ada, {
+        name: 'empty',
+        visibility: 'private',
+      })
+      var there = '/repos/ada/empty'
+      var tree = api.got('ada', 'POST', '${there}/git/trees', {
+        tree: [
+          { path: 'README.md', mode: '100644', content: '# Empty\n' },
+        ],
+      })
+      var commit = api.got('ada', 'POST', '${there}/git/commits', {
+        message: 'Start',
+        tree: tree.sha,
+        author: { name: 'Grace Hopper', email: 'grace@example.com' },
+      })
+
+      expect(commit.parents).to_be([])
+      api.got('ada', 'POST', '${there}/git/refs', {
+        ref: 'refs/heads/trunk',
+        sha: commit.sha,
+      })
+      finish_jobs(conn, settings)
+      expect(api.got('ada', 'GET', there).default_branch).to_be('trunk')
+      expect(repositories.by_id(by.ada, empty.id).is_empty()).to_be(false)
+    })
+
+    describe('creates commits by other people', @{
+      var readme = @(branch) => api
+          .got('ada', 'GET', '${here}/contents/README.md?ref=${branch}')
+          .sha
+
+      it('with their names and dates', @{
+        var main = tip('main')
+        var tree = api.got('ada', 'GET', '${here}/git/commits/${main}').tree.sha
+        var commit = post('commits', {
+          message: '  Keep the spaces ',
+          tree,
+          parents: [main],
+          author: {
+            name: 'Grace Hopper',
+            email: 'grace@example.com',
+            date: '2024-05-06T07:08:09+02:00',
+          },
+        })
+
+        expect(commit.author).to_equal({
+          name: 'Grace Hopper',
+          email: 'grace@example.com',
+          date: '2024-05-06T05:08:09Z',
+        })
+        expect(commit.committer).to_equal(commit.author)
+        expect([commit.verification.verified, commit.verification.reason])
+            .to_be([false, 'unsigned'])
+        expect(
+          git
+              .run(
+                ['cat-file', 'commit', commit.sha],
+                { folder: folder_of(engine) },
+              )
+              .output
+              .to_string(),
+        )
+            .to_be(
+              'tree ${tree}\nparent ${main}\n' +
+                  'author Grace Hopper <grace@example.com> 1714972089 +0200\n' +
+                  'committer Grace Hopper <grace@example.com> 1714972089 +0200\n\n' +
+                  '  Keep the spaces ',
+            )
+      })
+
+      it('with changes to a file', @{
+        var made = api.got('ada', 'PUT', '${here}/contents/notes.txt', {
+          content: base64.encode('one'.to_bytes()),
+          message: 'Add notes',
+          author: { name: 'Grace Hopper', email: 'grace@example.com' },
+        }).commit
+
+        expect([made.author.name, made.committer.name])
+            .to_be(['Grace Hopper', by.ada.actor.title()])
+        expect(made.verification.verified).to_be(false)
+        made = api.got('ada', 'DELETE', '${here}/contents/README.md', {
+          sha: readme('main'),
+          committer: {
+            name: 'Bot',
+            email: 'bot@example.com',
+            date: '2025-01-02T03:04:05Z',
+          },
+        }).commit
+        expect([made.author.name, made.committer.name, made.committer.date])
+            .to_be(['Bot', 'Bot', '2025-01-02T03:04:05Z'])
+      })
+
+      it('only with valid names, addresses and dates', @{
+        var wrong = @(author) => api.refused(
+          422,
+          'ada',
+          'PUT',
+          '${here}/contents/x.txt',
+          { content: '', author },
+        )
+
+        expect(wrong({ name: 'Grace' }))
+            .to_be('author.email: author.email is required.')
+        expect(wrong({ name: ' ', email: 'grace@example.com' }))
+            .to_be('author.name: author.name is required.')
+        expect(wrong({ name: 'Grace <x>', email: 'grace@example.com' })).to_be(
+          "author.name: author.name can't contain line breaks or the characters < and >.",
+        )
+        expect(
+          wrong({ name: 'Grace', email: 'grace@example.com', date: 'today' }),
+        )
+            .to_be(
+              'author.date: author.date must be a date and time, such as 2026-01-31T09:30:00+01:00.',
+            )
+      })
+    })
+
+    it('keeps a signature that was made elsewhere', @{
+      var client = Client()
+
+      catch {
+        client.must(['clone', '--quiet', folder_of(engine), 'work'])
+
+        var public = client.use_key()
+
+        client.save('key.pub', public + '\n')
+        client.must([
+          '-c',
+          'gpg.format=ssh',
+          '-c',
+          'user.signingkey=' + os.join_paths(client.folder, 'key.pub'),
+          'commit',
+          '--quiet',
+          '--allow-empty',
+          '-S',
+          '-m',
+          'signed',
+        ], 'work')
+
+        var sha = client.must(['rev-parse', 'HEAD'], 'work').trim()
+        var local = client
+            .must(['log', '-1', '--format=%an|%ae|%aI|%T|%P'], 'work')
+            .trim()
+            .split('|')
+        var signature = []
+
+        for line in client
+            .must(['cat-file', 'commit', 'HEAD'], 'work')
+            .split('\n\n')[0]
+            .split('\n') {
+          if line.starts_with('gpgsig ') {
+            signature.append(line[7,])
+          } else if line.starts_with(' ') {
+            signature.append(line[1,])
+          }
+        }
+
+        var commit = post('commits', {
+          message: 'signed\n',
+          tree: local[3],
+          parents: [local[4]],
+          author: { name: local[0], email: local[1], date: local[2] },
+          signature: '\n'.join(signature) + '\n',
+        })
+
+        expect(commit.sha).to_be(sha)
+        expect(commit.verification.signature).to_be('\n'.join(signature))
+      } as problem
+
+      client.remove()
+
+      if problem != nil {
+        raise problem
+      }
+    })
+
+    it('creates tags with a message', @{
+      var main = tip('main')
+      var tag = post('tags', {
+        tag: 'v1.0',
+        message: 'The first version',
+        object: main,
+        type: 'commit',
+      })
+
+      expect([tag.tag, tag.message, tag.object.sha, tag.tagger.name])
+          .to_be(['v1.0', 'The first version', main, by.ada.actor.title()])
+      expect(api.list(nil, '${here}/tags', 'name')).to_be([])
+      api.got('ada', 'POST', '${here}/git/refs', {
+        ref: 'refs/tags/v1.0',
+        sha: tag.sha,
+      })
+      expect(api.list(nil, '${here}/tags', 'name')).to_be(['v1.0'])
+      expect(api.got(nil, 'GET', '${here}/git/ref/tags/v1.0').object.type)
+          .to_be('tag')
+
+      tag = post('tags', {
+        tag: 'v1.1',
+        message: 'Another',
+        object: main,
+        type: 'commit',
+        tagger: {
+          name: 'Grace Hopper',
+          email: 'grace@example.com',
+          date: '2024-05-06T07:08:09Z',
+        },
+      })
+      expect(tag.tagger.date).to_be('2024-05-06T07:08:09Z')
+
+      var given = { tag: 'v2', message: 'x', object: main, type: 'commit' }
+
+      for field, value in {
+        tag: 'a b',
+        message: ' ',
+        object: NOTHING,
+        type: 'tree',
+      } {
+        var changed = given.clone()
+
+        changed.set(field, value)
+        expect(refused('tags', changed)).not.to_be('')
+      }
+    })
+
+    it('refuses values that are not valid', @{
+      var main = tip('main')
+      var tree = api.got('ada', 'GET', '${here}/git/commits/${main}').tree.sha
+      var entry = @(values) => refused('trees', {
+        base_tree: tree,
+        tree: [values],
+      })
+
+      expect(refused('blobs', { content: 'x', encoding: 'hex' }))
+          .to_be('encoding: encoding must be utf-8 or base64.')
+      expect(refused('blobs', { content: '***', encoding: 'base64' }))
+          .to_be('content: content must be Base64 encoded.')
+      expect(refused('blobs', { content: 'x' * 5001 }))
+          .to_be("content: Files can't be larger than 4.9 KB.")
+      expect(
+        refused('blobs', {
+          content: 'version https://git-lfs.github.com/spec/v1\noid sha256:${"a" * 64}\nsize 12\n',
+        }),
+      )
+          .to_contain("wasn't uploaded to Git LFS")
+      expect(refused('trees', { tree: [] }))
+          .to_be('tree: tree must have at least one entry.')
+      expect(
+        refused('trees', {
+          base_tree: NOTHING,
+          tree: [
+            { path: 'a', mode: '100644', content: '' },
+          ],
+        }),
+      ).to_be('base_tree: There is no tree with the hash ${NOTHING}.')
+      expect(entry({ path: '../a', mode: '100644', content: '' }))
+          .to_be("tree[0].path: This path isn't valid.")
+      expect(entry({ path: '.git/config', mode: '100644', content: '' }))
+          .to_contain('.git')
+      expect(entry({ path: 'a', mode: '644', content: '' })).to_be(
+        'tree[0].mode: mode must be one of 100644, 100755, 120000, 040000, 160000.',
+      )
+      expect(entry({ path: 'a', mode: '100644' }))
+          .to_be('tree[0].sha: sha or content is required.')
+      expect(entry({ path: 'a', mode: '100644', type: 'tree', content: '' }))
+          .to_be('tree[0].type: type must be blob for mode 100644.')
+      expect(entry({ path: 'a', mode: '040000', content: '' }))
+          .to_be('tree[0].content: Only files can have content.')
+      expect(entry({ path: 'a', mode: '100644', sha: tree }))
+          .to_be('tree[0].sha: There is no blob with the hash ${tree}.')
+      expect(entry({ path: 'nothing', sha: nil }))
+          .to_be("tree[0].path: nothing doesn't exist in base_tree.")
+      expect(
+        refused('trees', {
+          tree: [
+            { path: 'a', mode: '100644', content: '' },
+            { path: 'a/b', mode: '100644', content: '' },
+          ],
+        }),
+      ).to_be("tree[1].path: a and a/b can't both be in the tree.")
+      expect(
+        refused('trees', {
+          tree: [
+            { path: 'a', mode: '100644', content: '' },
+            { path: 'a', mode: '100644', content: '' },
+          ],
+        }),
+      ).to_be('tree[1].path: a is in the tree twice.')
+      expect(
+        entry({
+          path: '.gitmodules',
+          mode: '100644',
+          content: '[submodule "a"]\n\tpath = a\n\turl = -u./run\n',
+        }),
+      )
+          .to_be(
+            "Git doesn't allow this change: disallowed submodule url: -u./run",
+          )
+      expect(refused('commits', { message: 'x', tree: main }))
+          .to_be('tree: There is no tree with the hash ${main}.')
+      expect(
+        refused('commits', {
+          message: 'x',
+          tree,
+          parents: [tree],
+        }),
+      ).to_be('parents: There is no commit with the hash ${tree}.')
+      expect(
+        refused('commits', {
+          message: 'x',
+          tree,
+          parents: [main, main],
+        }),
+      ).to_be("parents: parents can't contain a commit twice.")
+      expect(refused('commits', { message: 'x', tree, signature: 'me' }))
+          .to_be('signature: signature must be a GPG or SSH signature.')
+      expect(refused('commits', { message: ' ', tree }))
+          .to_be('message: message is required.')
+    })
+
+    it('applies rules when a branch points to the commit', @{
+      var main = tip('main')
+      var tree = api.got('ada', 'GET', '${here}/git/commits/${main}').tree.sha
+
+      api.tokens['owner'] = access_tokens.make(by.ada, by.ada.actor, {
+        name: 'Owner',
+        scopes: ['repo:admin'],
+        days: 7,
+      }).token
+      api.got('owner', 'POST', '${here}/rulesets', {
+        name: 'Addresses',
+        target: 'branch',
+        enforcement: 'active',
+        conditions: {
+          ref_name: {
+            include: ['~ALL'],
+            exclude: [],
+          },
+        },
+        rules: [
+          {
+            type: 'commit_author_email_pattern',
+            parameters: {
+              operator: 'ends_with',
+              pattern: '@example.org',
+              negate: false,
+            },
+          },
+        ],
+      })
+
+      for address, status in {
+        'grace@example.org': 200,
+        'grace@else.net': 422,
+      } {
+        var commit = post('commits', {
+          message: 'Change nothing',
+          tree,
+          parents: [main],
+          author: { name: 'Grace', email: address },
+        })
+
+        expect(
+          api.ask('ada', 'PATCH', '${here}/git/refs/heads/main', {
+            sha: commit.sha,
+            force: true,
+          }).status,
+        )
+            .to_be(status)
+      }
+    })
+
+    it('requires write access', @{
+      var body = { content: 'x' }
+
+      expect(api.got('ben', 'POST', '${here}/git/blobs', body).sha).not
+          .to_be(nil)
+      api.refused(401, nil, 'POST', '${here}/git/blobs', body)
+      api.refused(403, 'cleo', 'POST', '${here}/git/blobs', body)
+      api.tokens['reader'] = access_tokens.make(by.ada, by.ada.actor, {
+        name: 'Reader',
+        scopes: ['repo:read'],
+        days: 7,
+      }).token
+      api.refused(403, 'reader', 'POST', '${here}/git/blobs', body)
+      repositories.set_archived(by.ada, engine, true)
+      api.refused(409, 'ada', 'POST', '${here}/git/blobs', body)
+    })
+  })
+}

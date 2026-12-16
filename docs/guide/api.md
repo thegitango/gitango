@@ -137,8 +137,6 @@ or commit than the default branch, add `?ref=`.
 | `GET /license` | Get the license |
 | `GET /languages` | Get the languages and their size in bytes |
 | `GET /zipball/:ref`, `GET /tarball/:ref` | Download all files |
-| `GET /git/trees/:sha` | List a folder by its hash. Add `?recursive=1` to include the folders in it. |
-| `GET /git/blobs/:sha` | Get a file by its hash |
 
 ### Commits
 
@@ -171,6 +169,27 @@ header.
 | `POST /git/refs` | Create a branch or tag |
 | `PATCH /git/refs/:ref` | Point a branch or tag to another commit |
 | `DELETE /git/refs/:ref` | Delete a branch or tag |
+
+### Git objects
+
+Use these endpoints to create a commit with changes to several files, without
+cloning the repository.
+
+| Endpoint | Description |
+| --- | --- |
+| `GET /git/blobs/:sha` | Get a file by its hash |
+| `POST /git/blobs` | Store the content of a file |
+| `GET /git/trees/:sha` | List a folder by its hash. Add `?recursive=1` to include the folders in it. |
+| `POST /git/trees` | Create a folder |
+| `GET /git/commits/:sha` | Get a commit without its changes |
+| `POST /git/commits` | Create a commit |
+| `GET /git/tags/:sha` | Get a tag with a message |
+| `POST /git/tags` | Create a tag with a message |
+
+A new commit or tag isn't part of the repository until a branch or tag name points
+to it. Create the name with `POST /git/refs`, or move a branch with
+`PATCH /git/refs/:ref`. The rules for the branch are checked at this point. Objects
+that nothing points to are deleted after two weeks or later.
 
 ### Releases
 
@@ -460,6 +479,43 @@ curl https://git.example.com/api/v1/repos/ada/engine/contents/VERSION \
   --header "Authorization: Bearer gtp_..." \
   --data '{ "message": "Set the version", "content": "MS4xLjAK", "branch": "main" }'
 ```
+
+The commit is by you. To add someone else as the author, send an `author` with a
+`name`, an `email` and optionally a `date`. The server doesn't sign these commits.
+
+### Change several files in one commit
+
+Create a folder from the one of the latest commit, then a commit with it, and then
+point the branch to the new commit. An entry with `content` adds or replaces a file,
+and an entry with `"sha": null` deletes one.
+
+```sh
+curl https://git.example.com/api/v1/repos/ada/engine/git/trees \
+  --header "Authorization: Bearer gtp_..." \
+  --data '{
+    "base_tree": "1f7a7a472abf3dd9643fd615f6da379c4acb3e3a",
+    "tree": [
+      { "path": "VERSION", "mode": "100644", "content": "1.2.0\n" },
+      { "path": "docs/old.md", "sha": null }
+    ]
+  }'
+
+curl https://git.example.com/api/v1/repos/ada/engine/git/commits \
+  --header "Authorization: Bearer gtp_..." \
+  --data '{
+    "message": "Release 1.2",
+    "tree": "8d1c8b69c3fce7bea45c73efd06983e3c419a92f",
+    "parents": ["7638417db6d59f3c431d3e1f261cc637155684cd"]
+  }'
+
+curl https://git.example.com/api/v1/repos/ada/engine/git/refs/heads/main \
+  --request PATCH \
+  --header "Authorization: Bearer gtp_..." \
+  --data '{ "sha": "c3d0be41ecbe669545ee3e94d31ed9a4bc91ee3c" }'
+```
+
+For files that aren't text, create the content with `POST /git/blobs` first and use
+its `sha` in the entry.
 
 ### Open and close an issue
 
