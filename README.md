@@ -79,6 +79,14 @@ drops it when it's done.
 export GITANGO_TEST_DATABASES="postgresql://user:password@localhost:5432,mysql://root:password@localhost:3306"
 ```
 
+The examples in the API reference come from the tests. After you add or change
+an endpoint, update them with:
+
+```sh
+GITANGO_API_EXAMPLES=tmp/examples.jsonl zuri test
+zuri run tools/api_examples.zu tmp/examples.jsonl
+```
+
 Commit messages are a single line of lowercase words, up to 80 characters.
 Run `zuri run tools/commit_message.zu --install` to check this automatically
 when you commit.

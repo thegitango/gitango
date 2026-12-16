@@ -1,0 +1,505 @@
+/**
+ * @module app.api.openapi
+ *
+ * The description of the API in the OpenAPI format, which other programs use to
+ * create clients and to send requests.
+ */
+
+import json
+
+import ..version { VERSION }
+import .reference
+
+# The types of response fields in JSON Schema.
+var _FIELDS = {
+  string: { type: 'string' },
+  integer: { type: 'integer' },
+  number: { type: 'number' },
+  boolean: { type: 'boolean' },
+  object: { type: 'object' },
+  'date-time': { type: 'string', format: 'date-time' },
+  uri: { type: 'string', format: 'uri' },
+  'uri-template': { type: 'string', format: 'uri-template' },
+}
+
+# The types of body fields in JSON Schema.
+var _TAKEN = {
+  string: { type: 'string' },
+  integer: { type: 'integer' },
+  boolean: { type: 'boolean' },
+  'string|integer': {
+    type: ['string', 'integer'],
+  },
+  'string[]': {
+    type: 'array',
+    items: { type: 'string' },
+  },
+  'integer[]': {
+    type: 'array',
+    items: { type: 'integer' },
+  },
+  object: { type: 'object' },
+  'object[]': {
+    type: 'array',
+    items: { type: 'object' },
+  },
+}
+
+# The error responses that several endpoints share.
+var _ERRORS = {
+  Unauthorized: 'The access token is missing, wrong or expired.',
+  Forbidden: 'You or your access token do not have the required permission.',
+  NotFound: 'It does not exist, or you do not have access to it.',
+  Invalid: 'One or more values are not valid.',
+  TooManyRequests: 'You have reached the rate limit.',
+}
+
+var _file
+
+# Adds `null` to a type.
+def _or_null(schema) {
+  var found = schema.clone()
+
+  found['type'] = (is_list(schema.type) ? schema.type : [schema.type]) +
+      ['null']
+
+  return found
+}
+
+# The schema for a type in a shape.
+def _schema(type) {
+  if is_list(type) {
+    return { type: 'array', items: _schema(type[0]) }
+  }
+
+  if is_dict(type) {
+    return {
+      anyOf: [
+        _schema(type.optional),
+        { type: 'null' },
+      ],
+    }
+  }
+
+  if !is_string(type) {
+    return { '$ref': '#/components/schemas/${type.name}' }
+  }
+
+  return type.ends_with('?')
+      ? _or_null(_FIELDS[type[0, -1]])
+      : _FIELDS[type].clone()
+}
+
+# The schema for an object in a response.
+def _object(shape) {
+  var example = reference.example_of(shape)
+
+  if shape.fields == nil {
+    return {
+      type: 'string',
+      examples: [example],
+    }
+  }
+
+  if shape.fields.contains('*') {
+    var value = _schema(shape.fields['*'][0])
+
+    value['description'] = shape.fields['*'][1]
+
+    return {
+      type: 'object',
+      additionalProperties: value,
+      examples: [example],
+    }
+  }
+
+  var properties = {}
+  var required = []
+
+  for name, field in shape.fields {
+    var schema = _schema(field[0])
+
+    schema['description'] = field[1]
+    properties[name] = schema
+
+    if field.length() < 3 {
+      required.append(name)
+    }
+  }
+
+  var found = { type: 'object', properties }
+
+  if !required.is_empty() {
+    found['required'] = required
+  }
+
+  found['examples'] = [example]
+
+  return found
+}
+
+# The schema for the fields of a request body, or of an object in it.
+def _fields(fields) {
+  var properties = {}
+  var required = []
+
+  for name, field in fields {
+    var schema = _TAKEN[field.type].clone()
+    var inner = field.get('fields', nil)
+
+    if inner != nil {
+      schema = field.type == 'object[]'
+          ? { type: 'array', items: _fields(inner) }
+          : _fields(inner)
+    }
+
+    if field.get('needed', false) {
+      required.append(name)
+    } else {
+      schema = _or_null(schema)
+    }
+
+    schema['description'] = field.about
+    properties[name] = schema
+  }
+
+  var found = { type: 'object', properties }
+
+  if !required.is_empty() {
+    found['required'] = required
+  }
+
+  return found
+}
+
+def _parameters(endpoint) {
+  var found = []
+
+  for parameter in reference.parameters(endpoint) {
+    var described = {
+      name: parameter.name,
+      'in': 'path',
+      required: true,
+      description: parameter.about,
+      schema: { type: parameter.type },
+    }
+
+    # OpenAPI has no field for this. Other Git servers use the same name.
+    if parameter.has_slashes {
+      described['x-multi-segment'] = true
+    }
+
+    found.append(described)
+  }
+
+  for parameter in reference.queries(endpoint) {
+    found.append({
+      name: parameter.name,
+      'in': 'query',
+      description: parameter.about,
+      schema: { type: parameter.type },
+    })
+  }
+
+  return found
+}
+
+# The request body, or `nil` if the endpoint doesn't have one.
+def _body(endpoint) {
+  if endpoint.takes_file {
+    return {
+      required: true,
+      content: { 'application/octet-stream': {} },
+    }
+  }
+
+  if endpoint.takes.is_empty() {
+    return nil
+  }
+
+  var schema = _fields(endpoint.takes)
+  var example = reference.example_request(endpoint)
+  var content = { schema }
+
+  if example != nil and example.get('body', nil) != nil {
+    content['example'] = example.body
+  }
+
+  return {
+    required: schema.contains('required'),
+    content: { 'application/json': content },
+  }
+}
+
+# The content of a successful response by media type.
+def _content(endpoint) {
+  if endpoint.sends_file {
+    return { 'application/octet-stream': {} }
+  }
+
+  if endpoint.text_type != nil {
+    return {
+      '${endpoint.text_type}': {
+        schema: { type: 'string' },
+      },
+    }
+  }
+
+  if endpoint.gives == nil {
+    return nil
+  }
+
+  var schema = _schema(endpoint.is_list ? [endpoint.gives] : endpoint.gives)
+
+  if endpoint.or_list != nil {
+    schema = {
+      oneOf: [
+        schema,
+        _schema([endpoint.or_list]),
+      ],
+    }
+  }
+
+  var found = {
+    'application/json': { schema },
+  }
+
+  for format in endpoint.formats {
+    found['application/vnd.github.${format}'] = {
+      schema: { type: 'string' },
+    }
+  }
+
+  return found
+}
+
+def _success(endpoint) {
+  var found = { description: 'The request was successful.' }
+  var content = _content(endpoint)
+  var headers = {}
+
+  if content != nil {
+    found['content'] = content
+  }
+
+  if endpoint.is_paged {
+    headers['Link'] = { '$ref': '#/components/headers/Link' }
+  }
+
+  if !headers.is_empty() {
+    found['headers'] = headers
+  }
+
+  return found
+}
+
+def _responses(endpoint) {
+  var found = { '${endpoint.status}': _success(endpoint) }
+  var names = {
+    '401': 'Unauthorized',
+    '403': endpoint.is_for_apps ? nil : 'Forbidden',
+    '404': endpoint.path.match('/[:*]/') ? 'NotFound' : nil,
+    '422': endpoint.takes.is_empty() and endpoint.query.is_empty()
+        ? nil
+        : 'Invalid',
+    '429': 'TooManyRequests',
+  }
+
+  if endpoint.or_status != nil {
+    found['${endpoint.or_status}'] = _success(endpoint)
+  }
+
+  for status, name in names {
+    if name != nil {
+      found[status] = { '$ref': '#/components/responses/${name}' }
+    }
+  }
+
+  return found
+}
+
+def _security(endpoint) {
+  if endpoint.is_for_apps {
+    return [
+      { app: [] },
+    ]
+  }
+
+  var token = {
+    token: endpoint.scope == nil ? [] : [endpoint.scope],
+  }
+
+  return endpoint.is_open ? [{}, token] : [token]
+}
+
+def _operation(endpoint, tag) {
+  var found = {
+    operationId: reference.id_of(endpoint),
+    tags: [tag],
+    summary: reference.title_of(endpoint),
+  }
+  var parameters = _parameters(endpoint)
+  var body = _body(endpoint)
+  var details = reference.details_of(endpoint)
+
+  if !details.is_empty() {
+    found['description'] = details
+  }
+
+  if !parameters.is_empty() {
+    found['parameters'] = parameters
+  }
+
+  if body != nil {
+    found['requestBody'] = body
+  }
+
+  found['responses'] = _responses(endpoint)
+  found['security'] = _security(endpoint)
+
+  return found
+}
+
+def _components() {
+  var schemas = {
+    Error: {
+      type: 'object',
+      properties: {
+        message: { type: 'string', description: 'Description of the problem' },
+        code: {
+          type: 'string',
+          description: 'Code for programs, such as not_found',
+        },
+        errors: {
+          type: 'array',
+          description: 'The fields with wrong values',
+          items: {
+            type: 'object',
+            properties: {
+              field: {
+                type: ['string', 'null'],
+                description: 'Name of the field',
+              },
+              message: {
+                type: 'string',
+                description: 'Description of the problem',
+              },
+            },
+            required: ['field', 'message'],
+          },
+        },
+      },
+      required: ['message', 'code'],
+      examples: [
+        { message: 'Repository not found.', code: 'not_found' },
+      ],
+    },
+  }
+  var responses = {}
+
+  for name, known in reference.objects() {
+    schemas[name] = _object(known.shape)
+  }
+
+  for name, description in _ERRORS {
+    responses[name] = {
+      description,
+      content: {
+        'application/json': {
+          schema: { '$ref': '#/components/schemas/Error' },
+        },
+      },
+    }
+  }
+
+  return {
+    schemas,
+    responses,
+    headers: {
+      Link: {
+        description: 'The URLs of the next, previous, first and last pages',
+        schema: { type: 'string' },
+      },
+    },
+    securitySchemes: {
+      token: {
+        type: 'http',
+        scheme: 'bearer',
+        description: 'An access token from your settings, or one that an OAuth app got',
+      },
+      app: {
+        type: 'http',
+        scheme: 'basic',
+        description: 'The client ID and the client secret of an OAuth app',
+      },
+    },
+  }
+}
+
+/**
+ * Describes the API.
+ *
+ * @param string api: the address of the API
+ * @param string help: the address of the API reference
+ * @returns dict: an OpenAPI 3.1 document
+ */
+def describe(api: string, help: string) {
+  var paths = {}
+  var tags = []
+
+  for group in reference.groups() {
+    for section in group.sections {
+      tags.append({
+        name: section.title,
+        description: section.notes == nil
+            ? section.about
+            : '${section.about}\n\n${section.notes}',
+        externalDocs: { url: '${help}/${section.id}' },
+      })
+
+      for endpoint in section.endpoints {
+        var path = endpoint.path.replace('/[:*]([a-z]+)/', '{$1}')
+
+        if !paths.contains(path) {
+          paths[path] = {}
+        }
+
+        paths[path][endpoint.method.lower()] = _operation(
+          endpoint,
+          section.title,
+        )
+      }
+    }
+  }
+
+  return {
+    openapi: '3.1.0',
+    info: {
+      title: 'Gitango API',
+      version: VERSION,
+      description: 'The REST API of Gitango. Names of endpoints and fields match the GitHub API where the features are the same.',
+    },
+    externalDocs: { url: help },
+    servers: [
+      { url: api },
+    ],
+    tags,
+    paths,
+    components: _components(),
+  }
+}
+
+/**
+ * The description of the API as JSON. It's created once.
+ *
+ * @param string api: the address of the API
+ * @param string help: the address of the API reference
+ * @returns string
+ */
+def text(api: string, help: string) {
+  if _file == nil {
+    _file = json.encode(describe(api, help))
+  }
+
+  return _file
+}
