@@ -42,19 +42,19 @@ a new label isn't.
 
 ## Requests
 
-In the JSON format, events are sent as a `POST` request with the same payloads and
-headers as webhooks on GitHub. Most tools with support for GitHub webhooks work
-without changes.
+In the JSON format, events are sent as a `POST` request with these headers:
 
 | Header | Description |
 | --- | --- |
-| `X-GitHub-Event` | Name of the event, such as `push` |
-| `X-GitHub-Delivery` | Unique ID of the event |
-| `X-GitHub-Hook-ID` | ID of the webhook |
-| `X-Hub-Signature-256` | Signature of the body, if the webhook has a secret |
+| `X-Gitango-Event` | Name of the event, such as `push` |
+| `X-Gitango-Delivery` | Unique ID of the event |
+| `X-Gitango-Hook-ID` | ID of the webhook |
+| `X-Gitango-Signature-256` | Signature of the body, if the webhook has a secret |
 
-Gitango also sends the first three as `X-Gitango-Event`, `X-Gitango-Delivery` and
-`X-Gitango-Hook-ID`, and the signature as `X-Gitango-Signature-256`.
+> [!TIP]
+> Tools with support for GitHub webhooks work without changes. The payloads are the
+> same, and each request also has the headers `X-GitHub-Event`, `X-GitHub-Delivery`,
+> `X-GitHub-Hook-ID` and `X-Hub-Signature-256`.
 
 ```json
 {
@@ -84,7 +84,7 @@ field `payload`.
 ### Check the signature
 
 Anyone who knows your URL can send requests to it. Add a secret to the webhook to
-check that a request comes from Gitango. `X-Hub-Signature-256` is `sha256=` followed
+check that a request comes from Gitango. `X-Gitango-Signature-256` is `sha256=` followed
 by the HMAC-SHA256 of the request body, with the secret as the key.
 
 ```python
@@ -104,7 +104,7 @@ Use the body as it was sent, before you parse it.
 
 Open a webhook and select **Deliveries** to see the events of the last 30 days, with
 the request and the response. Select **Send again** to repeat a delivery. It has the
-same ID in `X-GitHub-Delivery`, so your server can recognize it.
+same ID in `X-Gitango-Delivery`, so your server can recognize it.
 
 Your server has 10 seconds to answer with a status from 200 to 299. If it takes
 longer, do the work after you respond.
