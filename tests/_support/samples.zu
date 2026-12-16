@@ -1,10 +1,11 @@
 /**
- * Runs the workflows in `tests/workflows` with a real runner.
+ * Runs the workflows in `tests/_workflows` with a real runner.
  */
 
 import json
 import os
 import ssh.keys
+import tango.app.files { hash_of }
 import test { * }
 
 import .. ..app.domain.action_values
@@ -14,18 +15,190 @@ import .. ..app.domain.deploy_keys
 import .. ..app.domain.edits
 import .. ..app.domain.git_objects
 import .. ..app.domain.repositories
-import .. ..app.runner.files { hash_of }
 import .. ..app.runner.variables { reachable }
 import .actions { Workbench }
 import .gitango { free_port }
 import .machine { Machine, files_in, sample }
+
+# A folder with the releases of Zuri for the containers, such as
+# `zuri-0.1.2-aarch64-unknown-linux-gnu.tar.gz`. The tests don't download them.
+var _RELEASES = os.get_env('GITANGO_TEST_ZURI', '')
+
+/**
+ * Whether jobs in containers can get Zuri.
+ *
+ * @returns bool
+ */
+def has_releases() {
+  return !_RELEASES.is_empty()
+}
+
+# The versions that aren't real, whose programs only show how they were called.
+var _MADE_UP = ['0.0.9', '7.0.0', '7.1.0', '7.2.0-beta.1', '8.0.0']
+
+# Makes the archive of a release, and returns its path.
+def _made_up(folder, version) {
+  var name = 'zuri-${version}'
+  var path = os.join_paths(folder, '${name}.tar.gz')
+
+  os.create_dir(os.join_paths(folder, name), 0c700, true)
+  file(
+    os.join_paths(folder, name, 'zuri'),
+    'w',
+  ).write('#!/bin/sh\necho "Zuri ${version} $1"\n')
+  os.chmod(os.join_paths(folder, name, 'zuri'), 0c755)
+  os.spawn('tar', ['-czf', path, name], { cwd: folder }).wait()
+
+  return path
+}
+
+/**
+ * Offers releases of Zuri: the real ones for containers, if there are any, and some
+ * that only show how they were called. The download of 0.0.9 is damaged.
+ *
+ * @param Receiver receiver
+ * @param string folder: for the archives
+ * @returns string: the address of the list
+ */
+def offer_releases(receiver, folder: string) {
+  var list = []
+
+  def add(name, path, digest) {
+    receiver.offer_file('/${name}', path)
+    receiver.offer('/${name}.sha256', '${digest}  ${name}\n')
+    list.append({
+      prerelease: name.contains('beta'),
+      assets: [name, '${name}.sha256'].map(
+        @(each) => ({
+          name: each,
+          browser_download_url: '${receiver.url}/${each}',
+        }),
+      ),
+    })
+  }
+
+  for name in has_releases() ? os.read_dir(_RELEASES) : [] {
+    if name.match('/^zuri-.+\\.tar\\.gz$/') {
+      var path = os.join_paths(_RELEASES, name)
+
+      add(name, path, hash_of(path))
+    }
+  }
+
+  for version in _MADE_UP {
+    var path = _made_up(folder, version)
+
+    for processor in ['aarch64', 'x86_64'] {
+      for system in [
+        'apple-darwin',
+        'unknown-linux-gnu',
+        'unknown-linux-musl',
+      ] {
+        add(
+          'zuri-${version}-${processor}-${system}.tar.gz',
+          path,
+          version == '0.0.9' ? '0' : hash_of(path),
+        )
+      }
+    }
+  }
+
+  receiver.offer('/zuri', json.encode(list))
+
+  return '${receiver.url}/zuri'
+}
+
+/**
+ * Runs actions and scripts that are written in Zuri.
+ *
+ * @param Workbench bench
+ * @param Machine machine
+ * @param ?string image: for the containers of the jobs
+ * @param ?string options: for these containers
+ */
+def check_zuri(bench, machine, image: ?string, options: ?string) {
+  var by = bench.by
+  var said = @(step, job) => machine.said(job == nil ? 'first' : job, step)
+
+  var files = files_in('actions', '.tango/actions/')
+
+  # Another test can have added the same files.
+  files['image.txt'] = '${image} ${options}'
+  files['.tango/workflows/test.yml'] = sample('zuri.yml')
+  for name, value in { IMAGE: image, OPTIONS: options } {
+    action_values.put(by.ada, 'variable', bench.engine, {
+      name,
+      value: value == nil ? '' : value,
+    })
+  }
+
+  bench.clear()
+  bench.commit('ada', 'main', files)
+  machine.finish_with()
+
+  var system = image == nil and !machine.is_docker ? os.platform : 'linux'
+
+  expect(said('Pre Count').last()).to_be('before all steps')
+  expect(said('Count')).to_equal([
+    '##[group]Count',
+    'counting',
+    '##[endgroup]',
+    'in ada/engine on ${system}',
+  ])
+  expect(said('Counted')).to_equal(['3 words'])
+  expect(said('Too short').last()).to_be('##[error]The text needs 3 words.')
+  expect(said('Newer').last()).to_be('Zuri 7.1.0 run')
+  expect(said('Newest').last())
+      .to_match("/^##\\[error\\]There's no release of Zuri \\^9 for /")
+  expect(said('Labels').last()).to_match('/^\\d+ labels$/')
+  expect(said('Listed')).to_equal(['bug'])
+  expect(said('Script')).to_equal(['push in true', 'true', 'false', 'nil'])
+  expect(said('Use the script')).to_equal(['3 green'])
+  expect(
+    said('Mistake')[0],
+  ).to_be("##[error]Unhandled TypeError: cannot read property 'size' on a nil")
+  expect(said('Tests')).to_contain('##[error]        ✗ Sums > are wrong')
+  expect(said('Post Count')).to_equal(['before all steps, 3 words'])
+  expect(said('Restored', 'second')).to_equal(['onetwo'])
+  expect(said('Downloaded', 'second')).to_equal(['onetwo'])
+  expect(said('With Zuri', 'second')).to_equal([
+    'from-yaml-${bench.run().id}',
+    'kept',
+    '[kept, made]',
+    'kept',
+    '1',
+    '[command]sh -c echo "from a program"',
+    'from a program',
+  ])
+  expect(
+    bench.conn.fetch_value(
+      "select summary from workflow_steps where name = 'Count'",
+    ),
+  )
+      .to_be('The text has 3 words.\n')
+
+  var check = check_runs.of_job(by.ada, bench.job('first').id)
+  var notes = check_runs.notes(by.ada, [check.id], 1, 10).records
+
+  expect(
+    notes.map(
+      @(note) => [note.title, note.message, note.path, note.start_line],
+    ),
+  )
+      .to_equal([
+        [nil, 'The text needs 3 words.', nil, nil],
+        [nil, said('Newest').last()[9,], nil, nil],
+        [nil, "TypeError: cannot read property 'size' on a nil", nil, nil],
+        ['Sums > are wrong', 'Expected 2 to be 3', 'tests/sums.test.zu', 5],
+      ])
+}
 
 /**
  * The tests for what is the same on the machine of a runner and in a container.
  *
  * @param string title
  * @param dict place: `words`, the options of `gitango runner register`, and for
- *    containers `settings` for `runner.toml`
+ *    containers `settings` for `runner.toml` and `images`, some other ones
  */
 def test_samples(title: string, place: dict) {
   var is_container = place.contains('settings')
@@ -53,8 +226,9 @@ def test_samples(title: string, place: dict) {
         bench,
         os.join_paths(bench.database.folder(), 'runner'),
         ['--name', 'mill', '--jobs', '3'] + place.words,
-        place.get('settings', nil),
+        '${place.get("settings", "")}\n[env]\nZURI_RELEASES_URL = "${offer_releases(bench.receiver, bench.database.folder())}"\n',
       )
+      machine.is_docker = is_container
       machine.start()
     })
 
@@ -80,7 +254,7 @@ def test_samples(title: string, place: dict) {
     def run(name, result) {
       var commit = start(name)
 
-      expect(machine.finish()).to_be(result == nil ? 'success' : result)
+      machine.finish_with(result)
 
       return commit
     }
@@ -217,6 +391,7 @@ def test_samples(title: string, place: dict) {
       expect(said('Sh')).to_equal(['sh '])
       expect(said('Python')).to_equal(['python main'])
       expect(said('Own')).to_equal(['awk 2'])
+      expect(said('Added')).to_equal(['from PATH'])
       expect(said('Unknown')[0]).to_match('/fish-and-chips/')
     })
 
@@ -426,7 +601,7 @@ def test_samples(title: string, place: dict) {
       bench.commit('ada', 'other', { 'new.md': 'New' })
       bench.clear()
       bench.open('ada', 'other')
-      expect(machine.finish()).to_be('success')
+      machine.finish_with('success')
       expect(said('All')).to_equal([
         'refs/pull/1/merge ${bench.run().commit_id}',
         'shallow false',
@@ -437,63 +612,30 @@ def test_samples(title: string, place: dict) {
     })
 
     it('install Zuri', @{
-      var folder = os.join_paths(bench.database.folder(), 'zuri')
-      var releases = []
-
-      for version in ['0.0.9', '0.1.0', '0.1.1', '0.2.0', '0.3.0-beta.1'] {
-        var assets = []
-
-        os.create_dir(os.join_paths(folder, version), 0c700, true)
-
-        var program = file(os.join_paths(folder, version, 'zuri'), 'w')
-
-        program.write('#!/bin/sh\necho "Zuri ${version}"\n')
-        program.close()
-        os.chmod(os.join_paths(folder, version, 'zuri'), 0c755)
-        os
-            .spawn(
-              'tar',
-              ['-czf', '${version}.tar.gz', version],
-              { cwd: folder },
-            )
-            .wait()
-
-        var path = os.join_paths(folder, '${version}.tar.gz')
-
-        bench.receiver.offer('/${version}', file(path, 'rb').read())
-        bench.receiver.offer(
-          '/${version}.sha256',
-          '${version == "0.0.9" ? "0" : hash_of(path)}  zuri.tar.gz\n',
-        )
-
-        for processor in ['aarch64', 'x86_64'] {
-          for system in ['apple-darwin', 'unknown-linux-gnu'] {
-            var name = 'zuri-${version}-${processor}-${system}.tar.gz'
-            var address = '${bench.receiver.url}/${version}'
-
-            assets.append({ name, browser_download_url: address })
-            assets.append({
-              name: '${name}.sha256',
-              browser_download_url: '${address}.sha256',
-            })
-          }
-        }
-
-        releases.append({ prerelease: version.contains('-'), assets })
-      }
-
-      bench.receiver.offer('/releases', json.encode(releases))
-      put('variable', 'RELEASES', '${bench.receiver.url}/releases')
       run('setup_zuri')
-      expect(said('Old')).to_equal(['Zuri 0.1.1', '0.1.1 .zuri'])
-      expect(said('Latest')).to_equal(['Zuri 0.2.0'])
-      expect(said('Again')).to_equal(['Zuri 0.2.0'])
-      expect(said('Early')).to_equal(['Zuri 0.3.0-beta.1'])
+      expect(said('Old')).to_equal(['Zuri 7.1.0 --version', '7.1.0'])
+      expect(said('Latest')).to_equal(['Zuri 8.0.0 --version'])
+      expect(said('Again')).to_equal(['Zuri 8.0.0 --version'])
+      expect(said('Early')).to_equal(['Zuri 7.2.0-beta.1 --version'])
       expect(said('Damaged').last())
           .to_be('##[error]The download of Zuri 0.0.9 is damaged.')
       expect(said('Missing').last())
-          .to_match("/^##\\[error\\]There's no release of Zuri 7 for /")
+          .to_match("/^##\\[error\\]There's no release of Zuri 9 for /")
     })
+
+    var it_with_zuri = is_container and !has_releases() ? it_skip : it
+
+    it_with_zuri('run actions and scripts written in Zuri', @{
+      check_zuri(bench, machine, nil)
+    })
+
+    if is_container {
+      it_with_zuri('run Zuri in other images and as other users', @{
+        for image in place.images {
+          check_zuri(bench, machine, image, '--user 1000:1000')
+        }
+      })
+    }
 
     it('get the repository, caches and artifacts', @{
       bench.commit('ada', 'main', { 'README.md': '# Engine' })

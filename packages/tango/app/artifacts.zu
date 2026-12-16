@@ -1,0 +1,367 @@
+/**
+ * @module app.artifacts
+ *
+ * The artifacts of a workflow run, which are ZIP files. `actions/upload-artifact` and
+ * `actions/download-artifact` use this too.
+ */
+
+import compress.tar
+import compress.zip
+import os
+import uuid
+
+import .errors { ActionError }
+import .files { Patterns, hash_of }
+import .folders
+import .uploads { Upload }
+
+# How long artifacts can be kept, in days.
+var MOST_DAYS = 400
+
+# How strongly they're compressed without another wish.
+var _LEVEL = 6
+
+# The folder for paths that have nothing else in common.
+def _common_folder(roots) {
+  var parts = roots.first().split('/')
+
+  for root in roots[1,] {
+    var other = root.split('/')
+    var i = 0
+
+    while i < parts.length() and i < other.length() and parts[i] == other[i] {
+      i++
+    }
+
+    parts = parts[0, i]
+  }
+
+  var found = '/'.join(parts)
+
+  return found.is_empty() ? '/' : found
+}
+
+/**
+ * Whether a file or one of its folders starts with a dot.
+ *
+ * @param string path
+ * @param string root: the folder in which that counts
+ * @returns bool
+ */
+def is_hidden(path: string, root: string) {
+  return path[root.length(),].split('/').some(@(part) => part.starts_with('.'))
+}
+
+/**
+ * Finds the files for an artifact.
+ *
+ * @param Machine machine
+ * @param list paths: patterns
+ * @param bool with_hidden: whether files that start with a dot are included
+ * @returns dict: the folder `root`, and the list `names` of the files in it
+ * @throws ActionError
+ */
+def find_files(machine, paths: list, with_hidden: bool) {
+  var patterns = Patterns('\n'.join(paths), machine.workspace, machine.home)
+
+  if patterns.is_empty() {
+    raise ActionError('An artifact needs the path of at least one file.')
+  }
+
+  var found = folders.find(machine, patterns)
+  var root = _common_folder(patterns.roots)
+
+  # A single file is at the top of the artifact.
+  if found.length() == 1 and found[0] == root {
+    root = os.dir_name(root)
+  }
+
+  if !with_hidden {
+    found = found.filter(@(path) => !is_hidden(path, root))
+  }
+
+  var start = root == '/' ? 1 : root.length() + 1
+
+  return { root, names: found.map(@(path) => path[start,]) }
+}
+
+/**
+ * Creates an artifact.
+ *
+ * @param Machine machine
+ * @param string name
+ * @param dict options: `days`, how long it's kept, or `nil` for the usual time,
+ *    `replaces`, whether another one with this name is deleted, and `level`, how
+ *    strongly it's compressed, from 0 to 9
+ * @param function(1) fill: receives the `ZipWriter`
+ * @returns dict: `id`, `name`, `size` and `digest`
+ * @throws ActionError
+ */
+def create(machine, name: string, options: dict, fill: function) {
+  var level = options.get('level', nil)
+  var about = { name, replaces: options.get('replaces', false) }
+
+  if options.get('days', nil) != nil {
+    about['days'] = options.days
+  }
+
+  var id = machine
+      .again(@() => machine.service.call('POST', '/artifacts', about))
+      .id
+  var path = '/artifacts/${id}'
+  var sent = Upload(machine, path)
+  var writer = zip.ZipWriter(
+    @(data) {
+      sent.write(data)
+    },
+    zip.ZIP_DEFLATE,
+    level == nil ? _LEVEL : level,
+  )
+
+  fill(writer)
+  writer.close()
+  sent.finish()
+
+  return machine.again(
+    @() => machine.service.call('POST', '${path}?size=${sent.size}', nil),
+  )
+}
+
+/**
+ * Copies files into a ZIP file.
+ *
+ * @param Machine machine
+ * @param string root
+ * @param list names: of the files in that folder
+ * @param ZipWriter writer
+ * @throws ActionError
+ */
+def add_files(machine, root: string, names: list, writer) {
+  var links = _add_some(machine, root, names, writer)
+
+  # A second name for a file that was copied already has no content. Alone it does.
+  for name in links {
+    _add_some(machine, root, [name], writer)
+  }
+}
+
+# Returns the names of files that had no content.
+def _add_some(machine, root, names, writer) {
+  var links = []
+  var is_file = false
+  var reader = tar.TarReader({
+    on_entry: @(entry) {
+      var name = entry.filename.replace('/^\\.\\//', '')
+
+      is_file = entry.typeflag == 0 or entry.typeflag == 7
+
+      if entry.typeflag == 1 {
+        links.append(name)
+      }
+
+      if is_file {
+        writer.start_file(name, {
+          size: entry.size,
+          mode: entry.perm & 0c777,
+          mtime: entry.mtime,
+        })
+      }
+    },
+    on_data: @(data) {
+      if is_file {
+        writer.write(data)
+      }
+    },
+    on_end: @(_) {
+      if is_file {
+        writer.end_file()
+      }
+    },
+  })
+
+  folders.read(machine, root, names, true, @(data) {
+    reader.feed(data)
+  })
+
+  return links
+}
+
+/**
+ * The artifacts of this run. Of several with the same name, the last one counts.
+ *
+ * @param Machine machine
+ * @returns list: each one with `id`, `name`, `size` and `digest`
+ * @throws ActionError
+ */
+def all(machine) {
+  var found = {}
+
+  for artifact in machine
+      .again(@() => machine.service.call('GET', '/artifacts', nil))
+      .artifacts {
+    found[artifact.name] = artifact
+  }
+
+  return found.values()
+}
+
+/**
+ * Deletes an artifact.
+ *
+ * @param Machine machine
+ * @param number id
+ * @throws ActionError
+ */
+def remove(machine, id: number) {
+  machine.again(@() => machine.service.call('DELETE', '/artifacts/${id}', nil))
+}
+
+/**
+ * Downloads the ZIP file of an artifact and checks it.
+ *
+ * @param Machine machine
+ * @param dict artifact
+ * @param Service service: where it's from
+ * @param string address
+ * @returns string: the path of the file, which the caller has to delete
+ * @throws ActionError
+ */
+def fetch(machine, artifact: dict, service, address: string) {
+  var path = os.join_paths(machine.temp, '${uuid.v4()}.zip')
+
+  machine.again(@{
+    service.download(address, path, true)
+  })
+
+  var digest = artifact.get('digest', nil)
+
+  if digest != nil and hash_of(path) != digest.replace('sha256:', '', false) {
+    file(path).delete()
+
+    raise ActionError('The artifact ${artifact.name} was damaged on the way.')
+  }
+
+  return path
+}
+
+/**
+ * The list of what's in a ZIP file.
+ *
+ * @param string path
+ * @returns ZipEntries
+ * @throws ActionError
+ */
+def entries_of(path: string) {
+  catch {
+    return zip.ZipArchive(path).entries()
+  } as problem {
+    raise instance_of(problem, zip.ZipCorruptedError)
+        ? ActionError("The artifact's ZIP file can't be read.")
+        : problem
+  }
+}
+
+/**
+ * Reads a file in a ZIP file.
+ *
+ * @param ZipEntry entry
+ * @param function(1) on_piece: receives its content
+ * @throws ActionError
+ */
+def read_entry(entry, on_piece: function) {
+  if entry.error {
+    raise ActionError("${entry.path} can't be read: ${entry.error}")
+  }
+
+  catch {
+    entry.each(on_piece)
+  } as problem {
+    raise instance_of(problem, zip.ZipCorruptedError)
+        ? ActionError('${entry.path} is damaged in the artifact.')
+        : problem
+  }
+}
+
+/**
+ * The permissions of a file in a ZIP file, which can come from a system without any.
+ *
+ * @param ZipEntry entry
+ * @returns number
+ */
+def mode_of(entry) {
+  var mode = entry.permission & 0c777
+
+  return mode == 0 ? 0c644 : mode
+}
+
+def _check_entry(path) {
+  if path.starts_with('/') or path.split('/').contains('..') {
+    raise ActionError("The artifact has a file outside of its folder: ${path}")
+  }
+}
+
+/**
+ * Unpacks a ZIP file.
+ *
+ * @param Machine machine
+ * @param string path
+ * @param string folder: it's created if it doesn't exist
+ * @throws ActionError
+ */
+def unpack(machine, path: string, folder: string) {
+  var entries = entries_of(path)
+
+  folders.write(machine, folder, @(write) {
+    var writer = tar.TarWriter(write)
+
+    for each in entries.directories {
+      _check_entry(each)
+      writer.start({ filename: '${each}/', typeflag: 5 })
+    }
+
+    for entry in entries.files {
+      _check_entry(entry.path)
+      writer.start({
+        filename: entry.path,
+        size: entry.uncompressed_size,
+        perm: mode_of(entry),
+        mtime: entry.last_modified.to_time(),
+      })
+      read_entry(entry, @(piece) {
+        writer.write(piece)
+      })
+    }
+
+    writer.close()
+  })
+}
+
+/**
+ * Downloads an artifact into a folder.
+ *
+ * @param Machine machine
+ * @param dict artifact
+ * @param string folder: it's created if it doesn't exist
+ * @throws ActionError
+ */
+def download(machine, artifact: dict, folder: string) {
+  var path = fetch(
+    machine,
+    artifact,
+    machine.service,
+    machine.service.address_of('/artifacts/${artifact.id}'),
+  )
+  var problem = nil
+
+  catch {
+    unpack(machine, path, folder)
+  } as raised {
+    problem = raised
+  }
+
+  file(path).delete()
+
+  if problem != nil {
+    raise problem
+  }
+}

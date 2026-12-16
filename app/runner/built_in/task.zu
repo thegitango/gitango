@@ -5,24 +5,22 @@
  * run commands where the job runs.
  */
 
-import io
 import os
+import tango.app.commands
+import tango.app.machine { Machine, is_musl }
+import tango.app.service { Service }
 import uuid
 
 import .. ..errors { Invalid }
-import ..commands
-import ..loop { Loop }
+import .. ..version { VERSION }
 import ..places
 import ..places { Folders }
-import ..server { Server, Unavailable }
-
-# How often a request is sent if the server can't be reached.
-var _TRIES = 5
+import ..variables
 
 /**
- * A step that uses a built in action.
+ * A step that uses a built in action. Its files can be in a container.
  */
-class Task {
+class Task < Machine {
 
   /**
    * `main` or `post`.
@@ -62,19 +60,18 @@ class Task {
   var address
 
   /**
+   * Where the releases of Zuri are listed. Empty for the usual address.
+   * @type string
+   */
+  var releases
+
+  /**
    * How to get repositories over SSH: `home`, the address before the path of a
    * repository or `nil` if SSH is turned off, and `keys`, the public keys of the
    * server.
    * @type dict
    */
   var ssh
-
-  /**
-   * Sends requests with the token for the services, whose paths start with
-   * `/service/`.
-   * @type Server
-   */
-  var server
 
   /**
    * The variables of the step.
@@ -84,7 +81,6 @@ class Task {
 
   var _inputs
   var _files
-  var _loop
 
   /**
    * @param dict given: what the runner has sent
@@ -97,18 +93,29 @@ class Task {
     self.env = given.env
     self.tango = given.tango
     self.address = given.address
+    self.releases = given.releases
     self.ssh = given.ssh
-    self.server = Server(given.server, given.service.token)
     self.folders = Folders(given.root, name, given.tools)
     self.place = places.open(given.place, self.folders, name)
     self._inputs = {}
+
+    parent(
+      self.place.folders.workspace,
+      self.place.home,
+      self.folders.temp,
+      Service(
+        given.server,
+        '/api/runner/service',
+        given.service.token,
+        'Gitango-Runner/${VERSION}',
+      ),
+    )
 
     for name, value in given.inputs {
       self._inputs[name.lower()] = value
     }
 
     self._files = given.files
-    self._loop = Loop(@() => nil)
   }
 
   /**
@@ -249,25 +256,6 @@ class Task {
   }
 
   /**
-   * Writes a line into the log.
-   *
-   * @param string text
-   */
-  say(text: string) {
-    echo text
-    io.stdout.flush()
-  }
-
-  /**
-   * Shows a warning in the log and as an annotation.
-   *
-   * @param string text
-   */
-  warn(text: string) {
-    self.say('::warning::${commands.escaped(text)}')
-  }
-
-  /**
    * Hides a value in the log.
    *
    * @param string value
@@ -304,6 +292,43 @@ class Task {
     return found
   }
 
+  system() {
+    return [
+      self.place.is_container ? 'Linux' : variables.system(),
+      (self.place.is_container ? self.place.about.is_musl : is_musl())
+          ? 'musl'
+          : '',
+      self.env.get('RUNNER_ARCH', ''),
+    ]
+  }
+
+  has(name: string) {
+    return self.place.has(name)
+  }
+
+  list(root: string, kind: string) {
+    if !self.place.is_container {
+      return parent.list(root, kind)
+    }
+
+    if !self.has('find') {
+      raise Invalid("This action needs find, which isn't installed.")
+    }
+
+    var conditions = {
+      files: ['-type', 'f'],
+      root: ['-prune'],
+      all: [],
+    }
+
+    # It fails if the folder doesn't exist, or if only a part can be read.
+    var found = self.run(['find', '-L', root] + conditions[kind], {
+      is_quiet: true,
+    })
+
+    return found.output.is_empty() ? [] : found.output.split('\n')
+  }
+
   /**
    * Starts a command.
    *
@@ -337,46 +362,6 @@ class Task {
   }
 
   /**
-   * Receives the output of a command until its end.
-   *
-   * @param dict started: from `start()`
-   * @param function(2) on_output: receives bytes, and whether they're from the
-   *    standard error
-   * @returns number: the exit code
-   */
-  follow(started: dict, on_output: function) {
-    return self._loop.wait(self._loop.add(started, on_output, nil))
-  }
-
-  /**
-   * Runs a command and waits for it.
-   *
-   * @param list words
-   * @param ?dict options: as for `start()`, and `is_quiet`, whether the output stays
-   *    out of the log
-   * @returns dict: the exit `code`, and the texts `output` and `error`
-   */
-  run(words: list, options: ?dict) {
-    var is_quiet = options != nil and options.get('is_quiet', false)
-    var texts = [bytes(0), bytes(0)]
-    var code = self.follow(self.start(words, options), @(data, is_error) {
-      if is_quiet {
-        texts[is_error ? 1 : 0].extend(data)
-      } else {
-        io.stdout.write(data)
-        io.stdout.flush()
-        texts[is_error ? 1 : 0].extend(data)
-      }
-    })
-
-    return {
-      code,
-      output: texts[0].to_string().trim(),
-      error: texts[1].to_string().trim(),
-    }
-  }
-
-  /**
    * A path where the job runs, for one that can start from the workspace or from `~`.
    *
    * @param string path
@@ -384,44 +369,13 @@ class Task {
    */
   full(path: string) {
     if path == '~' or path.starts_with('~/') {
-      return self.place.home + path[1,]
+      return self.home + path[1,]
     }
 
     if path.starts_with('/') {
       return path
     }
 
-    return os.abs_path('${self.place.folders.workspace}/${path}')
-  }
-
-  /**
-   * Does something with the server, again if it can't be reached.
-   *
-   * @param function(0) body
-   * @returns any: what `body` returns
-   * @throws Refused
-   * @throws Unavailable after several tries
-   */
-  again(body: function) {
-    var tries = 0
-
-    while true {
-      var problem = nil
-
-      catch {
-        return body()
-      } as raised {
-        problem = raised
-      }
-
-      tries++
-
-      if tries >= _TRIES or !instance_of(problem, Unavailable) {
-        raise problem
-      }
-
-      self.say('${problem.message} Trying again.')
-      os.sleep(2 ** tries)
-    }
+    return os.abs_path('${self.workspace}/${path}')
   }
 }

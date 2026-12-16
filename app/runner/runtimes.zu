@@ -1,0 +1,468 @@
+/**
+ * @module app.runner.runtimes
+ *
+ * The Zuri that runs actions and steps with `shell: zuri`.
+ *
+ * Nobody has to install it. The runner uses its own one, which it copies for a
+ * container, or downloads the release that fits. Each version is kept in a folder that
+ * all containers can read.
+ */
+
+import hash
+import json
+import os
+import semver
+import tango.app.machine { is_musl }
+import uuid
+
+import ..errors { Invalid }
+import ..paths
+import .docker
+import .problems { is_known }
+import .releases
+import .variables
+
+/**
+ * Where containers have the folder with all versions.
+ *
+ * @type string
+ */
+var PLACE = '/opt/gitango/zuri'
+
+# How long a list of releases is used, in seconds.
+var _LISTED_FOR = 3600
+
+# How long a version is kept after its last use, in seconds.
+var _KEPT_FOR = 30 * 86400
+
+# What the program needs beside it.
+var _PARTS = ['libs', 'cmds']
+
+# The files of the package `tango` that programs need.
+var _PACKAGE = ['app', 'index.zu', 'project.toml', 'testing.zu']
+
+# The file that shows when a version was used last.
+var _MARKER = 'used'
+
+# Whether a file was changed within a number of seconds.
+def _is_fresh(path, length) {
+  return file(path).exists() and time() - os.stat(path).mtime < length
+}
+
+def _copy(paths, folder) {
+  var process = os.spawn('cp', ['-R'] + paths + [folder], {
+    stdin: 'null',
+    stdout: 'null',
+  })
+
+  if process.wait() != 0 {
+    raise Invalid(
+      "Zuri can't be copied: ${process.read_stderr().to_string().trim()}",
+    )
+  }
+}
+
+# Puts a finished folder in its place. Another job can have been faster.
+def _keep(part, folder) {
+  if os.dir_exists(folder) {
+    os.remove_dir(part, true)
+  } else {
+    file(part).rename(folder)
+  }
+}
+
+/**
+ * The versions of Zuri for a job.
+ */
+class Runtimes {
+  var _job
+  var _folder
+  var _found = {}
+  var _installed = {}
+
+  /**
+   * @param Job job
+   */
+  @new(job) {
+    self._job = job
+    self._folder = job.settings.path('cache', 'zuri')
+    self._found = {}
+    self._installed = {}
+  }
+
+  /**
+   * The folder with all versions, on this machine.
+   *
+   * @returns string
+   */
+  folder() {
+    os.create_dir(self._folder, 0c755, true)
+
+    return self._folder
+  }
+
+  /**
+   * Adds the package `tango` to the home folder of the job, where all Zuri programs find
+   * it.
+   */
+  prepare() {
+    var home = os.join_paths(self._job.folders.home, '.zuri')
+    var folder = os.join_paths(home, 'libs', 'tango')
+    var source = os.join_paths(paths.root(), '.zuri', 'libs', 'tango')
+
+    os.create_dir(folder, 0c777, true)
+    _copy(_PACKAGE.map(@(name) => os.join_paths(source, name)), folder)
+
+    # Containers can have users with any ID.
+    for path in [home, os.join_paths(home, 'libs'), folder] {
+      os.chmod(path, 0c777)
+    }
+  }
+
+  /**
+   * The variables that Zuri needs to find the package `tango`.
+   *
+   * @returns dict
+   */
+  env() {
+    return {
+      ZURI_HOME: self._job.place.inside(
+        os.join_paths(self._job.folders.home, '.zuri'),
+      ),
+    }
+  }
+
+  /**
+   * Whether the packages of a project have to be installed. Returns `false` the next time.
+   *
+   * @param string version: identifies the project with its files
+   * @returns bool
+   */
+  needs_packages(version: string) {
+    var is_new = !self._installed.contains(version)
+
+    self._installed[version] = true
+
+    return is_new
+  }
+
+  # What the files of a release for the job have to be made for.
+  _target() {
+    var job = self._job
+    var place = job.place
+
+    return place.is_container
+        ? releases.target(
+            'Linux',
+            variables.processor(job.containers.arch),
+            place.about.is_musl,
+          )
+        : self._own_target()
+  }
+
+  _own_target() {
+    return releases.target(
+      variables.system(),
+      variables.processor(nil),
+      is_musl(),
+    )
+  }
+
+  # The folder of the Zuri that runs the runner. `nil` if the runner is a program of its
+  # own.
+  _own() {
+    var folder = os.dir_name(os.real_path(os.exe_path))
+
+    return _PARTS.every(@(name) => os.dir_exists(os.join_paths(folder, name)))
+        ? folder
+        : nil
+  }
+
+  /**
+   * Finds a version of Zuri, and gets it if it isn't here yet.
+   *
+   * @param ?string wanted: a range, such as `^0.2`. The version of the runner by default.
+   * @param LogStep log
+   * @returns string: the path of the program, where the job runs
+   * @throws Invalid
+   */
+  program(wanted: ?string, log) {
+    var key = wanted == nil ? '' : wanted
+
+    if !self._found.contains(key) {
+      self._found[key] = self._find(wanted, log)
+    }
+
+    return self._found[key]
+  }
+
+  _find(wanted, log) {
+    if wanted != nil and !semver.is_valid_range(wanted) {
+      raise Invalid("${wanted} isn't a version of Zuri.")
+    }
+
+    var is_container = self._job.place.is_container
+    var target = self._target()
+    var own = self._own()
+    var range = semver.range(wanted == nil ? '*' : wanted)
+    var is_usual = wanted == nil or range.satisfies(os.version)
+
+    if own != nil and is_usual and target == self._own_target() {
+      return is_container
+          ? self._checked(self._copied(own), os.version)
+          : os.real_path(os.exe_path)
+    }
+
+    var folder = os.join_paths(self.folder(), '${os.version}-${target}')
+
+    if is_usual and os.dir_exists(folder) {
+      return self._checked(folder, os.version)
+    }
+
+    var release = self._choose(range, is_usual, target, log)
+
+    folder = os.join_paths(self.folder(), '${release.version}-${target}')
+
+    if !os.dir_exists(folder) {
+      self._download(release, folder, log)
+    }
+
+    return self._checked(folder, release.version)
+  }
+
+  # Copies the Zuri of the runner. A version that was built on this machine can change
+  # without a new number.
+  _copied(own) {
+    var program = os.real_path(os.exe_path)
+    var about = os.stat(program)
+    var name = hash.sha256('${program}\n${about.size}\n${about.mtime}')[0, 16]
+    var folder = os.join_paths(self.folder(), 'own-${name}')
+
+    if !os.dir_exists(folder) {
+      var part = self._new_part()
+
+      _copy(_PARTS.map(@(each) => os.join_paths(own, each)), part)
+      _copy([program], os.join_paths(part, 'zuri'))
+      _keep(part, folder)
+    }
+
+    return folder
+  }
+
+  _new_part() {
+    var path = os.join_paths(self.folder(), 'part-${uuid.v4()}')
+
+    os.create_dir(path, 0c755, true)
+
+    return path
+  }
+
+  # The release for a range. If the version of the runner fits, the closest one to it is
+  # used, so that most actions run with the same one.
+  _choose(range, is_usual, target, log) {
+    var all = self._all(target, log)
+    var found = nil
+
+    if is_usual {
+      for start in ['=', '~'] {
+        var near = semver.range('${start}${os.version}')
+
+        found = found == nil
+            ? releases.choose(
+                all.filter(@(each) => range.satisfies(each.version)),
+                near,
+                false,
+              )
+            : found
+      }
+    }
+
+    if found == nil {
+      found = releases.choose(all, range, false)
+    }
+
+    if found == nil {
+      raise Invalid("There's no release of Zuri ${range.to_string()} for ${target}.")
+    }
+
+    if is_usual and found.version != os.version {
+      log.add(
+        'Zuri ${os.version} of this runner has no release for ${target}. Use ${found.version} instead.',
+      )
+    }
+
+    return found
+  }
+
+  /**
+   * The address with the list of releases, if the runner has another one.
+   *
+   * @returns string: empty for the usual one
+   */
+  address() {
+    return self._job.settings.env.get(
+      releases.VARIABLE,
+      os.get_env(releases.VARIABLE, ''),
+    )
+  }
+
+  # The releases. An old list is better than none.
+  _all(target, log) {
+    var address = self.address()
+    var path = os.join_paths(
+      self.folder(),
+      'list-${hash.sha256("${address}\n${target}")[0, 16]}.json',
+    )
+
+    if _is_fresh(path, _LISTED_FOR) {
+      return json.decode(file(path).read())
+    }
+
+    var source = releases.Releases(address, nil)
+    var found = nil
+
+    catch {
+      found = self._job.again(@() => source.all(target), log)
+    } as problem
+
+    source.close()
+
+    if problem == nil {
+      var part = '${path}.${uuid.v4()}'
+
+      file(part, 'w').write(json.encode(found))
+      file(part).rename(path)
+
+      return found
+    }
+
+    if !is_known(problem) or !file(path).exists() {
+      raise problem
+    }
+
+    log.add('##[warning]${problem.message} The last list of releases is used.')
+
+    return json.decode(file(path).read())
+  }
+
+  _download(release, folder, log) {
+    var source = releases.Releases(self.address(), nil)
+    var archive = os.join_paths(self._job.folders.temp, '${uuid.v4()}.tar.gz')
+    var part = self._new_part()
+
+    log.add('Get Zuri ${release.version}')
+
+    catch {
+      self._job.again(@{
+        source.download(release, archive)
+      }, log)
+      releases.unpack(archive, part)
+      _keep(part, folder)
+    } as problem
+
+    source.close()
+
+    if file(archive).exists() {
+      file(archive).delete()
+    }
+
+    if problem != nil {
+      if os.dir_exists(part) {
+        os.remove_dir(part, true)
+      }
+
+      raise problem
+    }
+  }
+
+  # Checks that the program runs, and returns its path where the job runs.
+  _checked(folder, version) {
+    var place = self._job.place
+    var name = folder.split('/').last()
+    var program = place.is_container
+        ? '${PLACE}/${name}/zuri'
+        : os.join_paths(folder, 'zuri')
+
+    file(os.join_paths(folder, _MARKER), 'w').write('')
+
+    if place.is_container {
+      var done = docker.run(['exec', place.id, program, '--version'])
+
+      if done.code != 0 {
+        raise Invalid(
+          "Zuri ${version} can't run in the image ${self._job.containers.image}: ${done.error}",
+        )
+      }
+    }
+
+    return program
+  }
+
+  /**
+   * Makes `zuri` available in the images of the runner, which have a link to it.
+   *
+   * @param LogStep log
+   */
+  connect(log) {
+    var program = nil
+
+    catch {
+      program = self.program(nil, log)
+    } as problem {
+      if !is_known(problem) {
+        raise problem
+      }
+
+      log.add("##[warning]Zuri isn't available in this job: ${problem.message}")
+
+      return
+    }
+
+    var name = program.split('/')[-2]
+    var link = os.join_paths(self.folder(), 'usual-${self._target()}')
+
+    if !os.is_symlink(link) or os.readlink(link) != name {
+      var part = '${link}.${uuid.v4()}'
+
+      file(name).symlink(part)
+      file(part).rename(link)
+    }
+
+    self._job.place.about.programs.append('zuri')
+  }
+}
+
+/**
+ * Deletes the versions that weren't used for a while.
+ *
+ * @param Settings settings
+ */
+def sweep(settings) {
+  var folder = settings.path('cache', 'zuri')
+
+  if !os.dir_exists(folder) {
+    return
+  }
+
+  for name in os.read_dir(folder) {
+    var path = os.join_paths(folder, name)
+
+    if name == '.' or name == '..' or name.starts_with('usual-') {
+      continue
+    }
+
+    if !os.dir_exists(path) {
+      if !_is_fresh(path, _KEPT_FOR) {
+        file(path).delete()
+      }
+
+      continue
+    }
+
+    var marker = os.join_paths(path, _MARKER)
+
+    if !_is_fresh(file(marker).exists() ? marker : path, _KEPT_FOR) {
+      os.remove_dir(path, true)
+    }
+  }
+}

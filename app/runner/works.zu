@@ -5,14 +5,17 @@
  * exit code of the last command and returns the next one, or `nil` at the end.
  */
 
+import hash
 import json
 import os
+import toml
 import uuid
 
 import ..actions.expressions
 import ..actions.values
 import ..errors { Invalid }
 import ..paths
+import .actions { is_in_workspace }
 import .docker
 import .places { ActionContainer }
 import .shells
@@ -54,6 +57,8 @@ def make(execution) {
       ? DockerWork(execution)
       : kind == 'built_in'
       ? BuiltInWork(execution)
+      : kind == 'zuri'
+      ? ZuriWork(execution)
       : NodeWork(execution)
 }
 
@@ -130,7 +135,12 @@ class Work {
    */
   clean() {}
 
-  # Ends the step after its last command. Actions usually say themselves what's wrong.
+  # Whether the program of the step usually says itself what's wrong.
+  explains_errors() {
+    return self._execution.step.kind == 'uses'
+  }
+
+  # Ends the step after its last command.
   end(code) {
     var execution = self._execution
 
@@ -138,7 +148,7 @@ class Work {
       return nil
     }
 
-    if execution.step.kind == 'uses' and execution.has_error {
+    if self.explains_errors() and execution.has_error {
       execution.finish('failure')
 
       return nil
@@ -187,6 +197,11 @@ class Work {
  */
 class RunWork < Work {
   var _path
+  var _is_zuri = false
+
+  explains_errors() {
+    return self._is_zuri
+  }
 
   next(code) {
     if code != nil {
@@ -204,14 +219,21 @@ class RunWork < Work {
     var text = values.to_text(execution.fill(step.run))
     var shell = shells.find(
       execution.fill(step.shell == nil ? defaults.shell : step.shell),
-      place,
+      job,
     )
+
+    self._is_zuri = shell.name == 'zuri'
     var folder = execution.fill(
       step.working_directory == nil
           ? defaults.working_directory
           : step.working_directory,
     )
     var workspace = place.folders.workspace
+
+    # The runner brings Zuri if the job hasn't installed another version.
+    if self._is_zuri and shell.words[0] == 'zuri' and !job.has('zuri') {
+      shell.words[0] = job.runtimes.program(nil, execution.log)
+    }
 
     folder = folder == nil or folder.trim().is_empty()
         ? workspace
@@ -235,6 +257,8 @@ class RunWork < Work {
     return execution.prepared({
       words: shell.words.map(@(word) => word.replace('{0}', path, false)),
       folder,
+      env: self._is_zuri ? job.runtimes.env() : {},
+      has_services: self._is_zuri,
     })
   }
 
@@ -260,6 +284,159 @@ def _action_env(execution) {
   return found
 }
 
+# The program for this part of an action, on this machine.
+def _program_of(execution) {
+  var loaded = execution.loaded
+  var name = loaded.action.runs[execution.phase]
+  var path = os.join_paths(loaded.folder, name)
+
+  if !os.path_contains(loaded.folder, path) or !file(path).exists() {
+    raise Invalid("${loaded.uses} has no file ${name}.")
+  }
+
+  return path
+}
+
+/**
+ * A Zuri action. Its packages are installed before it runs.
+ */
+class ZuriWork < Work {
+  var _path
+  var _zuri
+  var _is_installing = false
+
+  next(code) {
+    if self._is_installing {
+      self._is_installing = false
+      self._execution.log.add('##[endgroup]')
+
+      if code != 0 {
+        raise Invalid(
+          "The packages of ${self._execution.loaded.uses} can't be installed.",
+        )
+      }
+
+      return self._start()
+    }
+
+    if code != nil {
+      return self.end(code)
+    }
+
+    var execution = self._execution
+    var job = execution.job
+
+    self._path = _program_of(execution)
+    self.show([], {})
+
+    if execution.phase == 'main' {
+      job.add_post(execution)
+    }
+
+    var project = _project_of(self._path, execution.loaded)
+
+    self._zuri = job.runtimes.program(project.zuri, execution.log)
+
+    return project.has_packages ? self._install(project.folder) : self._start()
+  }
+
+  _start() {
+    var execution = self._execution
+    var job = execution.job
+    var env = _action_env(execution)
+
+    env.extend(job.runtimes.env())
+
+    return execution.prepared({
+      words: [self._zuri, 'run', job.place.inside(self._path)],
+      env,
+      folder: job.place.folders.workspace,
+    })
+  }
+
+  # Installs the packages where the job runs, once for each version of the project.
+  _install(folder) {
+    var execution = self._execution
+    var job = execution.job
+    var lock = os.join_paths(folder, 'project.lock')
+    var has_lock = file(lock).exists()
+    var version = hash.sha256(
+      '${folder}\n${file(os.join_paths(folder, "project.toml")).read()}\n${has_lock ? file(lock).read() : ""}',
+    )
+
+    if !job.runtimes.needs_packages(version) {
+      return self._start()
+    }
+
+    var words = [self._zuri, 'restore']
+
+    # Steps can have installed the development packages of the job's own repository.
+    if !is_in_workspace(execution.loaded.uses) {
+      words.append('--production')
+    }
+
+    if has_lock {
+      words.append('--frozen')
+    }
+
+    # Containers can have users with any ID.
+    if job.place.is_container {
+      os.create_dir(os.join_paths(folder, '.zuri'), 0c777, true)
+
+      for path in [folder, os.join_paths(folder, '.zuri')] {
+        catch {
+          os.chmod(path, 0c777)
+        } as _other_owner {
+          # It belongs to the user of the container already.
+        }
+      }
+    }
+
+    self._is_installing = true
+    execution.log.add('##[group]Install the packages of the action')
+
+    return execution.prepared({
+      words,
+      env: job.runtimes.env(),
+      folder: job.place.inside(folder),
+    })
+  }
+}
+
+# The project that a program of an action belongs to: its `folder`, the range `zuri`, and
+# whether it has packages.
+def _project_of(path, loaded) {
+  var folder = os.dir_name(path)
+  var about = nil
+
+  while !file(os.join_paths(folder, 'project.toml')).exists() {
+    if folder == loaded.root or !os.path_contains(loaded.root, folder) {
+      return { folder: nil, zuri: nil, has_packages: false }
+    }
+
+    folder = os.dir_name(folder)
+  }
+
+  catch {
+    about = toml.parse(file(os.join_paths(folder, 'project.toml')).read())
+  } as problem
+
+  if problem != nil {
+    raise Invalid(
+      "The project.toml of ${loaded.uses} can't be read: ${problem.message}",
+    )
+  }
+
+  var project = about.get('project', {})
+  var packages = about.get('dependencies', {})
+
+  return {
+    folder,
+    zuri: is_dict(project) ? project.get('zuri', nil) : nil,
+    has_packages: is_dict(packages) and !packages.is_empty(),
+  }
+}
+
 /**
  * A JavaScript action.
  */
@@ -270,13 +447,7 @@ class NodeWork < Work {
     }
 
     var execution = self._execution
-    var loaded = execution.loaded
-    var program = loaded.action.runs[execution.phase]
-    var path = os.join_paths(loaded.folder, program)
-
-    if !os.path_contains(loaded.folder, path) or !file(path).exists() {
-      raise Invalid("${loaded.uses} has no file ${program}.")
-    }
+    var path = _program_of(execution)
 
     self.show([], {})
 
@@ -407,6 +578,7 @@ class BuiltInWork < Work {
       tools: job.folders.tools,
       tango: execution.contexts().tango,
       address: job.order.contexts.tango.server_url,
+      releases: job.runtimes.address(),
       server: job.settings.url,
       service: job.order.service,
       ssh: job.order.ssh,

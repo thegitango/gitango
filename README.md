@@ -90,6 +90,14 @@ The tests for jobs in containers run if Docker has the images `alpine:latest` an
 `gitango/ubuntu:24.04`. The runner builds the second one for its first job. Set
 `GITANGO_TEST_IMAGE` to use another image with Git, Node.js and Python.
 
+On macOS, the tests for Zuri actions in containers also need Zuri for Linux. Set
+`GITANGO_TEST_ZURI` to a folder with its release archives, such as
+`zuri-0.1.0-aarch64-unknown-linux-gnu.tar.gz` and the one for `musl`. Without them,
+these tests are skipped.
+
+The packages have their own tests. Run `zuri test` in the folder of a package, such as
+`packages/tango`.
+
 The examples in the API reference come from the tests. After you add or change
 an endpoint, update them with:
 

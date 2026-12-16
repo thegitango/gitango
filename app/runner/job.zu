@@ -9,9 +9,10 @@ import io
 import isolate
 import json
 import os
+import tango.app.errors { ActionError, Unavailable }
+import tango.app.loop { Loop }
 
 import ..actions.expressions
-import ..actions.expressions { ExpressionError }
 import ..actions.masks { Masks }
 import ..actions.values
 import ..actions.workflow
@@ -19,15 +20,16 @@ import ..errors { GitangoError, Invalid }
 import ..version { VERSION }
 import .actions { Actions, is_in_workspace }
 import .containers { Containers }
-import .loop { Loop }
 import .matchers { Matchers }
 import .output { Output }
 import .places
 import .places { Folders, Host }
+import .problems { is_known }
 import .reporter { Reporter }
 import .server { Server }
 import .settings
 import .steps { Execution, Scope }
+import .runtimes { Runtimes }
 import .variables
 import .works
 
@@ -39,6 +41,11 @@ var _CANCEL_TIME = 5
 # How long the steps have when the runner is stopped, in minutes.
 var _TIME_WHEN_STOPPED = 0.5
 
+# How often a request is sent if a server can't be reached, and how long the runner waits
+# in between, in milliseconds.
+var _TRIES = 3
+var _PAUSE = 5000
+
 # The oldest Node.js for actions on this machine.
 var _OLDEST_NODE = 20
 
@@ -48,12 +55,6 @@ def _now() {
 
 # The job ended while it was still being prepared.
 class _Stopped < GitangoError {}
-
-# Whether a problem can be shown to people. Others are mistakes in the runner.
-def _is_known(problem) {
-  return instance_of(problem, GitangoError) or
-      instance_of(problem, ExpressionError)
-}
 
 # A step that has started.
 class _Active {
@@ -123,6 +124,11 @@ class Job {
    * @type Actions
    */
   var actions
+
+  /**
+   * @type Runtimes
+   */
+  var runtimes
 
   /**
    * @type Loop
@@ -217,6 +223,7 @@ class Job {
     })
     self.loop = Loop(@() => self._look())
     self.actions = Actions(self)
+    self.runtimes = Runtimes(self)
     self.containers = Containers(self)
     self.env = {}
     self.added_folders = []
@@ -280,7 +287,7 @@ class Job {
       return true
     }
 
-    if !_is_known(problem) {
+    if !is_known(problem) {
       raise problem
     }
 
@@ -339,11 +346,13 @@ class Job {
     self._wanted = self._file.jobs[order.key]
     self._empty(self.folders.root)
     self.folders.create()
+    self.runtimes.prepare()
     file(
       os.join_paths(self.folders.workflow, 'event.json'),
       'w',
     ).write(json.encode(order.contexts.tango.event, false))
     self.place = Host(self.folders)
+    self.place.env.extend(self.runtimes.env())
     self.place.env.extend(settings.env)
     self._scope = Scope(order.contexts.clone(), {
       start: order.workflow.repository,
@@ -500,6 +509,10 @@ class Job {
 
     if self.containers.place != nil {
       self.place = self.containers.place
+
+      if self.place.about.has_link {
+        self.runtimes.connect(log)
+      }
     }
 
     self._describe_place()
@@ -559,7 +572,7 @@ class Job {
           inside = works.scope_inside(execution)
         } as problem {
           # The step itself shows it.
-          if !_is_known(problem) {
+          if !is_known(problem) {
             raise problem
           }
         }
@@ -640,7 +653,7 @@ class Job {
         return
       }
 
-      if !_is_known(problem) {
+      if !is_known(problem) {
         raise problem
       }
 
@@ -761,7 +774,7 @@ class Job {
           self._fill(step.get('continue_on_error', nil)),
         )
       } as problem {
-        if !_is_known(problem) {
+        if !is_known(problem) {
           raise problem
         }
 
@@ -889,7 +902,7 @@ class Job {
       catch {
         goes_on = each.execution.applies()
       } as problem {
-        if !_is_known(problem) {
+        if !is_known(problem) {
           raise problem
         }
       }
@@ -972,6 +985,50 @@ class Job {
   }
 
   /**
+   * Does something with a server, again if it can't be reached. Steps in the background
+   * continue.
+   *
+   * @param function(0) body
+   * @param LogStep log
+   * @returns any: what `body` returns
+   * @throws Invalid
+   */
+  again(body: function, log) {
+    var tries = 0
+
+    while true {
+      var problem = nil
+
+      catch {
+        return body()
+      } as raised {
+        problem = raised
+      }
+
+      tries++
+
+      if tries >= _TRIES or !instance_of(problem, Unavailable) {
+        raise instance_of(problem, ActionError)
+            ? Invalid(problem.message)
+            : problem
+      }
+
+      log.add('##[warning]${problem.message} Trying again.')
+      self.loop.pause(_PAUSE)
+    }
+  }
+
+  /**
+   * Whether a program is installed, also in the folders that steps have added to `PATH`.
+   *
+   * @param string name
+   * @returns bool
+   */
+  has(name: string) {
+    return self.place.has(name) or self.place.has_in(name, self.added_folders)
+  }
+
+  /**
    * Adds a folder to `PATH` for the next steps.
    *
    * @param string path
@@ -1021,18 +1078,18 @@ class Job {
   /**
    * The variables with which actions use caches, artifacts and ID tokens.
    *
-   * @param bool is_action: whether the step uses an action
+   * @param bool has_services: whether the step can use caches and artifacts
    * @param Host|Container|ActionContainer place
    * @returns dict
    */
-  service_env(is_action: bool, place) {
+  service_env(has_services: bool, place) {
     var found = {}
     var service = self.order.service
     var address = place.is_container
         ? variables.reachable(service.url)
         : service.url
 
-    if is_action {
+    if has_services {
       found.extend({
         ACTIONS_RUNTIME_URL: address,
         ACTIONS_RUNTIME_TOKEN: service.token,
@@ -1153,7 +1210,7 @@ class Job {
     catch {
       return values.to_text(self._fill(value))
     } as problem {
-      if !_is_known(problem) {
+      if !is_known(problem) {
         raise problem
       }
 

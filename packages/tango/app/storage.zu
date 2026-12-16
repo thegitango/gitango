@@ -1,0 +1,394 @@
+/**
+ * @module app.storage
+ *
+ * Files that outlive a job: caches for the next runs, artifacts for people and other
+ * jobs, and tools that stay on the machine. Also finds and downloads files.
+ */
+
+import os
+import semver
+import uuid
+
+import .artifacts as artifact_files
+import .caches
+import .context { context }
+import .errors { ActionError, Refused, Unavailable }
+import .files as file_search
+import .files { Patterns, hash_of }
+import .folders
+import .machine { Machine }
+import .service { Service, new_client, save }
+
+var _AGENT = 'tango'
+
+# The address of the service: the server and the start of the paths.
+var _ADDRESS = '/^(https?:\\/\\/[^\\/]+)(\\/.*)?$/'
+
+var _here
+
+# A folder for temporary files.
+def _temp() {
+  var path = os.get_env('RUNNER_TEMP', '')
+
+  return path.is_empty() ? os.temp_dir() : path
+}
+
+# The machine or container where this program runs.
+def _machine() {
+  if _here == nil {
+    var address = os.get_env('ACTIONS_RUNTIME_URL', '').match(_ADDRESS)
+    var token = os.get_env('ACTIONS_RUNTIME_TOKEN', '')
+
+    _here = Machine(
+      context.workspace,
+      os.home_dir(),
+      _temp(),
+      address and !token.is_empty()
+          ? Service(
+              address[1],
+              address.get(2, nil) == nil ? '' : address[2],
+              token,
+              _AGENT,
+            )
+          : nil,
+    )
+  }
+
+  return _here
+}
+
+def _needs_service(what) {
+  if _machine().service == nil {
+    raise ActionError('${what} are only available in a job.')
+  }
+
+  return _machine()
+}
+
+def _list_of(paths) {
+  return is_list(paths)
+      ? paths
+      : paths
+            .split('\n')
+            .map(@(line) => line.trim())
+            .filter(@(line) => !line.is_empty())
+}
+
+/**
+ * Finds files.
+ *
+ * `*` and `?` match a part of a name, `**` matches any folders. A folder stands for
+ * everything in it. A pattern that starts with `!` leaves out what the ones before it
+ * have found.
+ *
+ * @param string|list patterns: one or more, also as the lines of a text
+ * @returns list: the absolute paths, sorted
+ */
+def files(patterns) {
+  return folders.find(
+    _machine(),
+    Patterns('\n'.join(_list_of(patterns)), context.workspace, os.home_dir()),
+  )
+}
+
+/**
+ * The hash of some files in the workspace, the same one as from `hashFiles()` in a
+ * workflow. It's useful for the key of a cache.
+ *
+ * @param string|list patterns: as for `files()`
+ * @returns string: empty without any files
+ */
+def hash_files(patterns) {
+  return file_search.hash_files(
+    _list_of(patterns),
+    context.workspace,
+    os.home_dir(),
+  )
+}
+
+/**
+ * Restores files that an earlier run has saved.
+ *
+ * @param string|list paths: the same ones as for `save_cache()`
+ * @param string key
+ * @param ?dict options: `restore_keys`, a list with the start of other keys to try, and
+ *    `shared`, whether caches from other operating systems are used too
+ * @returns ?string: the key of the cache, or `nil` if there's none
+ * @throws ActionError
+ */
+def restore_cache(paths, key: string, options: ?dict) {
+  var given = options == nil ? {} : options
+  var machine = _needs_service('Caches')
+  var found = caches.find(
+    machine,
+    _list_of(paths),
+    [key] + given.get('restore_keys', []),
+    given.get('shared', false),
+  )
+
+  if found == nil {
+    return nil
+  }
+
+  caches.restore(machine, found)
+
+  return found.key
+}
+
+/**
+ * Saves files for the next runs.
+ *
+ * @param string|list paths: patterns as for `files()`
+ * @param string key: a cache can't be changed, so it needs a new key for other content
+ * @param ?dict options: `shared`, whether other operating systems can use it
+ * @returns bool: `false` if there's a cache with this key already
+ * @throws ActionError
+ */
+def save_cache(paths, key: string, options: ?dict) {
+  catch {
+    caches.save(
+      _needs_service('Caches'),
+      _list_of(paths),
+      key,
+      options != nil and options.get('shared', false),
+    )
+  } as problem {
+    if instance_of(problem, Refused) and problem.status == 409 {
+      return false
+    }
+
+    raise problem
+  }
+
+  return true
+}
+
+/**
+ * Uploads files as an artifact. People can download it from the page of the run, and
+ * other jobs with `download_artifact()` or `actions/download-artifact`.
+ *
+ * @param string name
+ * @param string|list paths: patterns as for `files()`
+ * @param ?dict options: `days`, how long it's kept, `level`, how strongly it's
+ *    compressed, from 0 to 9, `replace`, whether another artifact with this name is
+ *    deleted, and `hidden`, whether files that start with a dot are included
+ * @returns dict: `id`, `name`, `size` in bytes and `digest`
+ * @throws ActionError if there are no files, or if the name is taken
+ */
+def upload_artifact(name: string, paths, options: ?dict) {
+  var given = options == nil ? {} : options
+  var machine = _needs_service('Artifacts')
+  var found = artifact_files.find_files(
+    machine,
+    _list_of(paths),
+    given.get('hidden', false),
+  )
+
+  if found.names.is_empty() {
+    raise ActionError(
+      'There are no files with this path: ${", ".join(_list_of(paths))}',
+    )
+  }
+
+  return artifact_files.create(
+    machine,
+    name,
+    {
+      days: given.get('days', nil),
+      level: given.get('level', nil),
+      replaces: given.get('replace', false),
+    },
+    @(writer) {
+      artifact_files.add_files(machine, found.root, found.names, writer)
+    },
+  )
+}
+
+/**
+ * The artifacts of this run.
+ *
+ * @returns list: each one with `id`, `name`, `size` in bytes and `digest`
+ * @throws ActionError
+ */
+def artifacts() {
+  return artifact_files.all(_needs_service('Artifacts'))
+}
+
+# Finds an artifact of this run.
+def _artifact(name) {
+  var found = artifacts().find(@(artifact) => artifact.name == name)
+
+  if found == nil {
+    raise ActionError("This run has no artifact with the name ${name}.")
+  }
+
+  return found
+}
+
+/**
+ * Downloads an artifact of this run.
+ *
+ * @param string name
+ * @param ?string folder: where the files are saved. The workspace by default.
+ * @returns string: the folder
+ * @throws ActionError
+ */
+def download_artifact(name: string, folder: ?string) {
+  var target = folder == nil ? context.workspace : os.abs_path(folder)
+
+  artifact_files.download(_machine(), _artifact(name), target)
+
+  return target
+}
+
+/**
+ * Deletes an artifact of this run.
+ *
+ * @param string name
+ * @throws ActionError
+ */
+def delete_artifact(name: string) {
+  artifact_files.remove(_machine(), _artifact(name).id)
+}
+
+/**
+ * Downloads a file.
+ *
+ * @param string url
+ * @param ?dict options: `path`, where it's saved, `headers`, and `sha256`, the hash that
+ *    the file must have
+ * @returns string: the path
+ * @throws ActionError
+ */
+def download(url: string, options: ?dict) {
+  var given = options == nil ? {} : options
+  var path = given.get('path', nil)
+  var wanted = given.get('sha256', nil)
+
+  if path == nil {
+    var name = url.replace('/[?#].*$/', '').split('/').last()
+    var folder = os.join_paths(_temp(), '${uuid.v4()}')
+
+    os.create_dir(folder, 0c755, true)
+    path = os.join_paths(folder, name.is_empty() ? 'download' : name)
+  }
+
+  _machine().again(@{
+    _fetch(url, path, given.get('headers', {}))
+  })
+
+  if wanted != nil and hash_of(path) != wanted.lower() {
+    file(path).delete()
+
+    raise ActionError("The download of ${url} doesn't have the expected hash.")
+  }
+
+  return path
+}
+
+def _fetch(url, path, headers) {
+  var client = new_client(_AGENT)
+  var response = nil
+
+  catch {
+    response = client.request('GET', url, { headers, stream: true })
+
+    if response.status >= 500 or response.status == 429 {
+      raise Unavailable('${url} responded with ${response.status}.')
+    }
+
+    if response.status != 200 {
+      raise ActionError('${url} responded with ${response.status}.')
+    }
+
+    save(response, path)
+  } as problem
+
+  client.close()
+
+  if problem != nil {
+    raise instance_of(problem, ActionError)
+        ? problem
+        : Unavailable("Couldn't reach ${url}: ${problem.message}")
+  }
+}
+
+# The folder with the versions of a tool.
+def _tool_folder(name) {
+  var root = os.get_env('RUNNER_TOOL_CACHE', '')
+
+  return os.join_paths(
+    root.is_empty() ? os.join_paths(os.temp_dir(), 'tools') : root,
+    name,
+  )
+}
+
+def _processor() {
+  return os.get_env('RUNNER_ARCH', os.info().machine).lower()
+}
+
+/**
+ * Finds a tool that was saved with `save_tool()`, in this job or an earlier one on the
+ * same machine.
+ *
+ * @param string name
+ * @param string version: such as `1.4.2`, or a range such as `^1.4`
+ * @returns ?string: the folder of the newest version that fits, or `nil`
+ */
+def find_tool(name: string, version: string) {
+  var folder = _tool_folder(name)
+
+  if !os.dir_exists(folder) {
+    return nil
+  }
+
+  var found = os
+      .read_dir(folder)
+      .filter(
+        @(each) => semver.is_valid(each) and
+            file(os.join_paths(folder, each, '${_processor()}.complete'))
+                .exists(),
+      )
+  var chosen = found.contains(version)
+      ? version
+      : semver.max_satisfying(found, version)
+
+  return chosen == nil ? nil : os.join_paths(folder, chosen, _processor())
+}
+
+/**
+ * Saves the folder of a tool, so that later jobs on the same machine don't have to
+ * download it again.
+ *
+ * @param string folder: its files are copied
+ * @param string name
+ * @param string version: such as `1.4.2`
+ * @returns string: the folder of the tool, for `add_path()`
+ * @throws ActionError
+ */
+def save_tool(folder: string, name: string, version: string) {
+  if !semver.is_valid(version) {
+    raise ActionError("This isn't a complete version: '${version}'")
+  }
+
+  var place = os.join_paths(_tool_folder(name), version)
+  var target = os.join_paths(place, _processor())
+  var part = '${target}.${uuid.v4()}'
+
+  os.create_dir(place, 0c777, true)
+
+  var copied = _machine().run(['cp', '-R', folder, part], { is_quiet: true })
+
+  if copied.code != 0 {
+    raise ActionError("${name} can't be saved: ${copied.error}")
+  }
+
+  if os.dir_exists(target) {
+    os.remove_dir(target, true)
+  }
+
+  file(part).rename(target)
+  file('${target}.complete', 'w').write('')
+
+  return target
+}

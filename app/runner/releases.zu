@@ -1,0 +1,284 @@
+/**
+ * @module app.runner.releases
+ *
+ * Finds and downloads the releases of Zuri.
+ */
+
+import json
+import os
+import semver
+import tango.app.errors { Unavailable }
+import tango.app.files { hash_of }
+import tango.app.service { new_client, save }
+
+import ..errors { Invalid }
+import ..version { VERSION }
+
+# The list of releases, which another address can replace as in the installer of Zuri.
+var _RELEASES = 'https://api.github.com/repos/zuri-lang/zuri/releases'
+
+/**
+ * The variable with the address of another list.
+ *
+ * @type string
+ */
+var VARIABLE = 'ZURI_RELEASES_URL'
+
+var _PROCESSORS = { X64: 'x86_64', ARM64: 'aarch64' }
+
+/**
+ * The part of the name of a release that says what it runs on.
+ *
+ * @param string system: as in `runner.os`
+ * @param string processor: as in `runner.arch`
+ * @param bool is_musl
+ * @returns string
+ * @throws Invalid if there are no releases for it
+ */
+def target(system: string, processor: string, is_musl: bool) {
+  if !_PROCESSORS.contains(processor) {
+    raise Invalid("There's no Zuri for the processor ${processor}.")
+  }
+
+  return _PROCESSORS[processor] +
+      (system == 'macOS'
+          ? '-apple-darwin'
+          : '-unknown-linux-${is_musl ? "musl" : "gnu"}')
+}
+
+/**
+ * Reads the version that a workflow wants. `0.1` is the newest 0.1.x and `1` the newest
+ * 1.x, as for the setup actions of other languages.
+ *
+ * @param string wanted: such as `latest`, `0.1`, `v0.1.2` or `>=0.1.2 <0.3`
+ * @returns Range
+ * @throws Invalid
+ */
+def range_for(wanted: string) {
+  var text = wanted.trim().lower().replace('/^v(?=\\d)/', '')
+
+  if text == 'latest' {
+    return semver.range('*')
+  }
+
+  if semver.is_valid(text) {
+    return semver.range('=${text}')
+  }
+
+  if text.match('/^\\d+(\\.\\d+)?$/') {
+    return semver.range('~${text}')
+  }
+
+  if !semver.is_valid_range(text) {
+    raise Invalid("${wanted} isn't a version of Zuri.")
+  }
+
+  return semver.range(text)
+}
+
+/**
+ * A list of releases.
+ */
+class Releases {
+  var _address
+  var _token
+  var _client
+
+  /**
+   * @param ?string address: of the list. The one of Zuri by default.
+   * @param ?string token: for the API with the list
+   */
+  @new(address: ?string, token: ?string) {
+    self._address = address == nil or address.is_empty() ? _RELEASES : address
+    self._token = token == nil or token.is_empty() ? nil : token
+    self._client = new_client('Gitango-Runner/${VERSION}')
+  }
+
+  # Sends a request. The token is only for the API of the releases.
+  _get(address, is_streamed) {
+    var headers = {
+      Accept: is_streamed
+          ? 'application/octet-stream'
+          : 'application/vnd.github+json',
+    }
+    var response = nil
+
+    if self._token != nil and address.starts_with(self._address) {
+      headers['Authorization'] = 'Bearer ${self._token}'
+    }
+
+    catch {
+      response = self._client.request('GET', address, {
+        headers,
+        stream: is_streamed,
+      })
+    } as problem {
+      raise Unavailable("Couldn't reach ${address}: ${problem.message}")
+    }
+
+    if response.status == 200 {
+      return response
+    }
+
+    var message = '${address} responded with ${response.status}.'
+
+    if is_streamed {
+      self._client.finish(response)
+    }
+
+    raise response.status >= 500 or response.status == 429
+        ? Unavailable(message)
+        : Invalid(message)
+  }
+
+  /**
+   * The releases for one system.
+   *
+   * @param string target
+   * @returns list: each one with `version`, `is_early`, whether it's a pre-release,
+   *    and the addresses of the `archive` and the `digest`
+   * @throws Invalid
+   * @throws Unavailable
+   */
+  all(target: string) {
+    var text = self
+        ._get('${self._address}?per_page=100', false)
+        .body
+        .to_string()
+    var start = 'zuri-'
+    var end = '-${target}.tar.gz'
+    var given = nil
+    var found = []
+
+    catch {
+      given = json.decode(text)
+    } as _invalid
+
+    if !is_list(given) {
+      raise Invalid("${self._address} isn't a list of releases.")
+    }
+
+    for release in given {
+      if release.get('draft', false) {
+        continue
+      }
+
+      for asset in release.assets {
+        var name = asset.name
+
+        if !name.starts_with(start) or !name.ends_with(end) {
+          continue
+        }
+
+        var version = name[start.length(), name.length() - end.length()]
+        var digest = release.assets.filter(
+          @(other) => other.name == '${name}.sha256',
+        )
+
+        if !digest.is_empty() and semver.is_valid(version) {
+          found.append({
+            version,
+            is_early:
+                release.get('prerelease', false) or
+                semver.parse(version).is_prerelease(),
+            archive: asset.browser_download_url,
+            digest: digest[0].browser_download_url,
+          })
+        }
+      }
+    }
+
+    return found
+  }
+
+  /**
+   * Downloads an archive and checks it.
+   *
+   * @param dict release
+   * @param string path: where it's saved
+   * @throws Invalid
+   * @throws Unavailable
+   */
+  download(release: dict, path: string) {
+    var response = self._get(release.archive, true)
+
+    save(response, path)
+    self._client.finish(response)
+
+    var expected = self
+        ._get(release.digest, false)
+        .body
+        .to_string()
+        .trim()
+        .split('/\\s+/')
+        .first()
+        .lower()
+
+    if hash_of(path) != expected {
+      file(path).delete()
+
+      raise Invalid('The download of Zuri ${release.version} is damaged.')
+    }
+  }
+
+  /**
+   * Closes the connections.
+   */
+  close() {
+    self._client.close()
+  }
+}
+
+/**
+ * The newest release in a range.
+ *
+ * @param list all: from `all()`
+ * @param Range range
+ * @param bool with_early: whether pre-releases count. One that's asked for with its
+ *    complete version always does.
+ * @returns ?dict: `nil` if there's none
+ */
+def choose(all: list, range, with_early: bool) {
+  var found = nil
+
+  for release in all {
+    var version = semver.parse(release.version)
+    var fits = release.is_early and with_early
+        ? range.satisfies(
+                semver.Version(version.major, version.minor, version.patch),
+              ) or
+              range.satisfies(version)
+        : range.satisfies(version) and (!release.is_early or range.is_exact())
+
+    if fits and
+        (found == nil or semver.compare(release.version, found.version) > 0) {
+      found = release
+    }
+  }
+
+  return found
+}
+
+/**
+ * Unpacks an archive into a folder of this machine. It has one folder with the program
+ * and the standard library.
+ *
+ * @param string path
+ * @param string folder: it's created
+ * @throws Invalid
+ */
+def unpack(path: string, folder: string) {
+  os.create_dir(folder, 0c755, true)
+
+  var process = os.spawn(
+    'tar',
+    ['-xzf', path, '--strip-components=1', '-C', folder],
+    { stdin: 'null', stdout: 'null' },
+  )
+
+  if process.wait() != 0 {
+    raise Invalid(
+      "Zuri can't be unpacked: ${process.read_stderr().to_string().trim()}",
+    )
+  }
+}

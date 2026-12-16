@@ -1,0 +1,288 @@
+/**
+ * @module app.service
+ *
+ * Sends requests to a Gitango server. Runners use it for everything, and actions for
+ * caches, artifacts and ID tokens.
+ */
+
+import http
+import json
+import os
+
+import .errors { Refused, Unavailable }
+
+# How often a request is sent if the server can't be reached.
+var _TRIES = 5
+
+# How long a request can take, in milliseconds.
+var _CONNECT_TIMEOUT = 10000
+var _TIMEOUT = 30000
+
+# How much of a download is read at once, in bytes.
+var _PIECE = 262144
+
+# The message in an answer, or another text if there's none.
+def _message_in(response, other) {
+  catch {
+    return json.decode(response.body.to_string()).message
+  } as _unknown {
+    return other
+  }
+}
+
+/**
+ * Writes the body of a response into a file.
+ *
+ * @param HttpResponse response: to a request with `stream`
+ * @param string path
+ * @returns number: the size, in bytes
+ * @throws Unavailable if the connection was lost
+ */
+def save(response, path: string) {
+  var target = file(path, 'wb')
+  var size = 0
+
+  target.open()
+
+  catch {
+    while true {
+      var piece = response.body_reader.read(_PIECE)
+
+      if piece.is_empty() {
+        break
+      }
+
+      size += piece.length()
+      target.write(piece)
+      piece.dispose()
+    }
+  } as problem
+
+  target.close()
+
+  if problem != nil {
+    raise Unavailable('The download was interrupted: ${problem.message}')
+  }
+
+  return size
+}
+
+/**
+ * Does something with a server, again if it can't be reached.
+ *
+ * @param function(0) body
+ * @param function(1) say: shows a text
+ * @returns any: what `body` returns
+ * @throws Unavailable after several tries
+ */
+def again(body: function, say: function) {
+  var tries = 0
+
+  while true {
+    var problem = nil
+
+    catch {
+      return body()
+    } as raised {
+      problem = raised
+    }
+
+    tries++
+
+    if tries >= _TRIES or !instance_of(problem, Unavailable) {
+      raise problem
+    }
+
+    say('${problem.message} Trying again.')
+    os.sleep(2 ** tries)
+  }
+}
+
+/**
+ * Creates an HTTP client with the time limits for requests to servers.
+ *
+ * @param string user_agent
+ * @returns HttpClient
+ */
+def new_client(user_agent: string) {
+  return http.client(nil, {
+    connect_timeout: _CONNECT_TIMEOUT,
+    read_timeout: _TIMEOUT,
+    write_timeout: _TIMEOUT,
+    user_agent,
+  })
+}
+
+/**
+ * A server, with a token for some of its paths.
+ */
+class Service {
+
+  /**
+   * The address of the server, such as `https://git.example.com`.
+   * @type string
+   */
+  var url
+
+  var _start
+  var _token
+  var _client
+
+  /**
+   * @param string url
+   * @param string start: of the paths, such as `/api/runner`
+   * @param ?string token
+   * @param string user_agent
+   */
+  @new(url: string, start: string, token: ?string, user_agent: string) {
+    self.url = url.rtrim('/')
+    self._start = start.rtrim('/')
+    self._token = token
+    self._client = new_client(user_agent)
+  }
+
+  /**
+   * The complete address of a path.
+   *
+   * @param string path
+   * @returns string
+   */
+  address_of(path: string) {
+    return '${self.url}${self._start}${path}'
+  }
+
+  # Sends a request and returns the response, whose body can still be unread.
+  _send(method, target, options) {
+    var response = nil
+
+    catch {
+      response = self._client.request(method, target, options)
+    } as problem
+
+    if problem != nil {
+      raise Unavailable("Couldn't reach ${self.url}: ${problem.message}")
+    }
+
+    if response.status >= 500 or
+        response.status == 429 or
+        response.status == 408 {
+      raise Unavailable('${self.url} responded with ${response.status}.')
+    }
+
+    return response
+  }
+
+  /**
+   * Sends JSON and reads the answer.
+   *
+   * @param string method
+   * @param string path
+   * @param ?dict given
+   * @returns any: `nil` if the answer is empty
+   * @throws Refused
+   * @throws Unavailable
+   */
+  call(method: string, path: string, given: ?dict) {
+    var headers = {}
+
+    if self._token != nil {
+      headers['Authorization'] = 'Bearer ${self._token}'
+    }
+
+    var options = { headers }
+
+    if given != nil {
+      options['json'] = given
+    }
+
+    var response = self._send(method, self.address_of(path), options)
+    var text = response.body.to_string()
+    var answer = nil
+
+    if !text.trim().is_empty() {
+      catch {
+        answer = json.decode(text)
+      } as problem
+
+      if problem != nil {
+        raise Refused("${self.url} isn't a Gitango server.", response.status)
+      }
+    }
+
+    if response.status >= 400 {
+      raise Refused(
+        is_dict(answer) and answer.contains('message')
+            ? answer.message
+            : '${self.url} responded with ${response.status}.',
+        response.status,
+      )
+    }
+
+    return answer
+  }
+
+  /**
+   * Sends a part of a file.
+   *
+   * @param string path
+   * @param number position: of the first byte in the file
+   * @param bytes data
+   * @throws Refused
+   * @throws Unavailable
+   */
+  send_part(path: string, position: number, data: bytes) {
+    var response = self._send('PATCH', self.address_of(path), {
+      headers: {
+        Authorization: 'Bearer ${self._token}',
+        'Content-Type': 'application/octet-stream',
+        'Content-Range': 'bytes ${position}-${position + data.length() - 1}/*',
+      },
+      body: data,
+    })
+
+    if response.status >= 400 {
+      raise Refused(
+        _message_in(response, '${self.url} responded with ${response.status}.'),
+        response.status,
+      )
+    }
+  }
+
+  /**
+   * Downloads a file.
+   *
+   * @param string address
+   * @param string path: where it's saved
+   * @param bool is_here: whether it's from this server, so that the token is sent
+   * @throws Refused
+   * @throws Unavailable
+   */
+  download(address: string, path: string, is_here: bool) {
+    var headers = {}
+
+    if is_here and self._token != nil {
+      headers['Authorization'] = 'Bearer ${self._token}'
+    }
+
+    var response = self._send('GET', address, { headers, stream: true })
+
+    if response.status != 200 {
+      self._client.finish(response)
+
+      raise Refused(
+        '${address} responded with ${response.status}.',
+        response.status,
+      )
+    }
+
+    save(response, path)
+    self._client.finish(response)
+  }
+
+  /**
+   * Closes the connections.
+   */
+  close() {
+    self._client.close()
+  }
+}

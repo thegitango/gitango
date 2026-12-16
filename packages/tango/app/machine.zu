@@ -1,0 +1,237 @@
+/**
+ * @module app.machine
+ *
+ * What caches and artifacts need from their surroundings: folders, programs and the
+ * server. The runner extends it, because its own actions work with the files of a
+ * container from the outside.
+ */
+
+import io
+import os
+
+import .commands { escaped }
+import .errors { ActionError }
+import .files
+import .loop { Loop, OPTIONS }
+import .service { again }
+
+var _SIGNALS = { INT: 2, TERM: 15, KILL: 9 }
+
+/**
+ * Whether the programs of this machine use musl instead of the GNU C library, as on
+ * Alpine.
+ *
+ * @returns bool
+ */
+def is_musl() {
+  return os.dir_exists('/lib') and
+      os.read_dir('/lib').some(@(name) => name.starts_with('ld-musl-'))
+}
+
+/**
+ * The machine or the container where this program runs.
+ */
+class Machine {
+
+  /**
+   * The folder that relative paths start from.
+   * @type string
+   */
+  var workspace
+
+  /**
+   * The folder for `~`.
+   * @type string
+   */
+  var home
+
+  /**
+   * A folder for temporary files of this program.
+   * @type string
+   */
+  var temp
+
+  /**
+   * Has the caches and artifacts. `nil` outside of a job.
+   * @type ?Service
+   */
+  var service
+
+  var _loop
+
+  /**
+   * @param string workspace
+   * @param string home
+   * @param string temp
+   * @param ?Service service
+   */
+  @new(workspace: string, home: string, temp: string, service) {
+    self.workspace = workspace
+    self.home = home
+    self.temp = temp
+    self.service = service
+    self._loop = Loop(@() => nil)
+  }
+
+  /**
+   * Identifies the system, because the files of one can't be used on another.
+   *
+   * @returns list
+   */
+  system() {
+    return [
+      os.get_env('RUNNER_OS', os.platform),
+      is_musl() ? 'musl' : '',
+      os.get_env('RUNNER_ARCH', os.info().machine),
+    ]
+  }
+
+  /**
+   * Whether a program is installed.
+   *
+   * @param string name
+   * @returns bool
+   */
+  has(name: string) {
+    return os.which(name) != nil
+  }
+
+  /**
+   * The files in a folder.
+   *
+   * @param string root: a folder or a file
+   * @param string kind: `files` for all files in it, `all` for folders too, or `root`
+   *    for just itself
+   * @returns list: the paths. Empty if it doesn't exist.
+   */
+  list(root: string, kind: string) {
+    if kind == 'files' {
+      return files.files_in(root)
+    }
+
+    if !os.dir_exists(root) {
+      return file(root).exists() ? [root] : []
+    }
+
+    return kind == 'root'
+        ? [root]
+        : [root] +
+              os
+                  .read_dir(root, true)
+                  .filter(@(name) => name != '.' and name != '..')
+                  .map(@(name) => os.join_paths(root, name))
+  }
+
+  /**
+   * Starts a program.
+   *
+   * @param list words: its name and its arguments
+   * @param ?dict options: `env`, variables to add, `folder`, and `input`, text or
+   *    bytes, or `true` if the caller writes it
+   * @returns dict: the `process`, and `signal`, a function that sends it a signal such
+   *    as `TERM`
+   * @throws ActionError if the program can't be started
+   */
+  start(words: list, options: ?dict) {
+    var given = options == nil ? {} : options
+    var input = given.get('input', nil)
+    var settings = OPTIONS.clone()
+    var process = nil
+
+    settings['env'] = given.get('env', {})
+    settings['stdin'] = input == nil ? 'null' : 'pipe'
+
+    if given.get('folder', nil) != nil {
+      if !os.dir_exists(given.folder) {
+        raise ActionError("The folder ${given.folder} doesn't exist.")
+      }
+
+      settings['cwd'] = given.folder
+    }
+
+    catch {
+      process = os.spawn(words[0], words[1,], settings)
+    } as problem
+
+    if problem != nil {
+      raise ActionError("${words[0]} can't be started: ${problem.message}")
+    }
+
+    if input != nil and input != true {
+      process.write_stdin(input)
+      process.close_stdin()
+    }
+
+    return { process, signal: @(name) => process.kill(_SIGNALS[name]) }
+  }
+
+  /**
+   * Receives the output of a program until its end.
+   *
+   * @param dict started: from `start()`
+   * @param function(2) on_output: receives bytes, and whether they're from the
+   *    standard error
+   * @returns number: the exit code
+   */
+  follow(started: dict, on_output: function) {
+    return self._loop.wait(self._loop.add(started, on_output, nil))
+  }
+
+  /**
+   * Runs a program and waits for it.
+   *
+   * @param list words
+   * @param ?dict options: as for `start()`, and `is_quiet`, whether the output stays
+   *    out of the log
+   * @returns dict: the exit `code`, and the texts `output` and `error`
+   */
+  run(words: list, options: ?dict) {
+    var is_quiet = options != nil and options.get('is_quiet', false)
+    var texts = [bytes(0), bytes(0)]
+    var code = self.follow(self.start(words, options), @(data, is_error) {
+      if !is_quiet {
+        io.stdout.write(data)
+        io.stdout.flush()
+      }
+
+      texts[is_error ? 1 : 0].extend(data)
+    })
+
+    return {
+      code,
+      output: texts[0].to_string().trim(),
+      error: texts[1].to_string().trim(),
+    }
+  }
+
+  /**
+   * Does something with the server, again if it can't be reached.
+   *
+   * @param function(0) body
+   * @returns any: what `body` returns
+   * @throws Refused
+   * @throws Unavailable after several tries
+   */
+  again(body: function) {
+    return again(body, @(text) => self.say(text))
+  }
+
+  /**
+   * Writes a line into the log.
+   *
+   * @param string text
+   */
+  say(text: string) {
+    echo text
+    io.stdout.flush()
+  }
+
+  /**
+   * Shows a warning in the log and as an annotation.
+   *
+   * @param string text
+   */
+  warn(text: string) {
+    self.say('::warning::${escaped(text)}')
+  }
+}

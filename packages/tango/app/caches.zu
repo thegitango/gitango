@@ -1,0 +1,326 @@
+/**
+ * @module app.caches
+ *
+ * Saves files in the cache of a repository and restores them. `actions/cache` uses
+ * this too, so an action can restore what it has saved.
+ *
+ * A cache has a tar stream for each folder that its paths start from: the workspace,
+ * the home folder and everything else. It's cut into pieces that are compressed by
+ * themselves, so that no other program is needed for it.
+ */
+
+import compress.zstd
+import hash
+import os
+import struct
+import url
+import uuid
+
+import .errors { ActionError }
+import .files { Patterns }
+import .folders
+import .uploads { Upload }
+
+# A part of the version of each cache. Caches with another format aren't found.
+var _FORMAT = 'gitango-1'
+
+# How much is compressed at once, in bytes, and the level.
+var _PIECE = 4194304
+var _LEVEL = 3
+
+# The head of each piece: the number of the folder, and the size of the compressed
+# and of the original data.
+var _HEAD = 'C/V/V'
+var _HEAD_SIZE = 9
+
+# How much of a download is read at once, in bytes.
+var _READ = 1048576
+
+var _LONGEST_KEY = 512
+
+# What the paths can start from.
+def _roots(machine) {
+  return [machine.workspace, machine.home, '/']
+}
+
+# The text that decides which caches fit together, besides the key.
+def _version(machine, paths, is_shared) {
+  return hash.sha256(
+    '|'.join(paths + [_FORMAT] + (is_shared ? [] : machine.system())),
+  )
+}
+
+/**
+ * Checks a key.
+ *
+ * @param string key
+ * @throws ActionError
+ */
+def check_key(key: string) {
+  if key.is_empty() {
+    raise ActionError('A cache needs a key.')
+  }
+
+  if key.length() > _LONGEST_KEY {
+    raise ActionError(
+      "A cache key can't be longer than ${_LONGEST_KEY} characters.",
+    )
+  }
+
+  if key.contains(',') {
+    raise ActionError("A cache key can't have a comma: ${key}")
+  }
+}
+
+/**
+ * Looks for a cache.
+ *
+ * @param Machine machine
+ * @param list paths: the same ones as when it was saved
+ * @param list keys: the first one has to match completely, the others are the start of
+ *    a key
+ * @param bool is_shared: whether caches from other systems are found too
+ * @returns ?dict: the `key`, the `size` in bytes, and `address`, or `nil`
+ * @throws ActionError
+ */
+def find(machine, paths: list, keys: list, is_shared: bool) {
+  for key in keys {
+    check_key(key)
+  }
+
+  var wanted = url.encode(','.join(keys), true, false)
+  var version = _version(machine, paths, is_shared)
+  var found = machine.again(
+    @() => machine.service.call(
+      'GET',
+      '/_apis/artifactcache/cache?keys=${wanted}&version=${version}',
+      nil,
+    ),
+  )
+
+  return found == nil
+      ? nil
+      : {
+          key: found.cacheKey,
+          size: found.cacheSize,
+          # It has its own token. Its host is the one for other machines.
+          address:
+              machine.service.url +
+              found.archiveLocation.replace('/^https?:\\/\\/[^\\/]+/i', ''),
+        }
+}
+
+/**
+ * Restores a cache.
+ *
+ * @param Machine machine
+ * @param dict found: from `find()`
+ * @throws ActionError
+ */
+def restore(machine, found: dict) {
+  var path = os.join_paths(machine.temp, '${uuid.v4()}.cache')
+  var problem = nil
+
+  machine.again(@{
+    machine.service.download(found.address, path, false)
+  })
+
+  catch {
+    _unpack(machine, path)
+  } as raised {
+    problem = raised
+  }
+
+  file(path).delete()
+
+  if problem != nil {
+    raise problem
+  }
+}
+
+/**
+ * Saves files.
+ *
+ * @param Machine machine
+ * @param list paths: patterns
+ * @param string key
+ * @param bool is_shared: whether other systems can use the cache
+ * @returns number: the size of the cache, in bytes
+ * @throws ActionError if there are no files
+ * @throws Refused if there's a cache with this key already
+ */
+def save(machine, paths: list, key: string, is_shared: bool) {
+  check_key(key)
+
+  var patterns = Patterns('\n'.join(paths), machine.workspace, machine.home)
+  var found = folders.find_outermost(machine, patterns)
+
+  if found.is_empty() {
+    raise ActionError('There are no files with this path: ${", ".join(paths)}')
+  }
+
+  var id = machine
+      .again(
+        @() => machine.service.call('POST', '/_apis/artifactcache/caches', {
+          key,
+          version: _version(machine, paths, is_shared),
+        }),
+      )
+      .cacheId
+  var path = '/_apis/artifactcache/caches/${id}'
+  var sent = Upload(machine, path)
+
+  for number, root in _roots(machine) {
+    var start = root == '/' ? '/' : '${root}/'
+    var names = []
+
+    for each in found {
+      # Each path belongs to the first folder that has it.
+      if _root_of(machine, each) == number {
+        names.append(each == root ? '.' : each[start.length(),])
+      }
+    }
+
+    if !names.is_empty() {
+      _send(machine, sent, number, root, names)
+    }
+  }
+
+  sent.finish()
+  machine.again(@() => machine.service.call('POST', path, { size: sent.size }))
+
+  return sent.size
+}
+
+def _root_of(machine, path) {
+  for number, root in _roots(machine) {
+    if root == '/' or path == root or path.starts_with('${root}/') {
+      return number
+    }
+  }
+}
+
+def _send(machine, sent, number, root, names) {
+  var rest = bytes(0)
+
+  folders.read(machine, root, names, false, @(data) {
+    rest.extend(data)
+
+    while rest.length() >= _PIECE {
+      _send_piece(sent, number, rest[0, _PIECE])
+      rest = rest[_PIECE, rest.length()]
+    }
+  })
+
+  if !rest.is_empty() {
+    _send_piece(sent, number, rest)
+  }
+}
+
+def _send_piece(sent, number, data) {
+  var packed = zstd.compress(data, _LEVEL)
+
+  sent.write(struct.pack(_HEAD, number, packed.length(), data.length()))
+  sent.write(packed)
+}
+
+# Reads the pieces of a cache.
+class _Pieces {
+  var _source
+  var _rest
+  var _is_at_end = false
+
+  # The folder of the next piece, or `nil` at the end.
+  var root
+
+  var _packed
+
+  @new(source) {
+    self._source = source
+    self._rest = bytes(0)
+    self.next()
+  }
+
+  _take(length) {
+    while self._rest.length() < length and !self._is_at_end {
+      var piece = self._source.read(_READ)
+
+      if piece.is_empty() {
+        self._is_at_end = true
+      } else {
+        self._rest.extend(piece)
+      }
+    }
+
+    if self._rest.length() < length {
+      raise ActionError('The cache is damaged.')
+    }
+
+    var found = self._rest[0, length]
+
+    self._rest = self._rest[length, self._rest.length()]
+
+    return found
+  }
+
+  # Reads the next piece, and returns the content of the one before it.
+  next() {
+    var found = self._packed == nil ? nil : zstd.decompress(self._packed)
+
+    self._packed = nil
+    self.root = nil
+
+    if self._rest.is_empty() and !self._is_at_end {
+      var piece = self._source.read(_READ)
+
+      if piece.is_empty() {
+        self._is_at_end = true
+      } else {
+        self._rest = piece
+      }
+    }
+
+    if !self._rest.is_empty() {
+      var head = struct.unpack('C:root/V:packed/V:size', self._take(_HEAD_SIZE))
+
+      self.root = head.root
+      self._packed = self._take(head.packed)
+    }
+
+    return found
+  }
+}
+
+def _unpack(machine, path) {
+  var source = file(path, 'rb')
+  var roots = _roots(machine)
+  var problem = nil
+
+  source.open()
+
+  catch {
+    var pieces = _Pieces(source)
+
+    while pieces.root != nil {
+      var number = pieces.root
+
+      if number >= roots.length() {
+        raise ActionError('The cache is damaged.')
+      }
+
+      folders.write(machine, roots[number], @(write) {
+        while pieces.root == number {
+          write(pieces.next())
+        }
+      })
+    }
+  } as raised {
+    problem = raised
+  }
+
+  source.close()
+
+  if problem != nil {
+    raise problem
+  }
+}
