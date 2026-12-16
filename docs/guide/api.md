@@ -237,6 +237,10 @@ The endpoints below start with `/repos/:owner/:repo`, except for the first one.
 | `GET /assignees` | List the people who can be assigned |
 | `POST /issues/:number/assignees`, `DELETE /issues/:number/assignees` | Assign people or remove them |
 
+To search in all repositories you can access, use `GET /search/issues` with the same
+[filters](issues.md#find-issues) as on the website, for example
+`?q=is:open+label:bug+crash`. Add `sort` and `order` to change the order.
+
 As in the GitHub API, every pull request is also an issue. Use these endpoints for
 its labels, assignees, milestone and comments. In lists, pull requests have the
 field `pull_request`. To leave them out, add `?pulls=false`.
