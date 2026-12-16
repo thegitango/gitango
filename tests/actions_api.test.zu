@@ -1,0 +1,1812 @@
+import base64
+import compress.zip { ZipArchive }
+import crypto
+import json
+import test { * }
+
+import ..app.db
+import ..app.domain.access_tokens
+import ..app.domain.action_caches
+import ..app.domain.action_settings
+import ..app.domain.action_values
+import ..app.domain.artifacts
+import ..app.domain.check_runs
+import ..app.domain.environments
+import ..app.domain.organizations
+import ..app.domain.repositories
+import ..app.domain.runner_jobs
+import ..app.domain.runners
+import ..app.domain.statuses
+import ..app.domain.teams
+import ..app.domain.webhooks
+import ..app.storage
+import ._support.actions { JOB, Workbench }
+import ._support.api { Api }
+import ._support.databases { label, servers }
+
+# The time that the runner puts in front of every line of a log.
+var TIME = '2026-12-16T10:00:00.0000000Z'
+
+var HERE = '/repos/ada/engine'
+
+# A workflow that a push starts, and a person.
+var CI = 'name: CI
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+${JOB}'
+
+# One with inputs.
+var DEPLOY = 'name: Deploy
+run-name: Deploy \${{ inputs.version }}
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        required: true
+      level:
+        type: choice
+        options: [info, debug]
+        default: debug
+jobs:
+  deploy:
+${JOB}'
+
+for each in servers() {
+  var server = each
+
+  describe('API for Actions on ${label(server)}', @{
+    var bench = nil
+    var by = nil
+    var api = nil
+
+    before_all(@{
+      bench = Workbench(server, true)
+      bench.serve()
+      api = Api(bench.server)
+    })
+
+    after_all(@{
+      if api != nil {
+        api.close()
+      }
+
+      bench.close()
+    })
+
+    def token_for(name, scopes) {
+      return access_tokens.make(by[name], by[name].actor, {
+        name: 'Test',
+        scopes,
+        days: 7,
+      }).token
+    }
+
+    def start(more) {
+      bench.reset(more)
+      by = bench.by
+
+      for name in ['zoe', 'ada', 'ben', 'cy', 'dee'] {
+        api.tokens[name] = token_for(
+          name,
+          ['repo:admin', 'org:admin'] + (name == 'zoe' ? ['server:admin'] : []),
+        )
+      }
+    }
+
+    before_each(@{
+      start()
+    })
+
+    # Sends a request and does what follows from it.
+    def send(who, method, path, body) {
+      var found = api.got(who, method, path, body)
+
+      bench.work()
+
+      return found
+    }
+
+    def get(who, path) {
+      return api.got(who, 'GET', path)
+    }
+
+    def refuse(status, who, method, path, body) {
+      return api.refused(status, who, method, path, body)
+    }
+
+    # One field of each entry of a list that has the number of entries.
+    def names(who, path, key, field) {
+      var found = get(who, path)
+
+      expect(found.total_count).to_be(found[key].length())
+
+      return found[key].map(@(each) => each[field == nil ? 'name' : field])
+    }
+
+    # Runs the job `build` with a step that writes `texts` to the log.
+    def build_with(texts, conclusion) {
+      var runner = bench.runner()
+      var order = bench.ask(runner)
+
+      runner_jobs.report(by.visitor, runner, order.id, {
+        steps: [
+          { number: 1, name: 'Run make', state: 'completed', conclusion },
+        ],
+        lines: texts.map(
+          @(content, line) => ({
+            step: 1,
+            line,
+            content: '${TIME} ${content}',
+          }),
+        ),
+        notes: [],
+      })
+      runner_jobs.finish(by.visitor, runner, order.id, { conclusion })
+      bench.work()
+      runners.remove(
+        by.ada,
+        bench.engine,
+        runners.find(by.ada, bench.engine, runner.id),
+      )
+
+      return order.id
+    }
+
+    # An organization of Ada with the repositories `api` and `web`.
+    def make_organization() {
+      var found = {
+        acme: organizations.create(by.ada, by.ada.actor, { name: 'acme' }),
+      }
+
+      for name in ['api', 'web'] {
+        found[name] = repositories.create(by.ada, {
+          owner: found.acme,
+          name,
+          visibility: 'private',
+          readme: true,
+        })
+      }
+
+      bench.work()
+
+      return found
+    }
+
+    describe('Workflows', @{
+      it('are listed and found by ID and file name', @{
+        bench.workflow(CI, 'ci.yml')
+        bench.workflow(DEPLOY, 'deploy.yml')
+
+        var path = '${HERE}/actions/workflows'
+
+        expect(names(nil, path, 'workflows')).to_equal(['CI', 'Deploy'])
+
+        var found = get('dee', '${path}/ci.yml')
+
+        expect(found.path).to_be('.tango/workflows/ci.yml')
+        expect(found.state).to_be('active')
+        expect(found.badge_url).to_end_with('/workflows/ci.yml/badge.svg')
+        expect(get('dee', '${path}/${found.id}').name).to_be('CI')
+        expect(refuse(404, 'dee', 'GET', '${path}/nothing.yml'))
+            .to_be('Workflow nothing.yml not found.')
+      })
+
+      it('are turned off and on', @{
+        bench.workflow(CI, 'ci.yml')
+
+        var path = '${HERE}/actions/workflows/ci.yml'
+
+        refuse(403, 'dee', 'PUT', '${path}/disable')
+        send('ben', 'PUT', '${path}/disable')
+        expect(get('ben', path).state).to_be('disabled_manually')
+        send('ben', 'PUT', '${path}/enable')
+        expect(get('ben', path).state).to_be('active')
+      })
+
+      it('are started with inputs', @{
+        bench.workflow(DEPLOY, 'deploy.yml')
+
+        var path = '${HERE}/actions/workflows/deploy.yml'
+
+        expect(refuse(422, 'ben', 'POST', '${path}/dispatches', {}))
+            .to_be('ref: ref is required.')
+        expect(
+          refuse(422, 'ben', 'POST', '${path}/dispatches', { ref: 'next' }),
+        ).to_be('ref: Branch or tag next not found.')
+        refuse(422, 'ben', 'POST', '${path}/dispatches', { ref: 'main' })
+        refuse(403, 'dee', 'POST', '${path}/dispatches', {
+          ref: 'main',
+          inputs: { version: '1.2' },
+        })
+        send('ben', 'POST', '${path}/dispatches', {
+          ref: 'refs/heads/main',
+          inputs: { version: '1.2' },
+        })
+
+        var runs = get('ben', '${path}/runs')
+
+        expect(runs.total_count).to_be(1)
+        expect(runs.workflow_runs[0].display_title).to_be('Deploy 1.2')
+        expect(runs.workflow_runs[0].event).to_be('workflow_dispatch')
+        expect(runs.workflow_runs[0].actor.login).to_be('ben')
+        expect(bench.run().inputs).to_equal({ version: '1.2', level: 'debug' })
+      })
+
+      it('are started by other services', @{
+        bench.workflow(
+          'on:\n  repository_dispatch:\n    types: [built]\njobs:\n  build:\n${JOB}',
+        )
+
+        var path = '${HERE}/dispatches'
+
+        refuse(403, 'dee', 'POST', path, { event_type: 'built' })
+        refuse(422, 'ben', 'POST', path, { event_type: '' })
+        send('ben', 'POST', path, { event_type: 'other' })
+        expect(bench.runs()).to_be_empty()
+        send('ben', 'POST', path, {
+          event_type: 'built',
+          client_payload: { version: 3 },
+        })
+        expect(bench.run().event).to_be('repository_dispatch')
+      })
+    })
+
+    describe('Runs', @{
+      it('can be filtered', @{
+        bench.workflow(CI, 'ci.yml')
+        bench.commit('ben', 'fix', { 'a.txt': 'a' }, { message: 'Add a' })
+        bench.finish('build', 'failure', bench.runs()[0])
+
+        var path = '${HERE}/actions/runs'
+        var found = @(query) => names(
+          nil,
+          '${path}?${query}',
+          'workflow_runs',
+          'display_title',
+        )
+
+        expect(found('')).to_equal(['Add a', 'Change files'])
+        expect(found('branch=fix')).to_equal(['Add a'])
+        expect(found('actor=ada')).to_equal(['Change files'])
+        expect(found('actor=nobody')).to_be_empty()
+        expect(found('status=failure')).to_equal(['Change files'])
+        expect(found('status=completed')).to_equal(['Change files'])
+        expect(found('status=queued')).to_equal(['Add a'])
+        expect(found('event=workflow_dispatch')).to_be_empty()
+        expect(found('head_sha=${bench.tip("fix")}')).to_equal(['Add a'])
+        expect(found('created=%3E%3D2026-01-01')).to_have_length(2)
+        expect(found('created=%3C2026-01-01')).to_be_empty()
+        expect(refuse(422, nil, 'GET', '${path}?created=soon'))
+            .to_start_with('created: created must be a date')
+        refuse(422, nil, 'GET', '${path}?status=broken')
+
+        var suite = get(nil, path).workflow_runs[0].check_suite_id
+
+        expect(found('check_suite_id=${suite}')).to_equal(['Add a'])
+      })
+
+      it('have pages', @{
+        bench.workflow(CI, 'ci.yml')
+
+        for name in ['a', 'b', 'c'] {
+          bench.commit('ben', name, { 'a.txt': 'a' }, { message: name })
+        }
+
+        var answer = api.ask(
+          nil,
+          'GET',
+          '${HERE}/actions/runs?per_page=2&page=2',
+        )
+        var found = json.decode(answer.as_text())
+
+        expect(found.total_count).to_be(4)
+        expect(found.workflow_runs.map(@(run) => run.display_title))
+            .to_equal(['a', 'Change files'])
+        expect(answer.headers.get('link')).to_contain('rel="prev"')
+      })
+
+      it('show their jobs, steps and logs', @{
+        bench.workflow(CI, 'ci.yml')
+
+        var path = '${HERE}/actions/runs/${bench.run().id}'
+
+        expect(get(nil, path).conclusion).to_be_nil()
+        expect(refuse(404, nil, 'GET', '${path}/logs')).to_be('Log not found.')
+
+        var id = build_with(['one', 'two'], 'failure')
+        var run = get(nil, path)
+
+        expect([run.status, run.conclusion, run.run_attempt])
+            .to_equal(['completed', 'failure', 1])
+        expect(run.repository.full_name).to_be('ada/engine')
+        expect(run.head_commit.message).to_be('Change files')
+        expect(run.path).to_be('.tango/workflows/ci.yml')
+
+        var jobs = get(nil, '${path}/jobs')
+
+        expect(jobs.total_count).to_be(1)
+        expect(jobs.jobs[0].id).to_be(id)
+        expect(jobs.jobs[0].runner_name).to_be('mill')
+        expect(jobs.jobs[0].steps.map(@(step) => step.name))
+            .to_equal(['Run make'])
+        expect(get(nil, '${HERE}/actions/jobs/${id}').conclusion)
+            .to_be('failure')
+
+        var log = api.ask(nil, 'GET', '${HERE}/actions/jobs/${id}/logs')
+
+        expect(log.status).to_be(200)
+        expect(log.as_text()).to_be('${TIME} one\n${TIME} two\n')
+
+        var all = api.ask(nil, 'GET', '${path}/logs')
+        var target = storage.open(bench.settings).scratch_path()
+
+        file(target, 'wb').write(all.as_bytes())
+
+        expect(ZipArchive(target).read().files.map(@(found) => found.path))
+            .to_equal(['1_build.txt'])
+        file(target).delete()
+
+        expect(api.ask(nil, 'GET', '${path}/attempts/1/logs').status).to_be(200)
+        refuse(403, 'dee', 'DELETE', '${path}/logs')
+        send('ben', 'DELETE', '${path}/logs')
+        refuse(404, nil, 'GET', '${path}/logs')
+        refuse(404, nil, 'GET', '${HERE}/actions/jobs/${id}/logs')
+      })
+
+      it('name their pull request', @{
+        bench.workflow('on: pull_request\njobs:\n  build:\n${JOB}')
+        bench.commit('ben', 'fix', { 'a.txt': 'a' })
+
+        var pull = bench.open('ben', 'fix')
+        var run = get(nil, '${HERE}/actions/runs').workflow_runs[0]
+
+        expect(run.event).to_be('pull_request')
+        expect(run.pull_requests).to_have_length(1)
+        expect([
+          run.pull_requests[0].number,
+          run.pull_requests[0].head.ref,
+          run.pull_requests[0].base.ref,
+        ])
+            .to_equal([pull.issue.number, 'fix', 'main'])
+      })
+
+      it('leave out the jobs that only run another workflow', @{
+        bench.commit('ada', 'main', {
+          '.tango/workflows/shared.yml': 'on: workflow_call\njobs:\n  inner:\n${JOB}',
+          '.tango/workflows/ci.yml': 'on: push\njobs:\n  outer:\n    uses: ./.tango/workflows/shared.yml\n',
+        })
+
+        expect(
+          names(nil, '${HERE}/actions/runs/${bench.run().id}/jobs', 'jobs'),
+        ).to_equal(['outer / inner'])
+
+        var caller = bench.jobs().filter(@(job) => job.is_call())[0]
+
+        refuse(404, nil, 'GET', '${HERE}/actions/jobs/${caller.id}')
+      })
+
+      it('are cancelled and deleted', @{
+        bench.workflow(CI, 'ci.yml')
+
+        var path = '${HERE}/actions/runs/${bench.run().id}'
+
+        refuse(403, 'dee', 'POST', '${path}/cancel')
+        expect(refuse(409, 'ben', 'DELETE', path))
+            .to_be('This run is still running. Cancel it first.')
+        send('ben', 'POST', '${path}/cancel')
+        expect(bench.state()).to_be('cancelled')
+        expect(refuse(409, 'ben', 'POST', '${path}/cancel'))
+            .to_be('This run is already completed.')
+        refuse(403, 'dee', 'DELETE', path)
+        send('ben', 'DELETE', path)
+        refuse(404, 'ben', 'GET', path)
+      })
+
+      it('can be ended without waiting for their jobs', @{
+        bench.workflow('on: push\njobs:\n  build:\n    if: always()\n${JOB}')
+        bench.start('build')
+
+        var path = '${HERE}/actions/runs/${bench.run().id}'
+
+        send('ben', 'POST', '${path}/cancel')
+        expect(bench.state()).to_be('in_progress')
+        send('ben', 'POST', '${path}/force-cancel')
+        expect(bench.state()).to_be('cancelled')
+      })
+
+      it('run again and keep their attempts', @{
+        bench.workflow('on: push\njobs:\n  a:\n${JOB}  b:\n${JOB}')
+        bench.finish('a')
+        bench.finish('b', 'failure')
+
+        var path = '${HERE}/actions/runs/${bench.run().id}'
+
+        refuse(403, 'dee', 'POST', '${path}/rerun')
+        send('ben', 'POST', '${path}/rerun-failed-jobs', {
+          enable_debug_logging: true,
+        })
+        expect([bench.run().attempt, bench.run().is_debug]).to_equal([2, true])
+        expect(refuse(409, 'ben', 'POST', '${path}/rerun'))
+            .to_be('This run is still running.')
+        bench.finish('b')
+
+        var run = get(nil, path)
+
+        expect([run.conclusion, run.run_attempt, run.triggering_actor.login])
+            .to_equal(['success', 2, 'ben'])
+        expect(run.previous_attempt_url).to_end_with('/attempts/1')
+
+        var before = get(nil, '${path}/attempts/1')
+
+        expect([
+          before.conclusion,
+          before.run_attempt,
+          before.triggering_actor.login,
+        ])
+            .to_equal(['failure', 1, 'ada'])
+        expect(get(nil, '${path}/attempts/2').conclusion).to_be('success')
+        refuse(404, nil, 'GET', '${path}/attempts/3')
+
+        var results = @(path) => get(
+          nil,
+          path,
+        ).jobs.map(@(job) => '${job.name} ${job.run_attempt} ${job.conclusion}')
+
+        expect(results('${path}/attempts/1/jobs').sort())
+            .to_equal(['a 1 success', 'b 1 failure'])
+        expect(results('${path}/jobs')).to_contain('b 2 success')
+        expect(results('${path}/jobs?filter=all')).to_contain('b 1 failure')
+
+        # The run itself stays as it is.
+        expect(bench.state()).to_be('success')
+      })
+
+      it('repeat one job', @{
+        bench.workflow('on: push\njobs:\n  a:\n${JOB}  b:\n${JOB}')
+        bench.finish('a')
+        bench.finish('b')
+
+        var job = bench.job('b')
+
+        refuse(403, 'dee', 'POST', '${HERE}/actions/jobs/${job.id}/rerun')
+        send('ben', 'POST', '${HERE}/actions/jobs/${job.id}/rerun')
+        expect(bench.run().attempt).to_be(2)
+        expect(bench.job('b').state).to_be('queued')
+        expect(bench.job('a').state).to_be('completed')
+      })
+
+      it('wait for an approval if they come from a fork', @{
+        bench.workflow('on: pull_request\njobs:\n  build:\n${JOB}')
+        repositories.fork(by.dee, bench.engine, {
+          owner: by.dee.actor,
+          name: 'engine',
+        })
+        bench.work()
+        bench.commit(
+          'dee',
+          'fix',
+          { 'a.txt': 'a' },
+          { 'in': repositories.named(by.dee, 'dee', 'engine') },
+        )
+        bench.open('dee', 'dee:fix')
+
+        var path = '${HERE}/actions/runs'
+        var run = get(nil, '${path}?status=action_required').workflow_runs[0]
+
+        expect([run.status, run.conclusion])
+            .to_equal(['completed', 'action_required'])
+        expect(run.head_repository.full_name).to_be('dee/engine')
+        expect(get(nil, '${path}?status=queued').total_count).to_be(0)
+        refuse(403, 'dee', 'POST', '${path}/${run.id}/approve')
+        send('ben', 'POST', '${path}/${run.id}/approve')
+        expect(get(nil, '${path}/${run.id}').status).to_be('queued')
+      })
+
+      it('are private with their repository', @{
+        start({ visibility: 'private' })
+        bench.workflow(CI, 'ci.yml')
+
+        var path = '${HERE}/actions/runs'
+        var id = build_with(['one'], 'success')
+
+        refuse(404, nil, 'GET', path)
+        refuse(404, nil, 'GET', '${HERE}/actions/jobs/${id}/logs')
+        expect(get('dee', path).total_count).to_be(1)
+      })
+    })
+
+    describe('Deployments of runs', @{
+      before_each(@{
+        environments.edit(
+          by.ada,
+          bench.engine,
+          environments.create(by.ada, bench.engine, 'production'),
+          {
+            reviewers: [
+              { name: 'cy' },
+            ],
+          },
+        )
+        bench.workflow(
+          'on: push\njobs:\n  ship:\n    environment: production\n${JOB}',
+        )
+      })
+
+      it('are approved', @{
+        var path = '${HERE}/actions/runs/${bench.run().id}'
+        var waiting = get('cy', '${path}/pending_deployments')
+
+        expect(waiting).to_have_length(1)
+        expect(waiting[0].environment.name).to_be('production')
+        expect(waiting[0].current_user_can_approve).to_be_true()
+        expect(waiting[0].reviewers[0].type).to_be('User')
+        expect(waiting[0].reviewers[0].reviewer.login).to_be('cy')
+        expect(
+          get('ben', '${path}/pending_deployments')[0].current_user_can_approve,
+        ).to_be_false()
+
+        var given = {
+          environment_ids: [waiting[0].environment.id],
+          state: 'approved',
+          comment: 'Go',
+        }
+
+        refuse(403, 'ben', 'POST', '${path}/pending_deployments', given)
+        expect(
+          refuse(422, 'cy', 'POST', '${path}/pending_deployments', {
+            environment_ids: [waiting[0].environment.id],
+            state: 'maybe',
+          }),
+        ).to_be('state: state must be approved, rejected or bypassed.')
+        expect(
+          refuse(422, 'cy', 'POST', '${path}/pending_deployments', {
+            environment_ids: [99999],
+            state: 'approved',
+          }),
+        ).to_start_with('environment_ids: ')
+
+        var started = send('cy', 'POST', '${path}/pending_deployments', given)
+
+        expect(started.map(@(each) => each.environment))
+            .to_equal(['production'])
+        expect(bench.job('ship').state).to_be('queued')
+
+        var decided = get(nil, '${path}/approvals')
+
+        expect(decided).to_have_length(1)
+        expect([
+          decided[0].state,
+          decided[0].comment,
+          decided[0].user.login,
+          decided[0].environments[0].name,
+        ])
+            .to_equal(['approved', 'Go', 'cy', 'production'])
+      })
+
+      it('are rejected and started without an approval', @{
+        var path = '${HERE}/actions/runs/${bench.run().id}'
+        var id = get('cy', '${path}/pending_deployments')[0].environment.id
+
+        send('cy', 'POST', '${path}/pending_deployments', {
+          environment_ids: [id],
+          state: 'rejected',
+        })
+        expect(bench.state()).to_be('failure')
+        send('ben', 'POST', '${path}/rerun')
+        refuse(403, 'ben', 'POST', '${path}/pending_deployments', {
+          environment_ids: [id],
+          state: 'bypassed',
+        })
+        send('ada', 'POST', '${path}/pending_deployments', {
+          environment_ids: [id],
+          state: 'bypassed',
+        })
+        expect(bench.job('ship').state).to_be('queued')
+      })
+    })
+
+    describe('Artifacts', @{
+      def upload(name, content) {
+        var made = artifacts.reserve(
+          by.visitor,
+          bench.engine,
+          bench.job('build'),
+          { name },
+        )
+        var path = storage.open(bench.settings).scratch_path()
+
+        file(path, 'w').write(content)
+        artifacts.finish(by.visitor, made, {
+          path,
+          size: content.length(),
+          sha256: 'a' * 64,
+        })
+
+        return made
+      }
+
+      it('are listed, downloaded and deleted', @{
+        bench.workflow(CI, 'ci.yml')
+        bench.start('build')
+
+        var made = upload('site', 'hello')
+
+        upload('docs', 'hello docs')
+
+        var path = '${HERE}/actions/artifacts'
+
+        expect(names(nil, path, 'artifacts')).to_equal(['docs', 'site'])
+        expect(names(nil, '${path}?name=site', 'artifacts')).to_equal(['site'])
+        expect(
+          names(
+            nil,
+            '${HERE}/actions/runs/${bench.run().id}/artifacts',
+            'artifacts',
+          ),
+        )
+            .to_equal(['docs', 'site'])
+
+        var one = get(nil, '${path}/${made.id}')
+
+        expect([one.size_in_bytes, one.expired, one.workflow_run.head_branch])
+            .to_equal([5, false, 'main'])
+        expect(api.ask(nil, 'GET', '${path}/${made.id}/zip').as_text())
+            .to_be('hello')
+        refuse(403, 'dee', 'DELETE', '${path}/${made.id}')
+        send('ben', 'DELETE', '${path}/${made.id}')
+        refuse(404, nil, 'GET', '${path}/${made.id}')
+        refuse(404, nil, 'GET', '${path}/${made.id}/zip')
+      })
+    })
+
+    describe('Caches', @{
+      def save(repository, key, ref, size) {
+        var made = action_caches.reserve(
+          by.visitor,
+          repository.id,
+          'refs/heads/${ref}',
+          key,
+          'v1',
+        )
+        var path = storage.open(bench.settings).scratch_path()
+
+        file(path, 'w').write('a' * size)
+        action_caches.finish(by.visitor, made, size, path)
+
+        return made
+      }
+
+      it('are listed, sorted and deleted', @{
+        save(bench.engine, 'npm-linux', 'main', 2000)
+        save(bench.engine, 'npm-linux', 'fix', 1000)
+
+        var zuri = save(bench.engine, 'zuri-linux', 'main', 5000)
+        var path = '${HERE}/actions/caches'
+        var sizes = @(query) => names(
+          nil,
+          '${path}?${query}',
+          'actions_caches',
+          'size_in_bytes',
+        )
+
+        expect(sizes('sort=size_in_bytes')).to_equal([5000, 2000, 1000])
+        expect(sizes('sort=size_in_bytes&direction=asc'))
+            .to_equal([1000, 2000, 5000])
+        expect(sizes('key=npm&sort=size_in_bytes')).to_equal([2000, 1000])
+        expect(sizes('ref=refs/heads/fix')).to_equal([1000])
+
+        var usage = get(nil, '${HERE}/actions/cache/usage')
+
+        expect([
+          usage.full_name,
+          usage.active_caches_count,
+          usage.active_caches_size_in_bytes,
+        ])
+            .to_equal(['ada/engine', 3, 8000])
+        refuse(403, 'dee', 'DELETE', '${path}/${zuri.id}')
+        send('ben', 'DELETE', '${path}/${zuri.id}')
+        expect(refuse(422, 'ben', 'DELETE', path))
+            .to_be('key: key is required.')
+
+        var removed = send(
+          'ben',
+          'DELETE',
+          '${path}?key=npm-linux&ref=refs/heads/fix',
+        )
+
+        expect(removed.actions_caches.map(@(cache) => cache.size_in_bytes))
+            .to_equal([1000])
+        expect(send('ben', 'DELETE', '${path}?key=npm-linux').total_count)
+            .to_be(1)
+        refuse(404, 'ben', 'DELETE', '${path}?key=npm-linux')
+      })
+
+      it('are counted for organizations', @{
+        var home = make_organization()
+
+        save(home.api, 'a', 'main', 100)
+        save(home.web, 'a', 'main', 300)
+        save(home.web, 'b', 'main', 400)
+
+        var path = '/orgs/acme/actions/cache'
+
+        expect(get('ada', '${path}/usage')).to_equal({
+          total_active_caches_count: 3,
+          total_active_caches_size_in_bytes: 800,
+        })
+
+        var found = get('ada', '${path}/usage-by-repository')
+
+        expect(found.total_count).to_be(2)
+        expect(
+          found.repository_cache_usages.map(
+            @(each) => '${each.full_name} ${each.active_caches_size_in_bytes}',
+          ),
+        )
+            .to_equal(['acme/web 700', 'acme/api 100'])
+        refuse(404, 'dee', 'GET', '${path}/usage')
+      })
+    })
+
+    describe('Secrets', @{
+      # A value as clients of the API encrypt it.
+      def sealed(path, value) {
+        var key = get('ada', '${path}/public-key')
+
+        return {
+          key_id: key.key_id,
+          encrypted_value: base64.encode(
+            crypto.sealed_box.seal(base64.decode(key.key), value),
+          ),
+        }
+      }
+
+      it('are encrypted with the public key', @{
+        var path = '${HERE}/actions/secrets'
+        var given = sealed(path, 'pa55 ☃')
+
+        expect(api.ask('ada', 'PUT', '${path}/token', given).status).to_be(201)
+        expect(
+          action_values.for_job(by.visitor, 'secret', bench.engine, nil).TOKEN,
+        ).to_be('pa55 ☃')
+        expect(api.ask('ada', 'PUT', '${path}/TOKEN', sealed(path, 'b')).status)
+            .to_be(204)
+        expect(
+          action_values.for_job(by.visitor, 'secret', bench.engine, nil).TOKEN,
+        ).to_be('b')
+
+        var one = get('ada', '${path}/token')
+
+        expect(one.keys()).to_equal(['name', 'created_at', 'updated_at'])
+        expect(names('ada', path, 'secrets')).to_equal(['TOKEN'])
+        send('ada', 'DELETE', '${path}/TOKEN')
+        refuse(404, 'ada', 'GET', '${path}/TOKEN')
+      })
+
+      it('can be sent as text too', @{
+        send('ada', 'PUT', '${HERE}/actions/secrets/KEY', { value: 'a' })
+        expect(
+          action_values.for_job(by.visitor, 'secret', bench.engine, nil).KEY,
+        ).to_be('a')
+      })
+
+      it('are refused if something is wrong', @{
+        var path = '${HERE}/actions/secrets'
+        var given = sealed(path, 'a')
+
+        expect(refuse(422, 'ada', 'PUT', '${path}/KEY', {}))
+            .to_be('encrypted_value: encrypted_value is required.')
+        expect(
+          refuse(422, 'ada', 'PUT', '${path}/KEY', {
+            encrypted_value: given.encrypted_value,
+          }),
+        )
+            .to_be('key_id: key_id is required with encrypted_value.')
+        expect(
+          refuse(422, 'ada', 'PUT', '${path}/KEY', {
+            key_id: '99999',
+            encrypted_value: given.encrypted_value,
+          }),
+        )
+            .to_start_with('key_id: ')
+
+        for text in ['not a box', 'YQ==', base64.encode(bytes(60))] {
+          expect(
+            refuse(422, 'ada', 'PUT', '${path}/KEY', {
+              key_id: given.key_id,
+              encrypted_value: text,
+            }),
+          )
+              .to_start_with('encrypted_value: ')
+        }
+
+        expect(refuse(422, 'ada', 'PUT', '${path}/TANGO_KEY', given))
+            .to_start_with('name: ')
+        refuse(403, 'ben', 'GET', path)
+        refuse(403, 'ben', 'GET', '${path}/public-key')
+        refuse(403, 'ben', 'PUT', '${path}/KEY', given)
+        refuse(401, nil, 'GET', path)
+      })
+
+      it('of environments are their own', @{
+        environments.create(by.ada, bench.engine, 'web/live')
+
+        var path = '${HERE}/environments/web%2Flive/secrets'
+
+        send('ada', 'PUT', '${path}/KEY', sealed(path, 'live'))
+        expect(names('ada', path, 'secrets')).to_equal(['KEY'])
+        expect(get('ada', '${path}/KEY').name).to_be('KEY')
+        expect(names('ada', '${HERE}/actions/secrets', 'secrets')).to_be_empty()
+        expect(
+          action_values.for_environment(
+            by.visitor,
+            'secret',
+            environments.named(by.ada, bench.engine, 'web/live'),
+          ),
+        )
+            .to_equal({ KEY: 'live' })
+        refuse(403, 'ben', 'GET', path)
+        send('ada', 'DELETE', '${path}/KEY')
+        expect(names('ada', path, 'secrets')).to_be_empty()
+      })
+
+      it('of organizations are for the selected repositories', @{
+        var home = make_organization()
+        var path = '/orgs/acme/actions/secrets'
+
+        var shared = sealed(path, 'a')
+
+        shared.visibility = 'all'
+        send('ada', 'PUT', '${path}/ALL', shared)
+        send('ada', 'PUT', '${path}/SOME', {
+          value: 'b',
+          visibility: 'selected',
+          selected_repository_ids: [home.api.id],
+        })
+        expect(names('ada', path, 'secrets', 'visibility'))
+            .to_equal(['all', 'selected'])
+        expect(get('ada', '${path}/SOME').selected_repositories_url)
+            .to_end_with('/orgs/acme/actions/secrets/SOME/repositories')
+
+        var usable = @(name) => names(
+          'ada',
+          '/repos/acme/${name}/actions/organization-secrets',
+          'secrets',
+        )
+
+        expect(usable('api')).to_equal(['ALL', 'SOME'])
+        expect(usable('web')).to_equal(['ALL'])
+
+        var places = '${path}/SOME/repositories'
+
+        expect(names('ada', places, 'repositories')).to_equal(['api'])
+        send('ada', 'PUT', '${places}/${home.web.id}')
+        expect(names('ada', places, 'repositories').sort())
+            .to_equal(['api', 'web'])
+        send('ada', 'DELETE', '${places}/${home.api.id}')
+        expect(usable('api')).to_equal(['ALL'])
+        send('ada', 'PUT', places, {
+          selected_repository_ids: [home.api.id],
+        })
+        expect(names('ada', places, 'repositories')).to_equal(['api'])
+        expect(
+          refuse(422, 'ada', 'PUT', places, {
+            selected_repository_ids: [bench.engine.id],
+          }),
+        ).to_be('selected_repository_ids: Select repositories of acme.')
+        refuse(409, 'ada', 'PUT', '${path}/ALL/repositories', {
+          selected_repository_ids: [home.api.id],
+        })
+        refuse(409, 'ada', 'PUT', '${path}/ALL/repositories/${home.api.id}')
+
+        # The visibility changes without the value.
+        send('ada', 'PUT', '${path}/SOME', { visibility: 'private' })
+        expect(usable('web')).to_equal(['ALL', 'SOME'])
+        refuse(404, 'dee', 'GET', path)
+        send('ada', 'DELETE', '${path}/SOME')
+        refuse(404, 'ada', 'GET', '${path}/SOME')
+      })
+    })
+
+    describe('Variables', @{
+      it('are created, changed and deleted', @{
+        var path = '${HERE}/actions/variables'
+        var made = send('ada', 'POST', path, { name: 'level', value: 'info' })
+
+        expect([made.name, made.value]).to_equal(['LEVEL', 'info'])
+        expect(refuse(422, 'ada', 'POST', path, { name: 'LEVEL', value: 'b' }))
+            .to_be('name: A variable with this name already exists.')
+        send('ada', 'PATCH', '${path}/LEVEL', { value: 'debug' })
+        expect(get('ada', '${path}/level').value).to_be('debug')
+        send('ada', 'PATCH', '${path}/LEVEL', { name: 'LOG_LEVEL' })
+        expect(names('ada', path, 'variables')).to_equal(['LOG_LEVEL'])
+        refuse(404, 'ada', 'PATCH', '${path}/LEVEL', { value: 'a' })
+        refuse(403, 'ben', 'GET', path)
+        send('ada', 'DELETE', '${path}/LOG_LEVEL')
+        expect(names('ada', path, 'variables')).to_be_empty()
+      })
+
+      it('belong to environments and organizations too', @{
+        environments.create(by.ada, bench.engine, 'production')
+
+        var path = '${HERE}/environments/production/variables'
+
+        send('ada', 'POST', path, { name: 'URL', value: 'https://a.example' })
+        send('ada', 'PATCH', '${path}/URL', { value: 'https://b.example' })
+        expect(names('ada', path, 'variables', 'value'))
+            .to_equal(['https://b.example'])
+        expect(get('ada', '${path}/URL').value).to_be('https://b.example')
+        send('ada', 'DELETE', '${path}/URL')
+
+        var home = make_organization()
+        var other = '/orgs/acme/actions/variables'
+
+        expect(
+          send('ada', 'POST', other, {
+            name: 'REGION',
+            value: 'eu',
+            visibility: 'selected',
+            selected_repository_ids: [home.api.id],
+          }).visibility,
+        ).to_be('selected')
+        expect(get('ada', '${other}/REGION').value).to_be('eu')
+        expect(
+          names(
+            'ada',
+            '/repos/acme/api/actions/organization-variables',
+            'variables',
+            'value',
+          ),
+        )
+            .to_equal(['eu'])
+
+        var places = '${other}/REGION/repositories'
+
+        send('ada', 'PUT', places, { selected_repository_ids: [] })
+        expect(names('ada', places, 'repositories')).to_be_empty()
+        send('ada', 'PUT', '${places}/${home.web.id}')
+        send('ada', 'DELETE', '${places}/${home.web.id}')
+        send('ada', 'PATCH', '${other}/REGION', { visibility: 'all' })
+        expect(names('ada', other, 'variables', 'visibility')).to_equal(['all'])
+        send('ada', 'DELETE', '${other}/REGION')
+      })
+    })
+
+    describe('Runners', @{
+      it('are registered and removed with tokens', @{
+        make_organization()
+
+        for path in [HERE, '/orgs/acme', '/admin'] {
+          path += '/actions/runners'
+
+          var who = path.starts_with('/admin') ? 'zoe' : 'ada'
+          var made = send(who, 'POST', '${path}/registration-token')
+
+          runners.register(by.visitor, {
+            token: made.token,
+            name: 'mill',
+            os: 'Linux',
+            arch: 'ARM64',
+            version: '0.1.0',
+            labels: ['gpu'],
+          })
+
+          var found = get(who, path)
+
+          expect(found.total_count).to_be(1)
+          expect([
+            found.runners[0].name,
+            found.runners[0].status,
+            found.runners[0].busy,
+          ])
+              .to_equal(['mill', 'online', false])
+          expect(send(who, 'POST', '${path}/remove-token').token).not
+              .to_be(made.token)
+          refuse(
+            path.starts_with('/orgs') ? 404 : 403,
+            'ben',
+            'POST',
+            '${path}/registration-token',
+          )
+          send(who, 'DELETE', '${path}/${found.runners[0].id}')
+          expect(get(who, path).total_count).to_be(0)
+        }
+      })
+
+      it('are found by their name and changed', @{
+        var mill = bench.runner({
+          name: 'mill',
+          labels: ['gpu'],
+        })
+
+        bench.runner({ name: 'press' })
+
+        var path = '${HERE}/actions/runners'
+
+        expect(names('ada', '${path}?name=MIL', 'runners')).to_equal(['mill'])
+        expect(get('ada', '${path}/${mill.id}').os).to_be('Linux')
+
+        var changed = send('ada', 'PATCH', '${path}/${mill.id}', {
+          name: 'big-mill',
+          enabled: false,
+        })
+
+        expect([changed.name, changed.enabled]).to_equal(['big-mill', false])
+        expect(
+          refuse(422, 'ada', 'PATCH', '${path}/${mill.id}', { name: 'press' }),
+        ).to_be('name: A runner with this name already exists.')
+        refuse(403, 'ben', 'GET', path)
+      })
+
+      it('have labels', @{
+        var home = make_organization()
+
+        _check_labels(bench.engine, HERE)
+        _check_labels(home.acme, '/orgs/acme')
+      })
+
+      def _check_labels(place, start) {
+        var mill = bench.runner({
+          place,
+          labels: ['gpu'],
+        })
+        var path = '${start}/actions/runners/${mill.id}/labels'
+        var own = @(found) => found.labels
+            .filter(@(label) => label.type == 'custom')
+            .map(@(label) => label.name)
+
+        expect(get('ada', path).labels.map(@(label) => label.name))
+            .to_contain('self-hosted')
+        expect(own(get('ada', path))).to_equal(['gpu'])
+        expect(
+          own(
+            send('ada', 'POST', path, {
+              labels: ['big', 'GPU'],
+            }),
+          ),
+        ).to_equal(['gpu', 'big'])
+        expect(own(send('ada', 'DELETE', '${path}/GPU'))).to_equal(['big'])
+        refuse(404, 'ada', 'DELETE', '${path}/gpu')
+        refuse(422, 'ada', 'DELETE', '${path}/self-hosted')
+        expect(
+          own(
+            send('ada', 'PUT', path, {
+              labels: ['a', 'b'],
+            }),
+          ),
+        ).to_equal(['a', 'b'])
+        expect(own(send('ada', 'DELETE', path))).to_be_empty()
+      }
+
+      it('are in groups', @{
+        var home = make_organization()
+        var path = '/orgs/acme/actions/runner-groups'
+        var mill = bench.runner({ place: home.acme })
+        var group = send('ada', 'POST', path, {
+          name: 'Linux',
+          visibility: 'selected',
+          selected_repository_ids: [home.api.id],
+        })
+
+        expect([group.visibility, group.allows_public_repositories])
+            .to_equal(['selected', false])
+        expect(names('ada', path, 'runner_groups'))
+            .to_equal(['Default', 'Linux'])
+
+        var here = '${path}/${group.id}'
+
+        send('ada', 'PUT', '${here}/runners/${mill.id}')
+        expect(names('ada', '${here}/runners', 'runners')).to_equal(['mill'])
+        expect(
+          get('ada', '/orgs/acme/actions/runners/${mill.id}').runner_group_id,
+        ).to_be(group.id)
+        send('ada', 'DELETE', '${here}/runners/${mill.id}')
+        refuse(404, 'ada', 'DELETE', '${here}/runners/${mill.id}')
+        expect(
+          send(
+            'ada',
+            'PATCH',
+            '/orgs/acme/actions/runners/${mill.id}',
+            { runner_group_id: group.id },
+          ).runner_group_id,
+        )
+            .to_be(group.id)
+
+        var places = '${here}/repositories'
+
+        expect(names('ada', places, 'repositories')).to_equal(['api'])
+        send('ada', 'PUT', '${places}/${home.web.id}')
+        send('ada', 'DELETE', '${places}/${home.api.id}')
+        expect(names('ada', places, 'repositories')).to_equal(['web'])
+        send('ada', 'PUT', places, {
+          selected_repository_ids: [home.api.id],
+        })
+        expect(names('ada', places, 'repositories')).to_equal(['api'])
+
+        var changed = send('ada', 'PATCH', here, {
+          name: 'All',
+          visibility: 'all',
+        })
+
+        expect([changed.name, changed.visibility]).to_equal(['All', 'all'])
+        expect(get('ada', here).name).to_be('All')
+        refuse(409, 'ada', 'PUT', places, {
+          selected_repository_ids: [home.api.id],
+        })
+        refuse(404, 'ben', 'GET', path)
+        send('ada', 'DELETE', here)
+        refuse(404, 'ada', 'GET', here)
+        expect(names('ada', '/orgs/acme/actions/runners', 'runners'))
+            .to_equal(['mill'])
+      })
+
+      it('of the server are for accounts', @{
+        var home = make_organization()
+        var path = '/admin/actions/runner-groups'
+        var group = send('zoe', 'POST', path, {
+          name: 'Big',
+          visibility: 'selected',
+          selected_account_ids: [by.ben.actor.id],
+        })
+        var places = '${path}/${group.id}/accounts'
+
+        expect(group.selected_accounts_url).to_end_with(places)
+        send('zoe', 'PUT', '${places}/${home.acme.id}')
+        expect(names('zoe', places, 'accounts', 'login'))
+            .to_equal(['acme', 'ben'])
+        send('zoe', 'DELETE', '${places}/${by.ben.actor.id}')
+        expect(names('zoe', places, 'accounts', 'login')).to_equal(['acme'])
+        send('zoe', 'PUT', places, { selected_account_ids: [] })
+        refuse(403, 'ada', 'GET', path)
+
+        # The other endpoints of the server.
+        var mill = bench.runner({ place: 'server' })
+        var one = '/admin/actions/runners/${mill.id}'
+
+        expect(get('zoe', one).name).to_be('mill')
+        expect(send('zoe', 'PATCH', one, { enabled: false }).enabled)
+            .to_be_false()
+
+        for method in ['GET', 'DELETE'] {
+          send('zoe', method, '${one}/labels')
+        }
+
+        for method in ['POST', 'PUT'] {
+          send('zoe', method, '${one}/labels', {
+            labels: ['a'],
+          })
+        }
+
+        send('zoe', 'DELETE', '${one}/labels/a')
+        send('zoe', 'PUT', '${path}/${group.id}/runners/${mill.id}')
+        expect(names('zoe', '${path}/${group.id}/runners', 'runners'))
+            .to_equal(['mill'])
+        send('zoe', 'DELETE', '${path}/${group.id}/runners/${mill.id}')
+        expect(get('zoe', '${path}/${group.id}').name).to_be('Big')
+        send('zoe', 'PATCH', '${path}/${group.id}', { name: 'Bigger' })
+        expect(names('zoe', path, 'runner_groups'))
+            .to_equal(['Default', 'Bigger'])
+        send('zoe', 'DELETE', '${path}/${group.id}')
+      })
+    })
+
+    describe('Settings', @{
+      it('of a repository', @{
+        var path = '${HERE}/actions/permissions'
+
+        expect(get('ada', path)).to_equal({
+          enabled: true,
+          allowed_actions: 'all',
+          sha_pinning_required: false,
+        })
+        expect(refuse(409, 'ada', 'GET', '${path}/selected-actions'))
+            .to_be('Set allowed_actions to selected first.')
+        refuse(422, 'ada', 'PUT', path, { allowed_actions: 'all' })
+        refuse(422, 'ada', 'PUT', path, {
+          enabled: true,
+          allowed_actions: 'some',
+        })
+        send('ada', 'PUT', path, {
+          enabled: true,
+          allowed_actions: 'selected',
+          sha_pinning_required: true,
+        })
+        expect(get('ada', path).selected_actions_url)
+            .to_end_with('${path}/selected-actions')
+        send('ada', 'PUT', '${path}/selected-actions', {
+          github_owned_allowed: false,
+          patterns_allowed: ['docker/*'],
+        })
+        expect(get('ada', '${path}/selected-actions'))
+            .to_equal({
+              github_owned_allowed: false,
+              verified_allowed: false,
+              patterns_allowed: ['docker/*'],
+            })
+        expect(
+          refuse(422, 'ada', 'PUT', '${path}/selected-actions', {
+            patterns_allowed: ['docker'],
+          }),
+        ).to_start_with('patterns_allowed: ')
+        send('ada', 'PUT', path, { enabled: false })
+        expect(get('ada', path).enabled).to_be_false()
+        refuse(403, 'ben', 'GET', path)
+        refuse(403, 'ben', 'PUT', path, { enabled: true })
+      })
+
+      it('of the jobs in every place', @{
+        make_organization()
+
+        for who, home in { ada: HERE, zoe: '/admin' } {
+          _check_jobs(who, home)
+          refuse(403, 'ben', 'GET', '${home}/actions/permissions/workflow')
+        }
+
+        _check_jobs('ada', '/orgs/acme')
+        refuse(404, 'ben', 'GET', '/orgs/acme/actions/permissions/workflow')
+      })
+
+      def _check_jobs(who, home) {
+        var path = '${home}/actions/permissions'
+
+        expect(get(who, '${path}/workflow')).to_equal({
+          default_workflow_permissions: 'read',
+          can_approve_pull_request_reviews: false,
+        })
+        send(who, 'PUT', '${path}/workflow', {
+          default_workflow_permissions: 'write',
+        })
+        expect(get(who, '${path}/workflow').default_workflow_permissions)
+            .to_be('write')
+        expect(
+          refuse(422, who, 'PUT', '${path}/workflow', {
+            default_workflow_permissions: 'admin',
+          }),
+        )
+            .to_be(
+              'default_workflow_permissions: default_workflow_permissions must be read or write.',
+            )
+        send(who, 'PUT', '${path}/artifact-and-log-retention', { days: 30 })
+        expect(get(who, '${path}/artifact-and-log-retention').days).to_be(30)
+        refuse(422, who, 'PUT', '${path}/artifact-and-log-retention', {
+          days: 4000,
+        })
+        send(who, 'PUT', '${path}/fork-pr-contributor-approval', {
+          approval_policy: 'all_external_contributors',
+        })
+        expect(get(who, '${path}/fork-pr-contributor-approval').approval_policy)
+            .to_be('all_external_contributors')
+        send(who, 'PUT', '${path}/fork-pr-workflows-private-repos', {
+          run_workflows_from_fork_pull_requests: true,
+        })
+        get(who, '${path}/fork-pr-workflows-private-repos')
+        # Back to the usual ones, because the levels depend on each other.
+        bench.conn.delete('action_settings')
+      }
+
+      it('of an organization select repositories', @{
+        var home = make_organization()
+        var path = '/orgs/acme/actions/permissions'
+
+        expect(get('ada', path).enabled_repositories).to_be('all')
+        refuse(409, 'ada', 'GET', '${path}/repositories')
+        send('ada', 'PUT', path, {
+          enabled_repositories: 'selected',
+          allowed_actions: 'local_only',
+        })
+        expect(get('ada', path).allowed_actions).to_be('local_only')
+        send('ada', 'PUT', '${path}/repositories', {
+          selected_repository_ids: [home.api.id],
+        })
+        send('ada', 'PUT', '${path}/repositories/${home.web.id}')
+        send('ada', 'DELETE', '${path}/repositories/${home.api.id}')
+        expect(names('ada', '${path}/repositories', 'repositories'))
+            .to_equal(['web'])
+        expect(get('ada', '/repos/acme/web/actions/permissions').enabled)
+            .to_be_true()
+        expect(get('ada', '/repos/acme/api/actions/permissions').enabled)
+            .to_be_false()
+        send('ada', 'PUT', path, {
+          enabled_repositories: 'all',
+          allowed_actions: 'selected',
+        })
+        send('ada', 'PUT', '${path}/selected-actions', {
+          patterns_allowed: ['docker/*'],
+        })
+        get('ada', '${path}/selected-actions')
+        refuse(404, 'ben', 'GET', path)
+      })
+
+      it('decide who can use the actions of a private repository', @{
+        make_organization()
+
+        var path = '/repos/acme/api/actions/permissions/access'
+
+        expect(get('ada', path).access_level).to_be('none')
+        send('ada', 'PUT', path, { access_level: 'organization' })
+        expect(get('ada', path).access_level).to_be('organization')
+        expect(refuse(422, 'ada', 'PUT', path, { access_level: 'user' }))
+            .to_be('access_level: access_level must be none or organization.')
+      })
+
+      it('of the server are for administrators', @{
+        var path = '/admin/actions/permissions'
+
+        refuse(403, 'ada', 'GET', path)
+        send('zoe', 'PUT', path, { enabled: true, allowed_actions: 'selected' })
+        expect(get('zoe', path).allowed_actions).to_be('selected')
+        send('zoe', 'PUT', '${path}/selected-actions', { patterns_allowed: [] })
+        get('zoe', '${path}/selected-actions')
+      })
+
+      it('let names of github.com go', @{
+        for name in ['actions/checkout', 'docker/login-action'] {
+          db.add_if_missing(bench.conn, 'remote_actions', {
+            name,
+            created_at: 1,
+            used_at: 1,
+          })
+        }
+
+        var path = '/admin/actions/reserved-names'
+
+        expect(names('zoe', path, 'names'))
+            .to_equal(['actions/checkout', 'docker/login-action'])
+
+        var found = get('zoe', '${path}?q=docker').names
+
+        expect(found).to_have_length(1)
+        send('zoe', 'DELETE', '${path}/${found[0].id}')
+        refuse(404, 'zoe', 'DELETE', '${path}/${found[0].id}')
+        expect(names('zoe', path, 'names')).to_equal(['actions/checkout'])
+        refuse(403, 'ada', 'GET', path)
+      })
+    })
+
+    describe('Checks', @{
+      it('are created and changed by other programs', @{
+        var commit = bench.tip('main')
+        var path = '${HERE}/check-runs'
+
+        expect(refuse(422, 'ben', 'POST', path, { head_sha: commit }))
+            .to_be('name: name is required.')
+        refuse(404, 'ben', 'POST', path, { name: 'lint', head_sha: 'a' * 40 })
+        refuse(403, 'dee', 'POST', path, { name: 'lint', head_sha: commit })
+
+        var made = send('ben', 'POST', path, {
+          name: 'lint',
+          head_sha: commit,
+          status: 'in_progress',
+          started_at: '2026-12-16T09:00:00Z',
+          details_url: 'https://lint.example.com/1',
+          external_id: 'a1',
+        })
+
+        expect(
+          [made.status, made.head_sha, made.details_url, made.external_id],
+        ).to_equal(['in_progress', commit, 'https://lint.example.com/1', 'a1'])
+        expect(made.started_at).to_be('2026-12-16T09:00:00Z')
+
+        var here = '${path}/${made.id}'
+
+        expect(refuse(422, 'ben', 'PATCH', here, { details_url: 'lint' }))
+            .to_start_with('details_url: ')
+        expect(refuse(422, 'ben', 'PATCH', here, { completed_at: 'now' }))
+            .to_start_with('completed_at: ')
+
+        var done = send('ben', 'PATCH', here, {
+          conclusion: 'failure',
+          output: {
+            title: '1 problem',
+            summary: 'A **problem**',
+            text: 'More',
+            annotations: [
+              {
+                path: 'README.md',
+                start_line: 1,
+                end_line: 2,
+                start_column: nil,
+                annotation_level: 'warning',
+                message: 'Too short',
+                raw_details: 'raw',
+              },
+            ],
+          },
+          actions: [
+            { label: 'Fix', description: 'Fix it', identifier: 'fix' },
+          ],
+        })
+
+        expect([done.status, done.conclusion])
+            .to_equal(['completed', 'failure'])
+        expect(done.completed_at).not.to_be_nil()
+        expect([
+          done.output.title,
+          done.output.summary,
+          done.output.text,
+          done.output.annotations_count,
+        ])
+            .to_equal(['1 problem', 'A **problem**', 'More', 1])
+
+        var notes = get(nil, '${here}/annotations')
+
+        expect([
+          notes[0].path,
+          notes[0].end_line,
+          notes[0].annotation_level,
+          notes[0].message,
+          notes[0].raw_details,
+        ])
+            .to_equal(['README.md', 2, 'warning', 'Too short', 'raw'])
+        expect(notes[0].blob_href).to_contain('/contents/README.md?ref=')
+        expect(get(nil, here).conclusion).to_be('failure')
+      })
+
+      it('are listed by commit and suite', @{
+        bench.workflow(CI, 'ci.yml')
+
+        var path = '${HERE}/commits/main'
+
+        for conclusion in ['failure', 'success'] {
+          send('ben', 'POST', '${HERE}/check-runs', {
+            name: 'lint',
+            head_sha: 'main',
+            conclusion,
+          })
+        }
+
+        expect(names(nil, '${path}/check-runs', 'check_runs'))
+            .to_equal(['lint', 'build'])
+        expect(names(nil, '${path}/check-runs?filter=all', 'check_runs'))
+            .to_equal(['lint', 'lint', 'build'])
+        expect(names(nil, '${path}/check-runs?check_name=build', 'check_runs'))
+            .to_equal(['build'])
+        expect(
+          names(
+            nil,
+            '${path}/check-runs?status=completed',
+            'check_runs',
+            'conclusion',
+          ),
+        )
+            .to_equal(['success'])
+
+        var suites = get(nil, '${path}/check-suites')
+
+        expect(suites.total_count).to_be(2)
+
+        # The checks of workflows have the app that other programs look for.
+        expect(suites.check_suites.map(@(suite) => suite.app == nil))
+            .to_equal([true, false])
+        expect(suites.check_suites[1].app.slug).to_be('github-actions')
+
+        var suite = '${HERE}/check-suites/${suites.check_suites[1].id}'
+
+        expect(get(nil, suite).head_branch).to_be('main')
+        expect(names(nil, '${suite}/check-runs', 'check_runs'))
+            .to_equal(['build'])
+        refuse(404, nil, 'GET', '${HERE}/check-suites/99999')
+
+        # They work for a branch with a slash too.
+        bench.commit('ben', 'fix/it', { 'a.txt': 'a' })
+        expect(names(nil, '${HERE}/commits/fix/it/check-runs', 'check_runs'))
+            .to_equal(['build'])
+      })
+
+      it('run again', @{
+        bench.workflow(CI, 'ci.yml')
+        bench.finish('build', 'failure')
+
+        var path = '${HERE}/commits/main'
+        var build = get(nil, '${path}/check-runs').check_runs[0]
+
+        expect(
+          refuse(409, 'ben', 'PATCH', '${HERE}/check-runs/${build.id}', {
+            conclusion: 'success',
+          }),
+        )
+            .to_be("The checks of workflows can't be changed.")
+        refuse(403, 'dee', 'POST', '${HERE}/check-runs/${build.id}/rerequest')
+        send('ben', 'POST', '${HERE}/check-runs/${build.id}/rerequest')
+        expect(bench.run().attempt).to_be(2)
+        bench.finish('build')
+        send(
+          'ben',
+          'POST',
+          '${HERE}/check-suites/${build.check_suite.id}/rerequest',
+        )
+        expect(bench.run().attempt).to_be(3)
+      })
+
+      it('of other programs are sent to webhooks', @{
+        webhooks.create(by.ada, bench.engine, {
+          url: '${bench.receiver.url}/hook',
+          events: ['check_run', 'check_suite'],
+        })
+
+        var made = send('ben', 'POST', '${HERE}/check-runs', {
+          name: 'lint',
+          head_sha: 'main',
+          conclusion: 'failure',
+        })
+
+        bench.receiver.clear()
+        send('ben', 'POST', '${HERE}/check-runs/${made.id}/rerequest')
+        send(
+          'ben',
+          'POST',
+          '${HERE}/check-suites/${made.check_suite.id}/rerequest',
+        )
+
+        var found = bench.receiver.received().map(
+          @(request) => [
+            request.headers['x-gitango-event'],
+            json.decode(request.body).action,
+          ],
+        )
+
+        expect(found)
+            .to_equal([
+              ['check_run', 'rerequested'],
+              ['check_suite', 'rerequested'],
+            ])
+      })
+    })
+
+    describe('Deployments', @{
+      it('are created if the checks are successful', @{
+        var path = '${HERE}/deployments'
+        var commit = bench.tip('main')
+
+        statuses.add(by.ben, bench.engine, commit, {
+          state: 'failure',
+          context: 'lint',
+        })
+        expect(refuse(409, 'ben', 'POST', path, { ref: 'main' }))
+            .to_be('These checks of ${commit[0, 7]} are not successful: lint.')
+        refuse(403, 'dee', 'POST', path, { ref: 'main', required_contexts: [] })
+        refuse(404, 'ben', 'POST', path, { ref: 'next' })
+
+        var made = send('ben', 'POST', path, {
+          ref: 'main',
+          required_contexts: [],
+          environment: 'staging',
+          description: 'Try it',
+          payload: { version: 3 },
+          transient_environment: true,
+        })
+
+        expect([
+          made.sha,
+          made.ref,
+          made.task,
+          made.environment,
+          made.payload.version,
+          made.production_environment,
+          made.transient_environment,
+          made.creator.login,
+        ])
+            .to_equal([
+              commit,
+              'main',
+              'deploy',
+              'staging',
+              3,
+              false,
+              true,
+              'ben',
+            ])
+        statuses.add(by.ben, bench.engine, commit, {
+          state: 'success',
+          context: 'lint',
+        })
+        expect(send('ben', 'POST', path, { ref: 'main' }).environment)
+            .to_be('production')
+        expect(
+          refuse(409, 'ben', 'POST', path, {
+            ref: 'main',
+            required_contexts: ['lint', 'tests'],
+          }),
+        ).to_end_with(': tests.')
+        expect(api.list(nil, path, 'environment'))
+            .to_equal(['production', 'staging'])
+        expect(api.list(nil, '${path}?environment=staging', 'id'))
+            .to_equal([made.id])
+        expect(api.list(nil, '${path}?ref=next', 'id')).to_be_empty()
+        expect(api.list(nil, '${path}?sha=${commit}&task=deploy', 'id'))
+            .to_have_length(2)
+      })
+
+      it('have statuses', @{
+        var path = '${HERE}/deployments'
+        var first = send('ben', 'POST', path, { ref: 'main' })
+        var here = '${path}/${first.id}/statuses'
+
+        refuse(422, 'ben', 'POST', here, { state: 'done' })
+        refuse(403, 'dee', 'POST', here, { state: 'success' })
+
+        var status = send('ben', 'POST', here, {
+          state: 'success',
+          environment_url: 'https://example.com',
+          target_url: 'https://ci.example.com/1',
+          description: 'Done',
+        })
+
+        expect([
+          status.state,
+          status.environment_url,
+          status.log_url,
+          status.creator.login,
+        ])
+            .to_equal([
+              'success',
+              'https://example.com',
+              'https://ci.example.com/1',
+              'ben',
+            ])
+        expect(get(nil, '${here}/${status.id}').description).to_be('Done')
+        refuse(404, nil, 'GET', '${here}/99999')
+
+        # A later one replaces it.
+        var second = send('ben', 'POST', path, { ref: 'main' })
+
+        send('ben', 'POST', '${path}/${second.id}/statuses', {
+          state: 'success',
+        })
+        expect(api.list(nil, here, 'state')).to_equal(['inactive', 'success'])
+        expect(refuse(409, 'ben', 'DELETE', '${path}/${second.id}'))
+            .to_start_with('This deployment is active.')
+        send('ben', 'DELETE', '${path}/${first.id}')
+        refuse(404, nil, 'GET', '${path}/${first.id}')
+        expect(get(nil, '${path}/${second.id}').environment).to_be('production')
+      })
+    })
+
+    describe('Environments', @{
+      it('are created, changed and deleted', @{
+        var home = make_organization()
+        var team = teams.create(by.ada, home.acme, { name: 'Web' })
+        var path = '/repos/acme/web/environments'
+
+        teams.set_repository(by.ada, team, home.web, 'write')
+
+        var made = send('ada', 'PUT', '${path}/web%2Flive', {})
+
+        expect([made.name, made.protection_rules, made.can_admins_bypass])
+            .to_equal(['web/live', [], true])
+        expect(made.deployment_branch_policy).to_be_nil()
+        expect(made.url).to_end_with('${path}/web%2Flive')
+
+        var changed = send('ada', 'PUT', '${path}/web%2Flive', {
+          wait_timer: 30,
+          prevent_self_review: true,
+          can_admins_bypass: false,
+          reviewers: [
+            { type: 'User', id: by.ada.actor.id },
+            { type: 'Team', id: team.id },
+          ],
+          deployment_branch_policy: {
+            protected_branches: true,
+            custom_branch_policies: false,
+          },
+        })
+
+        expect(changed.id).to_be(made.id)
+        expect(changed.can_admins_bypass).to_be_false()
+        expect(changed.protection_rules.map(@(rule) => rule.type))
+            .to_equal(['wait_timer', 'required_reviewers', 'branch_policy'])
+        expect(changed.protection_rules[0].wait_timer).to_be(30)
+        expect(changed.protection_rules[1].prevent_self_review).to_be_true()
+        expect(changed.protection_rules[1].reviewers.map(@(each) => each.type))
+            .to_equal(['User', 'Team'])
+        expect(changed.protection_rules[1].reviewers[1].reviewer.slug)
+            .to_be('web')
+        expect(changed.deployment_branch_policy.protected_branches).to_be_true()
+
+        # Fields that are missing stay the same, and null has a meaning.
+        var same = send('ada', 'PUT', '${path}/web%2Flive', {
+          reviewers: nil,
+          deployment_branch_policy: nil,
+        })
+
+        expect(same.protection_rules.map(@(rule) => rule.type))
+            .to_equal(['wait_timer'])
+
+        expect(
+          refuse(422, 'ada', 'PUT', '${path}/live', {
+            deployment_branch_policy: {
+              protected_branches: true,
+              custom_branch_policies: true,
+            },
+          }),
+        ).to_start_with('deployment_branch_policy: ')
+        expect(refuse(422, 'ada', 'PUT', '${path}/live', { wait_timer: -1 }))
+            .to_start_with('wait_timer: ')
+
+        # It isn't created if something is wrong.
+        refuse(404, 'ada', 'GET', '${path}/live')
+        expect(names('ada', path, 'environments')).to_equal(['web/live'])
+        send('ada', 'DELETE', '${path}/web%2Flive')
+        refuse(404, 'ada', 'GET', '${path}/web%2Flive')
+      })
+
+      it('are only changed by administrators', @{
+        refuse(403, 'ben', 'PUT', '${HERE}/environments/live', {})
+        refuse(401, nil, 'PUT', '${HERE}/environments/live', {})
+        environments.create(by.ada, bench.engine, 'live')
+        expect(names(nil, '${HERE}/environments', 'environments'))
+            .to_equal(['live'])
+        expect(get(nil, '${HERE}/environments/live').name).to_be('live')
+        refuse(403, 'ben', 'DELETE', '${HERE}/environments/live')
+      })
+
+      it('have patterns for branches and tags', @{
+        var path = '${HERE}/environments/live'
+        var patterns = '${path}/deployment-branch-policies'
+
+        send('ada', 'PUT', path, {})
+        refuse(409, 'ada', 'POST', patterns, { name: 'release/*' })
+        send('ada', 'PUT', path, {
+          deployment_branch_policy: {
+            protected_branches: false,
+            custom_branch_policies: true,
+          },
+        })
+
+        var made = send('ada', 'POST', patterns, { name: 'release/*' })
+
+        expect([made.name, made.type]).to_equal(['release/*', 'branch'])
+        send('ada', 'POST', patterns, { name: 'v*', type: 'tag' })
+        expect(names(nil, patterns, 'branch_policies'))
+            .to_equal(['release/*', 'v*'])
+        refuse(422, 'ada', 'POST', patterns, { name: 'v*', type: 'tag' })
+        expect(
+          send('ada', 'PUT', '${patterns}/${made.id}', { name: 'main' }).name,
+        ).to_be('main')
+        expect(get(nil, '${patterns}/${made.id}').name).to_be('main')
+        refuse(403, 'ben', 'DELETE', '${patterns}/${made.id}')
+        send('ada', 'DELETE', '${patterns}/${made.id}')
+        expect(names(nil, patterns, 'branch_policies')).to_equal(['v*'])
+      })
+    })
+
+    describe('Jobs', @{
+      it('use the endpoints that their workflow allows', @{
+        bench.workflow(
+          'on: push\npermissions: { checks: write, actions: read }\njobs:\n  build:\n${JOB}',
+        )
+
+        var runner = bench.runner()
+        var order = bench.ask(runner)
+
+        api.tokens['job'] = order.token
+
+        var made = send('job', 'POST', '${HERE}/check-runs', {
+          name: 'lint',
+          head_sha: 'main',
+          conclusion: 'success',
+        })
+
+        expect(made.name).to_be('lint')
+        expect(get('job', '${HERE}/actions/runs').total_count).to_be(1)
+        expect(
+          refuse(
+            403,
+            'job',
+            'POST',
+            '${HERE}/actions/runs/${bench.run().id}/cancel',
+          ),
+        )
+            .to_be(
+              "The token of this job doesn't have the permission actions: write. Add it to permissions in the workflow.",
+            )
+        refuse(403, 'job', 'POST', '${HERE}/deployments', { ref: 'main' })
+        refuse(403, 'job', 'GET', '${HERE}/actions/secrets')
+        refuse(403, 'job', 'POST', '${HERE}/actions/runners/registration-token')
+      })
+    })
+  })
+}

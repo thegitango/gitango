@@ -1,0 +1,234 @@
+/**
+ * @module app.api.workflows
+ *
+ * Endpoints for workflows, and for events from other services.
+ */
+
+import ..domain.access
+import ..domain.accounts
+import ..domain.workflow_runs
+import ..domain.workflow_triggers
+import ..domain.workflows
+import ..words { read_number }
+import .endpoint { Endpoint }
+import .repositories { repository_in }
+import .run_records
+import .run_shapes { RUNS, WORKFLOW, WORKFLOWS }
+
+var _HERE = '/repos/:owner/:repo/actions/workflows'
+
+/**
+ * The query parameters that limit a list of runs.
+ *
+ * @type dict
+ */
+var RUN_QUERY = {
+  actor: 'Username of the person who caused the event',
+  branch: 'Branch or tag',
+  event: 'Event, such as push or pull_request',
+  status: 'A status or a result, such as completed, in_progress, success, failure or action_required',
+  created: 'Date or period when the run was created, such as 2026-01-31, >=2026-01-31 or 2026-01-01..2026-01-31',
+  head_sha: 'Hash of the commit',
+  check_suite_id: 'ID of the check suite',
+  exclude_pull_requests: 'true to leave pull_requests empty',
+}
+
+# What the field `status` can be.
+var _STATUSES = workflow_runs.STATES.keys() + workflow_runs.CONCLUSIONS.keys()
+
+# The workflow in the path, with its ID or the name of its file.
+def _find(call, repository) {
+  var key = call.param('workflow')
+
+  return workflows.find(
+    call.context(),
+    repository,
+    key.match('/^\\d{1,15}$/') ? key.to_number() : key,
+  )
+}
+
+/**
+ * Sends the runs that the query asks for.
+ *
+ * @param Call call
+ * @param Repository repository
+ * @param ?Workflow workflow: only its runs
+ */
+def give_runs(call, repository, workflow) {
+  var context = call.context()
+  var text = @(name) => call.query(name).is_empty() ? nil : call.query(name)
+  var period = call.period('created')
+  var actor = text('actor')
+
+  if actor != nil {
+    actor = accounts.with_login(context, actor)
+
+    # Nobody has the ID 0.
+    actor = actor == nil ? { id: 0 } : actor
+  }
+
+  var suite = text('check_suite_id')
+  var list = workflow_runs.listed(context, repository, {
+    workflow: workflow == nil ? nil : workflow.id,
+    actor,
+    branch: text('branch'),
+    event: text('event'),
+    status: call.choice('status', _STATUSES, nil),
+    commit: text('head_sha'),
+    suite: suite == nil ? nil : read_number(suite, 0),
+    'from': period['from'],
+    until: period.until,
+    page: call.page(),
+    size: call.page_size(),
+  })
+
+  list['records'] = run_records.of_runs(call, repository, list.records)
+
+  if call.query('exclude_pull_requests') == 'true' {
+    for record in list.records {
+      record['pulls'] = []
+    }
+  }
+
+  call.give_counted(list)
+}
+
+def _list(call) {
+  var repository = repository_in(call)
+
+  call.give_counted(
+    call.page_of(
+      workflows
+          .of(call.context(), repository)
+          .map(@(workflow) => { repository, workflow }),
+    ),
+  )
+}
+
+def _set_active(call, is_active) {
+  var repository = repository_in(call)
+
+  workflows.set_active(
+    call.context(),
+    repository,
+    _find(call, repository),
+    is_active,
+  )
+  call.give_nothing()
+}
+
+def _start(call) {
+  var repository = repository_in(call)
+  var context = call.context()
+  var inputs = call.given.get('inputs', nil)
+
+  # GitHub also takes `refs/heads/main`.
+  var ref = call.given.ref.replace('/^refs\\/(?:heads|tags)\\//', '')
+
+  access.check(context, repository, 'write')
+  workflow_triggers.dispatch(
+    context,
+    repository,
+    _find(call, repository),
+    ref,
+    inputs == nil ? {} : inputs,
+  )
+  call.give_nothing()
+}
+
+def _send_event(call) {
+  var payload = call.given.get('payload', nil)
+
+  workflow_triggers.send_event(
+    call.context(),
+    repository_in(call),
+    call.given.type,
+    payload == nil ? {} : payload,
+  )
+  call.give_nothing()
+}
+
+/**
+ * @type list
+ */
+var ENDPOINTS = [
+  Endpoint('GET', _HERE, {
+    about: 'List the workflows of a repository',
+    is_open: true,
+    gives: WORKFLOWS,
+    is_paged: true,
+    run: _list,
+  }),
+
+  Endpoint('GET', '${_HERE}/:workflow', {
+    about: 'Get a workflow',
+    is_open: true,
+    gives: WORKFLOW,
+    run: @(call) {
+      var repository = repository_in(call)
+
+      call.give({ repository, workflow: _find(call, repository) })
+    },
+  }),
+
+  Endpoint('PUT', '${_HERE}/:workflow/enable', {
+    about: 'Turn a workflow on',
+    scope: 'repo:write',
+    status: 204,
+    run: @(call) => _set_active(call, true),
+  }),
+
+  Endpoint('PUT', '${_HERE}/:workflow/disable', {
+    about: 'Turn a workflow off. It does not start again until someone turns it on.',
+    scope: 'repo:write',
+    status: 204,
+    run: @(call) => _set_active(call, false),
+  }),
+
+  Endpoint('POST', '${_HERE}/:workflow/dispatches', {
+    about: 'Start a workflow. It needs the event workflow_dispatch.',
+    scope: 'repo:write',
+    takes: {
+      ref: { type: 'string', about: 'Branch or tag', needed: true },
+      inputs: {
+        type: 'object',
+        about: 'Values for the inputs of the workflow by name. Missing inputs get their default.',
+      },
+    },
+    status: 204,
+    run: _start,
+  }),
+
+  Endpoint('GET', '${_HERE}/:workflow/runs', {
+    about: 'List the runs of a workflow, with the latest first',
+    is_open: true,
+    query: RUN_QUERY,
+    gives: RUNS,
+    is_paged: true,
+    run: @(call) {
+      var repository = repository_in(call)
+
+      give_runs(call, repository, _find(call, repository))
+    },
+  }),
+
+  Endpoint('POST', '/repos/:owner/:repo/dispatches', {
+    about: 'Start the workflows that wait for an event of another service. They need the event repository_dispatch.',
+    scope: 'repo:write',
+    takes: {
+      event_type: {
+        type: 'string',
+        about: 'Name of the event, up to 100 characters. Workflows can list the ones they want in types.',
+        needed: true,
+        known_as: 'type',
+      },
+      client_payload: {
+        type: 'object',
+        about: 'Data for the workflows, which is in tango.event.client_payload',
+        known_as: 'payload',
+      },
+    },
+    status: 204,
+    run: _send_event,
+  }),
+]

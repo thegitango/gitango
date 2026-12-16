@@ -1,0 +1,340 @@
+/**
+ * @module app.api.environments
+ *
+ * Endpoints for environments and the branches that can be deployed to them.
+ */
+
+import ..db
+import ..domain.access
+import ..domain.environments
+import ..errors { Invalid, NotFound }
+import .action_shapes {
+  BRANCH_PATTERN,
+  BRANCH_PATTERNS,
+  ENVIRONMENT,
+  ENVIRONMENTS,
+}
+import .endpoint { Endpoint }
+import .repositories { repository_in }
+
+var _HERE = '/repos/:owner/:repo/environments'
+var _ENVIRONMENT = '${_HERE}/*environment'
+var _PATTERNS = '${_ENVIRONMENT}/deployment-branch-policies'
+
+/**
+ * The environment in the path.
+ *
+ * @param Call call
+ * @param Repository repository
+ * @returns Environment
+ * @throws NotFound
+ */
+def environment_in(call, repository) {
+  return environments.named(
+    call.context(),
+    repository,
+    call.param('environment'),
+  )
+}
+
+# The records for the shape.
+def _records(call, repository, all) {
+  var reviewers = environments.reviewers(call.context(), all)
+
+  return all.map(
+    @(environment) => {
+      repository,
+      environment,
+      reviewers: reviewers[environment.id],
+    },
+  )
+}
+
+def _list(call) {
+  var repository = repository_in(call)
+  var list = call.page_of(environments.of(call.context(), repository))
+
+  list['records'] = _records(call, repository, list.records)
+  call.give_counted(list)
+}
+
+# The branches that can be deployed, as one of `environments.REFS`.
+def _refs_in(policy) {
+  if policy == nil {
+    return 'all'
+  }
+
+  var is_protected = policy.get('protected_branches', nil) == true
+  var is_selected = policy.get('custom_branch_policies', nil) == true
+
+  if is_protected == is_selected {
+    raise Invalid(
+      'Set one of protected_branches and custom_branch_policies to true, or send null to allow all branches and tags.',
+      'deployment_branch_policy',
+    )
+  }
+
+  return is_protected ? 'protected' : 'selected'
+}
+
+# The users and teams as `environments` expects them.
+def _reviewers_in(list) {
+  return list.map(@(each) {
+    if !['User', 'Team'].contains(each.type) {
+      raise Invalid('The type of a reviewer must be User or Team.', 'reviewers')
+    }
+
+    return each.type == 'User' ? { account_id: each.id } : { team_id: each.id }
+  })
+}
+
+# Creates the environment in the path if it doesn't exist, and changes it.
+def _save(call) {
+  var repository = repository_in(call)
+  var context = call.context()
+  var given = call.sent()
+
+  access.check(context, repository, 'admin')
+
+  # `null` has a meaning for these.
+  if call.given.contains('refs') {
+    given['refs'] = _refs_in(call.given.refs)
+  }
+
+  if call.given.contains('reviewers') {
+    given['reviewers'] = call.given.reviewers == nil
+        ? []
+        : _reviewers_in(call.given.reviewers)
+  }
+
+  var found = db.write(context.db, @(_conn) {
+    var environment = nil
+
+    catch {
+      environment = environment_in(call, repository)
+    } as problem {
+      if !instance_of(problem, NotFound) {
+        raise problem
+      }
+
+      environment = environments.create(
+        context,
+        repository,
+        call.param('environment'),
+      )
+    }
+
+    if !given.is_empty() {
+      environments.edit(context, repository, environment, given)
+    }
+
+    return environment
+  })
+
+  call.give(_records(call, repository, [found])[0])
+}
+
+def _remove(call) {
+  var repository = repository_in(call)
+
+  environments.remove(
+    call.context(),
+    repository,
+    environment_in(call, repository),
+  )
+  call.give_nothing()
+}
+
+# Runs `action` with the repository, the environment and the pattern in the path.
+def _with_pattern(call, action) {
+  var repository = repository_in(call)
+  var environment = environment_in(call, repository)
+
+  return action(
+    repository,
+    environment,
+    environments.find_pattern(call.context(), environment, call.id('id')),
+  )
+}
+
+def _add_pattern(call) {
+  var repository = repository_in(call)
+  var kind = call.given.get('kind', nil)
+
+  call.give(
+    environments.add_pattern(
+      call.context(),
+      repository,
+      environment_in(call, repository),
+      kind == nil ? 'branch' : kind,
+      call.given.pattern,
+    ),
+  )
+}
+
+/**
+ * @type list
+ */
+var ENDPOINTS = [
+  Endpoint('GET', _HERE, {
+    about: 'List the environments of a repository',
+    is_open: true,
+    gives: ENVIRONMENTS,
+    is_paged: true,
+    run: _list,
+  }),
+
+  Endpoint('GET', _ENVIRONMENT, {
+    about: 'Get an environment',
+    is_open: true,
+    gives: ENVIRONMENT,
+    run: @(call) {
+      var repository = repository_in(call)
+
+      call.give(
+        _records(call, repository, [environment_in(call, repository)])[0],
+      )
+    },
+  }),
+
+  Endpoint('PUT', _ENVIRONMENT, {
+    about: 'Create or change an environment. Fields that are missing stay the same.',
+    scope: 'repo:admin',
+    takes: {
+      wait_timer: {
+        type: 'integer',
+        about: 'How many minutes jobs wait before they start, from 0 to ${environments.LONGEST_WAIT}',
+        known_as: 'wait_minutes',
+      },
+      reviewers: {
+        type: 'object[]',
+        about: 'Who can approve jobs, up to ${environments.MOST_REVIEWERS} users and teams. Jobs start without an approval if it is empty.',
+        fields: {
+          type: { type: 'string', about: 'User or Team', needed: true },
+          id: {
+            type: 'integer',
+            about: 'ID of the user or the team',
+            needed: true,
+          },
+        },
+      },
+      prevent_self_review: {
+        type: 'boolean',
+        about: 'Whether people cannot approve runs that they started',
+        known_as: 'prevents_self_review',
+      },
+      can_admins_bypass: {
+        type: 'boolean',
+        about: 'Whether administrators can start jobs without an approval',
+        known_as: 'allows_bypass',
+      },
+      deployment_branch_policy: {
+        type: 'object',
+        about: 'Branches and tags that can be deployed. Set one of the fields to true, or send null to allow all.',
+        known_as: 'refs',
+        fields: {
+          protected_branches: {
+            type: 'boolean',
+            about: 'Only branches with rules',
+          },
+          custom_branch_policies: {
+            type: 'boolean',
+            about: 'Only branches and tags that match a pattern',
+          },
+        },
+      },
+    },
+    gives: ENVIRONMENT,
+    run: _save,
+  }),
+
+  Endpoint('DELETE', _ENVIRONMENT, {
+    about: 'Delete an environment with its secrets and variables. Its deployments are kept.',
+    scope: 'repo:admin',
+    status: 204,
+    run: _remove,
+  }),
+
+  Endpoint('GET', _PATTERNS, {
+    about: 'List the patterns for the branches and tags that can be deployed',
+    is_open: true,
+    gives: BRANCH_PATTERNS,
+    is_paged: true,
+    run: @(call) => call.give_counted(
+      call.page_of(
+        environments.patterns(
+          call.context(),
+          environment_in(call, repository_in(call)),
+        ),
+      ),
+    ),
+  }),
+
+  Endpoint('POST', _PATTERNS, {
+    about: 'Add a pattern. The environment must use custom_branch_policies.',
+    scope: 'repo:admin',
+    takes: {
+      name: {
+        type: 'string',
+        about: 'Name of a branch or tag, or a pattern such as release/*',
+        needed: true,
+        known_as: 'pattern',
+      },
+      type: {
+        type: 'string',
+        about: 'branch or tag. Defaults to branch.',
+        known_as: 'kind',
+      },
+    },
+    gives: BRANCH_PATTERN,
+    run: _add_pattern,
+  }),
+
+  Endpoint('GET', '${_PATTERNS}/:id', {
+    about: 'Get a pattern',
+    is_open: true,
+    gives: BRANCH_PATTERN,
+    run: @(call) => call.give(
+      _with_pattern(call, @(_repository, _environment, entry) => entry),
+    ),
+  }),
+
+  Endpoint('PUT', '${_PATTERNS}/:id', {
+    about: 'Change a pattern',
+    scope: 'repo:admin',
+    takes: {
+      name: {
+        type: 'string',
+        about: 'Name of a branch or tag, or a pattern such as release/*',
+        needed: true,
+        known_as: 'pattern',
+      },
+    },
+    gives: BRANCH_PATTERN,
+    run: @(call) => _with_pattern(call, @(repository, environment, entry) {
+      environments.edit_pattern(
+        call.context(),
+        repository,
+        environment,
+        entry,
+        call.given.pattern,
+      )
+      call.give(entry)
+    }),
+  }),
+
+  Endpoint('DELETE', '${_PATTERNS}/:id', {
+    about: 'Delete a pattern',
+    scope: 'repo:admin',
+    status: 204,
+    run: @(call) => _with_pattern(call, @(repository, environment, entry) {
+      environments.remove_pattern(
+        call.context(),
+        repository,
+        environment,
+        entry,
+      )
+      call.give_nothing()
+    }),
+  }),
+]

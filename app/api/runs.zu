@@ -1,0 +1,414 @@
+/**
+ * @module app.api.runs
+ *
+ * Endpoints for the runs of workflows, their jobs and logs, and for the approval of
+ * runs and deployments.
+ */
+
+import ..domain.deployments
+import ..domain.job_logs
+import ..domain.run_controls
+import ..domain.workflow_runs
+import ..errors { Invalid, NotFound }
+import ..web.downloads
+import ..words { either }
+import .action_shapes { DEPLOYMENT_REVIEW, PENDING_DEPLOYMENT }
+import .endpoint { Endpoint }
+import .repositories { repository_in }
+import .run_records
+import .run_shapes { DEPLOYMENT, JOB, JOBS, RUN, RUNS }
+import .workflows { RUN_QUERY, give_runs }
+
+var _ACTIONS = '/repos/:owner/:repo/actions'
+var _RUN = '${_ACTIONS}/runs/:run'
+
+# What can be decided about deployments.
+var _DECISIONS = ['approved', 'rejected', 'bypassed']
+
+def _find(call, repository) {
+  return workflow_runs.find(call.context(), repository, call.id('run'))
+}
+
+def _give_run(call, repository, run) {
+  var record = run_records.of_runs(call, repository, [run])[0]
+
+  if call.query('exclude_pull_requests') == 'true' {
+    record['pulls'] = []
+  }
+
+  call.give(record)
+}
+
+# The run as it was in an attempt. It must not be saved.
+def _at_attempt(call, repository) {
+  var run = _find(call, repository)
+  var number = call.id('attempt')
+
+  if number == run.attempt {
+    return run
+  }
+
+  for attempt in workflow_runs.attempts_of(call.context(), run) {
+    if attempt.attempt == number {
+      run.attempt = number
+      run.state = 'completed'
+      run.conclusion = attempt.conclusion
+      run.needs_approval = false
+      run.starter = attempt.starter
+      run.started_at = attempt.started_at
+      run.finished_at = attempt.finished_at
+      run.updated_at = attempt.finished_at
+
+      return run
+    }
+  }
+
+  raise NotFound('Attempt not found.')
+}
+
+# The jobs with steps. The ones that run another workflow aren't listed, because
+# the jobs of that workflow are.
+def _real(jobs) {
+  return jobs.filter(@(job) => !job.is_call())
+}
+
+def _give_jobs(call, repository, run, jobs) {
+  var list = call.page_of(_real(jobs))
+
+  list['records'] = run_records.of_jobs(call, repository, run, list.records)
+  call.give_counted(list)
+}
+
+def _list_jobs(call) {
+  var repository = repository_in(call)
+  var context = call.context()
+  var run = _find(call, repository)
+  var jobs = workflow_runs.jobs_of(context, run)
+
+  if call.choice('filter', ['latest', 'all'], 'latest') == 'all' {
+    for attempt in workflow_runs.attempts_of(context, run) {
+      for job in workflow_runs.jobs_of(context, run, attempt.attempt) {
+        if !jobs.some(@(each) => each.id == job.id) {
+          jobs.append(job)
+        }
+      }
+    }
+  }
+
+  _give_jobs(call, repository, run, jobs)
+}
+
+def _list_jobs_of_attempt(call) {
+  var repository = repository_in(call)
+  var run = _at_attempt(call, repository)
+
+  _give_jobs(
+    call,
+    repository,
+    run,
+    workflow_runs.jobs_of(call.context(), run, run.attempt),
+  )
+}
+
+# The job in the path, with its run.
+def _job_in(call, repository) {
+  var context = call.context()
+  var job = workflow_runs.find_job(context, repository, call.id('job'))
+
+  if job.is_call() {
+    raise NotFound('Job not found.')
+  }
+
+  return { job, run: workflow_runs.find(context, repository, job.run_id) }
+}
+
+def _send_logs(call, run) {
+  downloads.send_logs(
+    call.transfer,
+    'logs_${run.id}',
+    workflow_runs.jobs_of(call.context(), run, run.attempt),
+  )
+}
+
+# Runs `action` with the repository and the run, and sends an empty response.
+def _change(call, action) {
+  var repository = repository_in(call)
+
+  action(call.context(), repository, _find(call, repository))
+  call.give_nothing()
+}
+
+def _repeat(call, given) {
+  given['is_debug'] = call.given.get('is_debug', nil) == true
+
+  _change(call, @(context, repository, run) {
+    run_controls.repeat(context, repository, run, given)
+  })
+}
+
+def _repeat_job(call) {
+  var repository = repository_in(call)
+  var found = _job_in(call, repository)
+
+  run_controls.repeat(call.context(), repository, found.run, {
+    job: found.job,
+    is_debug: call.given.get('is_debug', nil) == true,
+  })
+  call.give_nothing()
+}
+
+# What a run waits for, and the deployments of the jobs with these environments.
+def _review(call) {
+  var repository = repository_in(call)
+  var context = call.context()
+  var run = _find(call, repository)
+  var ids = call.given.environments
+  var state = call.given.state
+
+  if !_DECISIONS.contains(state) {
+    raise Invalid('state must be ${either(_DECISIONS)}.', 'state')
+  }
+
+  var jobs = run_controls
+      .waiting(context, run)
+      .filter(@(each) => ids.contains(each.environment.id))
+      .reduce(@(found, each) => found + each.jobs, [])
+  var given = {
+    environments: ids,
+    comment: call.given.get('comment', nil),
+    is_approved: state == 'approved',
+  }
+
+  if state == 'bypassed' {
+    run_controls.bypass(context, repository, run, given)
+  } else {
+    run_controls.review(context, repository, run, given)
+  }
+
+  call.give(
+    jobs
+        .map(@(job) => deployments.of_job(context, job))
+        .compact()
+        .map(@(deployment) => { repository, deployment }),
+  )
+}
+
+var _DEBUG = {
+  enable_debug_logging: {
+    type: 'boolean',
+    about: 'Whether the logs have more details. Defaults to false.',
+    known_as: 'is_debug',
+  },
+}
+
+var _WITHOUT_PULLS = {
+  exclude_pull_requests: 'true to leave pull_requests empty',
+}
+
+/**
+ * @type list
+ */
+var ENDPOINTS = [
+  Endpoint('GET', '${_ACTIONS}/runs', {
+    about: 'List the workflow runs of a repository, with the latest first',
+    is_open: true,
+    query: RUN_QUERY,
+    gives: RUNS,
+    is_paged: true,
+    run: @(call) => give_runs(call, repository_in(call), nil),
+  }),
+
+  Endpoint('GET', _RUN, {
+    about: 'Get a workflow run',
+    is_open: true,
+    query: _WITHOUT_PULLS,
+    gives: RUN,
+    run: @(call) {
+      var repository = repository_in(call)
+
+      _give_run(call, repository, _find(call, repository))
+    },
+  }),
+
+  Endpoint('DELETE', _RUN, {
+    about: 'Delete a workflow run with its logs and artifacts. The run must be completed.',
+    scope: 'repo:write',
+    status: 204,
+    run: @(call) => _change(call, run_controls.remove),
+  }),
+
+  Endpoint('POST', '${_RUN}/cancel', {
+    about: 'Cancel a workflow run. Steps that always run still get some time.',
+    scope: 'repo:write',
+    status: 202,
+    run: @(call) => _change(call, run_controls.cancel),
+  }),
+
+  Endpoint('POST', '${_RUN}/force-cancel', {
+    about: 'End a workflow run without waiting for its jobs. Use this if the run does not end after it was cancelled.',
+    scope: 'repo:write',
+    status: 202,
+    run: @(call) => _change(call, run_controls.force_cancel),
+  }),
+
+  Endpoint('POST', '${_RUN}/rerun', {
+    about: 'Run all jobs of a workflow run again',
+    scope: 'repo:write',
+    takes: _DEBUG,
+    status: 201,
+    run: @(call) => _repeat(call, {}),
+  }),
+
+  Endpoint('POST', '${_RUN}/rerun-failed-jobs', {
+    about: 'Run the failed jobs of a workflow run again, and the jobs that need them',
+    scope: 'repo:write',
+    takes: _DEBUG,
+    status: 201,
+    run: @(call) => _repeat(call, { failed: true }),
+  }),
+
+  Endpoint('POST', '${_RUN}/approve', {
+    about: 'Approve a workflow run for a pull request from a fork. Check the changes first.',
+    scope: 'repo:write',
+    status: 201,
+    run: @(call) => _change(call, run_controls.approve),
+  }),
+
+  Endpoint('GET', '${_RUN}/approvals', {
+    about: 'List what reviewers decided about the deployments of a workflow run, with the latest first',
+    is_open: true,
+    gives: DEPLOYMENT_REVIEW,
+    is_list: true,
+    run: @(call) {
+      var repository = repository_in(call)
+
+      call.give(
+        run_controls
+            .reviews_of(call.context(), _find(call, repository))
+            .map(@(review) => { repository, review }),
+      )
+    },
+  }),
+
+  Endpoint('GET', '${_RUN}/pending_deployments', {
+    about: 'List the environments that jobs of a workflow run wait for',
+    is_open: true,
+    gives: PENDING_DEPLOYMENT,
+    is_list: true,
+    run: @(call) {
+      var repository = repository_in(call)
+
+      call.give(
+        run_controls
+            .waiting(call.context(), _find(call, repository))
+            .map(@(waiting) => { repository, waiting }),
+      )
+    },
+  }),
+
+  Endpoint('POST', '${_RUN}/pending_deployments', {
+    about: 'Approve or reject the deployments that a workflow run waits for. Returns the deployments.',
+    scope: 'repo:read',
+    takes: {
+      environment_ids: {
+        type: 'integer[]',
+        about: 'IDs of the environments',
+        needed: true,
+        known_as: 'environments',
+      },
+      state: {
+        type: 'string',
+        about: 'approved, rejected, or bypassed to start the jobs without an approval and without the wait time. Only people with admin access can use bypassed.',
+        needed: true,
+      },
+      comment: { type: 'string', about: 'Comment' },
+    },
+    gives: DEPLOYMENT,
+    is_list: true,
+    run: _review,
+  }),
+
+  Endpoint('GET', '${_RUN}/jobs', {
+    about: 'List the jobs of a workflow run with their steps',
+    is_open: true,
+    query: {
+      filter: 'latest for the jobs of the latest attempt, or all. Defaults to latest.',
+    },
+    gives: JOBS,
+    is_paged: true,
+    run: _list_jobs,
+  }),
+
+  Endpoint('GET', '${_RUN}/logs', {
+    about: 'Download the logs of a workflow run as a ZIP file with a file for each job',
+    is_open: true,
+    sends_file: true,
+    run: @(call) => _send_logs(call, _find(call, repository_in(call))),
+  }),
+
+  Endpoint('DELETE', '${_RUN}/logs', {
+    about: 'Delete the logs of a workflow run. The run must be completed.',
+    scope: 'repo:write',
+    status: 204,
+    run: @(call) => _change(call, job_logs.remove),
+  }),
+
+  Endpoint('GET', '${_RUN}/attempts/:attempt', {
+    about: 'Get an attempt of a workflow run',
+    is_open: true,
+    query: _WITHOUT_PULLS,
+    gives: RUN,
+    run: @(call) {
+      var repository = repository_in(call)
+
+      _give_run(call, repository, _at_attempt(call, repository))
+    },
+  }),
+
+  Endpoint('GET', '${_RUN}/attempts/:attempt/jobs', {
+    about: 'List the jobs of an attempt with their steps',
+    is_open: true,
+    gives: JOBS,
+    is_paged: true,
+    run: _list_jobs_of_attempt,
+  }),
+
+  Endpoint('GET', '${_RUN}/attempts/:attempt/logs', {
+    about: 'Download the logs of an attempt as a ZIP file with a file for each job',
+    is_open: true,
+    sends_file: true,
+    run: @(call) => _send_logs(call, _at_attempt(call, repository_in(call))),
+  }),
+
+  Endpoint('GET', '${_ACTIONS}/jobs/:job', {
+    about: 'Get a job with its steps',
+    is_open: true,
+    gives: JOB,
+    run: @(call) {
+      var repository = repository_in(call)
+      var found = _job_in(call, repository)
+
+      call.give(
+        run_records.of_jobs(call, repository, found.run, [found.job])[0],
+      )
+    },
+  }),
+
+  Endpoint('GET', '${_ACTIONS}/jobs/:job/logs', {
+    about: 'Download the log of a job as text',
+    is_open: true,
+    sends_file: true,
+    run: @(call) => downloads.send_log(
+      call.transfer,
+      _job_in(call, repository_in(call)).job,
+    ),
+  }),
+
+  Endpoint('POST', '${_ACTIONS}/jobs/:job/rerun', {
+    about: 'Run a job again, and the jobs that need it',
+    scope: 'repo:write',
+    takes: _DEBUG,
+    status: 201,
+    run: _repeat_job,
+  }),
+]

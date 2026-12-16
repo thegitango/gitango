@@ -136,7 +136,7 @@ payload if the order matters.
 | `commit_comment` | `created` |
 | `status` | None. Sent when a status check is reported. |
 | `check_run` | `created`, `completed`, `rerequested`, `requested_action` |
-| `check_suite` | `completed`. Sent when all checks of a workflow run or an app are completed. |
+| `check_suite` | `completed`, when all checks of a workflow run or an app are completed, and `rerequested` |
 | `workflow_run` | `requested`, `in_progress`, `completed` |
 | `workflow_job` | `queued`, `waiting`, `in_progress`, `completed` |
 | `workflow_dispatch` | None. Sent when someone starts a workflow by hand. |
