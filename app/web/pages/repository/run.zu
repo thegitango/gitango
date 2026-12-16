@@ -1,0 +1,395 @@
+/**
+ * @module app.web.pages.repository.run
+ *
+ * A run of a workflow, with its jobs, results and artifacts.
+ */
+
+import wire
+
+import .. .. ..db
+import .. .. ..domain.access
+import .. .. ..domain.artifacts
+import .. .. ..domain.check_runs
+import .. .. ..domain.issues
+import .. .. ..domain.job_logs
+import .. .. ..domain.run_controls
+import .. .. ..domain.workflow_runs
+import .. .. ..errors { NotFound }
+import .. .. ..words
+import .. ..annotations
+import .. ..downloads
+import .. ..run_graph
+import .. ..run_looks
+import .. ..visit { MISSING }
+import .. ..writing
+import .actions { can_control }
+import .common
+
+var _HERE = '/:owner/:repo/actions/runs/:id'
+
+/**
+ * @param HttpServer server
+ * @param Site site
+ */
+def register(server, site) {
+  server.get(_HERE, site.page(show))
+  server.get('${_HERE}/attempts/:attempt', site.page(show_attempt))
+  server.post('${_HERE}/cancel', site.page(cancel))
+  server.post('${_HERE}/repeat', site.page(repeat))
+  server.post('${_HERE}/approve', site.page(approve))
+  server.post('${_HERE}/review', site.page(review))
+  server.post('${_HERE}/delete', site.page(remove))
+  server.post('${_HERE}/logs/delete', site.page(remove_logs))
+  server.transfer('GET', '${_HERE}/logs', site.transfer(send_logs))
+  server.transfer(
+    'GET',
+    '${_HERE}/artifacts/:artifact',
+    site.transfer(send_artifact),
+  )
+  server.post('${_HERE}/artifacts/:artifact/delete', site.page(remove_artifact))
+}
+
+/**
+ * Returns the run in the address.
+ *
+ * @param Visit visit
+ * @param Repository repository
+ * @returns WorkflowRun
+ * @throws NotFound
+ */
+def run_in(visit, repository) {
+  catch {
+    return workflow_runs.find(visit.context(), repository, visit.id('id'))
+  } as problem {
+    raise instance_of(problem, NotFound) ? NotFound(MISSING) : problem
+  }
+}
+
+/**
+ * The address of a run, or of one of its attempts.
+ *
+ * @param Repository repository
+ * @param WorkflowRun run
+ * @param ?number attempt
+ * @returns string
+ */
+def address_of(repository, run, attempt: ?number) {
+  return '/${repository.path()}${run.path()}' +
+      (attempt == nil or attempt == run.attempt ? '' : '/attempts/${attempt}')
+}
+
+# The summaries that the steps of each job wrote.
+def _summaries(visit, repository, jobs, steps) {
+  var found = []
+
+  for job in jobs {
+    var texts = steps[job.id].map(@(step) => step.summary).compact()
+
+    if !texts.is_empty() {
+      found.append({
+        job,
+        html: wire.safe(writing.plain(visit, '\n\n'.join(texts))),
+      })
+    }
+  }
+
+  return found
+}
+
+# The earlier attempt with a number, or nil for the latest one.
+def _attempt_in(attempts, run, number) {
+  if number == nil or number == run.attempt {
+    return nil
+  }
+
+  for attempt in attempts {
+    if attempt.attempt == number {
+      return attempt
+    }
+  }
+
+  raise NotFound(MISSING)
+}
+
+# The environments that a run waits for, each with the time that's left to `wait`.
+def _waiting(context, run) {
+  var now = db.now_ms()
+  var found = run_controls.waiting(context, run)
+
+  for each in found {
+    each['wait'] = each.ready_at == nil or each.ready_at <= now
+        ? nil
+        : words.duration(((each.ready_at - now) / 1000).ceil())
+  }
+
+  return found
+}
+
+def _show(visit, number: ?number, wrong: ?dict) {
+  var repository = common.repository_of(visit, common.rest_of(visit))
+  var context = visit.context()
+  var run = run_in(visit, repository)
+  var attempts = workflow_runs.attempts_of(context, run)
+  var attempt = _attempt_in(attempts, run, number)
+  var home = address_of(repository, run)
+  var jobs = workflow_runs.jobs_of(context, run, number)
+  var steps = workflow_runs.steps_of(context, jobs)
+  var files = {}
+
+  for file in workflow_runs.files_of(context, run) {
+    files[file.id] = file.read()
+  }
+
+  var names = {}
+
+  for job in jobs {
+    names[job.id] = job.name
+  }
+
+  var pull = run.issue_id == nil ? nil : issues.by_id(context, run.issue_id)
+  var is_latest = attempt == nil
+  var waiting = is_latest and !run.is_done() ? _waiting(context, run) : []
+
+  common.show(visit, repository, 'run.html', {
+    at: 'actions/${run.workflow.file_name}',
+    under: '${run.name} #${run.number}',
+    run,
+    page: home,
+    pull,
+    # An earlier attempt is always completed.
+    look: attempt == nil
+        ? run_looks.of(run)
+        : run_looks.of_state('completed', attempt.conclusion),
+    event: run_looks.event_of(run),
+    took: run_looks.took(attempt == nil ? run : attempt),
+    attempt,
+    attempts,
+    starter: attempt == nil ? run.starter : attempt.starter,
+    jobs,
+    graph: run_graph.draw(jobs, files, home),
+    notes: annotations.of(
+      visit,
+      run.head_commit,
+      check_runs.of_run(context, run, jobs),
+      @(check, note) => {
+        title: check.job_id == nil ? check.name : names[check.job_id],
+        url: check.job_id == nil
+            ? nil
+            : '${home}/job/${check.job_id}${annotations.anchor_of(note)}',
+      },
+    ),
+    summaries: _summaries(visit, repository, jobs, steps),
+    artifacts: artifacts.of_run(context, run.id),
+    waiting,
+    can_review: waiting.some(@(each) => each.can_review),
+    can_bypass:
+        access.can(context, repository, 'admin') and
+        waiting.some(@(each) => each.environment.allows_bypass),
+    reviews: run_controls
+        .reviews_of(context, run)
+        .filter(
+          @(each) => each.attempt == (number == nil ? run.attempt : number),
+        ),
+    can_control: can_control(visit, repository),
+    has_failed: jobs.some(@(job) => job.has_failed()),
+    has_logs: jobs.some(
+      @(job) => job.is_done() and !job.is_call() and !job_logs.is_gone(job),
+    ),
+    wrong: wrong == nil ? {} : wrong,
+  })
+}
+
+/**
+ * Shows the latest attempt of a run.
+ */
+def show(visit) {
+  _show(visit, nil)
+}
+
+/**
+ * Shows an attempt of a run.
+ */
+def show_attempt(visit) {
+  _show(visit, visit.id('attempt'))
+}
+
+# Changes a run and returns to it.
+def _change(visit, done, body) {
+  visit.person()
+
+  var repository = common.repository_of(visit, '/actions')
+  var run = run_in(visit, repository)
+
+  visit.attempt(@{
+    body(visit.context(), repository, run)
+    visit.go(address_of(repository, run), done)
+  }, @(wrong) => _show(visit, nil, wrong))
+}
+
+/**
+ * Cancels a run. The second time, it ends without waiting for its jobs.
+ */
+def cancel(visit) {
+  _change(visit, 'Cancelling the run.', @(context, repository, run) {
+    if run.is_cancelled {
+      run_controls.force_cancel(context, repository, run)
+    } else {
+      run_controls.cancel(context, repository, run)
+    }
+  })
+}
+
+/**
+ * Runs the jobs of a run again.
+ */
+def repeat(visit) {
+  var given = {
+    failed: visit.form().get('jobs', 'all') == 'failed',
+    is_debug: !visit.ticked('debug').is_empty(),
+  }
+  var id = visit.form().get('job', '')
+
+  _change(visit, 'Started again.', @(context, repository, run) {
+    if !id.is_empty() {
+      given['job'] = workflow_runs.find_job(context, repository, id.to_number())
+    }
+
+    run_controls.repeat(context, repository, run, given)
+  })
+}
+
+/**
+ * Lets a run of a pull request from a fork start.
+ */
+def approve(visit) {
+  _change(visit, 'Run approved.', @(context, repository, run) {
+    run_controls.approve(context, repository, run)
+  })
+}
+
+/**
+ * Decides about the deployments that a run waits for.
+ */
+def review(visit) {
+  var choice = visit.form().get('choice', '')
+  var given = {
+    environments: visit.ticked('environments').map(@(id) => id.to_number()),
+    comment: visit.form().get('comment', ''),
+    is_approved: choice == 'approve',
+  }
+  var words = {
+    approve: 'Deployment approved.',
+    reject: 'Deployment rejected.',
+    bypass: 'Deployment started.',
+  }
+
+  if !words.contains(choice) {
+    raise NotFound(MISSING)
+  }
+
+  _change(visit, words[choice], @(context, repository, run) {
+    if choice == 'bypass' {
+      run_controls.bypass(context, repository, run, given)
+    } else {
+      run_controls.review(context, repository, run, given)
+    }
+  })
+}
+
+# Returns the repository if the user can change its runs.
+def _controlled(visit) {
+  visit.person()
+
+  var repository = common.repository_of(visit, '/actions')
+
+  if !can_control(visit, repository) {
+    raise NotFound(MISSING)
+  }
+
+  return repository
+}
+
+/**
+ * Deletes a run.
+ */
+def remove(visit) {
+  var repository = _controlled(visit)
+  var run = run_in(visit, repository)
+
+  visit.attempt(@{
+    run_controls.remove(visit.context(), repository, run)
+    visit.go('/${repository.path()}/actions', 'Run deleted.')
+  }, @(wrong) => _show(visit, nil, wrong))
+}
+
+/**
+ * Deletes the logs of a run.
+ */
+def remove_logs(visit) {
+  _change(visit, 'Logs deleted.', @(context, repository, run) {
+    job_logs.remove(context, repository, run)
+  })
+}
+
+/**
+ * Deletes an artifact.
+ */
+def remove_artifact(visit) {
+  var repository = _controlled(visit)
+  var run = run_in(visit, repository)
+  var context = visit.context()
+
+  artifacts.remove(
+    context,
+    repository,
+    artifacts.find(context, repository, visit.id('artifact')),
+  )
+  visit.go(address_of(repository, run), 'Artifact deleted.')
+}
+
+/**
+ * Sends an artifact as a ZIP file.
+ */
+def send_artifact(transfer) {
+  var found = transfer.visited(@(visit) {
+    var repository = common.repository_of(visit)
+    var artifact = artifacts.find(
+      visit.context(),
+      repository,
+      visit.id('artifact'),
+    )
+
+    if artifact.run_id != visit.id('id') {
+      raise NotFound(MISSING)
+    }
+
+    return {
+      name: artifact.name,
+      path: artifacts.path_of(visit.context(), artifact),
+    }
+  })
+
+  downloads.send_zip(transfer, found.name, found.path)
+}
+
+/**
+ * Sends the logs of all jobs as a ZIP file, with a file for each job.
+ */
+def send_logs(transfer) {
+  var found = transfer.visited(@(visit) {
+    var repository = common.repository_of(visit)
+    var run = run_in(visit, repository)
+    var attempt = visit.query('attempt')
+
+    return {
+      name: 'logs-${run.id}',
+      jobs: workflow_runs.jobs_of(
+        visit.context(),
+        run,
+        attempt.is_empty() ? nil : attempt.to_number(),
+      ),
+    }
+  })
+
+  downloads.send_logs(transfer, found.name, found.jobs)
+}

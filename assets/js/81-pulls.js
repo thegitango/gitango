@@ -74,8 +74,8 @@
     } else {
       element.remove();
 
-      // A row is only there for its conversations.
-      if (row && !row.querySelector('[data-thread], form')) {
+      // A row is only there for its conversations and annotations.
+      if (row && !row.querySelector('[data-thread], form, .line-note')) {
         row.remove();
       }
     }

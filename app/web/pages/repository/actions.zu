@@ -1,0 +1,501 @@
+/**
+ * @module app.web.pages.repository.actions
+ *
+ * The workflows of a repository and their runs.
+ */
+
+import .. .. ..actions.starters
+import .. .. ..domain.access
+import .. .. ..domain.accounts
+import .. .. ..domain.action_caches
+import .. .. ..domain.action_settings
+import .. .. ..domain.bots
+import .. .. ..domain.issues { Issue }
+import .. .. ..domain.languages
+import .. .. ..domain.run_contexts
+import .. .. ..domain.workflow_runs
+import .. .. ..domain.workflow_triggers
+import .. .. ..domain.workflows
+import .. .. ..errors { NotFound }
+import .. .. ..git.refs
+import .. .. ..git.store
+import .. ..client
+import .. ..run_looks
+import .. ..visit { MISSING }
+import .common
+
+# Runs and caches per page.
+var _PER_PAGE = 25
+
+# The results that the list can be filtered by.
+var _STATUSES = {
+  success: 'Successful',
+  failure: 'Failed',
+  in_progress: 'In progress',
+  queued: 'Queued',
+  waiting: 'Waiting',
+  cancelled: 'Cancelled',
+  skipped: 'Skipped',
+  timed_out: 'Timed out',
+  startup_failure: "Couldn't start",
+}
+
+# What the list is filtered by, in the order of the menus.
+var _FILTERS = ['event', 'status', 'branch', 'actor']
+
+var _HERE = '/:owner/:repo/actions'
+
+/**
+ * @param HttpServer server
+ * @param Site site
+ */
+def register(server, site) {
+  server.get(_HERE, site.page(show_all))
+  server.get('${_HERE}/new', site.page(show_starters))
+  server.get('${_HERE}/caches', site.page(show_caches))
+  server.post('${_HERE}/caches/:id/delete', site.page(delete_cache))
+  server.get('${_HERE}/workflows/:file', site.page(show_workflow))
+  server.post('${_HERE}/workflows/:file/state', site.page(set_state))
+  server.get('${_HERE}/workflows/:file/run', site.page(show_start))
+  server.post('${_HERE}/workflows/:file/run', site.page(start))
+}
+
+/**
+ * Whether the user can start, cancel and delete runs.
+ *
+ * @param Visit visit
+ * @param Repository repository
+ * @returns bool
+ */
+def can_control(visit, repository) {
+  return !repository.is_archived() and
+      access.can(visit.context(), repository, 'write')
+}
+
+/**
+ * Returns the workflow in the address.
+ *
+ * @param Visit visit
+ * @param Repository repository
+ * @returns Workflow
+ * @throws NotFound
+ */
+def workflow_in(visit, repository) {
+  catch {
+    return workflows.find(visit.context(), repository, visit.param('file'))
+  } as problem {
+    raise instance_of(problem, NotFound) ? NotFound(MISSING) : problem
+  }
+}
+
+/**
+ * What the list shows about some runs.
+ *
+ * @param Visit visit
+ * @param list runs
+ * @returns list: each with the `run`, its `look`, the `event`, how long it `took`, and
+ *    the `number` of its pull request
+ */
+def rows_of(visit, runs: list) {
+  var ids = runs.map(@(run) => run.issue_id).compact().unique()
+  var numbers = {}
+
+  if !ids.is_empty() {
+    for issue in visit.db.model(Issue).where({ id: ids }).all() {
+      numbers[issue.id] = issue.number
+    }
+  }
+
+  return runs.map(@(run) {
+    return {
+      run,
+      look: run_looks.of(run),
+      event: run_looks.event_of(run),
+      took: run_looks.took(run),
+      number: run.issue_id == nil ? nil : numbers.get(run.issue_id, nil),
+    }
+  })
+}
+
+# The address of a list with other filters.
+def _address(path, chosen, name, value) {
+  var parts = []
+
+  for each in _FILTERS {
+    var kept = each == name ? value : chosen[each]
+
+    if kept != nil {
+      parts.append('${each}=${client.encoded(kept)}')
+    }
+  }
+
+  return parts.is_empty() ? path : '${path}?${"&".join(parts)}'
+}
+
+def _menus(visit, repository, workflow, path, chosen) {
+  var choices = workflow_runs.choices(visit.context(), repository, workflow)
+  var option = @(filter, value, title, more) {
+    var is_on = chosen[filter] == value
+    var found = {
+      title,
+      is_on,
+      url: _address(path, chosen, filter, is_on ? nil : value),
+    }
+
+    if more != nil {
+      found.extend(more)
+    }
+
+    return found
+  }
+  var statuses = []
+
+  for name, title in _STATUSES {
+    statuses.append(option('status', name, title))
+  }
+
+  return [
+    {
+      id: 'event',
+      title: 'Event',
+      options: choices.events.map(@(name) => option('event', name, name)),
+    },
+    { id: 'status', title: 'Status', options: statuses },
+    {
+      id: 'branch',
+      title: 'Branch',
+      options: choices.branches.map(@(name) => option('branch', name, name)),
+    },
+    {
+      id: 'actor',
+      title: 'Actor',
+      options: choices.actors.map(
+        @(account) => option(
+          'actor',
+          account.name,
+          account.is_bot() ? account.title() : account.name,
+          { account },
+        ),
+      ),
+    },
+  ].filter(@(menu) => !menu.options.is_empty())
+}
+
+# The account with a name, which can also be the one of Actions.
+def _actor(context, name) {
+  return name == bots.NAME
+      ? bots.actions(context)
+      : accounts.by_name(context, name)
+}
+
+# The list of runs, of all workflows or only of one.
+def _show_runs(visit, repository, workflow) {
+  var context = visit.context()
+  var path = '/${repository.path()}/actions' +
+      (workflow == nil
+          ? ''
+          : '/workflows/${client.encoded(workflow.file_name)}')
+  var chosen = {}
+
+  for name in _FILTERS {
+    var value = visit.query(name)
+
+    chosen[name] = value.is_empty() ? nil : value
+  }
+
+  var actor = chosen.actor == nil ? nil : _actor(context, chosen.actor)
+  var found = workflow_runs.listed(context, repository, {
+    workflow: workflow == nil ? nil : workflow.id,
+    event: chosen.event,
+    status: _STATUSES.contains(chosen.status) ? chosen.status : nil,
+    branch: chosen.branch,
+
+    # Nobody has the ID 0.
+    actor: chosen.actor == nil ? nil : actor == nil ? { id: 0 } : actor,
+    page: visit.page(),
+    size: _PER_PAGE,
+  })
+  var extra = _address('', chosen, nil, nil)
+
+  common.show(visit, repository, 'actions.html', {
+    at: workflow == nil ? 'actions' : 'actions/${workflow.file_name}',
+    path,
+    workflow,
+    all: workflows.of(context, repository),
+    settings: action_settings.of(context, repository),
+    can_control: can_control(visit, repository),
+    is_filtered: _FILTERS.some(@(name) => chosen[name] != nil),
+    menus: _menus(visit, repository, workflow, path, chosen),
+    list: found,
+    rows: rows_of(visit, found.records),
+    is_running: found.records.some(@(run) => !run.is_done()),
+    extra: extra.is_empty() ? '' : '${extra[1,]}&',
+  })
+}
+
+/**
+ * Lists the runs of all workflows.
+ */
+def show_all(visit) {
+  _show_runs(
+    visit,
+    common.repository_of(visit, common.with_query(visit, '/actions')),
+    nil,
+  )
+}
+
+def _rest(visit, end) {
+  return common.with_query(
+    visit,
+    '/actions/workflows/${client.encoded(visit.param("file"))}${end}',
+  )
+}
+
+/**
+ * Lists the runs of a workflow.
+ */
+def show_workflow(visit) {
+  var repository = common.repository_of(visit, _rest(visit, ''))
+
+  _show_runs(visit, repository, workflow_in(visit, repository))
+}
+
+# Returns the repository if the user can start its workflows.
+def _controlled(visit, rest) {
+  visit.person()
+
+  var repository = common.repository_of(visit, rest)
+
+  if !can_control(visit, repository) {
+    raise NotFound(MISSING)
+  }
+
+  return repository
+}
+
+/**
+ * Turns a workflow on or off.
+ */
+def set_state(visit) {
+  var repository = _controlled(visit, '/actions')
+  var workflow = workflow_in(visit, repository)
+  var is_active = visit.form().get('state', '') == 'active'
+
+  workflows.set_active(visit.context(), repository, workflow, is_active)
+  visit.go(
+    '/${repository.path()}/actions/workflows/${client.encoded(workflow.file_name)}',
+    is_active ? 'Workflow turned on.' : 'Workflow turned off.',
+  )
+}
+
+# The inputs that a workflow asks for in a branch or tag, and why it can't be started
+# there.
+def _inputs_at(visit, repository, workflow, ref) {
+  var found = refs.named(store.path_of(visit.site.config, repository.id), ref)
+
+  if found == nil or found.kind == 'commit' {
+    return { ref: nil, problem: 'Branch or tag ${ref} not found.', inputs: {} }
+  }
+
+  for each in workflows.files_at(
+    visit.site.config,
+    repository.id,
+    found.commit,
+  ) {
+    if !workflow.is_in(each.path) {
+      continue
+    }
+
+    var settings = each.file.events == nil
+        ? nil
+        : each.file.events.get('workflow_dispatch', nil)
+
+    return {
+      ref: found,
+      problem: settings == nil
+          ? "The workflow can't be started by hand in ${ref}. Add workflow_dispatch to its events first."
+          : nil,
+      inputs: settings == nil ? {} : settings.get('inputs', {}),
+    }
+  }
+
+  return {
+    ref: found,
+    problem: "${workflow.path} isn't in ${ref}.",
+    inputs: {},
+  }
+}
+
+# The default values of the inputs, with the expressions in them.
+def _defaults(visit, repository, inputs) {
+  return run_contexts.inputs(inputs, {}, {
+    vars: run_contexts.vars(visit.context(), repository),
+    tango: {},
+  }, @(_problem) {})
+}
+
+def _show_start(visit, repository, workflow, ref, given, wrong) {
+  var place = _inputs_at(visit, repository, workflow, ref)
+
+  common.show(visit, repository, 'run-workflow.html', {
+    at: 'actions/${workflow.file_name}',
+    under: 'Run workflow',
+    workflow,
+    place,
+    ref,
+    given: given == nil ? _defaults(visit, repository, place.inputs) : given,
+    environments: place.inputs.values().some(
+          @(input) => input.type == 'environment',
+        )
+        ? _environments(visit, repository)
+        : [],
+    wrong,
+  })
+}
+
+def _environments(visit, repository) {
+  import .. .. ..domain.environments
+
+  return environments.of(visit.context(), repository).map(@(each) => each.name)
+}
+
+/**
+ * Shows the form for starting a workflow.
+ */
+def show_start(visit) {
+  var repository = _controlled(visit, _rest(visit, '/run'))
+  var workflow = workflow_in(visit, repository)
+  var ref = visit.query('ref')
+
+  if workflow.state != 'active' {
+    raise NotFound(MISSING)
+  }
+
+  _show_start(
+    visit,
+    repository,
+    workflow,
+    ref.is_empty() ? repository.default_branch : ref,
+    nil,
+    {},
+  )
+}
+
+/**
+ * Starts a workflow.
+ */
+def start(visit) {
+  var repository = _controlled(visit, '/actions')
+  var workflow = workflow_in(visit, repository)
+  var form = visit.form()
+  var ref = form.get('ref', repository.default_branch)
+  var inputs = _inputs_at(visit, repository, workflow, ref).inputs
+  var given = {}
+
+  for name, about in inputs {
+    var field = 'input:${name}'
+
+    given[name] = about.type == 'boolean'
+        ? (form.contains(field) ? 'true' : 'false')
+        : form.get(field, '')
+  }
+
+  visit.attempt(@{
+    var run = workflow_triggers.dispatch(
+      visit.context(),
+      repository,
+      workflow,
+      ref,
+
+      # An empty field is a missing value.
+      given.filter(@(value, name) => value != '' or !inputs[name].is_required),
+    )
+
+    visit.go('/${repository.path()}${run.path()}', 'Workflow started.')
+  }, @(wrong) => _show_start(visit, repository, workflow, ref, given, wrong))
+}
+
+/**
+ * Shows the workflows that people can start with. The ones for the languages of the
+ * repository come first.
+ */
+def show_starters(visit) {
+  var repository = _controlled(visit, '/actions/new')
+  var used = languages
+      .of(visit.context(), repository)
+      .map(@(language) => language.name)
+  var fits = @(starter) => starter.languages.some(
+    @(language) => used.contains(language),
+  )
+  var groups = [
+    { title: 'For this repository', starters: starters.ALL.filter(fits) },
+    {
+      title: 'More workflows',
+      starters: starters.ALL.filter(@(starter) => !fits(starter)),
+    },
+  ]
+
+  if groups[0].starters.is_empty() {
+    groups = [
+      { title: 'Workflows', starters: starters.ALL },
+    ]
+  }
+
+  common.show(visit, repository, 'new-workflow.html', {
+    at: 'actions',
+    under: 'New workflow',
+    settings: action_settings.of(visit.context(), repository),
+    groups,
+    editor: '/${repository.path()}/new/${client.encoded_path(repository.default_branch)}',
+  })
+}
+
+/**
+ * Lists the caches.
+ */
+def show_caches(visit) {
+  var repository = common.repository_of(
+    visit,
+    common.with_query(visit, '/actions/caches'),
+  )
+  var key = visit.query('q').trim()
+  var order = visit.query('sort')
+
+  if !['used', 'created', 'size'].contains(order) {
+    order = 'used'
+  }
+
+  var found = action_caches.listed(visit.context(), repository, {
+    key: key.is_empty() ? nil : key,
+    order,
+    page: visit.page(),
+    size: _PER_PAGE,
+  })
+  var limit = action_caches.limit_for(visit.site.config)
+  var usage = action_caches.usage(visit.db, repository.id)
+
+  common.show(visit, repository, 'caches.html', {
+    at: 'actions/caches',
+    key,
+    order,
+    orders: { used: 'Last used', created: 'Newest', size: 'Largest' },
+    usage,
+    limit,
+    share: limit == 0 ? 0 : (usage.size * 100 / limit).round().min(100),
+    list: found,
+    can_delete: can_control(visit, repository),
+    extra:
+        (key.is_empty() ? '' : 'q=${client.encoded(key)}&') +
+        (order == 'used' ? '' : 'sort=${order}&'),
+  })
+}
+
+/**
+ * Deletes a cache.
+ */
+def delete_cache(visit) {
+  var repository = _controlled(visit, '/actions/caches')
+
+  action_caches.remove(visit.context(), repository, visit.id('id'))
+  visit.go('/${repository.path()}/actions/caches', 'Cache deleted.')
+}
