@@ -118,6 +118,12 @@ HTTPS_PROXY = "http://proxy.example.com:3128"
 
 A new label in `images` also has to be added to the runner in the settings on the website.
 
+### The user of a job
+
+In the images `gitango/ubuntu:24.04` and `gitango/ubuntu:22.04`, steps run as the user
+`runner`, who can use `sudo` without a password. In any other image, they run as the user
+of the image.
+
 ### Use Docker in jobs
 
 Steps can only use `docker build` and `docker run` if `docker.socket` is `true`. They then use
@@ -141,6 +147,20 @@ ZURI_RELEASES_URL=https://mirror.example.com/zuri/releases gitango runner run
 
 The address has to answer like
 `https://api.github.com/repos/zuri-lang/zuri/releases`.
+
+### Limits of github.com
+
+Actions such as `actions/setup-node` ask github.com for the versions of a program. It only
+answers 60 requests an hour for each IP address without an access token, and the step fails
+with `API rate limit exceeded` after that. Add a token from github.com as a
+[secret](actions-secrets.md) and pass it to the action:
+
+```yaml
+- uses: actions/setup-node@v4
+  with:
+    node-version: 24
+    token: ${{ secrets.DOWNLOAD_TOKEN }}
+```
 
 ## Without Docker
 
