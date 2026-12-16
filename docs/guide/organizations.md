@@ -128,6 +128,11 @@ repositories at once. Go to **Settings > Rules** of the organization and create 
 ruleset. Repositories can add stricter rules, but they can't turn these off. See
 [Rules](rules.md).
 
+## Webhooks
+
+In **Settings > Webhooks** of the organization, owners can send the events of all
+repositories to another tool or a chat app. See [Webhooks](webhooks.md).
+
 ## Audit log
 
 Owners can see every change to members, teams, repositories and settings in

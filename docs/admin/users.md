@@ -82,8 +82,8 @@ administrators. Changes made from the command line are shown as "Command line".
 
 ## Rotate the encryption key
 
-Gitango encrypts two factor authentication secrets with the key in
-`secret.key`. If someone else may have seen this file, rotate the key:
+Gitango encrypts the secrets of two factor authentication and webhooks with the
+key in `secret.key`. If someone else may have seen this file, rotate the key:
 
 ```console
 $ gitango admin rotate-key

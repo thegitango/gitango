@@ -341,6 +341,23 @@ The endpoints below start with `/repos/:owner/:repo`.
 For the rulesets of an organization, use `/orgs/:org/rulesets`. Only owners can see
 them.
 
+### Webhooks
+
+The endpoints below start with `/repos/:owner/:repo`, `/orgs/:org` or, for the webhooks
+of the server, `/admin`.
+
+| Endpoint | Description |
+| --- | --- |
+| `GET /hooks` | List webhooks |
+| `POST /hooks` | Create a webhook |
+| `GET /hooks/:id`, `PATCH /hooks/:id`, `DELETE /hooks/:id` | Get, update or delete a webhook |
+| `GET /hooks/:id/config`, `PATCH /hooks/:id/config` | Get or update the URL, format and secret |
+| `POST /hooks/:id/pings` | Send a `ping` event |
+| `POST /hooks/:id/tests` | Send the latest push again. Only for repositories. |
+| `GET /hooks/:id/deliveries` | List deliveries. Add `?state=failed` for the ones that failed. |
+| `GET /hooks/:id/deliveries/:delivery` | Get a delivery with the request and the response |
+| `POST /hooks/:id/deliveries/:delivery/attempts` | Send a delivery again |
+
 ### Notifications
 
 | Endpoint | Description |
@@ -493,6 +510,21 @@ curl https://git.example.com/api/v1/repos/ada/engine/rulesets \
   }'
 ```
 
+### Create a webhook
+
+```sh
+curl https://git.example.com/api/v1/repos/ada/engine/hooks \
+  --header "Authorization: Bearer gtp_..." \
+  --data '{
+    "events": ["push", "pull_request"],
+    "config": {
+      "url": "https://ci.example.com/webhook",
+      "content_type": "json",
+      "secret": "a long random text"
+    }
+  }'
+```
+
 ### Upload a file to a release
 
 Send the file as the request body:
@@ -512,10 +544,11 @@ curl "https://git.example.com/api/v1/repos/ada/engine/releases/12/assets?name=en
 | `account:write` | Read and update your profile, email addresses and keys |
 | `org:read` | View your organizations, their members and teams |
 | `org:write` | Invite people, and manage members and teams |
-| `org:admin` | Full access to your organizations, including settings, rules and deletion |
+| `org:admin` | Full access to your organizations, including settings, rules, webhooks and deletion |
 | `repo:read` | View and clone your private repositories and internal ones, read issues, watch repositories and manage your notifications |
 | `repo:write` | Push to repositories, change files, branches, issues and releases, open, review and merge pull requests, report status checks, write comments, and create new repositories |
-| `repo:admin` | Full access, including settings, rules, collaborators, deploy keys and deletion |
+| `repo:admin` | Full access, including settings, rules, webhooks, collaborators, deploy keys and deletion |
+| `server:admin` | Manage the server and its webhooks. Only administrators can use it. |
 
 A token never has more access than you do. All tokens can read public
 repositories.

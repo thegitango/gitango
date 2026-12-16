@@ -35,6 +35,7 @@ For administrators:
 * [Managing users](docs/admin/users.md)
 * [Managing organizations](docs/admin/organizations.md)
 * [Managing repositories](docs/admin/repositories.md)
+* [Webhooks for the server](docs/admin/webhooks.md)
 * [Monitoring](docs/admin/health.md)
 
 For users:
@@ -46,9 +47,13 @@ For users:
 * [Commits, branches and tags](docs/guide/history.md)
 * [Releases](docs/guide/releases.md)
 * [Issues](docs/guide/issues.md)
+* [Pull requests](docs/guide/pull-requests.md)
+* [Reviews](docs/guide/reviews.md)
+* [Rules](docs/guide/rules.md)
 * [Notifications](docs/guide/notifications.md)
 * [Clone and push](docs/guide/git.md)
 * [Large files](docs/guide/large-files.md)
+* [Webhooks](docs/guide/webhooks.md)
 * [Access tokens and the API](docs/guide/api.md)
 
 ## Development

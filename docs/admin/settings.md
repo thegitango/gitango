@@ -83,11 +83,11 @@ See [Git over SSH](ssh.md).
 
 ## Outgoing connections
 
-Gitango loads some files from other servers, such as images in a README.
+Gitango loads images in a README from other servers and sends events to webhooks.
 
 | Setting | Default | Description |
 | --- | --- | --- |
-| `outgoing.allowed_networks` | None | Private IP addresses or ranges that Gitango can connect to for these files, for example `10.0.0.0/8`. Other private addresses are blocked. |
+| `outgoing.allowed_networks` | None | Private IP addresses or ranges that images and webhooks can use, for example `10.0.0.0/8`. Other private addresses are blocked. |
 
 ## API
 

@@ -119,6 +119,11 @@ Add [rules](rules.md) to require reviews and status checks, or to block force
 pushes. In **Settings > General > Pull requests**, you can choose
 [how pull requests are merged](pull-requests.md#settings).
 
+## Connect other tools
+
+Add a [webhook](webhooks.md) in **Settings > Webhooks** to start builds or post
+messages in a chat app when something happens in the repository.
+
 ## Archive a repository
 
 Archive a repository that you no longer work on. It becomes read only for
