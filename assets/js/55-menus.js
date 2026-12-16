@@ -30,3 +30,26 @@ if (!CSS.supports('position-area', 'bottom')) {
     });
   }
 }
+
+// The arrow keys move through the options of a menu.
+document.addEventListener('keydown', (event) => {
+  const menu = event.target.closest?.('.menu[popover]');
+
+  if (
+    !menu ||
+    !['ArrowDown', 'ArrowUp'].includes(event.key) ||
+    event.defaultPrevented ||
+    event.target.matches('select, textarea, [type="date"], [type="radio"]')
+  ) {
+    return;
+  }
+
+  const options = [
+    ...menu.querySelectorAll('a, button, summary, input:not([type="hidden"])'),
+  ].filter((each) => each.checkVisibility() && !each.disabled);
+  const at = options.indexOf(event.target);
+  const next = options[at + (event.key === 'ArrowDown' ? 1 : -1)];
+
+  event.preventDefault();
+  next?.focus();
+});

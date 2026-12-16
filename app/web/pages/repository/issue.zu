@@ -1,0 +1,764 @@
+/**
+ * @module app.web.pages.repository.issue
+ *
+ * The page of an issue, and everything that can be done on it.
+ */
+
+import .. .. ..domain.comments
+import .. .. ..domain.issue_links
+import .. .. ..domain.issues
+import .. .. ..domain.notifications
+import .. .. ..domain.reactions
+import .. .. ..domain.repositories
+import .. .. ..domain.saved_replies
+import .. .. ..domain.texts
+import .. .. ..domain.triage
+import .. .. ..domain.watches
+import .. .. ..errors { Invalid, NotFound }
+import .. .. ..mail.messages
+import .. .. ..render.versions
+import .. .. ..words { read_number }
+import .. ..client
+import .. ..issue_fields
+import .. ..issue_rows
+import .. ..reacting
+import .. ..timelines
+import .. ..visit { MISSING, Redirect }
+import .common
+import .issues as list
+
+# How many people the sidebar shows as participants.
+var _MOST_PEOPLE = 20
+
+/**
+ * @param HttpServer server
+ * @param Site site
+ */
+def register(server, site) {
+  var home = '/:owner/:repo/issues/:number'
+
+  server.get(home, site.page(show))
+
+  for name, action in {
+    comments: comment,
+    edit,
+    labels: set_labels,
+    assignees: set_assignees,
+    milestone: set_milestone,
+    'due-date': set_due_date,
+    duplicate: close_as_duplicate,
+    'lock': set_lock,
+    pin: set_pin,
+    transfer,
+    delete,
+    subscription: set_subscription,
+    reactions: react,
+    tasks: set_task,
+    links: add_link,
+    'links/remove': remove_link,
+    'links/move': move_child,
+  } {
+    server.post('${home}/${name}', site.page(action))
+  }
+
+  server.get('${home}/edit', site.page(open_text))
+  server.get('${home}/source', site.page(show_source))
+  server.get('${home}/edits', site.page(show_versions))
+  server.post('${home}/edits/:version/delete', site.page(forget_version))
+
+  var one = '${home}/comments/:comment'
+
+  server.get('${one}/edit', site.page(open_text))
+  server.post('${one}/edit', site.page(edit_comment))
+  server.post('${one}/delete', site.page(delete_comment))
+  server.post('${one}/hide', site.page(hide_comment))
+  server.get('${one}/source', site.page(show_source))
+  server.get('${one}/edits', site.page(show_versions))
+  server.post('${one}/edits/:version/delete', site.page(forget_version))
+}
+
+# The issue in the address. Issues that were moved redirect to their new page.
+def _find(visit, rest) {
+  var number = visit.id('number')
+  var repository = list.place_of(
+    visit,
+    '/issues/${number}${rest == nil ? "" : rest}',
+  )
+
+  catch {
+    var issue = issues.numbered(visit.context(), repository, number)
+
+    if issue.kind == 'issue' {
+      return issue
+    }
+
+    raise Redirect(issue.path())
+  } as problem
+
+  if !instance_of(problem, NotFound) {
+    raise problem
+  }
+
+  var moved = issues.moved(visit.context(), repository, number)
+
+  if moved != nil {
+    raise Redirect(moved.path())
+  }
+
+  raise NotFound(MISSING)
+}
+
+# The comment in the address, or the issue if it's about its description.
+def _subject(visit, issue) {
+  var id = visit.param('comment')
+
+  if id == nil {
+    return issue
+  }
+
+  var found = comments.find(
+    visit.context(),
+    issue.repository,
+    read_number(id, 0),
+  )
+
+  if found.issue.id != issue.id {
+    raise NotFound(MISSING)
+  }
+
+  return found.comment
+}
+
+# The links for the sidebar. The child issues have their own list on the page.
+def _link_groups(links) {
+  return [
+    {
+      title: 'Parent',
+      kind: 'parent',
+      issues: links.above == nil ? [] : [links.above],
+    },
+    { title: 'Blocked by', kind: 'blocked_by', issues: links.blocked_by },
+    { title: 'Blocking', kind: 'blocking', issues: links.blocking },
+    {
+      title: 'Duplicate of',
+      kind: 'duplicate',
+      issues: links.duplicate_of == nil ? [] : [links.duplicate_of],
+    },
+
+    # The links of these are removed on their own pages.
+    { title: 'Duplicates', kind: nil, issues: links.duplicates },
+  ].filter(@(group) => !group.issues.is_empty())
+}
+
+# Shows the page. `given` has the values of a rejected form.
+def _show(visit, issue, given, wrong) {
+  var context = visit.context()
+  var repository = issue.repository
+  var rights = issues.rights(context, repository, issue)
+  var links = issue_links.of(context, issue)
+  var standing = watches.standing(context, issue)
+  var values = {
+    at: 'issues',
+    under: '#${issue.number}',
+    issue,
+    page: '/${repository.path()}/issues/${issue.number}',
+    rights,
+    given,
+    wrong,
+    row: issue_rows.described(visit, [issue])[0],
+    links,
+    link_groups: _link_groups(links),
+    is_assigned:
+        visit.viewer != nil and
+        issue.assignees.some(@(account) => account.id == visit.viewer.id),
+    can_react: rights.comment,
+    emoji: reactions.EMOJI,
+    hide_reasons: comments.HIDDEN,
+    lock_reasons: issues.LOCK_REASONS,
+    locked_as: issue.lock_reason == nil
+        ? nil
+        : issues.LOCK_REASONS[issue.lock_reason].lower(),
+    homes: rights.moderate ? issues.possible_homes(context, issue) : [],
+    participants: comments.participants(context, issue, _MOST_PEOPLE),
+    standing,
+    because: standing.is_on ? messages.REASONS[standing.reason] : nil,
+    replies: rights.comment ? saved_replies.all(context) : [],
+  }
+
+  if rights.triage {
+    values['choices'] = issue_fields.choices(context, repository, issue, {
+      labels: issue.labels.map(@(label) => label.name),
+      people: issue.assignees.map(@(account) => account.name),
+      milestone: issue.milestone == nil ? nil : issue.milestone.number,
+    })
+  }
+
+  values.extend(timelines.read(visit, issue, rights))
+  notifications.mark_seen(context, 'issue:${issue.id}')
+  common.show(visit, repository, 'issue.html', values)
+}
+
+/**
+ * Shows an issue.
+ */
+def show(visit) {
+  _show(visit, _find(visit), {}, {})
+}
+
+# Runs `action` and returns to the issue, or shows it with the problem.
+def _change(visit, action, done: ?string) {
+  visit.person()
+
+  var issue = _find(visit)
+
+  visit.attempt(
+    @{
+      var anchor = action(visit.context(), issue)
+
+      visit.go(issue.path() + (is_string(anchor) ? anchor : ''), done)
+    },
+    @(wrong) {
+      var given = {}
+
+      # Comments are kept, because they can be long.
+      for name, value in visit.form() {
+        given[name] = value
+      }
+
+      _show(visit, _find(visit), given, {
+        form: wrong.get('form', wrong.values()[0]),
+        body: wrong.get('body', nil),
+      })
+    },
+  )
+}
+
+/**
+ * Adds a comment. The other buttons of the form close or reopen the issue, which
+ * also works without a comment.
+ */
+def comment(visit) {
+  var form = visit.form()
+  var body = client.text_in(form, 'body')
+  var parts = form.get('then', '').split(':')
+  var next = parts.is_empty() ? '' : parts[0]
+  var reason = parts.length() > 1 ? parts[1] : nil
+
+  _change(visit, @(context, issue) {
+    if next == '' or !body.trim().is_empty() {
+      var added = comments.add(context, issue, {
+        body,
+        'then': next == '' ? nil : next,
+        reason,
+      })
+
+      return '#comment-${added.id}'
+    }
+
+    if next == 'close' {
+      issues.close(context, issue, reason)
+    } else {
+      issues.reopen(context, issue)
+    }
+  })
+}
+
+/**
+ * Closes the issue as a duplicate of another one.
+ */
+def close_as_duplicate(visit) {
+  var given = visit.form().get('original', '')
+
+  _change(visit, @(context, issue) {
+    issues.close(
+      context,
+      issue,
+      'duplicate',
+      issue_links.written_as(context, issue.repository, given),
+    )
+  })
+}
+
+/**
+ * Changes the title or the description. The title and the description have
+ * their own forms.
+ */
+def edit(visit) {
+  var form = visit.form()
+  var given = {}
+
+  if form.contains('title') {
+    given['title'] = form.title
+  }
+
+  if form.contains('body') {
+    given['body'] = client.text_in(form, 'body')
+  }
+
+  _change(visit, @(context, issue) => issues.edit(context, issue, given))
+}
+
+/**
+ * Shows the form to change the description or a comment. A script on the page of
+ * the issue shows it in place.
+ */
+def open_text(visit) {
+  visit.person()
+
+  var issue = _find(visit)
+  var subject = _subject(visit, issue)
+  var context = visit.context()
+  var rights = issues.rights(context, issue.repository, issue)
+
+  if !(subject == issue
+      ? rights.edit
+      : comments.rights_for(context, rights, subject).edit) {
+    raise NotFound(MISSING)
+  }
+
+  common.show(visit, issue.repository, 'edit-text.html', {
+    at: 'issues',
+    under: [
+      { title: '#${issue.number}', url: issue.path() },
+      { title: 'Edit', url: visit.request.path },
+    ],
+    issue,
+    body: subject.body,
+    is_comment: subject != issue,
+    comment_id: subject == issue ? nil : subject.id,
+    action: visit.request.path,
+  })
+}
+
+/**
+ * Changes a comment.
+ */
+def edit_comment(visit) {
+  var body = client.text_in(visit.form(), 'body')
+
+  _change(visit, @(context, issue) {
+    var found = _subject(visit, issue)
+
+    comments.edit(context, issue, found, { body })
+
+    return '#comment-${found.id}'
+  })
+}
+
+/**
+ * Deletes a comment.
+ */
+def delete_comment(visit) {
+  _change(visit, @(context, issue) {
+    comments.delete(context, issue, _subject(visit, issue))
+  }, 'Comment deleted.')
+}
+
+/**
+ * Hides a comment, or shows it again without a reason.
+ */
+def hide_comment(visit) {
+  var reason = visit.form().get('reason', '')
+
+  _change(visit, @(context, issue) {
+    var found = _subject(visit, issue)
+
+    comments.hide(context, issue, found, reason == '' ? nil : reason)
+
+    return '#comment-${found.id}'
+  })
+}
+
+/**
+ * Sends the Markdown of the description or a comment, to quote or copy it.
+ */
+def show_source(visit) {
+  var body = _subject(visit, _find(visit)).body
+
+  visit.response.text(body == nil ? '' : body)
+}
+
+# The lines of the first version, which has nothing to compare it with.
+def _unchanged(body) {
+  return body.is_empty()
+      ? []
+      : body.split('\n').map(@(text) {
+          return { kind: 'same', text }
+        })
+}
+
+/**
+ * Shows the earlier versions of a text.
+ */
+def show_versions(visit) {
+  var issue = _find(visit)
+  var subject = _subject(visit, issue)
+  var context = visit.context()
+  var all = texts.versions(context, subject)
+  var rights = issues.rights(context, issue.repository, issue)
+  var shown = all.map(@(version, index) {
+    var before = index == all.length() - 1 ? nil : all[index + 1]
+
+    return {
+      version,
+      is_first: before == nil,
+      lines: version.body == nil or (before != nil and before.body == nil)
+          ? nil
+          : before == nil
+          ? _unchanged(version.body)
+          : versions.compare(before.body, version.body),
+    }
+  })
+
+  common.show(visit, issue.repository, 'versions.html', {
+    at: 'issues',
+    under: [
+      { title: '#${issue.number}', url: issue.path() },
+      { title: 'Edit history', url: visit.request.path },
+    ],
+    issue,
+    is_comment: subject != issue,
+    back: issue.path() + (subject == issue ? '' : '#comment-${subject.id}'),
+    page: visit.request.path,
+    versions: shown,
+    can_delete:
+        visit.viewer != nil and
+        (subject == issue
+            ? rights.edit
+            : comments.rights_for(context, rights, subject).edit),
+  })
+}
+
+/**
+ * Deletes the text of an earlier version.
+ */
+def forget_version(visit) {
+  visit.person()
+
+  var issue = _find(visit)
+  var subject = _subject(visit, issue)
+  var context = visit.context()
+
+  if subject == issue {
+    issues.check(context, issue.repository, issue, 'edit')
+  } else {
+    comments.check(context, issue, subject, 'edit')
+  }
+
+  texts.forget_version(context, subject, visit.id('version'))
+  visit.go(
+    visit.request.path.replace('/\\/\\d+\\/delete$/', ''),
+    'Version deleted.',
+  )
+}
+
+/**
+ * Changes the labels.
+ */
+def set_labels(visit) {
+  var names = visit.ticked('labels')
+
+  _change(visit, @(context, issue) => triage.set_labels(context, issue, names))
+}
+
+/**
+ * Changes who is assigned.
+ */
+def set_assignees(visit) {
+  var names = visit.ticked('people')
+  var other = visit.form().get('other', '').trim()
+
+  if !other.is_empty() {
+    names += other.split('/[\\s,]+/')
+  }
+
+  _change(
+    visit,
+    @(context, issue) => triage.set_assignees(context, issue, names),
+  )
+}
+
+/**
+ * Changes the milestone.
+ */
+def set_milestone(visit) {
+  var number = read_number(visit.form().get('milestone', nil), 0)
+
+  _change(
+    visit,
+    @(context, issue) => triage.set_milestone(
+      context,
+      issue,
+      number == 0 ? nil : number,
+    ),
+  )
+}
+
+/**
+ * Changes the due date.
+ */
+def set_due_date(visit) {
+  var form = visit.form()
+  var day = form.contains('remove') ? '' : form.get('due_on', '').trim()
+
+  _change(
+    visit,
+    @(context, issue) => triage.set_due_date(
+      context,
+      issue,
+      day == '' ? nil : day,
+    ),
+  )
+}
+
+/**
+ * Locks or unlocks the conversation.
+ */
+def set_lock(visit) {
+  var form = visit.form()
+
+  _change(visit, @(context, issue) {
+    if form.contains('unlock') {
+      issues.unlock(context, issue)
+    } else {
+      var reason = form.get('reason', '')
+
+      issues.lock(context, issue, reason == '' ? nil : reason)
+    }
+  })
+}
+
+/**
+ * Pins or unpins the issue.
+ */
+def set_pin(visit) {
+  var is_on = !visit.form().contains('unpin')
+
+  _change(visit, @(context, issue) {
+    if is_on {
+      issues.pin(context, issue)
+    } else {
+      issues.unpin(context, issue)
+    }
+  }, is_on ? 'Issue pinned.' : 'Issue unpinned.')
+}
+
+/**
+ * Moves the issue to another repository.
+ */
+def transfer(visit) {
+  var id = read_number(visit.form().get('repository', nil), 0)
+
+  _change(visit, @(context, issue) {
+    var target = repositories.by_id(context, id)
+
+    if target == nil {
+      raise Invalid('Select a repository.')
+    }
+
+    issues.transfer(context, issue, target)
+  }, 'Issue transferred.')
+}
+
+/**
+ * Deletes the issue.
+ */
+def delete(visit) {
+  visit.person()
+
+  var issue = _find(visit)
+
+  issues.delete(visit.context(), issue)
+  visit.go(
+    '/${issue.repository.path()}/issues',
+    'Issue #${issue.number} deleted.',
+  )
+}
+
+/**
+ * Turns notifications about the issue on or off.
+ */
+def set_subscription(visit) {
+  var is_on = visit.form().get('state', '') == 'on'
+
+  _change(
+    visit,
+    @(context, issue) => watches.set_subscription(context, issue, is_on),
+  )
+}
+
+/**
+ * Adds or removes a reaction to the issue or one of its comments. Scripts get
+ * the new reactions as HTML.
+ */
+def react(visit) {
+  visit.person()
+
+  var issue = _find(visit)
+  var form = client.wants_json(visit.request)
+      ? visit.sent({ name: 'text', comment: 'text' })
+      : visit.form()
+  var id = form.get('comment', nil)
+  var subject = id == nil or id == ''
+      ? issue
+      : comments
+            .find(visit.context(), issue.repository, read_number(id, 0))
+            .comment
+
+  reacting.change(
+    visit,
+    issue.repository,
+    issue,
+    subject,
+    issue.path() + (subject == issue ? '' : '#comment-${subject.id}'),
+  )
+}
+
+/**
+ * Checks or unchecks a task, for the script on the page.
+ */
+def set_task(visit) {
+  visit.person()
+
+  var issue = _find(visit)
+  var sent = client.json_of(visit.request)
+  var position = sent.get('position', nil)
+  var is_done = sent.get('is_done', nil) == true
+  var id = sent.get('comment', nil)
+  var context = visit.context()
+
+  if !is_int(position) or position < 0 {
+    raise Invalid('Select a task.')
+  }
+
+  if id == nil {
+    issues.set_task(context, issue, position, is_done)
+  } else {
+    var found = comments.find(
+      context,
+      issue.repository,
+      read_number('${id}', 0),
+    )
+
+    comments.set_task(context, found.issue, found.comment, position, is_done)
+  }
+
+  visit.json({})
+}
+
+# Finds the other issue of a link by its ID in a form.
+def _linked(context, form, name) {
+  var issue = issues.by_id(context, read_number(form.get(name, nil), 0))
+
+  if issue == nil {
+    raise Invalid("This issue doesn't exist anymore.")
+  }
+
+  return issue
+}
+
+/**
+ * Links another issue: as a child, the parent, a blocker, or one that this issue
+ * blocks.
+ */
+def add_link(visit) {
+  var form = visit.form()
+  var kind = form.get('kind', '')
+
+  _change(visit, @(context, issue) {
+    var other = issue_links.written_as(
+      context,
+      issue.repository,
+      form.get('issue', ''),
+    )
+
+    using kind {
+      when 'child' {
+        issue_links.add_child(context, issue, other, form.contains('replace'))
+      }
+      when 'parent' {
+        issue_links.add_child(context, other, issue, true)
+      }
+      when 'blocked_by' {
+        issue_links.add_blocker(context, issue, other)
+      }
+      when 'blocking' {
+        issue_links.add_blocker(context, other, issue)
+      }
+      default {
+        raise Invalid('Select how the issues are related.')
+      }
+    }
+  })
+}
+
+/**
+ * Removes a link to another issue.
+ */
+def remove_link(visit) {
+  var form = visit.form()
+  var kind = form.get('kind', '')
+
+  _change(visit, @(context, issue) {
+    if kind == 'duplicate' {
+      issue_links.unmark_duplicate(context, issue)
+
+      return
+    }
+
+    var other = _linked(context, form, 'issue')
+
+    using kind {
+      when 'child' {
+        issue_links.remove_child(context, issue, other)
+      }
+      when 'parent' {
+        issue_links.remove_child(context, other, issue)
+      }
+      when 'blocked_by' {
+        issue_links.remove_blocker(context, issue, other)
+      }
+      when 'blocking' {
+        issue_links.remove_blocker(context, other, issue)
+      }
+      default {
+        raise Invalid('Select how the issues are related.')
+      }
+    }
+  })
+}
+
+/**
+ * Moves a child issue one position up or down.
+ */
+def move_child(visit) {
+  var form = visit.form()
+  var is_up = form.get('direction', '') == 'up'
+
+  _change(visit, @(context, issue) {
+    var child = _linked(context, form, 'issue')
+    var children = issue_links.of(context, issue).children
+    var position = -1
+
+    for index, each in children {
+      if each.id == child.id {
+        position = index
+      }
+    }
+
+    if position == -1 {
+      raise Invalid("This issue isn't a child anymore.")
+    }
+
+    var after = is_up ? position - 2 : position + 1
+
+    if after < children.length() {
+      issue_links.move_child(
+        context,
+        issue,
+        child,
+        after < 0 ? nil : children[after],
+      )
+    }
+  })
+}
