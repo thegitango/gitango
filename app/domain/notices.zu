@@ -37,6 +37,8 @@ var _REASONS = [
   'comment',
   'manual',
   'subscribed',
+  'approval',
+  'run_failed',
 ]
 
 # Changes that only people who follow the pull request are told about, and not
@@ -45,6 +47,9 @@ var _FOR_FOLLOWERS = ['pushed', 'dismissed']
 
 # How many lines of code an email shows above a comment.
 var _LINES = 5
+
+# How many jobs an email about a failed run names.
+var _MOST_JOBS = 10
 
 # How many accounts are told in one transaction.
 var _AT_ONCE = 100
@@ -442,6 +447,141 @@ def send_release(context, payload: dict) {
   )
 }
 
+/**
+ * The job that tells someone that a run that they started has failed.
+ *
+ * @param JobContext context
+ * @param dict payload: the `run`
+ */
+def send_failure(context, payload: dict) {
+  import .workflow_runs
+
+  var run = workflow_runs.by_id(context, payload.run)
+
+  # Someone may have started it again.
+  if run == nil or
+      !run.is_done() or
+      run.starter == nil or
+      !run.starter.is_person() {
+    return
+  }
+
+  var found = {}
+
+  _put(found, [run.starter.id], 'run_failed')
+  _send_run(
+    context,
+    run,
+    found,
+    'failed-${run.id}-${run.attempt}',
+    @() => _about_failure(context, run),
+  )
+}
+
+# Says what went wrong in a run.
+def _about_failure(context, run) {
+  import .workflow_runs
+
+  var place = run.head_branch == nil ? '' : ' on ${run.head_branch}'
+
+  if run.conclusion == 'startup_failure' {
+    var problem = run.problems == nil ? nil : run.problems.get(0)
+
+    return "${run.name} #${run.number} couldn't start${place}. " +
+        (problem == nil
+            ? run.note
+            : '${run.file}, line ${problem.line}: ${problem.message}')
+  }
+
+  var names = workflow_runs
+      .jobs_of(context, run)
+      .filter(@(job) => !job.is_call() and job.has_failed())
+      .map(@(job) => job.name)
+  var more = names.length() - _MOST_JOBS
+
+  return '${run.name} #${run.number} failed${place}.' +
+      (names.is_empty()
+          ? ''
+          : ' Failed jobs: ${", ".join(names.take(_MOST_JOBS))}' +
+                (more > 0 ? ' and ${more} more' : '') +
+                '.')
+}
+
+/**
+ * The job that asks people to review the deployments of a run.
+ *
+ * @param JobContext context
+ * @param dict payload: the `run` and the `environment`
+ */
+def send_review_request(context, payload: dict) {
+  import .environments
+  import .workflow_runs
+
+  var run = workflow_runs.by_id(context, payload.run)
+  var environment = environments.with_id(context, payload.environment)
+
+  if run == nil or run.is_done() or environment == nil {
+    return
+  }
+
+  var found = {}
+
+  for each in environments.reviewers(context, [environment])[environment.id] {
+    if each.account_id != nil {
+      _put(found, [each.account_id], 'approval')
+    } else {
+      _put(found, _members_of(context, [each.team_id]), 'approval')
+    }
+  }
+
+  if environment.prevents_self_review {
+    for id in [run.actor_id, run.starter_id] {
+      found.remove(id)
+    }
+  }
+
+  _send_run(
+    context,
+    run,
+    found,
+    'review-${run.id}-${run.attempt}-${environment.id}',
+    @() => 'A deployment to ${environment.name} is waiting for your review.',
+  )
+}
+
+# `describe` returns the sentence for the email.
+def _send_run(context, run, found, once, describe) {
+  var repository = repositories.by_id(context, run.repository_id)
+
+  if repository == nil {
+    return
+  }
+
+  _deliver(context, once, _allowed(context, repository, nil, found.keys()), {
+    actor: nil,
+    repository,
+    subject: 'run:${run.id}',
+    reasons: found,
+    columns: { run_id: run.id },
+    subscribe: nil,
+    write: @{
+      return messages.conversation(context.config, {
+        repository,
+        title: '${run.title} (${run.name} #${run.number})',
+        path: '/${repository.path()}${run.path()}',
+        text: nil,
+        html: nil,
+        line: describe(),
+        sender: nil,
+        id: '<${once}@${context.config.host()}>',
+        thread: nil,
+        can_reply: false,
+      })
+    },
+    token: ['workflows', repository.id],
+  })
+}
+
 # The part of the page that a notification opens.
 def _anchor_of(payload) {
   if payload.get('reply', nil) != nil {
@@ -516,6 +656,7 @@ def _notify(conn, account, given) {
     repository_id: given.repository.id,
     issue_id: nil,
     release_id: nil,
+    run_id: nil,
     comment_id: nil,
     anchor: nil,
     reason: given.reasons[account.id],
@@ -565,6 +706,8 @@ def _wants_mail(choices, reason, is_own) {
 
   return reason == 'subscribed'
       ? choices.mail_watching
+      : reason == 'run_failed' or reason == 'approval'
+      ? choices.mail_runs
       : choices.mail_participating
 }
 
@@ -577,6 +720,7 @@ var DEFAULTS = {
   mail_participating: true,
   mail_watching: true,
   mail_own: false,
+  mail_runs: true,
   watches_own: true,
 }
 
@@ -585,8 +729,7 @@ var DEFAULTS = {
  *
  * @param Context context
  * @param list ids: the IDs of accounts
- * @returns dict: `mail_participating`, `mail_watching`, `mail_own` and
- *    `watches_own` by the ID, for all of them
+ * @returns dict: the names in `DEFAULTS` by the ID, for all of them
  */
 def settings_of(context, ids: list) {
   var found = {}

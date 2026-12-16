@@ -62,6 +62,7 @@ email:
 | Issues and pull requests you take part in | When you opened it, commented, or were assigned, mentioned or asked for a review |
 | Repositories you watch | New issues, pull requests, comments and releases |
 | Your own activity | A copy of what you write yourself |
+| Workflow runs | A workflow run that you started fails, or a deployment is waiting for your review |
 
 Emails about the same issue belong to one conversation, so email apps show them
 together. Each email has a link to unsubscribe.
