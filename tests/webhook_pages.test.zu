@@ -1,0 +1,373 @@
+import json
+import test { * }
+
+import ..app.db
+import ..app.domain.collaborators
+import ..app.domain.edits
+import ..app.domain.organizations
+import ..app.domain.repositories
+import ..app.domain.webhooks
+import ._support.browser { Browser }
+import ._support.databases { TestDatabase, label, servers }
+import ._support.gitango { Gitango }
+import ._support.people { PASSWORD, make, visitor, with_mail }
+import ._support.receiver { Receiver }
+import ._support.work { finish_jobs }
+
+for each in servers() {
+  var server = each
+
+  describe('Webhook pages on ${label(server)}', @{
+    var database = nil
+    var gitango = nil
+    var receiver = nil
+    var conn = nil
+    var settings = nil
+    var by = nil
+    var acme = nil
+    var engine = nil
+    var pages = nil
+
+    before_all(@{
+      database = TestDatabase(server)
+      gitango = Gitango(
+        database.settings({ 'outgoing.allowed_networks': '127.0.0.0/8' }),
+      )
+      receiver = Receiver(database.folder())
+      conn = db.open(database.config())
+      settings = with_mail(database, {
+        url: gitango.url,
+        'outgoing.allowed_networks': ['127.0.0.0/8'],
+      })
+    })
+
+    after_all(@{
+      if receiver != nil {
+        receiver.stop()
+      }
+
+      if conn != nil {
+        conn.close()
+      }
+
+      if gitango != nil {
+        gitango.stop()
+      }
+
+      database.remove()
+    })
+
+    # Ada is an administrator and owns everything, and Ben can write.
+    before_each(@{
+      for table in [
+        'sessions',
+        'rate_limits',
+        'held_names',
+        'jobs',
+        'mails',
+        'webhooks',
+        'repositories',
+        'accounts',
+      ] {
+        conn.delete(table)
+      }
+
+      conn.delete('settings', { name: 'first.account' })
+
+      var context = visitor(conn, settings)
+
+      by = {}
+      pages = {}
+
+      for name in ['ada', 'ben'] {
+        by[name] = context.acting(make(context, name))
+      }
+
+      acme = organizations.create(by.ada, by.ada.actor, { name: 'acme' })
+      engine = repositories.create(by.ada, {
+        owner: acme,
+        name: 'engine',
+        visibility: 'public',
+        readme: true,
+      })
+      collaborators.put(by.ada, engine, by.ben.actor, 'write', by.ada.actor)
+      work()
+    })
+
+    after_each(@{
+      for browser in pages.values() {
+        browser.close()
+      }
+    })
+
+    def work() {
+      finish_jobs(conn, settings)
+    }
+
+    # The browser of a user, who signs in the first time.
+    def page_of(name) {
+      if !pages.contains(name) {
+        var browser = Browser(gitango.url)
+
+        browser.open('/sign-in')
+        browser.send('/sign-in', { login: name, password: PASSWORD })
+        pages[name] = browser
+      }
+
+      return pages[name]
+    }
+
+    # The values of the selected boxes of a list.
+    def checked(browser, name) {
+      return browser.document
+          .query_selector_all('input[name="${name}"]')
+          .filter(@(field) => field.has_attribute('checked'))
+          .map(@(field) => field.get_attribute('value'))
+    }
+
+    # The fields of a form that don't matter for a test.
+    def filled(more) {
+      var form = {
+        url: receiver.url + '/hook',
+        format: 'github',
+        content_type: 'json',
+        choice: 'push',
+        checks_certificate: '1',
+        is_active: '1',
+      }
+
+      form.extend(more)
+
+      return form
+    }
+
+    for each_place in ['repository', 'organization', 'server'] {
+      var kind = each_place
+
+      describe('of the ${kind}', @{
+        def home() {
+          return {
+            repository: '/acme/engine/settings/hooks',
+            organization: '/orgs/acme/settings/hooks',
+            server: '/admin/hooks',
+          }[kind]
+        }
+
+        def place() {
+          return { repository: engine, organization: acme, server: nil }[kind]
+        }
+
+        it('create, change and delete a webhook', @{
+          var page = page_of('ada')
+
+          page.open(home())
+          expect(page.text()).to_contain('No webhooks yet')
+          page.open('${home()}/new')
+          expect(checked(page, 'format')).to_be(['github'])
+          expect(checked(page, 'choice')).to_be(['push'])
+          page.send(
+            home(),
+            filled({
+              choice: 'some',
+              events: ['issues', 'push'],
+              secret: 'open sesame',
+            }),
+          )
+
+          var hook = webhooks.of(by.ada, place())[0]
+          var address = '${home()}/${hook.id}'
+
+          expect(page.path).to_be('${address}/deliveries')
+          expect(page.text()).to_contain('Webhook created.')
+          expect(hook.events).to_be(['push', 'issues'])
+          expect(hook.secret).to_be_defined()
+
+          page.open(address)
+          expect(checked(page, 'choice')).to_be(['some'])
+          expect(checked(page, 'events')).to_be(['push', 'issues'])
+          expect(page.text()).not.to_contain('open sesame')
+
+          # An empty secret stays the same.
+          page.send(address, filled({ choice: 'all', secret: '' }))
+          expect(page.text()).to_contain('Changes saved.')
+          hook = webhooks.find(by.ada, place(), hook.id)
+          expect(hook.events).to_be(['*'])
+          expect(hook.secret).to_be_defined()
+          page.send(address, {
+            remove_secret: '1',
+            checks_certificate: nil,
+            is_active: nil,
+          })
+          hook = webhooks.find(by.ada, place(), hook.id)
+          expect(hook.secret).to_be_nil()
+          expect([hook.is_active, hook.checks_certificate])
+              .to_equal([false, false])
+          expect(page.text()).to_contain('This webhook is disabled.')
+          page.open(home())
+          expect(page.text()).to_contain('Disabled')
+          expect(page.text()).to_contain('All events')
+          page.open(address)
+          page.send('${address}/delete')
+          expect(page.path).to_be(home())
+          expect(page.text()).to_contain('Webhook deleted.')
+          expect(page.open(address)).to_be(404)
+        })
+
+        it('show deliveries and send them again', @{
+          var page = page_of('ada')
+
+          page.open('${home()}/new')
+          page.send(home(), filled({}))
+          work()
+
+          var hook = webhooks.of(by.ada, place())[0]
+          var address = '${home()}/${hook.id}'
+
+          page.open('${address}/deliveries')
+          expect(page.text()).to_contain('1 delivery')
+          expect(page.text()).to_contain('200 OK')
+          page.open('${address}/deliveries?state=failed')
+          expect(page.text()).to_contain('No deliveries found')
+
+          var sent = webhooks.deliveries(by.ada, hook, {}).records[0]
+
+          page.open('${address}/deliveries/${sent.id}')
+          expect(page.text()).to_contain('X-GitHub-Event: ping')
+          expect(page.text()).to_contain('"hook_id"')
+          expect(page.text()).to_contain(sent.guid)
+          page.open('${address}/deliveries/${sent.id}/payload')
+          expect(json.decode(page.answer.body.to_string()).hook_id)
+              .to_be(hook.id)
+          page.open('${address}/deliveries/${sent.id}')
+          page.send('${address}/deliveries/${sent.id}')
+          expect(page.text()).to_contain('The event will be sent again.')
+          work()
+          page.open('${address}/deliveries')
+          expect(page.text()).to_contain('2 deliveries')
+          expect(page.text()).to_contain('Redelivery')
+          expect(page.open('${address}/deliveries/0')).to_be(404)
+        })
+
+        it('send a test event', @{
+          edits.commit(by.ada, engine, {
+            branch: 'main',
+            message: 'Add a file',
+            changes: [
+              { path: 'a.txt', content: 'one\n'.to_bytes() },
+            ],
+          })
+
+          var page = page_of('ada')
+          var hook = webhooks.create(by.ada, place(), {
+            url: receiver.url + '/status/404',
+            events: ['push'],
+          })
+
+          page.open('${home()}/${hook.id}')
+          page.send('${home()}/${hook.id}/test')
+          expect(page.text()).to_contain('Test event sent.')
+
+          # Other places have no latest push.
+          expect(webhooks.deliveries(by.ada, hook, {}).records[0].event)
+              .to_be(kind == 'repository' ? 'push' : 'ping')
+          work()
+          page.open('${home()}/${hook.id}/deliveries')
+          expect(page.text()).to_contain('404 Not Found')
+          page.open(home())
+          expect(page.text()).to_contain('Last delivery failed')
+        })
+
+        it('keep what was entered if something is wrong', @{
+          var page = page_of('ada')
+
+          page.open('${home()}/new')
+          expect(
+            page.send(
+              home(),
+              filled({ url: 'ftp://nowhere', choice: 'some', events: nil }),
+            ),
+          )
+              .to_be(422)
+          expect(page.text())
+              .to_contain('Enter a URL that starts with https:// or http://.')
+          expect(page.text()).to_contain('Select at least one event.')
+          expect(checked(page, 'choice')).to_be(['some'])
+          expect(
+            page.document
+                .query_selector('input[name="url"]')
+                .get_attribute('value'),
+          )
+              .to_be('ftp://nowhere')
+        })
+
+        it('are only for people who manage it', @{
+          var hook = webhooks.create(by.ada, place(), {
+            url: receiver.url + '/hook',
+          })
+          var ben = page_of('ben')
+
+          for path in ['', '/new', '/${hook.id}', '/${hook.id}/deliveries'] {
+            expect(ben.open(home() + path)).to_be(404)
+          }
+        })
+      })
+    }
+
+    it('only offer the events that a webhook can get', @{
+      var page = page_of('ada')
+      var offered = @(path) {
+        page.open(path)
+
+        return page.document
+            .query_selector_all('input[name="events"]')
+            .map(@(field) => field.get_attribute('value'))
+      }
+
+      expect(offered('/acme/engine/settings/hooks/new')).not
+          .to_contain('membership')
+      expect(offered('/orgs/acme/settings/hooks/new')).to_contain('membership')
+      expect(offered('/orgs/acme/settings/hooks/new')).not.to_contain('user')
+      expect(offered('/admin/hooks/new')).to_contain('user')
+    })
+
+    it('only show a webhook in its own place', @{
+      var hook = webhooks.create(by.ada, engine, {
+        url: receiver.url + '/hook',
+      })
+
+      expect(page_of('ada').open('/orgs/acme/settings/hooks/${hook.id}'))
+          .to_be(404)
+      expect(page_of('ada').open('/admin/hooks/${hook.id}')).to_be(404)
+    })
+
+    it('never show the password of a URL', @{
+      var hook = webhooks.create(by.ada, engine, {
+        url:
+            receiver.url.replace('http://', 'http://robot:sesame@', false) +
+            '/hook',
+      })
+      var page = page_of('ada')
+      var home = '/acme/engine/settings/hooks'
+
+      work()
+
+      var sent = webhooks.deliveries(by.ada, hook, {}).records[0]
+
+      for path in [
+        '',
+        '/${hook.id}',
+        '/${hook.id}/deliveries',
+        '/${hook.id}/deliveries/${sent.id}',
+        '/${hook.id}/deliveries/${sent.id}/payload',
+      ] {
+        expect(page.open(home + path)).to_be(200)
+        expect(page.answer.body.to_string()).not.to_contain('sesame')
+      }
+
+      # Saving the form doesn't remove it.
+      page.open('${home}/${hook.id}')
+      page.send('${home}/${hook.id}', filled({ url: hook.address() }))
+      expect(webhooks.find(by.ada, engine, hook.id).url).to_contain('sesame')
+    })
+  })
+}
