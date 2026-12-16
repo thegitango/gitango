@@ -1,0 +1,1734 @@
+/**
+ * @module app.actions.workflow
+ *
+ * Reads workflow files. They have the format of GitHub Actions.
+ *
+ * Mistakes don't stop the reading, so that all of them are found at once. A
+ * workflow with mistakes can't run.
+ */
+
+import yaml
+
+import ..errors { Invalid }
+import .cron { Schedule }
+import .event_names { EVENTS }
+import .expressions { ExpressionError, Template, condition }
+import .permissions { PERMISSIONS }
+import .positions { Positions }
+
+# The longest workflow file, in characters.
+var _LONGEST = 1048576
+
+# How many inputs a workflow can have.
+var _MOST_INPUTS = 25
+
+var _NAME = '/^[a-z_][a-z0-9_-]{0,99}$/i'
+
+# A variable or a secret.
+var _VARIABLE = '/^[a-z_][a-z0-9_]*$/i'
+
+var _SHARED = '/^(?:[.$]\\/(?:\\.github|\\.gitango)\\/workflows\\/[^\\/@]+\\.ya?ml|[\\w.-]+\\/[\\w.-]+\\/(?:\\.github|\\.gitango)\\/workflows\\/[^\\/@]+\\.ya?ml@\\S+)$/'
+
+# The contexts that are available in each place, as on GitHub.
+var _EVENT = ['github', 'inputs', 'vars']
+var _JOB = ['github', 'needs', 'strategy', 'matrix', 'vars', 'inputs']
+var _JOB_SECRET = _JOB + ['secrets']
+var _STEP_IF = _JOB + ['job', 'runner', 'env', 'steps']
+var _STEP = _STEP_IF + ['secrets']
+
+# In actions, the workflow decides about secrets.
+var _ACTION_STEP = [
+  'github',
+  'inputs',
+  'strategy',
+  'matrix',
+  'job',
+  'runner',
+  'env',
+  'steps',
+]
+var _CONTAINER_ENV = _JOB + ['job', 'runner', 'env', 'secrets']
+
+var _STATUS = ['success', 'failure', 'always', 'cancelled']
+
+var _KEYS = {
+  workflow: [
+    'name',
+    'description',
+    'run-name',
+    'on',
+    'permissions',
+    'env',
+    'defaults',
+    'concurrency',
+    'cache-mode',
+    'jobs',
+  ],
+  job: [
+    'name',
+    'permissions',
+    'needs',
+    'if',
+    'runs-on',
+    'environment',
+    'concurrency',
+    'outputs',
+    'env',
+    'defaults',
+    'steps',
+    'timeout-minutes',
+    'cancel-timeout-minutes',
+    'cache-mode',
+    'strategy',
+    'continue-on-error',
+    'container',
+    'services',
+    'uses',
+    'with',
+    'secrets',
+  ],
+
+  # The keys of a job that uses another workflow.
+  call: [
+    'name',
+    'permissions',
+    'needs',
+    'if',
+    'concurrency',
+    'cache-mode',
+    'strategy',
+    'uses',
+    'with',
+    'secrets',
+  ],
+  step: [
+    'id',
+    'name',
+    'if',
+    'uses',
+    'run',
+    'working-directory',
+    'shell',
+    'with',
+    'env',
+    'continue-on-error',
+    'timeout-minutes',
+    'background',
+  ],
+
+  # Steps that wait for others or stop one.
+  control: ['id', 'name', 'continue-on-error'],
+  container: ['image', 'credentials', 'env', 'ports', 'volumes', 'options'],
+}
+
+# How a job can use caches.
+var _CACHE_MODES = ['read', 'write', 'write-only', 'none']
+
+# The steps that don't run anything themselves.
+var _CONTROLS = ['wait', 'wait-all', 'cancel', 'parallel']
+
+/**
+ * The types of the inputs of a workflow that's started by hand.
+ *
+ * @type list
+ */
+var INPUT_TYPES = ['string', 'boolean', 'number', 'choice', 'environment']
+
+/**
+ * A workflow file.
+ */
+class Workflow {
+
+  /**
+   * The path in the repository.
+   * @type string
+   */
+  var path
+
+  /**
+   * The name, or the path if it has none.
+   * @type string
+   */
+  var name
+
+  /**
+   * The name of its runs, which can have expressions.
+   * @type ?string
+   */
+  var run_name
+
+  /**
+   * The events that start it, each with its settings: `types`, `branches`,
+   * `branches_ignore`, `tags`, `tags_ignore`, `paths`, `paths_ignore`,
+   * `workflows`, `inputs`, `outputs`, `secrets` and `schedules`.
+   * @type dict
+   */
+  var events
+
+  /**
+   * As in the file, or `nil`.
+   * @type ?any
+   */
+  var permissions
+
+  /**
+   * @type ?any
+   */
+  var env
+
+  /**
+   * The `shell` and `working_directory` of its commands.
+   * @type dict
+   */
+  var defaults
+
+  /**
+   * `group`, `cancels`, whether it stops a running one, and `queues`, whether
+   * more than one can wait. `nil` without a group.
+   * @type ?dict
+   */
+  var concurrency
+
+  /**
+   * How its jobs can use caches: `read`, `write`, `write-only`, `none`, or `nil`.
+   * @type ?string
+   */
+  var cache_mode
+
+  /**
+   * The jobs by ID. The keys in them have underscores instead of hyphens.
+   * @type dict
+   */
+  var jobs
+
+  /**
+   * The mistakes in the file, each with `line` and `message`.
+   * @type list
+   */
+  var problems
+
+  @new(path: string) {
+    self.path = path
+    self.name = path
+    self.events = {}
+    self.defaults = {}
+    self.jobs = {}
+    self.problems = []
+  }
+
+  /**
+   * @returns bool: whether it can run
+   */
+  is_valid() {
+    return self.problems.is_empty()
+  }
+}
+
+# Collects the mistakes while a file is read.
+class _Sheet {
+  var problems
+
+  var _positions
+
+  @new(positions) {
+    self.problems = []
+    self._positions = positions
+  }
+
+  add(path, message) {
+    self.problems.append({ line: self._positions.line_of(path), message })
+  }
+
+  # Whether a value is an object. An empty one counts as missing.
+  is_object(value, path, about) {
+    if value == nil {
+      return false
+    }
+
+    if !is_dict(value) {
+      self.add(path, '${about} must be an object.')
+
+      return false
+    }
+
+    return true
+  }
+
+  check_keys(value, path, allowed) {
+    for key in value.keys() {
+      if !allowed.contains(key) {
+        self.add(path + [key], 'Unknown key: ${key}')
+      }
+    }
+  }
+
+  # Reads text or a number as text.
+  text(value, path, about) {
+    if value == nil {
+      return nil
+    }
+
+    if is_list(value) or is_dict(value) {
+      self.add(path, '${about} must be text.')
+
+      return nil
+    }
+
+    return '${value}'
+  }
+
+  # Reads a list of texts. A single text counts as a list.
+  texts(value, path, about) {
+    if value == nil {
+      return nil
+    }
+
+    var all = is_list(value) ? value : [value]
+
+    if all.some(@(each) => each == nil or is_list(each) or is_dict(each)) {
+      self.add(path, '${about} must be a list of texts.')
+
+      return []
+    }
+
+    return all.map(@(each) => '${each}')
+  }
+
+  # Checks the expressions in a value, also in lists and objects.
+  check(value, path, contexts, functions) {
+    if is_string(value) and value.contains('\${{') {
+      catch {
+        for expression in Template(value).expressions() {
+          self._check_uses(expression, path, contexts, functions)
+        }
+      } as problem
+
+      if problem != nil {
+        self._report(problem, path)
+      }
+    } else if is_list(value) {
+      for i, each in value {
+        self.check(each, path + [i], contexts, functions)
+      }
+    } else if is_dict(value) {
+      for key, each in value {
+        self.check(each, path + [key], contexts, functions)
+      }
+    }
+  }
+
+  check_condition(value, path, contexts, functions) {
+    if value == nil {
+      return
+    }
+
+    if is_list(value) or is_dict(value) {
+      self.add(path, 'if must be an expression.')
+
+      return
+    }
+
+    catch {
+      self._check_uses(condition(value), path, contexts, functions)
+    } as problem
+
+    if problem != nil {
+      self._report(problem, path)
+    }
+  }
+
+  _report(problem, path) {
+    if !instance_of(problem, ExpressionError) {
+      raise problem
+    }
+
+    self.add(path, problem.message)
+  }
+
+  _check_uses(expression, path, contexts, functions) {
+    var uses = expression.uses()
+
+    for name in uses.contexts {
+      if !contexts.contains(name) {
+        self.add(
+          path,
+          _STEP.contains(name) or name == 'jobs'
+              ? "${name} isn't available here."
+              : 'Unknown value: ${name}',
+        )
+      }
+    }
+
+    for name in uses.functions {
+      if (_STATUS.contains(name) or name == 'hashfiles') and
+          !functions.contains(name) {
+        self.add(
+          path,
+          "${name == 'hashfiles' ? 'hashFiles' : name}() can't be used here.",
+        )
+      }
+    }
+  }
+
+  # Whether a value is a number or true, or an expression that can be one.
+  check_type(value, path, about, type) {
+    if value == nil or (is_string(value) and value.contains('\${{')) {
+      return
+    }
+
+    if type == 'number' ? !is_number(value) or value <= 0 : !is_bool(value) {
+      self.add(
+        path,
+        '${about} must be ${type == "number" ? "a number above 0" : "true or false"}.',
+      )
+    }
+  }
+}
+
+/**
+ * Collects the mistakes in the steps of an action.
+ *
+ * @param string text: the file
+ * @returns any: for `steps()`. It has the list `problems`.
+ */
+def sheet_for(text: string) {
+  return _Sheet(Positions(text))
+}
+
+# Whether a value is a single expression, which can result in anything.
+def _is_expression(value) {
+  return is_string(value) and value.trim().match('/^\\$\\{\\{.*\\}\\}$/s')
+}
+
+/**
+ * Reads a workflow file.
+ *
+ * @param string text
+ * @param string path
+ * @returns Workflow
+ */
+def read(text: string, path: string) {
+  var workflow = Workflow(path)
+
+  if text.length() > _LONGEST {
+    workflow.problems.append({ line: 1, message: 'This file is too large.' })
+
+    return workflow
+  }
+
+  var value = nil
+
+  catch {
+    value = yaml.parse(text)
+  } as problem
+
+  if problem != nil {
+    var line = instance_of(problem, yaml.YamlError) ? problem.line : 1
+
+    workflow.problems.append({
+      line: line.max(1),
+      message: 'Invalid YAML: ${problem.message}',
+    })
+
+    return workflow
+  }
+
+  if !is_dict(value) {
+    workflow.problems.append({
+      line: 1,
+      message: 'A workflow needs the keys on and jobs.',
+    })
+
+    return workflow
+  }
+
+  var positions = Positions(text)
+  var sheet = _Sheet(positions)
+
+  for each in positions.repeated {
+    sheet.problems.append({
+      line: each.line,
+      message: '${each.name} is already defined.',
+    })
+  }
+
+  sheet.check_keys(value, [], _KEYS.workflow)
+
+  var name = sheet.text(value.get('name', nil), ['name'], 'name')
+
+  if name != nil and !name.trim().is_empty() {
+    workflow.name = name.trim()
+  }
+
+  workflow.run_name = sheet.text(value.get('run-name', nil), [
+    'run-name',
+  ], 'run-name')
+  sheet.check(workflow.run_name, ['run-name'], _EVENT, [])
+  workflow.events = _events(sheet, value.get('on', nil))
+  workflow.permissions = _permissions(sheet, value.get('permissions', nil), [
+    'permissions',
+  ])
+  workflow.env = _env(
+    sheet,
+    value.get('env', nil),
+    ['env'],
+    _EVENT + ['secrets'],
+    [],
+  )
+  workflow.defaults = _defaults(sheet, value.get('defaults', nil), [
+    'defaults',
+  ], _EVENT)
+  workflow.concurrency = _concurrency(sheet, value.get('concurrency', nil), [
+    'concurrency',
+  ], _EVENT)
+  workflow.cache_mode = _cache_mode(sheet, value, [])
+  workflow.jobs = _jobs(sheet, value.get('jobs', nil))
+  workflow.problems = sheet.problems.sort(@(a, b) => a.line - b.line)
+
+  return workflow
+}
+
+def _events(sheet, given) {
+  var found = {}
+
+  if given == nil {
+    sheet.add([
+      'on',
+    ], 'on is missing. It lists the events that start the workflow.')
+
+    return found
+  }
+
+  if is_string(given) or is_list(given) {
+    for name in sheet.texts(given, ['on'], 'on') {
+      if EVENTS.contains(name) {
+        found[name] = {}
+      } else {
+        sheet.add(['on'], 'Unknown event: ${name}')
+      }
+    }
+
+    if found.contains('schedule') {
+      sheet.add(['on'], 'schedule needs a list with cron.')
+    }
+
+    return found
+  }
+
+  if !sheet.is_object(given, ['on'], 'on') {
+    return found
+  }
+
+  for name, settings in given {
+    var path = ['on', name]
+
+    if !EVENTS.contains(name) {
+      sheet.add(path, 'Unknown event: ${name}')
+    } else if name == 'schedule' {
+      found[name] = { schedules: _schedules(sheet, settings, path) }
+    } else if name == 'workflow_dispatch' {
+      found[name] = _by_hand(sheet, settings, path)
+    } else if name == 'workflow_call' {
+      found[name] = _called(sheet, settings, path)
+    } else {
+      found[name] = settings == nil ? {} : _event(sheet, name, settings, path)
+    }
+  }
+
+  return found
+}
+
+def _event(sheet, name, settings, path) {
+  var found = {}
+  var about = EVENTS[name]
+  var filters = about.get('filters', [])
+
+  if !sheet.is_object(settings, path, name) {
+    return found
+  }
+
+  sheet.check_keys(
+    settings,
+    path,
+    (about.contains('types') ? ['types'] : []) + filters,
+  )
+
+  if about.contains('types') and settings.contains('types') {
+    found['types'] = sheet.texts(settings['types'], path + ['types'], 'types')
+
+    if found['types'] == nil {
+      found.remove('types')
+    } else if !about.get('is_open', false) {
+      for type in found['types'] {
+        if !about.types.contains(type) {
+          sheet.add(path + ['types'], 'Unknown type for ${name}: ${type}')
+        }
+      }
+    }
+  }
+
+  for filter in filters {
+    var values = sheet.texts(settings.get(filter, nil), path + [filter], filter)
+
+    if values != nil {
+      found[filter.replace('-', '_', false)] = values
+    }
+  }
+
+  for filter in ['branches', 'tags', 'paths'] {
+    if found.contains(filter) {
+      if found.contains('${filter}_ignore') {
+        sheet.add(
+          path + ['${filter}-ignore'],
+          "${filter} and ${filter}-ignore can't be used together. Use ${filter} with patterns that start with !.",
+        )
+      }
+
+      if !found[filter].is_empty() and
+          found[filter].every(@(each) => each.starts_with('!')) {
+        sheet.add(
+          path + [filter],
+          '${filter} needs at least one pattern without !.',
+        )
+      }
+    }
+  }
+
+  if name == 'workflow_run' and found.get('workflows', []).is_empty() {
+    sheet.add(path, 'workflow_run needs a list of workflows.')
+  }
+
+  return found
+}
+
+def _schedules(sheet, given, path) {
+  var found = []
+
+  if !is_list(given) or given.is_empty() {
+    sheet.add(path, 'schedule needs a list with cron.')
+
+    return found
+  }
+
+  for i, each in given {
+    var place = path + [i]
+
+    if !is_dict(each) or !is_string(each.get('cron', nil)) {
+      sheet.add(place, 'Each schedule needs cron.')
+      continue
+    }
+
+    sheet.check_keys(each, place, ['cron', 'timezone'])
+
+    var zone = sheet.text(
+      each.get('timezone', nil),
+      place + ['timezone'],
+      'timezone',
+    )
+
+    if zone != nil {
+      import date
+
+      if !date.is_valid_timezone(zone) {
+        sheet.add(place + ['timezone'], 'Unknown time zone: ${zone}')
+        zone = nil
+      }
+    }
+
+    catch {
+      found.append({ cron: Schedule(each.cron).text, timezone: zone })
+    } as problem
+
+    if problem != nil {
+      sheet.add(place + ['cron'], problem.message)
+    }
+  }
+
+  return found
+}
+
+# The inputs of a workflow. Each has `type`, `description`, `is_required`,
+# `default` and `options`.
+def _inputs(sheet, given, path, types) {
+  var found = {}
+
+  if !sheet.is_object(given, path, 'inputs') {
+    return found
+  }
+
+  if given.length() > _MOST_INPUTS {
+    sheet.add(path, "A workflow can't have more than ${_MOST_INPUTS} inputs.")
+  }
+
+  for name, about in given {
+    var place = path + [name]
+
+    if !name.match(_NAME) {
+      sheet.add(place, 'Invalid name: ${name}')
+    }
+
+    var input = {
+      type: 'string',
+      description: nil,
+      is_required: false,
+      'default': nil,
+    }
+
+    found[name] = input
+
+    if !sheet.is_object(about, place, name) {
+      continue
+    }
+
+    sheet.check_keys(
+      about,
+      place,
+      ['description', 'required', 'default', 'type', 'deprecationMessage'] +
+          (types.contains('choice') ? ['options'] : []),
+    )
+    input.description = sheet.text(
+      about.get('description', nil),
+      place + ['description'],
+      'description',
+    )
+    sheet.check_type(
+      about.get('required', nil),
+      place + ['required'],
+      'required',
+      'boolean',
+    )
+    input.is_required = about.get('required', nil) == true
+
+    if about.contains('type') {
+      if types.contains(about['type']) {
+        input['type'] = about['type']
+      } else {
+        sheet.add(
+          place + ['type'],
+          'type must be one of these: ${", ".join(types)}',
+        )
+      }
+    } else if !types.contains('choice') {
+      sheet.add(place, 'type is missing: ${", ".join(types)}')
+    }
+
+    var usual = about.get('default', nil)
+
+    if usual != nil {
+      _check_default(sheet, input['type'], usual, place + ['default'])
+      input['default'] = usual
+    }
+
+    if input['type'] == 'choice' {
+      input['options'] = sheet.texts(
+        about.get('options', nil),
+        place + ['options'],
+        'options',
+      )
+
+      if input['options'] == nil or input['options'].is_empty() {
+        sheet.add(place, 'An input of the type choice needs options.')
+        input['options'] = []
+      } else if usual != nil and !input['options'].contains('${usual}') {
+        sheet.add(place + ['default'], 'default must be one of the options.')
+      }
+    }
+  }
+
+  return found
+}
+
+def _check_default(sheet, type, value, path) {
+  if is_string(value) and value.contains('\${{') {
+    sheet.check(value, path, _EVENT, [])
+
+    return
+  }
+
+  if is_list(value) or is_dict(value) {
+    sheet.add(path, 'default must be a single value.')
+  } else if type == 'boolean' and
+      !is_bool(value) and
+      value != 'true' and
+      value != 'false' {
+    sheet.add(path, 'default must be true or false.')
+  } else if type == 'number' and
+      !is_number(value) and
+      !'${value}'.match('/^-?\\d+(\\.\\d+)?$/') {
+    sheet.add(path, 'default must be a number.')
+  }
+}
+
+def _by_hand(sheet, given, path) {
+  if !sheet.is_object(given, path, 'workflow_dispatch') {
+    return { inputs: {} }
+  }
+
+  sheet.check_keys(given, path, ['inputs'])
+
+  return {
+    inputs: _inputs(
+      sheet,
+      given.get('inputs', nil),
+      path + ['inputs'],
+      INPUT_TYPES,
+    ),
+  }
+}
+
+def _called(sheet, given, path) {
+  var found = { inputs: {}, outputs: {}, secrets: {} }
+
+  if !sheet.is_object(given, path, 'workflow_call') {
+    return found
+  }
+
+  sheet.check_keys(given, path, ['inputs', 'outputs', 'secrets'])
+  found.inputs = _inputs(sheet, given.get('inputs', nil), path + ['inputs'], [
+    'boolean',
+    'number',
+    'string',
+  ])
+
+  var outputs = given.get('outputs', nil)
+
+  if sheet.is_object(outputs, path + ['outputs'], 'outputs') {
+    for name, about in outputs {
+      var place = path + ['outputs', name]
+
+      if !is_dict(about) or !about.contains('value') {
+        sheet.add(place, 'An output needs a value.')
+        continue
+      }
+
+      sheet.check_keys(about, place, ['description', 'value'])
+      sheet.check(about['value'], place + ['value'], [
+        'github',
+        'jobs',
+        'vars',
+        'inputs',
+      ], [])
+      found.outputs[name] = about['value']
+    }
+  }
+
+  var secrets = given.get('secrets', nil)
+
+  if sheet.is_object(secrets, path + ['secrets'], 'secrets') {
+    for name, about in secrets {
+      var place = path + ['secrets', name]
+      var is_needed = false
+
+      if sheet.is_object(about, place, name) {
+        sheet.check_keys(about, place, ['description', 'required'])
+        is_needed = about.get('required', nil) == true
+      }
+
+      found.secrets[name] = { is_required: is_needed }
+    }
+  }
+
+  return found
+}
+
+def _permissions(sheet, given, path) {
+  if given == nil {
+    return nil
+  }
+
+  if is_string(given) {
+    if given != 'read-all' and given != 'write-all' {
+      sheet.add(path, 'permissions must be read-all, write-all or an object.')
+    }
+
+    return given
+  }
+
+  if !sheet.is_object(given, path, 'permissions') {
+    return nil
+  }
+
+  for name, access in given {
+    if !PERMISSIONS.contains(name) {
+      sheet.add(path + [name], 'Unknown permission: ${name}')
+    } else if !(name == 'id-token'
+        ? ['write', 'none']
+        : ['read', 'write', 'none'])
+        .contains(access) {
+      sheet.add(
+        path + [name],
+        '${name} must be ${name == "id-token" ? "write or none" : "read, write or none"}.',
+      )
+    }
+  }
+
+  return given
+}
+
+def _env(sheet, given, path, contexts, functions) {
+  if given == nil {
+    return nil
+  }
+
+  if _is_expression(given) {
+    sheet.check(given, path, contexts, functions)
+
+    return given
+  }
+
+  if !sheet.is_object(given, path, 'env') {
+    return nil
+  }
+
+  for name, value in given {
+    if is_list(value) or is_dict(value) {
+      sheet.add(path + [name], '${name} must be a single value.')
+    }
+  }
+
+  sheet.check(given, path, contexts, functions)
+
+  return given
+}
+
+def _defaults(sheet, given, path, contexts) {
+  var found = {}
+
+  if !sheet.is_object(given, path, 'defaults') {
+    return found
+  }
+
+  sheet.check_keys(given, path, ['run'])
+
+  var run = given.get('run', nil)
+
+  if sheet.is_object(run, path + ['run'], 'run') {
+    sheet.check_keys(run, path + ['run'], ['shell', 'working-directory'])
+    sheet.check(run, path + ['run'], contexts, [])
+    found = {
+      shell: sheet.text(
+        run.get('shell', nil),
+        path + ['run', 'shell'],
+        'shell',
+      ),
+      working_directory: sheet.text(
+        run.get('working-directory', nil),
+        path + ['run', 'working-directory'],
+        'working-directory',
+      ),
+    }
+  }
+
+  return found
+}
+
+def _concurrency(sheet, given, path, contexts) {
+  if given == nil {
+    return nil
+  }
+
+  sheet.check(given, path, contexts, [])
+
+  if !is_dict(given) {
+    return {
+      group: sheet.text(given, path, 'concurrency'),
+      cancels: false,
+      queues: false,
+    }
+  }
+
+  sheet.check_keys(given, path, ['group', 'cancel-in-progress', 'queue'])
+
+  var group = sheet.text(given.get('group', nil), path + ['group'], 'group')
+  var cancels = given.get('cancel-in-progress', nil)
+
+  if group == nil {
+    sheet.add(path, 'concurrency needs a group.')
+  }
+
+  sheet.check_type(
+    cancels,
+    path + ['cancel-in-progress'],
+    'cancel-in-progress',
+    'boolean',
+  )
+
+  var queue = given.get('queue', nil)
+
+  if queue != nil and queue != 'single' and queue != 'max' {
+    sheet.add(path + ['queue'], 'queue must be single or max.')
+  } else if queue == 'max' and cancels == true {
+    sheet.add(
+      path + ['queue'],
+      "queue: max and cancel-in-progress: true can't be used together.",
+    )
+  }
+
+  return {
+    group,
+    cancels: cancels == nil ? false : cancels,
+    queues: queue == 'max',
+  }
+}
+
+def _cache_mode(sheet, given, path) {
+  var mode = given.get('cache-mode', nil)
+
+  if mode != nil and !_CACHE_MODES.contains(mode) {
+    sheet.add(
+      path + ['cache-mode'],
+      'cache-mode must be one of these: ${", ".join(_CACHE_MODES)}',
+    )
+
+    return nil
+  }
+
+  return mode
+}
+
+def _jobs(sheet, given) {
+  var found = {}
+
+  if given == nil {
+    sheet.add(['jobs'], 'jobs is missing.')
+
+    return found
+  }
+
+  if !sheet.is_object(given, ['jobs'], 'jobs') {
+    return found
+  }
+
+  if given.is_empty() {
+    sheet.add(['jobs'], 'A workflow needs at least one job.')
+  }
+
+  for name, about in given {
+    var path = ['jobs', name]
+
+    if !name.match(_NAME) {
+      sheet.add(
+        path,
+        'Invalid job ID: ${name}. Start with a letter or _, and use letters, digits, - and _.',
+      )
+    }
+
+    if !is_dict(about) {
+      sheet.add(path, '${name} must be an object.')
+      continue
+    }
+
+    found[name] = about.contains('uses')
+        ? _call(sheet, about, path)
+        : _job(sheet, about, path)
+  }
+
+  _check_order(sheet, found, given)
+
+  return found
+}
+
+# The keys that all jobs have.
+def _common(sheet, about, path) {
+  var needs = sheet.texts(about.get('needs', nil), path + ['needs'], 'needs')
+  var found = {
+    name: sheet.text(about.get('name', nil), path + ['name'], 'name'),
+    needs: needs == nil ? [] : needs.unique(),
+    'if': about.get('if', nil),
+    permissions: _permissions(
+      sheet,
+      about.get('permissions', nil),
+      path + ['permissions'],
+    ),
+    concurrency: _concurrency(
+      sheet,
+      about.get('concurrency', nil),
+      path + ['concurrency'],
+      _JOB,
+    ),
+    strategy: _strategy(sheet, about.get('strategy', nil), path + ['strategy']),
+    cache_mode: _cache_mode(sheet, about, path),
+  }
+
+  sheet.check(found.name, path + ['name'], _JOB, [])
+  sheet.check_condition(about.get('if', nil), path + ['if'], [
+    'github',
+    'needs',
+    'vars',
+    'inputs',
+  ], _STATUS)
+
+  return found
+}
+
+# A job that runs another workflow.
+def _call(sheet, about, path) {
+  var found = _common(sheet, about, path)
+  var uses = sheet.text(about.get('uses', nil), path + ['uses'], 'uses')
+  var given = about.get('with', nil)
+  var secrets = about.get('secrets', nil)
+
+  sheet.check_keys(about, path, _KEYS.call)
+
+  if uses == nil or !uses.match(_SHARED) {
+    sheet.add(
+      path + ['uses'],
+      'uses must be a workflow, such as ./.github/workflows/test.yml or owner/repository/.github/workflows/test.yml@main.',
+    )
+  }
+
+  found['uses'] = uses
+  found['with'] = sheet.is_object(given, path + ['with'], 'with') ? given : {}
+  found['secrets'] = {}
+  sheet.check(found['with'], path + ['with'], _JOB, [])
+
+  if secrets == 'inherit' {
+    found['secrets'] = secrets
+  } else if sheet.is_object(secrets, path + ['secrets'], 'secrets') {
+    found['secrets'] = secrets
+    sheet.check(secrets, path + ['secrets'], _JOB_SECRET, [])
+  }
+
+  return found
+}
+
+def _job(sheet, about, path) {
+  var found = _common(sheet, about, path)
+  var runs_on = about.get('runs-on', nil)
+
+  sheet.check_keys(about, path, _KEYS.job)
+
+  for key in ['with', 'secrets'] {
+    if about.contains(key) {
+      sheet.add(path + [key], '${key} is only for jobs with uses.')
+    }
+  }
+
+  if runs_on == nil {
+    sheet.add(path, 'runs-on is missing.')
+  } else if is_dict(runs_on) {
+    sheet.check_keys(runs_on, path + ['runs-on'], ['group', 'labels'])
+  } else {
+    sheet.texts(runs_on, path + ['runs-on'], 'runs-on')
+  }
+
+  sheet.check(runs_on, path + ['runs-on'], _JOB, [])
+
+  for key in ['timeout-minutes', 'cancel-timeout-minutes'] {
+    sheet.check_type(about.get(key, nil), path + [key], key, 'number')
+    sheet.check(about.get(key, nil), path + [key], _JOB, [])
+  }
+
+  sheet.check_type(
+    about.get('continue-on-error', nil),
+    path + ['continue-on-error'],
+    'continue-on-error',
+    'boolean',
+  )
+  sheet.check(
+    about.get('continue-on-error', nil),
+    path + ['continue-on-error'],
+    _JOB,
+    [],
+  )
+
+  found.extend({
+    runs_on,
+    timeout_minutes: about.get('timeout-minutes', nil),
+    cancel_timeout_minutes: about.get('cancel-timeout-minutes', nil),
+    continue_on_error: about.get('continue-on-error', nil),
+    environment: _environment(
+      sheet,
+      about.get('environment', nil),
+      path + ['environment'],
+    ),
+    outputs: _outputs(sheet, about.get('outputs', nil), path + ['outputs']),
+    env: _env(sheet, about.get('env', nil), path + ['env'], _JOB_SECRET, []),
+    defaults: _defaults(
+      sheet,
+      about.get('defaults', nil),
+      path + ['defaults'],
+      _JOB + ['env'],
+    ),
+    container: _container(
+      sheet,
+      about.get('container', nil),
+      path + ['container'],
+      true,
+    ),
+    services: _services(sheet, about.get('services', nil), path + ['services']),
+    steps: _steps(sheet, about.get('steps', nil), path),
+  })
+
+  return found
+}
+
+def _environment(sheet, given, path) {
+  if given == nil {
+    return nil
+  }
+
+  if !is_dict(given) {
+    sheet.check(given, path, _JOB, [])
+
+    return {
+      name: sheet.text(given, path, 'environment'),
+      url: nil,
+      deploys: true,
+    }
+  }
+
+  sheet.check_keys(given, path, ['name', 'url', 'deployment'])
+  sheet.check(given.get('name', nil), path + ['name'], _JOB, [])
+  sheet.check(given.get('url', nil), path + ['url'], _STEP_IF, [])
+  sheet.check_type(
+    given.get('deployment', nil),
+    path + ['deployment'],
+    'deployment',
+    'boolean',
+  )
+
+  if given.get('name', nil) == nil {
+    sheet.add(path, 'environment needs a name.')
+  }
+
+  return {
+    name: sheet.text(given.get('name', nil), path + ['name'], 'name'),
+    url: sheet.text(given.get('url', nil), path + ['url'], 'url'),
+    deploys: given.get('deployment', nil) != false,
+  }
+}
+
+def _outputs(sheet, given, path) {
+  if !sheet.is_object(given, path, 'outputs') {
+    return {}
+  }
+
+  for name in given.keys() {
+    if !name.match(_NAME) {
+      sheet.add(path + [name], 'Invalid name: ${name}')
+    }
+  }
+
+  sheet.check(given, path, _STEP, [])
+
+  return given
+}
+
+def _strategy(sheet, given, path) {
+  if !sheet.is_object(given, path, 'strategy') {
+    return nil
+  }
+
+  var allowed = ['github', 'needs', 'vars', 'inputs']
+  var matrix = given.get('matrix', nil)
+
+  sheet.check_keys(given, path, ['matrix', 'fail-fast', 'max-parallel'])
+  sheet.check(given, path, allowed, [])
+  sheet.check_type(
+    given.get('fail-fast', nil),
+    path + ['fail-fast'],
+    'fail-fast',
+    'boolean',
+  )
+  sheet.check_type(
+    given.get('max-parallel', nil),
+    path + ['max-parallel'],
+    'max-parallel',
+    'number',
+  )
+
+  if matrix != nil and !_is_expression(matrix) {
+    _check_matrix(sheet, matrix, path + ['matrix'])
+  }
+
+  return {
+    matrix,
+    fail_fast: given.get('fail-fast', nil),
+    max_parallel: given.get('max-parallel', nil),
+  }
+}
+
+def _check_matrix(sheet, matrix, path) {
+  if !sheet.is_object(matrix, path, 'matrix') {
+    return
+  }
+
+  if matrix.is_empty() {
+    sheet.add(path, 'The matrix is empty.')
+  }
+
+  var is_fixed = true
+
+  for name, value in matrix {
+    if _is_expression(value) {
+      is_fixed = false
+      continue
+    }
+
+    if !is_list(value) {
+      sheet.add(path + [name], '${name} must be a list.')
+      is_fixed = false
+    } else if value.some(@(each) => is_string(each) and each.contains('\${{')) {
+      is_fixed = false
+    } else if (name == 'include' or name == 'exclude') and
+        !value.every(@(each) => is_dict(each)) {
+      sheet.add(path + [name], '${name} must be a list of objects.')
+      is_fixed = false
+    }
+  }
+
+  if is_fixed {
+    import .matrix as matrices
+
+    catch {
+      matrices.combinations(matrix)
+    } as problem
+
+    if problem != nil {
+      if !instance_of(problem, Invalid) {
+        raise problem
+      }
+
+      sheet.add(path, problem.message)
+    }
+  }
+}
+
+def _container(sheet, given, path, can_be_empty) {
+  if given == nil or given == '' {
+    return nil
+  }
+
+  if !is_dict(given) {
+    sheet.check(given, path, _JOB, [])
+
+    return { image: sheet.text(given, path, 'container') }
+  }
+
+  sheet.check_keys(
+    given,
+    path,
+    _KEYS.container + (can_be_empty ? [] : ['command', 'entrypoint']),
+  )
+
+  if given.get('image', nil) == nil {
+    sheet.add(path, 'image is missing.')
+  }
+
+  for key in ['image', 'ports', 'volumes', 'options'] {
+    sheet.check(given.get(key, nil), path + [key], _JOB, [])
+  }
+
+  _env(sheet, given.get('env', nil), path + ['env'], _CONTAINER_ENV, [])
+
+  var credentials = given.get('credentials', nil)
+
+  if sheet.is_object(credentials, path + ['credentials'], 'credentials') {
+    sheet.check_keys(credentials, path + ['credentials'], [
+      'username',
+      'password',
+    ])
+    sheet.check(
+      credentials,
+      path + ['credentials'],
+      _JOB + ['env', 'secrets'],
+      [],
+    )
+  }
+
+  return {
+    image: sheet.text(given.get('image', nil), path + ['image'], 'image'),
+    credentials,
+    env: given.get('env', nil),
+    ports: sheet.texts(given.get('ports', nil), path + ['ports'], 'ports'),
+    volumes: sheet.texts(
+      given.get('volumes', nil),
+      path + ['volumes'],
+      'volumes',
+    ),
+    options: sheet.text(
+      given.get('options', nil),
+      path + ['options'],
+      'options',
+    ),
+    command: sheet.text(
+      given.get('command', nil),
+      path + ['command'],
+      'command',
+    ),
+    entrypoint: sheet.text(
+      given.get('entrypoint', nil),
+      path + ['entrypoint'],
+      'entrypoint',
+    ),
+  }
+}
+
+def _services(sheet, given, path) {
+  var found = {}
+
+  if !sheet.is_object(given, path, 'services') {
+    return found
+  }
+
+  for name, about in given {
+    if !name.match(_NAME) {
+      sheet.add(path + [name], 'Invalid name: ${name}')
+    }
+
+    if about == nil {
+      sheet.add(path + [name], 'image is missing.')
+      continue
+    }
+
+    found[name] = _container(sheet, about, path + [name], false)
+  }
+
+  return found
+}
+
+def _steps(sheet, given, path) {
+  if given == nil {
+    sheet.add(path, 'steps is missing.')
+
+    return []
+  }
+
+  if !is_list(given) or given.is_empty() {
+    sheet.add(path + ['steps'], 'steps must be a list with at least one step.')
+
+    return []
+  }
+
+  return steps(sheet, given, path + ['steps'], false)
+}
+
+/**
+ * Reads steps. Composite actions have them too.
+ *
+ * Each step has a `kind`: `run`, `uses`, `wait`, which waits for the steps at the
+ * positions in `targets`, or `cancel`, which stops the one in `targets`. Steps in
+ * the background have `is_background`.
+ *
+ * @param any sheet: collects the mistakes
+ * @param list given
+ * @param list path: where they are in the file
+ * @param bool is_action: whether they're in an action
+ * @returns list
+ */
+def steps(sheet, given: list, path: list, is_action: bool) {
+  var found = []
+
+  for i, about in given {
+    var place = path + [i]
+
+    if !is_dict(about) {
+      sheet.add(place, 'A step must be an object.')
+      continue
+    }
+
+    var controls = _CONTROLS.filter(@(key) => about.contains(key))
+
+    if controls.is_empty() {
+      found.append(_step(sheet, about, place, is_action, found))
+    } else if is_action {
+      sheet.add(
+        place + [controls[0]],
+        "${controls[0]} can't be used in an action.",
+      )
+    } else {
+      _add_control(sheet, about, controls[0], place, found)
+    }
+  }
+
+  return found
+}
+
+# Adds a step that waits for others or stops one. The steps in `parallel` run in
+# the background, and the rest waits for all of them.
+def _add_control(sheet, about, kind, place, found) {
+  if kind == 'parallel' {
+    sheet.check_keys(about, place, ['parallel'])
+
+    var all = about['parallel']
+
+    if !is_list(all) or all.is_empty() {
+      sheet.add(
+        place + ['parallel'],
+        'parallel must be a list with at least one step.',
+      )
+
+      return
+    }
+
+    var targets = []
+
+    for i, each in all {
+      var position = place + ['parallel', i]
+
+      if !is_dict(each) {
+        sheet.add(position, 'A step must be an object.')
+      } else if _CONTROLS.some(@(key) => each.contains(key)) {
+        sheet.add(position, "This step can't be used in parallel.")
+      } else {
+        var step = _step(sheet, each, position, false, found)
+
+        step.is_background = true
+        targets.append(found.length())
+        found.append(step)
+      }
+    }
+
+    found.append({ kind: 'wait', id: nil, name: nil, targets })
+
+    return
+  }
+
+  sheet.check_keys(about, place, _KEYS.control + [kind])
+  sheet.check(about.get('name', nil), place + ['name'], _STEP, ['hashfiles'])
+  sheet.check_type(
+    about.get('continue-on-error', nil),
+    place + ['continue-on-error'],
+    'continue-on-error',
+    'boolean',
+  )
+
+  var targets = []
+
+  if kind == 'wait-all' {
+    for i, step in found {
+      if step.get('is_background', false) {
+        targets.append(i)
+      }
+    }
+  } else {
+    var names = sheet.texts(about[kind], place + [kind], kind)
+
+    if names == nil or
+        names.is_empty() or
+        (kind == 'cancel' and names.length() > 1) {
+      sheet.add(
+        place + [kind],
+        '${kind} needs the ID of a step in the background.',
+      )
+      names = []
+    }
+
+    for name in names {
+      var position = -1
+
+      for i, step in found {
+        if step.id != nil and
+            step.id.lower() == name.lower() and
+            step.get('is_background', false) {
+          position = i
+        }
+      }
+
+      if position == -1 {
+        sheet.add(
+          place + [kind],
+          "No earlier step in the background has the ID ${name}.",
+        )
+      } else {
+        targets.append(position)
+      }
+    }
+  }
+
+  found.append({
+    kind: kind == 'cancel' ? 'cancel' : 'wait',
+    id: _step_id(sheet, about, place, found),
+    name: sheet.text(about.get('name', nil), place + ['name'], 'name'),
+    targets,
+    continue_on_error: about.get('continue-on-error', nil),
+  })
+}
+
+def _step_id(sheet, about, place, found) {
+  var id = sheet.text(about.get('id', nil), place + ['id'], 'id')
+
+  if id == nil {
+    return nil
+  }
+
+  if !id.match(_NAME) {
+    sheet.add(place + ['id'], 'Invalid ID: ${id}')
+  } else if found.some(
+    @(step) => step.id != nil and step.id.lower() == id.lower(),
+  ) {
+    sheet.add(place + ['id'], 'Another step has the ID ${id}.')
+  }
+
+  return id
+}
+
+def _step(sheet, about, place, is_action, found) {
+  var contexts = is_action ? _ACTION_STEP : _STEP
+  var uses = sheet.text(about.get('uses', nil), place + ['uses'], 'uses')
+  var run = sheet.text(about.get('run', nil), place + ['run'], 'run')
+
+  sheet.check_keys(about, place, _KEYS.step)
+
+  if uses == nil and run == nil {
+    sheet.add(place, 'A step needs uses or run.')
+  } else if uses != nil and run != nil {
+    sheet.add(place, "A step can't have both uses and run.")
+  } else if uses != nil {
+    _check_action(sheet, uses, place + ['uses'])
+
+    for key in ['shell', 'working-directory'] {
+      if about.contains(key) {
+        sheet.add(place + [key], '${key} is only for steps with run.')
+      }
+    }
+  } else if about.contains('with') {
+    sheet.add(place + ['with'], 'with is only for steps with uses.')
+  }
+
+  if is_action {
+    if run != nil and about.get('shell', nil) == nil {
+      sheet.add(place, 'shell is missing. Steps with run need it in actions.')
+    }
+
+    if about.contains('background') {
+      sheet.add(
+        place + ['background'],
+        "background can't be used in an action.",
+      )
+    }
+  }
+
+  for key in ['name', 'run', 'shell', 'working-directory', 'with'] {
+    sheet.check(about.get(key, nil), place + [key], contexts, ['hashfiles'])
+  }
+
+  sheet.check_condition(
+    about.get('if', nil),
+    place + ['if'],
+    is_action ? contexts : _STEP_IF,
+    _STATUS + ['hashfiles'],
+  )
+
+  var given = about.get('with', nil)
+
+  if sheet.is_object(given, place + ['with'], 'with') {
+    for name, value in given {
+      if is_list(value) or is_dict(value) {
+        sheet.add(place + ['with', name], '${name} must be a single value.')
+      }
+    }
+  }
+
+  for key, type in {
+    'timeout-minutes': 'number',
+    'continue-on-error': 'boolean',
+  } {
+    sheet.check_type(about.get(key, nil), place + [key], key, type)
+    sheet.check(about.get(key, nil), place + [key], contexts, ['hashfiles'])
+  }
+
+  if about.contains('background') and !is_bool(about['background']) {
+    sheet.add(place + ['background'], 'background must be true or false.')
+  }
+
+  return {
+    kind: uses == nil ? 'run' : 'uses',
+    id: _step_id(sheet, about, place, found),
+    name: sheet.text(about.get('name', nil), place + ['name'], 'name'),
+    'if': about.get('if', nil),
+    uses,
+    run,
+    'with': is_dict(given) ? given : {},
+    env: _env(sheet, about.get('env', nil), place + ['env'], contexts, [
+      'hashfiles',
+    ]),
+    shell: sheet.text(about.get('shell', nil), place + ['shell'], 'shell'),
+    working_directory: sheet.text(
+      about.get('working-directory', nil),
+      place + ['working-directory'],
+      'working-directory',
+    ),
+    timeout_minutes: about.get('timeout-minutes', nil),
+    continue_on_error: about.get('continue-on-error', nil),
+    is_background: about.get('background', nil) == true,
+  }
+}
+
+def _check_action(sheet, uses, path) {
+  if uses.contains('\${{') {
+    sheet.add(path, "uses can't have expressions.")
+  } else if uses.match('/\\.ya?ml(@|$)/') and uses.contains('/workflows/') {
+    sheet.add(path, 'This is a workflow. Use it in a job instead of a step.')
+  } else if uses.starts_with('$/') {
+    if uses.contains('@') {
+      sheet.add(
+        path,
+        "${uses} can't have a version, because it's from this repository.",
+      )
+    }
+  } else if !uses.starts_with('./') and
+      !uses.starts_with('../') and
+      !uses.match('/^docker:\\/\\/\\S+$/') and
+      !uses.match(
+        '/^(?:https?:\\/\\/[^\\s\\/]+\\/)?[\\w.-]+\\/[\\w.-]+(?:\\/[^\\s@]+)?@\\S+$/',
+      ) {
+    sheet.add(
+      path,
+      'Invalid action: ${uses}. Use owner/repository@version, a folder that starts with ./, or docker://image.',
+    )
+  }
+}
+
+# Checks that the jobs in `needs` exist and don't need each other.
+def _check_order(sheet, jobs, given) {
+  for name, job in jobs {
+    for other in job.needs {
+      if !given.contains(other) {
+        sheet.add([
+          'jobs',
+          name,
+          'needs',
+        ], "${name} needs the job ${other}, which doesn't exist.")
+      }
+    }
+  }
+
+  var done = {}
+  var waiting = jobs.keys()
+
+  while !waiting.is_empty() {
+    var ready = waiting.filter(
+      @(name) => jobs[name].needs.every(
+        @(other) => done.contains(other) or !jobs.contains(other),
+      ),
+    )
+
+    if ready.is_empty() {
+      sheet.add([
+        'jobs',
+        waiting[0],
+        'needs',
+      ], 'These jobs need each other: ${", ".join(waiting)}')
+
+      return
+    }
+
+    for name in ready {
+      done[name] = true
+    }
+
+    waiting = waiting.filter(@(name) => !done.contains(name))
+  }
+}
+
+/**
+ * Whether a name can be used for a variable or a secret.
+ *
+ * @param string name
+ * @returns bool
+ */
+def is_variable_name(name: string) {
+  return !!name.match(_VARIABLE)
+}

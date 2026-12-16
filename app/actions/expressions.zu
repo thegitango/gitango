@@ -1,0 +1,918 @@
+/**
+ * @module app.actions.expressions
+ *
+ * The expressions in workflow files, such as
+ * `github.ref == 'refs/heads/main' && success()`.
+ *
+ * An expression is parsed once and can then be evaluated with different values.
+ * It's never put into a command or another expression as text first.
+ */
+
+import json
+
+import .values
+
+# The limits of GitHub Actions.
+var _LONGEST = 21000
+var _DEEPEST = 50
+
+var _TOKEN = '/^(?:\\s+|([+-]?(?:0x[0-9a-f]+|0o[0-7]+|(?:\\d+\\.?\\d*|\\.\\d+)(?:e[+-]?\\d+)?))(?![\\w.])|(\'(?:[^\']|\'\')*\')|([a-z_][\\w-]*)|(&&|\\|\\||==|!=|<=|>=|[<>!().,*\\[\\]]))/i'
+
+var _CONSTANTS = {
+  'true': true,
+  'false': false,
+  'null': nil,
+  nan: 0 / 0,
+  infinity: 1 / 0,
+}
+
+# How many values each function takes: the least and the most.
+var _FUNCTIONS = {
+  contains: [2, 2],
+  startswith: [2, 2],
+  endswith: [2, 2],
+  format: [1, 255],
+  join: [1, 2],
+  tojson: [1, 1],
+  fromjson: [1, 1],
+  case: [3, 255],
+  hashfiles: [1, 255],
+  success: [0, 255],
+  failure: [0, 255],
+  always: [0, 0],
+  cancelled: [0, 0],
+}
+
+/**
+ * The functions that check the result of earlier jobs and steps. A condition
+ * without one of them only applies if everything was successful.
+ *
+ * @type list
+ */
+var STATUS_FUNCTIONS = ['success', 'failure', 'always', 'cancelled']
+
+/**
+ * Raised if an expression can't be read or evaluated.
+ */
+class ExpressionError < Error {}
+
+# The values that `*` finds in a list or an object.
+class _Found {
+  var items
+
+  @new(items) {
+    self.items = items
+  }
+}
+
+def _tokens_of(text) {
+  var found = []
+  var at = 0
+
+  while at < text.length() {
+    var token = text[at,].match(_TOKEN)
+
+    if !token or token[0].is_empty() {
+      raise ExpressionError(
+        text[at] == "'"
+            ? "The text that starts with ${_start_of(text[at,])} has no closing quote."
+            : text[at] == '"'
+            ? "Use single quotes for text: ${_start_of(text[at,])}"
+            : 'Unexpected character: ${text[at]}',
+      )
+    }
+
+    var whole = token[0]
+
+    if token.get(1, nil) != nil and !token[1].is_empty() {
+      found.append({ kind: 'number', text: whole })
+    } else if token.get(2, nil) != nil and !token[2].is_empty() {
+      found.append({ kind: 'text', text: whole })
+    } else if token.get(3, nil) != nil and !token[3].is_empty() {
+      found.append({ kind: 'name', text: whole })
+    } else if token.get(4, nil) != nil and !token[4].is_empty() {
+      found.append({ kind: whole, text: whole })
+    }
+
+    at += whole.length()
+  }
+
+  return found
+}
+
+def _start_of(text) {
+  return text.length() > 20 ? text[0, 20] + '...' : text
+}
+
+class _Parser {
+  var _tokens
+  var _at = 0
+  var _depth = 0
+
+  @new(tokens) {
+    self._tokens = tokens
+    self._at = 0
+    self._depth = 0
+  }
+
+  _kind() {
+    return self._at < self._tokens.length() ? self._tokens[self._at].kind : nil
+  }
+
+  _take() {
+    self._at++
+
+    return self._tokens[self._at - 1]
+  }
+
+  # Takes the next token if it's one of some kinds.
+  _accept(kinds) {
+    return kinds.contains(self._kind()) ? self._take() : nil
+  }
+
+  _expect(kind) {
+    var token = self._accept([kind])
+
+    if token == nil {
+      self._refuse(kind)
+    }
+
+    return token
+  }
+
+  _refuse(wanted) {
+    raise ExpressionError(
+      self._kind() == nil
+          ? wanted == nil
+                ? 'The expression is incomplete.'
+                : 'The expression is incomplete: ${wanted} is missing.'
+          : 'Unexpected ${self._tokens[self._at].text}',
+    )
+  }
+
+  whole() {
+    var found = self._either()
+
+    if self._kind() != nil {
+      self._refuse()
+    }
+
+    return found
+  }
+
+  _either() {
+    self._depth++
+
+    if self._depth > _DEEPEST {
+      raise ExpressionError('The expression has too many levels.')
+    }
+
+    var left = self._both()
+
+    while self._accept(['||']) != nil {
+      left = { kind: 'or', left, right: self._both() }
+    }
+
+    self._depth--
+
+    return left
+  }
+
+  _both() {
+    var left = self._equal()
+
+    while self._accept(['&&']) != nil {
+      left = { kind: 'and', left, right: self._equal() }
+    }
+
+    return left
+  }
+
+  _equal() {
+    var left = self._compared()
+
+    while true {
+      var token = self._accept(['==', '!='])
+
+      if token == nil {
+        return left
+      }
+
+      left = { kind: 'compare', how: token.kind, left, right: self._compared() }
+    }
+  }
+
+  _compared() {
+    var left = self._negated()
+
+    while true {
+      var token = self._accept(['<', '<=', '>', '>='])
+
+      if token == nil {
+        return left
+      }
+
+      left = { kind: 'compare', how: token.kind, left, right: self._negated() }
+    }
+  }
+
+  _negated() {
+    var count = 0
+
+    while self._accept(['!']) != nil {
+      count++
+    }
+
+    var found = self._part()
+
+    return count == 0
+        ? found
+        : count % 2 == 1
+        ? { kind: 'not', of: found }
+        : {
+            kind: 'not',
+            of: { kind: 'not', of: found },
+          }
+  }
+
+  _part() {
+    var found = self._start()
+
+    while true {
+      if self._accept(['.']) != nil {
+        if self._accept(['*']) != nil {
+          found = { kind: 'all', of: found }
+        } else {
+          found = {
+            kind: 'index',
+            of: found,
+            by: { kind: 'value', value: self._expect('name').text },
+          }
+        }
+      } else if self._accept(['[']) != nil {
+        if self._accept(['*']) != nil {
+          found = { kind: 'all', of: found }
+        } else {
+          found = { kind: 'index', of: found, by: self._either() }
+        }
+
+        self._expect(']')
+      } else {
+        return found
+      }
+    }
+  }
+
+  _start() {
+    if self._accept(['(']) != nil {
+      var found = self._either()
+
+      self._expect(')')
+
+      return found
+    }
+
+    var token = self._accept(['number', 'text', 'name'])
+
+    if token == nil {
+      self._refuse()
+    }
+
+    if token.kind == 'number' {
+      return { kind: 'value', value: values.read_number(token.text) }
+    }
+
+    if token.kind == 'text' {
+      return {
+        kind: 'value',
+        value: token.text[1, -1].replace("''", "'", false),
+      }
+    }
+
+    if self._accept(['(']) != nil {
+      return self._call(token.text)
+    }
+
+    var name = token.text.lower()
+
+    return _CONSTANTS.contains(name)
+        ? { kind: 'value', value: _CONSTANTS[name] }
+        : { kind: 'context', name }
+  }
+
+  _call(written) {
+    var name = written.lower()
+    var given = []
+
+    if !_FUNCTIONS.contains(name) {
+      raise ExpressionError('Unknown function: ${written}')
+    }
+
+    if self._accept([')']) == nil {
+      given.append(self._either())
+
+      while self._accept([',']) != nil {
+        given.append(self._either())
+      }
+
+      self._expect(')')
+    }
+
+    var count = given.length()
+
+    if count < _FUNCTIONS[name][0] or
+        count > _FUNCTIONS[name][1] or
+        (name == 'case' and count % 2 == 0) {
+      raise ExpressionError('Wrong number of values for ${written}().')
+    }
+
+    return { kind: 'call', name, given }
+  }
+}
+
+# Lists for the rest of the code.
+def _plain(value) {
+  return instance_of(value, _Found) ? value.items : value
+}
+
+def _children(value) {
+  return is_dict(value) ? value.values() : is_list(value) ? value : []
+}
+
+def _all_in(value) {
+  if !instance_of(value, _Found) {
+    return _Found(_children(value))
+  }
+
+  var items = []
+
+  for each in value.items {
+    items.extend(_children(each))
+  }
+
+  return _Found(items)
+}
+
+# Finds one entry of a list or object. Returns a list, which is empty if it
+# doesn't exist.
+def _entry(value, by) {
+  if is_dict(value) {
+    var found = values.property(value, values.to_text(by))
+
+    return found == nil ? [] : [found]
+  }
+
+  if is_list(value) {
+    var position = values.to_number(by)
+
+    return position == position and position >= 0 and position < value.length()
+        ? [value[position.floor()]]
+        : []
+  }
+
+  return []
+}
+
+def _index(value, by) {
+  if !instance_of(value, _Found) {
+    return _entry(value, by).get(0, nil)
+  }
+
+  var items = []
+
+  for each in value.items {
+    items.extend(_entry(each, by))
+  }
+
+  return _Found(items)
+}
+
+def _format(given) {
+  var text = values.to_text(given[0])
+  var found = ''
+  var at = 0
+
+  while at < text.length() {
+    var letter = text[at]
+    var next = at + 1 < text.length() ? text[at + 1] : ''
+
+    if (letter == '{' or letter == '}') and next == letter {
+      found += letter
+      at += 2
+      continue
+    }
+
+    if letter == '{' {
+      var place = text[at,].match('/^\\{(\\d+)\\}/')
+
+      if !place {
+        raise ExpressionError('Invalid format: ${_start_of(text[at,])}')
+      }
+
+      var number = place[1].to_number() + 1
+
+      if number >= given.length() {
+        raise ExpressionError('format() has no value for {${place[1]}}.')
+      }
+
+      found += values.to_text(given[number])
+      at += place[0].length()
+      continue
+    }
+
+    if letter == '}' {
+      raise ExpressionError('Invalid format: ${_start_of(text[at,])}')
+    }
+
+    # Everything up to the next brace.
+    var rest = text[at,]
+    var ends = [
+      rest.index_of('{'),
+      rest.index_of('}'),
+    ].filter(@(end) => end > 0)
+    var end = ends.is_empty()
+        ? rest.length()
+        : ends.length() == 1
+        ? ends[0]
+        : ends[0].min(ends[1])
+
+    found += rest[0, end]
+    at += end
+  }
+
+  return found
+}
+
+def _contains(search, item) {
+  if is_list(search) {
+    return search.some(@(each) => values.are_equal(each, item))
+  }
+
+  return !is_dict(search) and
+      values.to_text(search).lower().contains(values.to_text(item).lower())
+}
+
+def _join(value, between) {
+  return is_list(value)
+      ? values.to_text(between).join(value.map(@(each) => values.to_text(each)))
+      : values.to_text(value)
+}
+
+def _from_json(value) {
+  var text = values.to_text(value)
+
+  if text.trim().is_empty() {
+    raise ExpressionError("fromJSON() can't read empty text.")
+  }
+
+  catch {
+    return json.decode(text)
+  } as _problem {
+    raise ExpressionError("fromJSON() can't read this text: ${_start_of(text)}")
+  }
+}
+
+/**
+ * A parsed expression.
+ */
+class Expression {
+
+  /**
+   * The text it was made from.
+   * @type string
+   */
+  var text
+
+  var _tree
+
+  /**
+   * @param string text: without `\${{` and `}}`
+   * @throws ExpressionError
+   */
+  @new(text: string) {
+    self.text = text
+
+    if text.length() > _LONGEST {
+      raise ExpressionError(
+        "An expression can't be longer than ${_LONGEST} characters.",
+      )
+    }
+
+    var tokens = _tokens_of(text)
+
+    if tokens.is_empty() {
+      raise ExpressionError('The expression is empty.')
+    }
+
+    self._tree = _Parser(tokens).whole()
+  }
+
+  /**
+   * The contexts and functions that the expression uses, in lowercase.
+   *
+   * @returns dict: the lists `contexts` and `functions`, and `properties`, the
+   *    names of the properties that are read from each context
+   */
+  uses() {
+    var found = { contexts: [], functions: [], properties: {} }
+
+    self._look(self._tree, found)
+
+    found.contexts = found.contexts.unique()
+    found.functions = found.functions.unique()
+
+    return found
+  }
+
+  _look(node, found) {
+    var kind = node.kind
+
+    if kind == 'context' {
+      found.contexts.append(node.name)
+    } else if kind == 'call' {
+      found.functions.append(node.name)
+
+      for each in node.given {
+        self._look(each, found)
+      }
+    } else if kind == 'index' {
+      if node.of.kind == 'context' and node.by.kind == 'value' {
+        if !found.properties.contains(node.of.name) {
+          found.properties[node.of.name] = []
+        }
+
+        found.properties[node.of.name].append(values.to_text(node.by.value))
+      }
+
+      self._look(node.of, found)
+      self._look(node.by, found)
+    } else if kind == 'all' or kind == 'not' {
+      self._look(node.of, found)
+    } else if kind != 'value' {
+      self._look(node.left, found)
+      self._look(node.right, found)
+    }
+  }
+
+  /**
+   * @param dict contexts: the values by name, such as `github`
+   * @param ?dict functions: `success`, `failure`, `always`, `cancelled` and
+   *    `hashfiles`. Each receives the list of its values.
+   * @returns any
+   * @throws ExpressionError
+   */
+  evaluate(contexts: dict, functions: ?dict) {
+    return _plain(
+      self._value(self._tree, contexts, functions == nil ? {} : functions),
+    )
+  }
+
+  /**
+   * Whether the result counts as true, for conditions.
+   *
+   * @param dict contexts: as in `evaluate()`
+   * @param ?dict functions
+   * @returns bool
+   * @throws ExpressionError
+   */
+  applies(contexts: dict, functions: ?dict) {
+    return values.is_true(self.evaluate(contexts, functions))
+  }
+
+  _value(node, contexts, functions) {
+    var kind = node.kind
+
+    if kind == 'value' {
+      return node.value
+    }
+
+    if kind == 'context' {
+      return contexts.get(node.name, nil)
+    }
+
+    if kind == 'index' {
+      return _index(
+        self._value(node.of, contexts, functions),
+        _plain(self._value(node.by, contexts, functions)),
+      )
+    }
+
+    if kind == 'all' {
+      return _all_in(self._value(node.of, contexts, functions))
+    }
+
+    if kind == 'not' {
+      return !values.is_true(_plain(self._value(node.of, contexts, functions)))
+    }
+
+    if kind == 'call' {
+      return self._answer(node, contexts, functions)
+    }
+
+    var left = _plain(self._value(node.left, contexts, functions))
+
+    if kind == 'and' {
+      return values.is_true(left)
+          ? self._value(node.right, contexts, functions)
+          : left
+    }
+
+    if kind == 'or' {
+      return values.is_true(left)
+          ? left
+          : self._value(node.right, contexts, functions)
+    }
+
+    var right = _plain(self._value(node.right, contexts, functions))
+
+    if node.how == '==' {
+      return values.are_equal(left, right)
+    }
+
+    if node.how == '!=' {
+      return !values.are_equal(left, right)
+    }
+
+    var order = values.compare(left, right)
+
+    if order == nil {
+      return false
+    }
+
+    return node.how == '<'
+        ? order < 0
+        : node.how == '<='
+        ? order <= 0
+        : node.how == '>'
+        ? order > 0
+        : order >= 0
+  }
+
+  _answer(node, contexts, functions) {
+    var name = node.name
+
+    if name == 'case' {
+      return self._case(node.given, contexts, functions)
+    }
+
+    var given = node.given.map(
+      @(each) => _plain(self._value(each, contexts, functions)),
+    )
+
+    if functions.contains(name) {
+      var run = functions[name]
+
+      return run(given)
+    }
+
+    if name == 'contains' {
+      return _contains(given[0], given[1])
+    }
+
+    if name == 'startswith' {
+      return values
+          .to_text(given[0])
+          .lower()
+          .starts_with(values.to_text(given[1]).lower())
+    }
+
+    if name == 'endswith' {
+      return values
+          .to_text(given[0])
+          .lower()
+          .ends_with(values.to_text(given[1]).lower())
+    }
+
+    if name == 'format' {
+      return _format(given)
+    }
+
+    if name == 'join' {
+      return _join(given[0], given.length() > 1 ? given[1] : ',')
+    }
+
+    if name == 'tojson' {
+      return values.to_json(given[0])
+    }
+
+    if name == 'fromjson' {
+      return _from_json(given[0])
+    }
+
+    raise ExpressionError("${name}() can't be used here.")
+  }
+
+  # The value after the first condition that applies.
+  _case(given, contexts, functions) {
+    var at = 0
+
+    while at + 1 < given.length() {
+      if values.is_true(_plain(self._value(given[at], contexts, functions))) {
+        return self._value(given[at + 1], contexts, functions)
+      }
+
+      at += 2
+    }
+
+    return self._value(given.last(), contexts, functions)
+  }
+}
+
+/**
+ * Text with expressions in it, such as `Deploy to \${{ inputs.target }}`.
+ */
+class Template {
+
+  /**
+   * The text it was made from.
+   * @type string
+   */
+  var text
+
+  # Text and expressions, in order.
+  var _parts
+
+  /**
+   * @param string text
+   * @throws ExpressionError
+   */
+  @new(text: string) {
+    self.text = text
+    self._parts = []
+
+    var rest = text
+
+    while true {
+      var start = rest.index_of('\${{')
+
+      if start == -1 {
+        break
+      }
+
+      var end = _end_of(rest, start + 3)
+
+      if end == -1 {
+        raise ExpressionError(
+          'This expression has no closing braces: ${_start_of(rest[start,])}',
+        )
+      }
+
+      if start > 0 {
+        self._parts.append(rest[0, start])
+      }
+
+      self._parts.append(Expression(rest[start + 3, end].trim()))
+      rest = rest[end + 2,]
+    }
+
+    if !rest.is_empty() {
+      self._parts.append(rest)
+    }
+  }
+
+  /**
+   * @returns list: the expressions
+   */
+  expressions() {
+    return self._parts.filter(@(part) => instance_of(part, Expression))
+  }
+
+  /**
+   * Text with nothing else than one expression has the type of its result. In
+   * other text, the results are added as text.
+   *
+   * @param dict contexts: as in `Expression.evaluate()`
+   * @param ?dict functions
+   * @returns any
+   * @throws ExpressionError
+   */
+  evaluate(contexts: dict, functions: ?dict) {
+    if self._parts.length() == 1 and instance_of(self._parts[0], Expression) {
+      return self._parts[0].evaluate(contexts, functions)
+    }
+
+    return ''.join(
+      self._parts.map(@(part) {
+        return is_string(part)
+            ? part
+            : values.to_text(part.evaluate(contexts, functions))
+      }),
+    )
+  }
+}
+
+# Where an expression ends. Braces in quotes don't count.
+def _end_of(text, start) {
+  var at = start
+  var is_quoted = false
+
+  while at < text.length() {
+    if text[at] == "'" {
+      is_quoted = !is_quoted
+    } else if !is_quoted and text[at] == '}' and text[at,].starts_with('}}') {
+      return at
+    }
+
+    at++
+  }
+
+  return -1
+}
+
+/**
+ * Evaluates the expressions in a value from a workflow file, which can be a list
+ * or an object.
+ *
+ * @param any value
+ * @param dict contexts: as in `Expression.evaluate()`
+ * @param ?dict functions
+ * @returns any
+ * @throws ExpressionError
+ */
+def fill(value, contexts: dict, functions: ?dict) {
+  if is_string(value) {
+    return value.contains('\${{')
+        ? Template(value).evaluate(contexts, functions)
+        : value
+  }
+
+  if is_list(value) {
+    return value.map(@(each) => fill(each, contexts, functions))
+  }
+
+  if is_dict(value) {
+    var found = {}
+
+    for name, each in value {
+      found[values.to_text(fill(name, contexts, functions))] = fill(
+        each,
+        contexts,
+        functions,
+      )
+    }
+
+    return found
+  }
+
+  return value
+}
+
+/**
+ * Parses the condition of a job or a step. The braces are optional. Without a
+ * function that checks the status, `success()` is required too.
+ *
+ * @param any text: from the workflow file
+ * @returns Expression
+ * @throws ExpressionError
+ */
+def condition(text) {
+  if text == nil {
+    return Expression('success()')
+  }
+
+  var written = is_string(text) ? text.trim() : values.to_text(text)
+
+  if written.is_empty() {
+    return Expression('success()')
+  }
+
+  var inside = written.contains('\${{') ? _as_expression(written) : written
+  var found = Expression(inside)
+
+  return found.uses().functions.some(@(name) => STATUS_FUNCTIONS.contains(name))
+      ? found
+      : Expression('success() && (${inside})')
+}
+
+# Turns text with expressions in it into a single one.
+def _as_expression(text) {
+  var parts = Template(text)
+  var all = parts.expressions()
+
+  if all.length() == 1 and
+      text.starts_with('\${{') and
+      _end_of(text, 3) == text.length() - 2 {
+    return all[0].text
+  }
+
+  # Other text around an expression makes the condition true, as on GitHub.
+  var places = []
+  var rest = text
+  var written = ''
+
+  for each in all {
+    var start = rest.index_of('\${{')
+    var end = _end_of(rest, start + 3)
+
+    written += rest[0, start]
+        .replace('{', '{{', false)
+        .replace('}', '}}', false)
+    written += '{${places.length()}}'
+    places.append(each.text)
+    rest = rest[end + 2,]
+  }
+
+  written += rest.replace('{', '{{', false).replace('}', '}}', false)
+
+  return "format('${written.replace("'", "''", false)}', ${', '.join(places)})"
+}
