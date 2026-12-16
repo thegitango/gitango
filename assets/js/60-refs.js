@@ -1,39 +1,77 @@
-// The menu for choosing a branch or tag, and suggestions in the compare form.
+// The menu for choosing a branch, a tag or a commit. Each name is a link, or in a
+// form the value of a field.
 (() => {
+  const titles = { branches: 'branch', tags: 'tag' };
+
   for (const menu of document.querySelectorAll('[data-refs]')) {
     const search = menu.querySelector('[data-ref-search]');
     const input = search.querySelector('input');
     const list = search.querySelector('[data-ref-list]');
-    const kinds = [...search.querySelectorAll('[data-kind]')];
+    const tabs = search.querySelector('.tabs');
+    const tick = search.querySelector('[data-ref-tick]');
+    const button = document.getElementById(`${menu.id}-button`);
+    const kinds = menu.dataset.kinds.split(' ');
+    const field = document.getElementById(menu.dataset.field);
     const loaded = {};
-    let kind = 'branches';
+    let kind = kinds[0];
     let timer;
     let turn = 0;
 
-    const fill = (names) => {
-      list.replaceChildren(
-        ...names.slice(0, 200).map((name) => {
-          const row = document.createElement('li');
-          const link = document.createElement('a');
-
-          link.href = menu.dataset.address.replace('NAME', () =>
-            site.encoded(name),
-          );
-          link.textContent = name;
-
-          if (name === menu.dataset.chosen) {
-            link.setAttribute('aria-current', 'true');
-          }
-
-          row.append(link);
-
-          return row;
-        }),
+    const choose = (name) => {
+      field.value = name;
+      menu.dataset.chosen = name;
+      button.querySelector('[data-ref-title]').textContent = name;
+      button.setAttribute(
+        'aria-label',
+        `${menu.querySelector('.menu-title').textContent}: ${name}`,
       );
+      button.removeAttribute('aria-invalid');
+      menu.hidePopover();
 
-      if (!names.length) {
-        note(kind === 'tags' ? 'No tags found.' : 'No branches found.');
+      for (const type of ['input', 'change']) {
+        field.dispatchEvent(new Event(type, { bubbles: true }));
       }
+    };
+
+    const part = (look, text) => {
+      const made = document.createElement('span');
+
+      made.className = look;
+      made.textContent = text;
+
+      return made;
+    };
+
+    const rowFor = (name, title = name) => {
+      const row = document.createElement('li');
+      const choice = document.createElement(field ? 'button' : 'a');
+
+      if (field) {
+        choice.type = 'button';
+        choice.addEventListener('click', () => choose(name));
+      } else {
+        // Names can't have an asterisk, so this is the place for the name.
+        choice.href = menu.dataset.address.replace(/\*|%2A/, () =>
+          site.encoded(name),
+        );
+      }
+
+      const mark = tick.cloneNode(name === menu.dataset.chosen);
+
+      mark.hidden = false;
+      choice.append(mark, part('pick-name', title));
+
+      if (name === menu.dataset.chosen) {
+        choice.setAttribute('aria-current', 'true');
+      }
+
+      if (kind === 'branches' && name === loaded[kind].default) {
+        choice.append(part('label', 'Default'));
+      }
+
+      row.append(choice);
+
+      return row;
     };
 
     const note = (text) => {
@@ -42,7 +80,27 @@
 
       line.textContent = text;
       row.append(line);
-      list.replaceChildren(row);
+
+      return row;
+    };
+
+    const fill = (names) => {
+      const typed = input.value.trim();
+      const rows = names.slice(0, 200).map((name) => rowFor(name));
+
+      if (menu.dataset.commits && /^[0-9a-f]{7,40}$/i.test(typed)) {
+        rows.push(rowFor(typed.toLowerCase(), `Commit ${typed.toLowerCase()}`));
+      }
+
+      if (menu.dataset.new && typed && !names.includes(typed)) {
+        rows.push(rowFor(typed, `Create new ${menu.dataset.new}: ${typed}`));
+      }
+
+      list.replaceChildren(
+        ...(rows.length
+          ? rows
+          : [note(kind === 'tags' ? 'No tags found.' : 'No branches found.')]),
+      );
     };
 
     const show = async () => {
@@ -66,17 +124,17 @@
         }
       } catch (error) {
         if (mine === turn) {
-          note(error.message);
+          list.replaceChildren(note(error.message));
         }
       }
     };
 
-    for (const button of kinds) {
-      button.addEventListener('click', () => {
-        kind = button.dataset.kind;
+    for (const tab of tabs.children) {
+      tab.addEventListener('click', () => {
+        kind = tab.dataset.kind;
 
-        for (const each of kinds) {
-          each.setAttribute('aria-pressed', String(each === button));
+        for (const each of tabs.children) {
+          each.setAttribute('aria-pressed', String(each === tab));
         }
 
         show();
@@ -89,18 +147,21 @@
     });
 
     menu.addEventListener('keydown', (event) => {
-      const links = [...list.querySelectorAll('a')];
-      const at = links.indexOf(document.activeElement);
+      const choices = [...list.querySelectorAll('a, button')];
+      const at = choices.indexOf(document.activeElement);
 
       if (event.key === 'Enter' && document.activeElement === input) {
         event.preventDefault();
-        links[0]?.click();
-      } else if (event.key === 'ArrowDown' && links.length) {
+
+        if (input.value.trim()) {
+          choices[0]?.click();
+        }
+      } else if (event.key === 'ArrowDown' && choices.length) {
         event.preventDefault();
-        links[Math.min(at + 1, links.length - 1)].focus();
+        choices[Math.min(at + 1, choices.length - 1)].focus();
       } else if (event.key === 'ArrowUp' && at >= 0) {
         event.preventDefault();
-        (links[at - 1] ?? input).focus();
+        (choices[at - 1] ?? input).focus();
       }
     });
 
@@ -110,45 +171,33 @@
       }
     });
 
+    const words = kinds.map((each) => titles[each]).join(' or ');
+
+    input.placeholder = menu.dataset.new
+      ? `Find or create a ${words}`
+      : `Find a ${words}`;
+    input.setAttribute('aria-label', input.placeholder);
+    tabs.hidden = kinds.length < 2;
     search.hidden = false;
-  }
 
-  for (const input of document.querySelectorAll('[data-names]')) {
-    const list = input.list;
-    const owner = input.form.elements[`${input.name}_owner`];
-    let shown;
+    // Without this script, the field is a text box.
+    if (field) {
+      field.labels[0].htmlFor = button.id;
+      field.type = 'hidden';
+      button.hidden = false;
 
-    const load = async () => {
-      // The options show the full name of each repository.
-      const home = owner
-        ? `/${owner.selectedOptions[0].textContent.trim()}/names/`
-        : input.dataset.names;
-
-      if (home === shown) {
-        return;
-      }
-
-      shown = home;
-
-      try {
-        const found = await Promise.all([
-          site.json(`${home}branches`),
-          site.json(`${home}tags`),
-        ]);
-
-        list.replaceChildren(
-          ...found
-            .flatMap((each) => each.names)
-            .map((name) => Object.assign(document.createElement('option'), {
-              value: name,
-            })),
-        );
-      } catch {
-        shown = undefined;
-      }
-    };
-
-    input.addEventListener('focus', load);
-    owner?.addEventListener('change', load);
+      // Browsers don't check hidden fields.
+      field.form.addEventListener(
+        'submit',
+        (event) => {
+          if (field.required && !field.value) {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            button.click();
+          }
+        },
+        true,
+      );
+    }
   }
 })();

@@ -1,4 +1,5 @@
-// Suggestions while typing: people after @ and issues after #.
+// Suggestions while typing: people after @, issues after #, and the values of fields
+// for a user, a team, a repository or an issue.
 (() => {
   let count = 0;
 
@@ -48,7 +49,7 @@
   };
 
   // Shows suggestions for a field. `read` returns what's being typed as
-  // `{ kind, words, start }`, or nothing.
+  // `{ kind, words, start }`, or nothing. The kind can be in the address instead.
   const suggest = (field, address, read, choose) => {
     const list = document.createElement('ul');
     const loaded = {};
@@ -112,7 +113,10 @@
           }
 
           name.className = 'name';
-          name.textContent = each.text;
+          name.textContent =
+            field.localName === 'textarea'
+              ? each.text
+              : each.text.replace(/^@/, '');
           title.className = 'quiet small';
           title.textContent = each.title ?? '';
           row.append(name, title);
@@ -167,7 +171,10 @@
       try {
         const url = new URL(address, location.href);
 
-        url.searchParams.set('kind', typed.kind);
+        if (typed.kind) {
+          url.searchParams.set('kind', typed.kind);
+        }
+
         url.searchParams.set('q', typed.words);
         loaded[key] ??= (await site.json(url)).found;
       } catch {
@@ -244,6 +251,45 @@
       site.insert(text, `${each.text} `);
     });
   };
+
+  // Fields for a user, a team or a repository. Rows of a list are added while
+  // someone types, so a field is prepared when it's used first.
+  const prepared = new WeakSet();
+
+  document.addEventListener('focusin', ({ target: input }) => {
+    if (!input.matches('[data-suggest]') || prepared.has(input)) {
+      return;
+    }
+
+    prepared.add(input);
+
+    // A copied row has the list of the original.
+    if (input.nextElementSibling?.matches('.suggest')) {
+      input.nextElementSibling.remove();
+    }
+
+    const start = () =>
+      input.dataset.suggestMany === undefined
+        ? 0
+        : input.value.match(/[^\s,]*$/).index;
+
+    suggest(
+      input,
+      input.dataset.suggest,
+      () => {
+        const words = input.value.slice(start()).trim().replace(/^@/, '');
+
+        // Not for email addresses.
+        return words.includes('@') ? null : { words, start: start() };
+      },
+      (each, typed) => {
+        input.value =
+          input.value.slice(0, typed.start) + each.text.replace(/^@/, '');
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+      },
+    );
+  });
 
   // A field for one issue.
   for (const input of document.querySelectorAll('[data-suggest-issues]')) {
