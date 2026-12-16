@@ -17,8 +17,11 @@ You get notifications about an issue or pull request when you:
 For pull requests, this includes reviews, merges and new commits. If you only
 watch the repository, you aren't notified about new commits.
 
-Select **Unsubscribe** to stop them. You get notifications again if someone
-mentions or assigns you, or when you comment.
+You also get one if a run that you started fails, or if you can approve a
+[deployment](deployments.md#protect-an-environment) that is waiting.
+
+Select **Unsubscribe** to stop the ones about an issue or pull request. You get
+notifications again if someone mentions or assigns you, or when you comment.
 
 ## Watch a repository
 

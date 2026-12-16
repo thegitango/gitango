@@ -1,8 +1,8 @@
 # Move from GitHub
 
-**Your repository works on Gitango as it is.** Push it, and its code owners,
-templates and language settings apply right away. You don't have to change any
-files first.
+**Your repository works on Gitango as it is.** Push it, and its workflows, code
+owners, templates and language settings apply right away. You don't have to change
+any files first.
 
 Gitango has its own names for these settings: the folder `.tango`, and attributes
 that start with `tango-`. If your repository doesn't have them, Gitango uses the
@@ -14,6 +14,7 @@ Files and repositories:
 
 | From GitHub | On Gitango |
 | --- | --- |
+| `.github/workflows` | `.tango/workflows` |
 | `.github/CODEOWNERS` | `.tango/CODEOWNERS` |
 | `.github/ISSUE_TEMPLATE` | `.tango/ISSUE_TEMPLATE` |
 | `.github/PULL_REQUEST_TEMPLATE.md` | `.tango/PULL_REQUEST_TEMPLATE.md` |
@@ -30,10 +31,33 @@ Attributes in `.gitattributes`:
 | `linguist-documentation` | `tango-documentation` |
 | `linguist-detectable` | `tango-detectable` |
 
-To learn what they do, see [code owners](reviews.md#code-owners),
-[issue templates](issues.md#templates),
+To learn what they do, see [workflows](actions.md),
+[code owners](reviews.md#code-owners), [issue templates](issues.md#templates),
 [pull request templates](pull-requests.md#templates) and
 [languages](code.md#languages).
+
+## Workflows
+
+Workflows need a machine that runs their jobs. Ask your administrator if there's a
+[runner](runners.md) for everyone, or add your own one.
+
+Then add your [secrets and variables](actions-secrets.md) again. GitHub doesn't show
+secrets to anyone, so they can't be copied.
+
+| In workflows from GitHub | On Gitango |
+| --- | --- |
+| `github.ref` and everything else in `github` | `tango.ref` and so on |
+| `secrets.GITHUB_TOKEN` | `secrets.TANGO_TOKEN` |
+| `$GITHUB_OUTPUT`, `$GITHUB_ENV` and the other variables | `$TANGO_OUTPUT`, `$TANGO_ENV` and so on |
+
+Both names work in every workflow and action. Actions such as `actions/setup-node@v4` are
+downloaded from github.com, unless your administrator has turned this off.
+
+Two things are different:
+
+* Runners support Linux and macOS, so `runs-on: windows-latest` doesn't find one.
+* Actions that only talk to github.com, such as the ones that publish to GitHub Packages,
+  don't work here.
 
 ## Push your repository
 
@@ -67,6 +91,13 @@ git mv .github .tango
 perl -pi -e 's/\blinguist-/tango-/g' .gitattributes
 git commit -am "Switch to .tango"
 git push
+```
+
+If a workflow uses another one or an action from your repository, change the path in
+`uses` too. This command shows them:
+
+```sh
+git grep -n 'uses:.*\.github/' .tango
 ```
 
 If you have a repository named `.github`, do the same there. Then go to **Settings >

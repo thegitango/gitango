@@ -6,8 +6,9 @@ Gitango is in development. You can host repositories, push and clone over HTTPS
 and SSH, browse and edit code in the browser, compare changes and publish
 releases. Organizations and teams share repositories. Issues have labels,
 milestones, templates, child issues and notifications. Pull requests have
-reviews, rules, conflict resolution and a merge queue. Other tools can connect
-with webhooks, the REST API and OAuth. CI is next.
+reviews, rules, conflict resolution and a merge queue. Workflows test and deploy
+your code on your own runners, with actions written in Zuri. Other tools can
+connect with webhooks, the REST API and OAuth.
 
 ## Getting started
 
@@ -26,8 +27,8 @@ this.
 
 ## Moving from GitHub
 
-Push your repository as it is. Its code owners, issue and pull request templates
-and language settings work without changes. See
+Push your repository as it is. Its workflows, code owners, issue and pull request
+templates and language settings work without changes. See
 [Move from GitHub](docs/guide/move-from-github.md).
 
 ## Documentation
@@ -43,6 +44,7 @@ For administrators:
 * [Managing users](docs/admin/users.md)
 * [Managing organizations](docs/admin/organizations.md)
 * [Managing repositories](docs/admin/repositories.md)
+* [Actions for the server](docs/admin/actions.md)
 * [Webhooks for the server](docs/admin/webhooks.md)
 * [OAuth apps](docs/admin/apps.md)
 * [Monitoring](docs/admin/health.md)
@@ -61,6 +63,12 @@ For users:
 * [Pull requests](docs/guide/pull-requests.md)
 * [Reviews](docs/guide/reviews.md)
 * [Rules](docs/guide/rules.md)
+* [Actions](docs/guide/actions.md)
+* [Workflow syntax](docs/guide/workflow-syntax.md)
+* [Write an action](docs/guide/write-an-action.md)
+* [Secrets and variables](docs/guide/actions-secrets.md)
+* [Environments and deployments](docs/guide/deployments.md)
+* [Runners](docs/guide/runners.md)
 * [Notifications](docs/guide/notifications.md)
 * [Large files](docs/guide/large-files.md)
 * [Webhooks](docs/guide/webhooks.md)

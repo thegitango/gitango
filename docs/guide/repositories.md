@@ -84,10 +84,12 @@ history.
 
 ## The .tango folder
 
-Gitango reads these files from the default branch:
+Gitango reads these files from the default branch, and workflows also from other
+branches:
 
 | File or folder | Used for |
 | --- | --- |
+| `.tango/workflows` | [Test, build and deploy with Actions](actions.md) |
 | `.tango/CODEOWNERS` | [Ask the right people for reviews](reviews.md#code-owners) |
 | `.tango/ISSUE_TEMPLATE` | [Templates and forms for issues](issues.md#templates) |
 | `.tango/PULL_REQUEST_TEMPLATE.md` | [The description of new pull requests](pull-requests.md#templates) |
