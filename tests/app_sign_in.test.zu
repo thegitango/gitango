@@ -1,0 +1,656 @@
+import base64
+import http
+import http.oauth2
+import json
+import test { * }
+import url
+
+import ..app.db
+import ..app.domain.access_tokens
+import ..app.domain.oauth_access
+import ..app.domain.oauth_apps
+import ..app.domain.people
+import ..app.domain.repositories
+import ._support.browser { Browser }
+import ._support.databases { TestDatabase, label, servers }
+import ._support.git { Client }
+import ._support.gitango { Gitango }
+import ._support.people { PASSWORD, make, visitor, with_mail }
+
+var _HOME = 'https://wiki.example.com/callback'
+var _ALLOW = 'Allow access'
+
+# The query of an address.
+def _query_of(address) {
+  var found = {}
+
+  for part in address.split('?')[1].split('&') {
+    var pair = part.split('=')
+
+    found[pair[0]] = url.decode(pair[1])
+  }
+
+  return found
+}
+
+for each in servers() {
+  var server = each
+
+  describe('Sign in for apps on ${label(server)}', @{
+    var database = nil
+    var gitango = nil
+    var conn = nil
+    var settings = nil
+    var by = nil
+    var app = nil
+    var secret = nil
+    var provider = nil
+
+    before_all(@{
+      database = TestDatabase(server)
+      gitango = Gitango(database.settings())
+      conn = db.open(database.config())
+      settings = with_mail(database, { url: gitango.url })
+    })
+
+    after_all(@{
+      if conn != nil {
+        conn.close()
+      }
+
+      if gitango != nil {
+        gitango.stop()
+      }
+
+      database.remove()
+    })
+
+    # Ada is an administrator. Ben owns the app, and Cleo uses it.
+    before_each(@{
+      for table in [
+        'sessions',
+        'rate_limits',
+        'held_names',
+        'jobs',
+        'mails',
+        'oauth_apps',
+        'repositories',
+        'accounts',
+      ] {
+        conn.delete(table)
+      }
+
+      conn.delete('settings', { name: 'first.account' })
+
+      var context = visitor(conn, settings)
+
+      by = { visitor: context }
+
+      for name in ['ada', 'ben', 'cleo'] {
+        by[name] = context.acting(make(context, name))
+      }
+
+      var made = oauth_apps.create(by.ben, by.ben.actor, {
+        name: 'Wiki',
+        description: 'Our notes',
+        url: 'https://wiki.example.com',
+        callbacks: [_HOME],
+      })
+
+      app = made.app
+      secret = made.secret
+      provider = oauth2.discover(gitango.url, {
+        client_id: app.client_id,
+        client_secret: secret,
+        redirect_uri: _HOME,
+        scopes: ['openid', 'profile', 'email'],
+      })
+    })
+
+    var sign_in = @(name) {
+      var browser = Browser(gitango.url)
+
+      browser.open('/sign-in')
+      browser.send('/sign-in', { login: name, password: PASSWORD })
+
+      return browser
+    }
+
+    # The path of a request, as the browser of the user opens it.
+    var path_of = @(address) => address[gitango.url.length(),]
+
+    # Allows the access that the page asks for, and returns the address that the
+    # user goes back to.
+    var allow = @(browser) {
+      browser.send(browser.path, { answer: 'allow' })
+
+      return browser.leaves_to()
+    }
+
+    var request = @(more) {
+      var query = {
+        client_id: app.client_id,
+        redirect_uri: _HOME,
+        state: 'x y',
+      }
+
+      if more != nil {
+        query.extend(more)
+      }
+
+      return '/login/oauth/authorize?' +
+          '&'.join(
+            query
+                .keys()
+                .filter(@(name) => query[name] != nil)
+                .map(
+                  @(name) => '${name}=${url.encode(query[name], true, false)}',
+                ),
+          )
+    }
+
+    var post = @(path, form, headers) => http.post(gitango.url + path, nil, {
+      form,
+      headers: headers == nil ? {} : headers,
+    })
+
+    describe('with a standard client', @{
+      it('gives the app tokens and tells it who the user is', @{
+        var pending = provider.authorization_request()
+        var browser = sign_in('cleo')
+
+        expect(browser.open(path_of(pending.url))).to_be(200)
+        expect(browser.read('h1')).to_be('Wiki wants to access your account')
+        expect(browser.text()).to_contain('Created by ben')
+        expect(browser.text()).to_contain("You'll return to wiki.example.com")
+
+        var address = allow(browser)
+
+        expect(address.starts_with(_HOME)).to_be(true)
+        expect(_query_of(address).iss).to_be(gitango.url)
+
+        var token = provider.complete(_query_of(address), pending)
+
+        expect(token.claims['sub']).to_be('${by.cleo.actor.id}')
+        expect(token.claims['preferred_username']).to_be('cleo')
+        expect(token.claims['email']).to_be('cleo@example.com')
+        expect(provider.userinfo(token)['name']).to_be('cleo')
+
+        # Renewing and revoking work as well.
+        var next = provider.refresh(token)
+
+        expect(next.access_token).not.to_be(token.access_token)
+        expect(provider.introspect(next.access_token)['username']).to_be('cleo')
+        provider.revoke(next)
+        expect(provider.introspect(next.access_token)['active']).to_be(false)
+      })
+
+      it("doesn't ask a second time", @{
+        var browser = sign_in('cleo')
+
+        browser.open(path_of(provider.authorization_request().url))
+        allow(browser)
+
+        var pending = provider.authorization_request()
+
+        browser.open(path_of(pending.url))
+
+        var token = provider.complete(_query_of(browser.leaves_to()), pending)
+
+        expect(token.claims['sub']).to_be('${by.cleo.actor.id}')
+
+        # More permissions need another answer.
+        browser.open(
+          path_of(
+            provider.authorization_request({
+              scopes: ['openid', 'repo:read'],
+            }).url,
+          ),
+        )
+        expect(browser.leaves_to()).to_be(nil)
+        expect(browser.text()).to_contain('Your repositories')
+      })
+
+      it('signs in a command line tool with a code', @{
+        var tool = oauth_apps.create(by.ben, by.ben.actor, {
+          name: 'Deploy tool',
+          url: 'https://tool.example.com',
+          is_public: true,
+          allows_device: true,
+        }).app
+        var client = oauth2.discover(gitango.url, { client_id: tool.client_id })
+        var device = client.device_authorization({
+          scopes: ['repo:read'],
+        })
+        var browser = sign_in('cleo')
+
+        browser.open(path_of(device.verification_uri_complete))
+        browser.send('/login/device')
+        expect(browser.read('h1'))
+            .to_be('Deploy tool wants to access your account')
+        expect(browser.text()).to_contain(device.user_code)
+        browser.send('/login/device/answer', { answer: 'allow' })
+        expect(browser.read('h1')).to_be('Device connected')
+
+        var token = client.wait_for_device(device)
+        var found = access_tokens.find(by.visitor, token.access_token)
+
+        expect(found.account.name).to_be('cleo')
+        expect(found.token.scopes).to_equal(['repo:read'])
+      })
+    })
+
+    it('lets Git clone and push with the token of an app', @{
+      var git = Client()
+      var cleo = by.cleo.actor
+
+      repositories.create(by.cleo, {
+        owner: cleo,
+        name: 'notes',
+        visibility: 'private',
+        readme: true,
+      })
+      oauth_access.allow(by.cleo, app, ['repo:write'])
+
+      var token = oauth_access.trade_code(by.visitor, app, {
+        code: oauth_access.new_code(by.cleo, app, {
+          scopes: ['repo:write'],
+          callback: _HOME,
+          challenge: nil,
+          nonce: nil,
+          signed_in_at: db.now_ms(),
+        }),
+        callback: nil,
+        verifier: nil,
+      }).access_token
+
+      # The name that Git Credential Manager uses.
+      var address = gitango.url.replace(
+            '://',
+            '://OAUTH_USER:${token}@',
+            false,
+          ) +
+          '/cleo/notes.git'
+
+      git.must(['clone', '--quiet', address, 'work'])
+      git.must(['commit', '--quiet', '--allow-empty', '-m', 'More'], 'work')
+      git.must(['push', '--quiet'], 'work')
+
+      oauth_access.revoke(by.cleo, app, cleo)
+      expect(git.git(['pull', '--quiet'], 'work').status).not.to_be(0)
+      git.remove()
+    })
+
+    describe('for tools made for GitHub', @{
+      it('answers with a form and permissions with commas', @{
+        var browser = sign_in('cleo')
+
+        browser.open(request({ scope: 'read:org,user:email' }))
+
+        var back = _query_of(allow(browser))
+
+        expect(back.state).to_be('x y')
+
+        var form = {
+          client_id: app.client_id,
+          client_secret: secret,
+          code: back.code,
+        }
+        var answer = post('/login/oauth/access_token', form)
+
+        expect(answer.status).to_be(200)
+        expect(answer.headers.get('content-type'))
+            .to_contain('x-www-form-urlencoded')
+
+        var given = _query_of('?' + answer.as_text())
+
+        expect(given.scope).to_be('account:read,org:read')
+        expect(given.token_type).to_be('bearer')
+
+        # Their own API path works with the token.
+        var user = http.get(gitango.url + '/api/v3/user', {
+          headers: { authorization: 'token ${given.access_token}' },
+        }).as_dict()
+
+        expect(user.login).to_be('cleo')
+
+        # Errors have the status 200.
+        answer = post('/login/oauth/access_token', form, {
+          accept: 'application/json',
+        })
+        expect(answer.status).to_be(200)
+        expect(answer.as_dict().error).to_be('invalid_grant')
+      })
+
+      it('uses the only callback URL if none is given', @{
+        var browser = sign_in('cleo')
+
+        browser.open(request({ redirect_uri: nil, state: nil }))
+        expect(allow(browser).starts_with('${_HOME}?code=')).to_be(true)
+      })
+    })
+
+    describe('a user', @{
+      it('who is signed out signs in first and then continues', @{
+        var browser = Browser(gitango.url)
+
+        browser.open(request({ scope: 'openid', login_hint: 'cleo' }))
+        expect(browser.path.starts_with('/sign-in?')).to_be(true)
+        expect(browser.text()).to_contain('to continue to Wiki')
+        browser.send('/sign-in', { password: PASSWORD })
+
+        expect(browser.read('h1')).to_be('Wiki wants to access your account')
+      })
+
+      it('can say no', @{
+        var browser = sign_in('cleo')
+
+        browser.open(request({ scope: 'openid' }))
+        browser.send(browser.path, { answer: 'deny' })
+
+        var back = _query_of(browser.leaves_to())
+
+        expect(back.error).to_be('access_denied')
+        expect(back.state).to_be('x y')
+        expect(oauth_access.grant_of(by.cleo, app, by.cleo.actor)).to_be(nil)
+      })
+
+      it('can switch to another account', @{
+        var browser = sign_in('cleo')
+
+        browser.open(request({ scope: 'openid', prompt: 'select_account' }))
+        browser.send('/sign-out', nil, 'desk-below')
+        expect(browser.path.starts_with('/sign-in?next=')).to_be(true)
+        browser.send('/sign-in', { login: 'ada', password: PASSWORD })
+
+        expect(browser.read('h1')).to_be('Wiki wants to access your account')
+        expect(browser.text()).to_contain('Signed in as ada')
+      })
+
+      it('signs in again if the app asks for it', @{
+        var browser = sign_in('cleo')
+        var path = request({ scope: 'openid', prompt: 'login' })
+
+        browser.open(path)
+        expect(browser.path.starts_with('/confirm?next=')).to_be(true)
+        browser.send('/confirm', { password: PASSWORD })
+        expect(browser.read('h1')).to_be('Wiki wants to access your account')
+
+        browser.open(request({ scope: 'openid', max_age: '0' }))
+        expect(browser.path.starts_with('/confirm?next=')).to_be(true)
+        browser.open(request({ scope: 'openid', max_age: '600' }))
+        expect(browser.read('h1')).to_be('Wiki wants to access your account')
+      })
+
+      it("isn't asked by apps that an administrator trusts", @{
+        oauth_apps.edit(by.ada, app, { is_trusted: true })
+
+        var browser = sign_in('cleo')
+
+        browser.open(request({ scope: 'openid' }))
+        expect(_query_of(browser.leaves_to()).contains('code')).to_be(true)
+      })
+
+      it('only gives permissions that they have', @{
+        var browser = sign_in('cleo')
+
+        browser.open(request({ scope: 'repo:read server:admin' }))
+        expect(browser.text()).not.to_contain('This server')
+
+        var back = _query_of(allow(browser))
+        var answer = oauth_access.trade_code(by.visitor, app, {
+          code: back.code,
+          callback: nil,
+          verifier: nil,
+        })
+
+        expect(answer.scope).to_be('repo:read')
+      })
+
+      it('goes back to the app without a page in between later on', @{
+        var browser = sign_in('cleo')
+
+        browser.open(request({ scope: 'openid' }))
+        allow(browser)
+
+        # As if they had signed in a while ago.
+        for row in conn.find('sessions', nil) {
+          var payload = json.decode(row.payload)
+
+          payload.data.fresh_at -= 120000
+          conn.update(
+            'sessions',
+            { payload: json.encode(payload) },
+            { id: row.id },
+          )
+        }
+
+        browser.open(request({ scope: 'openid' }))
+        expect(browser.answer.status).to_be(303)
+        expect(browser.path.starts_with('${_HOME}?code=')).to_be(true)
+      })
+    })
+
+    describe('requests', @{
+      it('show an error if the app or its callback URL is unknown', @{
+        var browser = sign_in('cleo')
+
+        expect(browser.open(request({ client_id: 'nothing' }))).to_be(400)
+        expect(browser.text()).to_contain("isn't registered here")
+        expect(
+          browser.open(request({ redirect_uri: 'https://evil.example.com/' })),
+        ).to_be(400)
+        expect(browser.text()).to_contain('callback URLs')
+        expect(browser.leaves_to()).to_be(nil)
+      })
+
+      it('return to the app with what is wrong', @{
+        var browser = sign_in('cleo')
+        var error = @(more) {
+          browser.open(request(more))
+
+          return _query_of(browser.leaves_to()).error
+        }
+
+        expect(error({ response_type: 'token' }))
+            .to_be('unsupported_response_type')
+        expect(error({ request: 'abc' })).to_be('request_not_supported')
+        expect(error({ response_mode: 'fragment' })).to_be('invalid_request')
+        expect(error({ code_challenge: 'abc' })).to_be('invalid_request')
+        expect(error({ code_challenge: 'abc', code_challenge_method: 'S256' }))
+            .to_be('invalid_request')
+        expect(error({ prompt: 'none', scope: 'openid' }))
+            .to_be('consent_required')
+      })
+
+      it('never send a visitor to the app before they sign in', @{
+        var browser = Browser(gitango.url)
+
+        browser.open(request({ response_type: 'token' }))
+        expect(browser.path.starts_with('/sign-in?')).to_be(true)
+
+        # Unless the app says that the user doesn't see anything.
+        browser.open(request({ prompt: 'none' }))
+        expect(_query_of(browser.leaves_to()).error).to_be('login_required')
+      })
+
+      it('of public apps need a challenge', @{
+        app = oauth_apps.create(by.ben, by.ben.actor, {
+          name: 'Desktop',
+          url: 'https://desktop.example.com',
+          callbacks: ['http://127.0.0.1/callback'],
+          is_public: true,
+        }).app
+
+        var browser = sign_in('cleo')
+        var callback = 'http://127.0.0.1:51234/callback'
+
+        browser.open(request({ redirect_uri: callback }))
+        expect(_query_of(browser.leaves_to()).error).to_be('invalid_request')
+
+        # The port is free to choose.
+        var client = oauth2.discover(gitango.url, {
+          client_id: app.client_id,
+          redirect_uri: callback,
+          scopes: ['openid'],
+        })
+        var pending = client.authorization_request()
+
+        browser.open(path_of(pending.url))
+        expect(browser.text()).to_contain('an app on this device')
+
+        var token = client.complete(_query_of(allow(browser)), pending)
+
+        expect(token.claims['sub']).to_be('${by.cleo.actor.id}')
+      })
+    })
+
+    describe('the endpoints', @{
+      # The status and the error of a token request.
+      var ask = @(form, headers) {
+        var sent = { grant_type: 'authorization_code', code: 'x' }
+
+        sent.extend(form)
+
+        var answer = post('/login/oauth/access_token', sent, headers)
+
+        return [answer.status, answer.as_dict().error]
+      }
+      var proof = @(name, password) => {
+        authorization:
+            'Basic ' + base64.encode('${name}:${password}'.to_bytes()),
+      }
+
+      it('check the secret of the app', @{
+        var id = app.client_id
+
+        expect(ask({})).to_equal([401, 'invalid_client'])
+        expect(ask({ client_id: 'nothing' })).to_equal([401, 'invalid_client'])
+        expect(ask({ client_id: id })).to_equal([401, 'invalid_client'])
+        expect(ask({ client_id: id, client_secret: 'gts_wrong' }))
+            .to_equal([401, 'invalid_client'])
+        expect(ask({ client_id: id, client_secret: secret }))
+            .to_equal([400, 'invalid_grant'])
+        expect(ask({}, proof(id, secret))).to_equal([400, 'invalid_grant'])
+        expect(ask({}, proof(id, 'wrong'))).to_equal([401, 'invalid_client'])
+        expect(ask({}, { authorization: 'Basic ???' }))
+            .to_equal([401, 'invalid_client'])
+      })
+
+      it('say what is wrong with a token request', @{
+        var as_app = proof(app.client_id, secret)
+
+        expect(ask({ grant_type: 'password' }, as_app))
+            .to_equal([400, 'unsupported_grant_type'])
+        expect(ask({ code: '' }, as_app)).to_equal([400, 'invalid_request'])
+        expect(ask({ grant_type: 'refresh_token' }, as_app))
+            .to_equal([400, 'invalid_request'])
+      })
+
+      it('accept JSON', @{
+        var answer = http.post(
+          gitango.url + '/login/oauth/access_token',
+          { client_id: app.client_id, client_secret: secret, code: 'x' },
+          {
+            headers: { accept: 'application/json' },
+          },
+        )
+
+        expect([answer.status, answer.as_dict().error])
+            .to_equal([200, 'invalid_grant'])
+      })
+
+      it('only describe the user of a token for signing in', @{
+        var describe_user = @(token) {
+          var answer = http.get(gitango.url + '/login/oauth/userinfo', {
+            headers: { authorization: 'Bearer ${token}' },
+          })
+
+          return [
+            answer.status,
+            answer.headers.get('www-authenticate', '').contains('error='),
+          ]
+        }
+        var own = access_tokens.make(by.cleo, by.cleo.actor, {
+          name: 'Script',
+          scopes: ['account:read'],
+        }).token
+
+        expect(describe_user('wrong')).to_equal([401, true])
+        expect(describe_user(own)).to_equal([403, true])
+      })
+
+      it('only tell an app about its own tokens', @{
+        oauth_access.allow(by.cleo, app, ['openid'])
+
+        var token = oauth_access.issue(by.visitor, app, by.cleo.actor, {
+          scopes: ['openid'],
+          family: 'one',
+          signed_in_at: db.now_ms(),
+        }).access_token
+        var other = oauth_apps.create(by.ada, by.ada.actor, {
+          name: 'Calendar',
+          url: 'https://calendar.example.com',
+          callbacks: ['https://calendar.example.com/'],
+        })
+        var is_active = @(client_id, password) => post(
+          '/login/oauth/introspect',
+          { token },
+          proof(client_id, password),
+        ).as_dict().active
+
+        expect(is_active(app.client_id, secret)).to_be(true)
+        expect(is_active(other.app.client_id, other.secret)).to_be(false)
+        expect(
+          post(
+            '/login/oauth/introspect',
+            { token, client_id: app.client_id },
+          ).status,
+        )
+            .to_be(401)
+
+        # Another app can't revoke it either, but doesn't learn why.
+        expect(
+          post(
+            '/login/oauth/revoke',
+            { token },
+            proof(other.app.client_id, other.secret),
+          ).status,
+        )
+            .to_be(200)
+        expect(is_active(app.client_id, secret)).to_be(true)
+      })
+
+      it('can be used by web apps on other sites', @{
+        var shares = @(path, headers) {
+          headers['origin'] = 'https://wiki.example.com'
+
+          return http
+              .get(gitango.url + path, { headers })
+              .headers
+              .get('access-control-allow-origin', nil)
+        }
+
+        expect(shares('/login/oauth/keys', {})).to_be('*')
+        expect(shares('/.well-known/openid-configuration', {})).to_be('*')
+        expect(shares('/api/v1/user', { authorization: 'Bearer x' })).to_be('*')
+
+        # Without a token, another site can't look into a private network, and
+        # pages are never shared.
+        expect(shares('/api/v1/users/cleo', {})).to_be(nil)
+        expect(shares('/cleo', { authorization: 'Bearer x' })).to_be(nil)
+      })
+
+      it('keep the connection to the window of the app', @{
+        var opener = @(path) => http
+            .get(gitango.url + path)
+            .headers
+            .get('cross-origin-opener-policy', nil)
+
+        expect(opener('/sign-in')).to_be('unsafe-none')
+        expect(opener('/login/device')).to_be('unsafe-none')
+        expect(opener('/cleo')).to_be('same-origin')
+      })
+    })
+  })
+}

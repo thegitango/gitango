@@ -1,0 +1,704 @@
+/**
+ * @module app.domain.oauth_access
+ *
+ * The access that users give to apps.
+ *
+ * A user who allows an app gets a code, which the app exchanges for tokens
+ * (OAuth 2.0). All tokens from the same sign in are a family. If a code or a
+ * refresh token is used twice, it was probably stolen, so the whole family is
+ * revoked.
+ */
+
+import crypto
+import base64
+import hash
+import sql.model { Definition, Model }
+
+import ..db
+import ..errors { NotFound, OauthError }
+import .access_tokens
+import .access_tokens { AccessToken }
+import .accounts
+import .audit
+import .identity
+import .oauth_apps
+import .oauth_apps { App }
+import .oauth_scopes
+import .signing_keys
+
+var _SECOND = 1000
+var _HOUR = 3600 * _SECOND
+
+# How long each of them is valid, in milliseconds.
+var _CODE = 10 * 60 * _SECOND
+var _ACCESS = 8 * _HOUR
+var _REFRESH = 180 * 24 * _HOUR
+var _IDENTITY = _HOUR
+
+# Some apps run on several servers that can renew the same token at once. For
+# this long, using a refresh token again only fails, in milliseconds.
+var _OVERLAP = 60 * _SECOND
+
+# How long used refresh tokens are kept, to notice when they're used again.
+var _KEPT_FOR = 30 * 24 * _HOUR
+
+# Tokens that don't expire would pile up, because apps get a new one each time
+# the user signs in. Only the newest ones with the same permissions are kept.
+var _MOST_TOKENS = 10
+
+# What an app has received from users who gave it access.
+var _TABLES = [
+  'access_tokens',
+  'refresh_tokens',
+  'oauth_codes',
+  'oauth_devices',
+]
+
+/**
+ * A user's permission for an app.
+ */
+class Grant < Model {
+  var id
+  var app_id
+  var account_id
+  var scopes
+  var created_at
+  var used_at
+
+  /**
+   * The app, if it's loaded.
+   * @type ?App
+   */
+  var app
+
+  static define(model: Definition) {
+    model.table('oauth_grants')
+    model.cast('scopes', 'json')
+    model.belongs_to('app', App, { foreign_key: 'app_id' })
+  }
+}
+
+/**
+ * A code that an app exchanges for tokens.
+ */
+class Code < Model {
+  var id
+  var code_hash
+  var app_id
+  var account_id
+  var scopes
+  var callback
+  var challenge
+  var nonce
+  var signed_in_at
+  var family
+  var expires_at
+  var used_at
+
+  static define(model: Definition) {
+    model.table('oauth_codes')
+    model.cast('scopes', 'json')
+  }
+}
+
+/**
+ * A token that an app exchanges for a new access token.
+ */
+class RefreshToken < Model {
+  var id
+  var token_hash
+  var app_id
+  var account_id
+  var scopes
+  var family
+  var signed_in_at
+  var created_at
+  var expires_at
+  var used_at
+
+  static define(model: Definition) {
+    model.cast('scopes', 'json')
+  }
+}
+
+/**
+ * A user's permission for an app.
+ *
+ * @param Context context
+ * @param App app
+ * @param Account account
+ * @returns ?Grant
+ */
+def grant_of(context, app, account) {
+  return context.db.model(Grant).find_by({
+    app_id: app.id,
+    account_id: account.id,
+  })
+}
+
+/**
+ * The apps that a user has given access to their account.
+ *
+ * @param Context context
+ * @param Account account
+ * @returns list: a list of `Grant` with their `app`
+ */
+def of(context, account) {
+  return context.db
+      .model(Grant)
+      .include('app.owner')
+      .where({ account_id: account.id })
+      .order('id desc')
+      .all()
+}
+
+/**
+ * Whether the user has to be asked before an app gets access.
+ *
+ * Any program can pretend to be a public app, so users confirm these each time
+ * unless the code goes to a website.
+ *
+ * @param Context context
+ * @param App app
+ * @param Account account
+ * @param list scopes: what the app asks for
+ * @param string callback
+ * @returns bool
+ */
+def must_ask(context, app, account, scopes: list, callback: string) {
+  if app.is_trusted {
+    return false
+  }
+
+  if app.is_public and !callback.lower().starts_with('https://') {
+    return true
+  }
+
+  var grant = grant_of(context, app, account)
+
+  return grant == nil or !oauth_scopes.includes(grant.scopes, scopes)
+}
+
+/**
+ * Gives an app access to the account of the current user.
+ *
+ * @param Context context
+ * @param App app
+ * @param list scopes
+ * @returns Grant
+ */
+def allow(context, app, scopes: list) {
+  var account = context.actor
+  var key = { app_id: app.id, account_id: account.id }
+
+  return db.write(context.db, @(conn) {
+    var is_new = db.add_if_missing(conn, 'oauth_grants', {
+      app_id: app.id,
+      account_id: account.id,
+      scopes: '[]',
+      created_at: db.now_ms(),
+    })
+    var grant = conn.model(Grant).find_by(key)
+    var joined = oauth_scopes.join(grant.scopes, scopes)
+
+    if is_new or joined != grant.scopes {
+      db.change(conn, grant, { scopes: joined })
+      audit.record(
+        context,
+        app.is_trusted ? 'app.trust' : 'app.allow',
+        account,
+        { app: app.name, scopes: joined },
+      )
+    }
+
+    return grant
+  })
+}
+
+/**
+ * Creates the code that takes a user back to an app.
+ *
+ * @param Context context
+ * @param App app
+ * @param dict asked: `scopes`, `callback`, `challenge`, `nonce` and
+ *    `signed_in_at`
+ * @returns string
+ */
+def new_code(context, app, asked: dict) {
+  var text = access_tokens.random_text(40)
+
+  context.db.model(Code).create({
+    code_hash: hash.sha256(text),
+    app_id: app.id,
+    account_id: context.actor.id,
+    scopes: asked.scopes,
+    callback: asked.callback,
+    challenge: asked.challenge,
+    nonce: asked.nonce,
+    signed_in_at: asked.signed_in_at,
+    family: access_tokens.random_text(40),
+    expires_at: db.now_ms() + _CODE,
+    used_at: nil,
+  })
+
+  return text
+}
+
+# Deletes the tokens from one sign in.
+def _revoke_family(context, family) {
+  db.write(context.db, @(conn) {
+    conn.delete('access_tokens', { family })
+    conn.delete('refresh_tokens', { family })
+  })
+}
+
+# The account of a code or a refresh token, if the app can still use it.
+def _owner_of(context, app, record) {
+  var account = accounts.find(context, record.account_id)
+
+  if account == nil or
+      account.is_suspended() or
+      grant_of(context, app, account) == nil {
+    raise _not_allowed()
+  }
+
+  return account
+}
+
+def _not_allowed() {
+  return OauthError(
+    'invalid_grant',
+    'The user no longer allows this app to access their account.',
+  )
+}
+
+# Marks a code or a refresh token as used. Only the first of several
+# simultaneous requests succeeds.
+def _take(conn, table, record) {
+  return conn.exec(
+        'update ${table} set used_at = ? where id = ? and used_at is null',
+        [db.now_ms(), record.id],
+      ).rows_affected >
+      0
+}
+
+# Deletes the oldest tokens that don't expire.
+def _thin_out(conn, app, account, scopes) {
+  var same = conn
+      .model(AccessToken)
+      .where({ app_id: app.id, account_id: account.id, expires_at: nil })
+      .order('id desc')
+      .all()
+      .filter(@(token) => token.scopes == scopes)
+
+  for i, token in same {
+    if i >= _MOST_TOKENS {
+      token.delete(conn)
+    }
+  }
+}
+
+def _note_use(conn, app, account, now) {
+  var count = conn.exec(
+    'update oauth_grants set used_at = ? where app_id = ? and account_id = ?',
+    [now, app.id, account.id],
+  ).rows_affected
+
+  if count == 0 {
+    raise _not_allowed()
+  }
+}
+
+/**
+ * Creates tokens for an app.
+ *
+ * @param Context context
+ * @param App app
+ * @param Account account
+ * @param dict given: `scopes`, `family`, `signed_in_at`, and optionally `nonce`
+ *    and `lasting`, the permissions of the refresh token if they differ
+ * @returns dict: the response of the standard
+ */
+def issue(context, app, account, given: dict) {
+  return db.write(context.db, @(conn) {
+    var now = db.now_ms()
+    var text = access_tokens.new_token('app')
+
+    # Also makes `revoke()` wait, so that it finds the new tokens.
+    _note_use(conn, app, account, now)
+
+    conn.model(AccessToken).create({
+      account_id: account.id,
+      app_id: app.id,
+      family: given.family,
+      name: app.name,
+      token_hash: hash.sha256(text),
+      ending: text[-4,],
+      scopes: given.scopes,
+      is_limited: false,
+      expires_at: app.expires_tokens ? now + _ACCESS : nil,
+      created_at: now,
+      used_at: nil,
+      used_from: nil,
+    })
+
+    var answer = {
+      access_token: text,
+      token_type: 'bearer',
+      scope: ' '.join(given.scopes),
+    }
+
+    if app.expires_tokens {
+      var refresh = access_tokens.new_token('refresh')
+
+      conn.model(RefreshToken).create({
+        token_hash: hash.sha256(refresh),
+        app_id: app.id,
+        account_id: account.id,
+        scopes: given.get('lasting', given.scopes),
+        family: given.family,
+        signed_in_at: given.signed_in_at,
+        created_at: now,
+        expires_at: now + _REFRESH,
+        used_at: nil,
+      })
+      answer.extend({
+        expires_in: _ACCESS // _SECOND,
+        refresh_token: refresh,
+        refresh_token_expires_in: _REFRESH // _SECOND,
+      })
+    } else {
+      _thin_out(conn, app, account, given.scopes)
+    }
+
+    if given.scopes.contains('openid') {
+      answer['id_token'] = _id_token(context, app, account, given, text)
+    }
+
+    return answer
+  })
+}
+
+# Base64 for URLs, without padding.
+def _encoded(data) {
+  return base64
+      .encode(data)
+      .replace('+', '-', false)
+      .replace('/', '_', false)
+      .replace('=', '', false)
+}
+
+def _id_token(context, app, account, given, access_token) {
+  var claims = identity.claims(context, account, given.scopes)
+  var nonce = given.get('nonce', nil)
+
+  claims.extend({
+    aud: app.client_id,
+    auth_time: given.signed_in_at // _SECOND,
+
+    # Ties the ID token to the access token: the first half of its hash.
+    at_hash: _encoded(hash.sha256(access_token.to_bytes(), true)[0, 16]),
+  })
+
+  if nonce != nil {
+    claims['nonce'] = nonce
+  }
+
+  return signing_keys.sign(context, claims, _IDENTITY // _SECOND)
+}
+
+# Checks that the app that exchanges a code is the one that asked for it (PKCE).
+def _check_verifier(code, verifier) {
+  if code.challenge == nil {
+    if verifier != nil {
+      raise OauthError(
+        'invalid_grant',
+        'The code was requested without a code_challenge.',
+      )
+    }
+
+    return
+  }
+
+  var given = verifier == nil
+      ? ''
+      : _encoded(hash.sha256(verifier.to_bytes(), true))
+
+  if !crypto.secure_equals(given, code.challenge) {
+    raise OauthError(
+      'invalid_grant',
+      "The code_verifier doesn't match the code_challenge.",
+    )
+  }
+}
+
+/**
+ * Exchanges a code for tokens.
+ *
+ * @param Context context
+ * @param App app
+ * @param dict given: the `code`, and the `callback` and the `verifier` if the
+ *    app sent them
+ * @returns dict: as from `issue()`
+ * @throws OauthError
+ */
+def trade_code(context, app, given: dict) {
+  var code = context.db.model(Code).find_by({
+    code_hash: hash.sha256(given.code),
+  })
+
+  if code == nil or code.app_id != app.id or code.expires_at <= db.now_ms() {
+    raise OauthError('invalid_grant', 'The code is invalid or has expired.')
+  }
+
+  var used = OauthError(
+    'invalid_grant',
+    'The code was already used. All tokens that came from it are revoked.',
+  )
+
+  if code.used_at != nil {
+    _revoke_family(context, code.family)
+
+    raise used
+  }
+
+  if given.callback != nil and given.callback != code.callback {
+    raise OauthError(
+      'invalid_grant',
+      "The redirect_uri doesn't match the one that the code was requested with.",
+    )
+  }
+
+  _check_verifier(code, given.verifier)
+
+  var account = _owner_of(context, app, code)
+  var answer = db.write(context.db, @(conn) {
+    return !_take(conn, 'oauth_codes', code)
+        ? nil
+        : issue(context, app, account, {
+            scopes: code.scopes,
+            family: code.family,
+            signed_in_at: code.signed_in_at,
+            nonce: code.nonce,
+          })
+  })
+
+  if answer == nil {
+    _revoke_family(context, code.family)
+
+    raise used
+  }
+
+  return answer
+}
+
+/**
+ * Exchanges a refresh token for new tokens. The previous ones stop working.
+ *
+ * @param Context context
+ * @param App app
+ * @param string text
+ * @param ?list scopes: if the app wants fewer permissions than before
+ * @returns dict: as from `issue()`
+ * @throws OauthError
+ */
+def refresh(context, app, text: string, scopes: ?list) {
+  var token = context.db.model(RefreshToken).find_by({
+    token_hash: hash.sha256(text),
+  })
+
+  if token == nil or token.app_id != app.id or token.expires_at <= db.now_ms() {
+    raise OauthError(
+      'invalid_grant',
+      'The refresh token is invalid or has expired.',
+    )
+  }
+
+  if token.used_at != nil {
+    if app.is_public or token.used_at < db.now_ms() - _OVERLAP {
+      _revoke_family(context, token.family)
+    }
+
+    raise _used_twice()
+  }
+
+  if scopes != nil and !oauth_scopes.includes(token.scopes, scopes) {
+    raise OauthError(
+      'invalid_scope',
+      "The user hasn't given this app all of these permissions.",
+    )
+  }
+
+  var account = _owner_of(context, app, token)
+  var answer = db.write(context.db, @(conn) {
+    if !_take(conn, 'refresh_tokens', token) {
+      return nil
+    }
+
+    conn.delete('access_tokens', { family: token.family })
+
+    return issue(context, app, account, {
+      scopes: scopes == nil ? token.scopes : scopes,
+      lasting: token.scopes,
+      family: token.family,
+      signed_in_at: token.signed_in_at,
+    })
+  })
+
+  if answer == nil {
+    raise _used_twice()
+  }
+
+  return answer
+}
+
+def _used_twice() {
+  return OauthError('invalid_grant', 'The refresh token was already used.')
+}
+
+/**
+ * Finds a token of an app.
+ *
+ * @param Context context
+ * @param App app
+ * @param string text: an access token or a refresh token
+ * @returns ?dict: the `token`, its `account` and its `kind`, `access` or
+ *    `refresh`, or `nil` if it isn't valid
+ */
+def look(context, app, text: string) {
+  var key = { token_hash: hash.sha256(text), app_id: app.id }
+  var kind = 'access'
+  var token = context.db.model(AccessToken).find_by(key)
+
+  if token == nil {
+    kind = 'refresh'
+    token = context.db.model(RefreshToken).find_by(key)
+  }
+
+  if token == nil or
+      (token.expires_at != nil and token.expires_at <= db.now_ms()) or
+      (kind == 'refresh' and token.used_at != nil) {
+    return nil
+  }
+
+  var account = accounts.find(context, token.account_id)
+
+  return account.is_suspended() ? nil : { token, account, kind }
+}
+
+/**
+ * Revokes a token and all others from the same sign in. Nothing happens if it
+ * isn't valid.
+ *
+ * @param Context context
+ * @param App app
+ * @param string text: an access token or a refresh token
+ */
+def revoke_token(context, app, text: string) {
+  var found = look(context, app, text)
+
+  if found != nil {
+    _revoke_family(context, found.token.family)
+  }
+}
+
+/**
+ * Replaces an access token with a new one that has the same permissions.
+ *
+ * @param Context context
+ * @param App app
+ * @param string text
+ * @returns ?dict: the new `text`, the `token` and its `account`, or `nil` if the
+ *    old one isn't valid
+ */
+def replace(context, app, text: string) {
+  var found = look(context, app, text)
+
+  if found == nil or found.kind != 'access' {
+    return nil
+  }
+
+  var fresh = access_tokens.new_token('app')
+
+  db.change(context.db, found.token, {
+    token_hash: hash.sha256(fresh),
+    ending: fresh[-4,],
+    created_at: db.now_ms(),
+    used_at: nil,
+    used_from: nil,
+  })
+
+  return { text: fresh, token: found.token, account: found.account }
+}
+
+/**
+ * Takes the access to a user's account away from an app.
+ *
+ * @param Context context
+ * @param App app
+ * @param Account account
+ * @throws NotFound if the app has no access
+ */
+def revoke(context, app, account) {
+  var grant = grant_of(context, app, account)
+
+  if grant == nil {
+    raise NotFound("This app doesn't have access to your account.")
+  }
+
+  var key = { app_id: app.id, account_id: account.id }
+
+  db.write(context.db, @(conn) {
+    # First, because `issue()` needs it.
+    grant.delete(conn)
+
+    for table in _TABLES {
+      conn.delete(table, key)
+    }
+
+    audit.record(context, 'app.revoke', account, { app: app.name })
+  })
+}
+
+/**
+ * Takes the access to all accounts away from an app, for the one who manages it.
+ * Users have to sign in to the app again.
+ *
+ * @param Context context
+ * @param App app
+ * @returns number: how many users were affected
+ */
+def revoke_all(context, app) {
+  oauth_apps.check_app(context, app)
+
+  return db.write(context.db, @(conn) {
+    var key = { app_id: app.id }
+    var count = conn.count('oauth_grants', key)
+
+    # First, because `issue()` needs them.
+    conn.delete('oauth_grants', key)
+
+    for table in _TABLES {
+      conn.delete(table, key)
+    }
+
+    audit.record(context, 'app.revoke_all', app.owner, { app: app.name })
+
+    return count
+  })
+}
+
+/**
+ * Deletes expired codes and refresh tokens.
+ *
+ * @param Connection conn
+ */
+def sweep(conn) {
+  var now = db.now_ms()
+
+  conn.model(Code).where('expires_at < ?', [now]).delete()
+  conn.model(RefreshToken).where('expires_at < ? or used_at < ?', [
+    now,
+    now - _KEPT_FOR,
+  ]).delete()
+}

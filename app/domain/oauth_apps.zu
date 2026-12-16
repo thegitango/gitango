@@ -1,0 +1,849 @@
+/**
+ * @module app.domain.oauth_apps
+ *
+ * Apps that users can sign in to with their account. An app belongs to a user,
+ * an organization or the server.
+ */
+
+import crypto
+import hash
+import sql.model { Definition, Model }
+
+import ..db
+import ..errors { Conflict, Forbidden, NotFound }
+import ..jobs.queue
+import .access
+import .access_tokens
+import .accounts { Account }
+import .audit
+import .avatars
+import .checks { Checks }
+import .settings
+
+# How many apps an account can have, and how many callback URLs an app can have.
+var _MOST = 100
+var _MOST_CALLBACKS = 20
+
+# An app can have a second secret while the first one is replaced.
+var _MOST_SECRETS = 2
+
+var _LONGEST_URL = 500
+
+# How often the last use of a secret is recorded, in milliseconds.
+var _NOTE_EVERY = 60000
+
+# Addresses that a browser opens itself, or that run scripts.
+var _UNSAFE = [
+  'about',
+  'blob',
+  'data',
+  'file',
+  'filesystem',
+  'ftp',
+  'javascript',
+  'mailto',
+  'vbscript',
+  'view-source',
+  'ws',
+  'wss',
+]
+
+var _WEBSITE = '/^https?:\\/\\/[^\\s\\/?#@]+([\\/?#]\\S*)?$/i'
+
+# The address of an app on the device of the user.
+var _LOOPBACK = '/^(http:\\/\\/(?:localhost|127\\.0\\.0\\.1|\\[::1\\]))(?::[0-9]+)?([\\/?].*)?$/i'
+
+/**
+ * An app.
+ */
+class App < Model {
+  var id
+
+  /**
+   * The user or organization it belongs to, or `nil` if it belongs to the
+   * server.
+   * @type ?number
+   */
+  var owner_id
+  var name
+  var description
+
+  /**
+   * The homepage.
+   * @type string
+   */
+  var url
+
+  /**
+   * The URLs that users can return to after signing in.
+   * @type list
+   */
+  var callbacks
+  var client_id
+
+  /**
+   * Whether it runs on the devices of its users, such as a desktop app. These
+   * apps have no secret.
+   * @type bool
+   */
+  var is_public = false
+
+  /**
+   * Whether users can sign in by entering a code in the browser.
+   * @type bool
+   */
+  var allows_device = false
+
+  /**
+   * Whether its access tokens expire after a few hours.
+   * @type bool
+   */
+  var expires_tokens = true
+
+  /**
+   * Whether users are signed in without asking for their permission.
+   * @type bool
+   */
+  var is_trusted = false
+  var avatar
+  var created_by
+  var created_at
+  var updated_at
+
+  /**
+   * The user or organization, if it's loaded.
+   * @type ?Account
+   */
+  var owner
+
+  static define(model: Definition) {
+    model.table('oauth_apps')
+    model.cast('callbacks', 'json')
+    model.cast('is_public', 'bool')
+    model.cast('allows_device', 'bool')
+    model.cast('expires_tokens', 'bool')
+    model.cast('is_trusted', 'bool')
+    model.belongs_to('owner', Account, { foreign_key: 'owner_id' })
+  }
+
+  /**
+   * Whether users can return to a URL after signing in. It has to be one of the
+   * callback URLs. Apps on the device of the user can choose the port.
+   *
+   * @param string address
+   * @returns bool
+   */
+  accepts(address: string) {
+    var wanted = _without_port(address)
+
+    return self.callbacks.some(@(each) {
+      return each == address or
+          (wanted != nil and _without_port(each) == wanted)
+    })
+  }
+
+  /**
+   * The server in the homepage URL.
+   *
+   * @returns string
+   */
+  host() {
+    return _host_in(self.url)
+  }
+}
+
+/**
+ * A secret of an app. Only its hash is stored.
+ */
+class Secret < Model {
+  var id
+  var app_id
+  var secret_hash
+  var ending
+  var created_by
+  var created_at
+  var used_at
+
+  /**
+   * The user who created it, if it's loaded.
+   * @type ?Account
+   */
+  var creator
+
+  static define(model: Definition) {
+    model.table('oauth_secrets')
+    model.hidden(['secret_hash'])
+    model.belongs_to('creator', Account, { foreign_key: 'created_by' })
+  }
+}
+
+# The address of an app on the device of the user, or `nil` for other addresses.
+# An empty path is the same as a slash.
+def _without_port(address) {
+  var found = address.match(_LOOPBACK)
+
+  if !found {
+    return nil
+  }
+
+  var rest = found[2] == nil ? '' : found[2]
+
+  return found[1].lower() + (rest.starts_with('/') ? '' : '/') + rest
+}
+
+def _host_in(address) {
+  var found = address.match('/^https?:\\/\\/([^\\/?#]+)/i')
+
+  return found ? found[1] : address
+}
+
+# Whether the current user is an administrator. A token also needs the permission
+# for the server.
+def _is_admin(context) {
+  return context.actor != nil and
+      context.actor.is_admin and
+      (context.token == nil or context.token.allows('server:admin'))
+}
+
+# Checks that the current user can manage the apps of an account or the server.
+# Commands on the server have no user and can do everything.
+def _check(context, owner) {
+  if context.actor == nil and context.program != nil {
+    return
+  }
+
+  if owner == nil {
+    if !_is_admin(context) {
+      raise Forbidden('Only administrators can do this.')
+    }
+  } else if owner.is_organization() {
+    access.check_owner(context, owner)
+  } else if context.actor == nil or context.actor.id != owner.id {
+    raise NotFound('App not found.')
+  }
+}
+
+/**
+ * Checks that the current user can manage an app. Administrators can manage all
+ * of them.
+ *
+ * @param Context context
+ * @param App app
+ * @throws NotFound
+ * @throws Forbidden
+ */
+def check_app(context, app) {
+  if !_is_admin(context) {
+    _check(context, app.owner)
+  }
+}
+
+def _apps(context) {
+  return context.db.model(App).include('owner')
+}
+
+/**
+ * Whether the current user can create apps for themselves and for their
+ * organizations.
+ *
+ * @param Context context
+ * @returns bool
+ */
+def can_create(context) {
+  var actor = context.actor
+
+  return actor != nil and
+      (actor.is_admin or settings.get(context, 'apps.creators') == 'everyone')
+}
+
+/**
+ * Lists the apps of a user, an organization or the server.
+ *
+ * @param Context context
+ * @param ?Account owner: `nil` for the server
+ * @returns list
+ */
+def of(context, owner) {
+  _check(context, owner)
+
+  return _apps(context)
+      .where({ owner_id: owner == nil ? nil : owner.id })
+      .order(['name', 'id'])
+      .all()
+}
+
+/**
+ * Lists the apps of all users and organizations, for administrators.
+ *
+ * @param Context context
+ * @param string words: part of the name, or an empty string for all apps
+ * @param number page: starts at 1
+ * @param number size
+ * @returns dict: `records`, `page`, `pages` and `total`
+ */
+def of_everyone(context, words: string, page: number, size: number) {
+  _check(context, nil)
+
+  var found = _apps(context).where('owner_id is not null')
+  var wanted = words.trim().lower()
+
+  if !wanted.is_empty() {
+    found = found.where("lower(name) like ? escape '!'", [
+      '%' + wanted.replace('/([%_!])/', '!$1') + '%',
+    ])
+  }
+
+  return found.order(['name', 'id']).page(page, size)
+}
+
+/**
+ * Finds an app of a user, an organization or the server.
+ *
+ * @param Context context
+ * @param ?Account owner: `nil` for the server
+ * @param string client_id
+ * @returns App
+ * @throws NotFound
+ */
+def find(context, owner, client_id: string) {
+  _check(context, owner)
+
+  var app = by_client_id(context, client_id)
+
+  if app == nil or app.owner_id != (owner == nil ? nil : owner.id) {
+    raise NotFound('App not found.')
+  }
+
+  return app
+}
+
+/**
+ * Finds any app, for administrators.
+ *
+ * @param Context context
+ * @param string client_id
+ * @returns App
+ * @throws NotFound
+ */
+def find_any(context, client_id: string) {
+  _check(context, nil)
+
+  var app = by_client_id(context, client_id)
+
+  if app == nil {
+    raise NotFound('App not found.')
+  }
+
+  return app
+}
+
+/**
+ * Finds the app of a request.
+ *
+ * @param Context context
+ * @param string client_id
+ * @returns ?App
+ */
+def by_client_id(context, client_id: string) {
+  return _apps(context).find_by({ client_id })
+}
+
+/**
+ * How many users have given each app access to their account.
+ *
+ * @param Context context
+ * @param list apps
+ * @returns dict: the numbers by the ID of the app
+ */
+def count_users(context, apps: list) {
+  var found = {}
+
+  if apps.is_empty() {
+    return found
+  }
+
+  for row in context.db.fetch_all(
+    'select app_id, count(*) as users from oauth_grants ' +
+        'where app_id in (${", ".join(["?"] * apps.length())}) group by app_id',
+    apps.map(@(app) => app.id),
+  ) {
+    found[row.app_id] = row.users
+  }
+
+  return found
+}
+
+def _website_in(checks, field, about, missing) {
+  var address = checks.line(field, about, _LONGEST_URL, missing)
+
+  if address == nil {
+    return nil
+  }
+
+  if !address.match('/^[a-z][a-z0-9+.-]*:\\/\\//i') {
+    address = 'https://${address}'
+  }
+
+  if !address.match(_WEBSITE) {
+    checks.add(field, 'Enter a valid URL.')
+  }
+
+  return address
+}
+
+# What's wrong with a callback URL, or `nil`.
+def _problem_with(address) {
+  if address.length() > _LONGEST_URL {
+    return "A callback URL can't be longer than ${_LONGEST_URL} characters."
+  }
+
+  var found = address.match('/^([a-z][a-z0-9+.-]*):\\S+$/i')
+
+  if !found or _UNSAFE.contains(found[1].lower()) {
+    return "${address} isn't a valid callback URL."
+  }
+
+  if address.contains('#') {
+    return "A callback URL can't contain a fragment: ${address}"
+  }
+
+  if ['http', 'https'].contains(found[1].lower()) and !address.match(_WEBSITE) {
+    return "${address} isn't a valid callback URL."
+  }
+
+  return nil
+}
+
+def _callbacks_in(checks, value) {
+  var found = is_list(value)
+      ? value
+            .map(@(each) => each.trim())
+            .filter(@(each) => !each.is_empty())
+            .unique()
+      : []
+
+  if found.length() > _MOST_CALLBACKS {
+    checks.add(
+      'callbacks',
+      'An app can have up to ${_MOST_CALLBACKS} callback URLs.',
+    )
+
+    return found
+  }
+
+  for address in found {
+    var problem = _problem_with(address)
+
+    if problem != nil {
+      checks.add('callbacks', problem)
+
+      break
+    }
+  }
+
+  return found
+}
+
+# The columns for the submitted fields. Without an app, missing fields get their
+# default.
+def _read(context, given, app) {
+  var checks = Checks(given)
+  var values = {}
+  var is_new = app == nil
+  var has = @(field) => is_new or given.contains(field)
+
+  if has('name') {
+    values['name'] = checks.line('name', 'The name', 100, 'Enter a name.')
+  }
+
+  if has('description') {
+    values['description'] = checks.line('description', 'The description', 400)
+  }
+
+  if has('url') {
+    values['url'] = _website_in(
+      checks,
+      'url',
+      'The homepage URL',
+      'Enter the homepage URL.',
+    )
+  }
+
+  for field in ['allows_device', 'expires_tokens'] {
+    if given.get(field, nil) != nil {
+      values[field] = given[field]
+    }
+  }
+
+  if is_new and given.get('is_public', nil) != nil {
+    values['is_public'] = given.is_public
+  }
+
+  # Only administrators can let an app skip the question for permission.
+  if given.get('is_trusted', nil) != nil {
+    var is_allowed = context.actor == nil
+        ? context.program != nil
+        : _is_admin(context)
+
+    if given.is_trusted and !is_allowed {
+      checks.add('is_trusted', 'Only administrators can trust an app.')
+    }
+
+    if is_allowed {
+      values['is_trusted'] = given.is_trusted
+    }
+  }
+
+  if has('callbacks') or values.contains('allows_device') {
+    var callbacks = has('callbacks')
+        ? _callbacks_in(checks, given.get('callbacks', nil))
+        : app.callbacks
+    var allows_device = values.get(
+      'allows_device',
+      is_new ? false : app.allows_device,
+    )
+
+    if callbacks.is_empty() and !allows_device and checks.is_fine('callbacks') {
+      checks.add('callbacks', 'Enter at least one callback URL.')
+    }
+
+    values['callbacks'] = callbacks
+  }
+
+  checks.done()
+
+  return values
+}
+
+def _record(context, action, app, details: ?dict) {
+  var noted = { app: app.name }
+
+  if details != nil {
+    noted.extend(details)
+  }
+
+  audit.record(context, action, app.owner, noted)
+}
+
+/**
+ * Creates an app. If it can keep a secret, it gets one.
+ *
+ * @param Context context
+ * @param ?Account owner: a user, an organization, or `nil` for the server
+ * @param dict given: `name`, `description`, `url`, `callbacks`, a list of URLs,
+ *    `is_public`, `allows_device`, `expires_tokens` and `is_trusted`
+ * @returns dict: the `app`, and the `secret` to show once, which is `nil` for
+ *    public apps
+ * @throws Forbidden
+ * @throws Invalid
+ * @throws Conflict if there are too many
+ */
+def create(context, owner, given: dict) {
+  _check(context, owner)
+
+  if context.actor != nil and !can_create(context) {
+    raise Forbidden('Only administrators can create apps on this server.')
+  }
+
+  var values = _read(context, given, nil)
+  var owner_id = owner == nil ? nil : owner.id
+
+  if context.db.count('oauth_apps', { owner_id }) >= _MOST {
+    raise Conflict('You can create up to ${_MOST} apps here.')
+  }
+
+  var now = db.now_ms()
+
+  values.extend({
+    owner_id,
+    client_id: access_tokens.random_text(20),
+    created_by: context.actor == nil ? nil : context.actor.id,
+    created_at: now,
+    updated_at: now,
+  })
+
+  return db.write(context.db, @(conn) {
+    var made = conn.model(App).create(values)
+    var app = by_client_id(context, made.client_id)
+
+    _record(context, 'app.create', app)
+
+    return {
+      app,
+      secret: app.is_public ? nil : _add_secret(context, conn, app).text,
+    }
+  })
+}
+
+/**
+ * Changes an app.
+ *
+ * @param Context context
+ * @param App app
+ * @param dict given: as in `create()`, without `is_public`. Missing fields stay
+ *    unchanged.
+ * @throws Invalid
+ */
+def edit(context, app, given: dict) {
+  check_app(context, app)
+
+  var values = _read(context, given, app)
+
+  values['updated_at'] = db.now_ms()
+  db.write(context.db, @(conn) {
+    db.change(conn, app, values)
+    _record(context, 'app.edit', app)
+  })
+}
+
+/**
+ * Sets or removes the logo.
+ *
+ * @param Context context
+ * @param App app
+ * @param ?bytes data: an image, or `nil` to remove the logo
+ * @throws Invalid if it isn't a supported image
+ */
+def set_picture(context, app, data: ?bytes) {
+  check_app(context, app)
+
+  var before = app.avatar
+  var avatar = data == nil ? nil : avatars.store(context, 'app ${app.id}', data)
+
+  if before == avatar {
+    return
+  }
+
+  db.write(context.db, @(conn) {
+    db.change(conn, app, { avatar, updated_at: db.now_ms() })
+
+    if before != nil {
+      queue.enqueue(conn, 'care.delete_files', {
+        files: avatars.files_of(before),
+      })
+    }
+  })
+}
+
+/**
+ * Moves an app to another owner. Users stay signed in to it.
+ *
+ * @param Context context
+ * @param App app
+ * @param ?Account owner: the new one, whose apps the current user can manage too
+ * @throws Conflict if they have too many
+ */
+def move(context, app, owner) {
+  check_app(context, app)
+  _check(context, owner)
+
+  var owner_id = owner == nil ? nil : owner.id
+
+  if app.owner_id == owner_id {
+    return
+  }
+
+  if context.db.count('oauth_apps', { owner_id }) >= _MOST {
+    raise Conflict(
+      '${owner == nil ? "The server" : owner.name} already has ${_MOST} apps.',
+    )
+  }
+
+  var name = @(account) => account == nil ? 'this server' : account.name
+  var details = { before: name(app.owner), after: name(owner) }
+
+  db.write(context.db, @(conn) {
+    # Both owners see it in their log.
+    _record(context, 'app.move', app, details)
+
+    # Saving an app also takes the ID from its loaded owner.
+    app.owner = owner
+    db.change(conn, app, { owner_id, updated_at: db.now_ms() })
+    _record(context, 'app.move', app, details)
+  })
+}
+
+/**
+ * The users and organizations that the current user can transfer an app to.
+ *
+ * @param Context context
+ * @param App app
+ * @returns list: the user comes first
+ */
+def new_owners(context, app) {
+  var actor = context.actor
+  var unlocked = context.is_protected() ? '' : ' and needs_two_factor = false'
+  var organizations = context.db
+      .model(Account)
+      .where(
+        'id in (select org_id from org_members join org_settings ' +
+            'on org_settings.account_id = org_id ' +
+            "where org_members.account_id = ? and role = 'owner'${unlocked})",
+        [actor.id],
+      )
+      .order('lower_name')
+      .all()
+
+  return ([actor] + organizations).filter(@(each) => each.id != app.owner_id)
+}
+
+/**
+ * Deletes an app. Users are signed out of it.
+ *
+ * @param Context context
+ * @param App app
+ */
+def delete(context, app) {
+  check_app(context, app)
+
+  db.write(context.db, @(conn) {
+    if app.avatar != nil {
+      queue.enqueue(conn, 'care.delete_files', {
+        files: avatars.files_of(app.avatar),
+      })
+    }
+
+    _record(context, 'app.delete', app)
+    app.delete(conn)
+  })
+}
+
+/**
+ * The logos of the apps of an account, which are deleted with it.
+ *
+ * @param Connection conn
+ * @param Account owner
+ * @returns list: storage keys
+ */
+def files_of(conn, owner) {
+  var files = []
+
+  for row in conn.find('oauth_apps', { owner_id: owner.id }) {
+    files.extend(avatars.files_of(row.avatar))
+  }
+
+  return files
+}
+
+/**
+ * The secrets of an app, without their text.
+ *
+ * @param Context context
+ * @param App app
+ * @returns list: newest first
+ */
+def secrets_of(context, app) {
+  check_app(context, app)
+
+  return context.db
+      .model(Secret)
+      .include('creator')
+      .where({ app_id: app.id })
+      .order('id desc')
+      .all()
+}
+
+def _add_secret(context, conn, app) {
+  var text = access_tokens.new_token('secret')
+  var record = conn.model(Secret).create({
+    app_id: app.id,
+    secret_hash: hash.sha256(text),
+    ending: text[-4,],
+    created_by: context.actor == nil ? nil : context.actor.id,
+    created_at: db.now_ms(),
+    used_at: nil,
+  })
+
+  record.creator = context.actor
+
+  return { text, record }
+}
+
+/**
+ * Creates another secret, so that the current one can be replaced.
+ *
+ * @param Context context
+ * @param App app
+ * @returns dict: the `text` to show once, and its `record`
+ * @throws Conflict if the app is public or already has two secrets
+ */
+def add_secret(context, app) {
+  check_app(context, app)
+
+  if app.is_public {
+    raise Conflict("Public apps don't have a client secret.")
+  }
+
+  return db.write(context.db, @(conn) {
+    # Simultaneous requests wait for each other here.
+    conn.update('oauth_apps', { updated_at: db.now_ms() }, { id: app.id })
+
+    if conn.count('oauth_secrets', { app_id: app.id }) >= _MOST_SECRETS {
+      raise Conflict(
+        'An app can have up to ${_MOST_SECRETS} client secrets. Delete one first.',
+      )
+    }
+
+    var made = _add_secret(context, conn, app)
+
+    _record(context, 'app.add_secret', app, { ending: made.record.ending })
+
+    return made
+  })
+}
+
+/**
+ * Deletes a secret.
+ *
+ * @param Context context
+ * @param App app
+ * @param number id
+ * @throws NotFound
+ */
+def remove_secret(context, app, id: number) {
+  check_app(context, app)
+
+  var secret = context.db.model(Secret).find_by({ id, app_id: app.id })
+
+  if secret == nil {
+    raise NotFound('Client secret not found.')
+  }
+
+  db.write(context.db, @(conn) {
+    _record(context, 'app.remove_secret', app, { ending: secret.ending })
+    secret.delete(conn)
+  })
+}
+
+/**
+ * Whether a text is a secret of an app.
+ *
+ * @param Context context
+ * @param App app
+ * @param string text
+ * @returns bool
+ */
+def is_secret(context, app, text: string) {
+  if !access_tokens.has_format(text, 'secret') {
+    return false
+  }
+
+  var wanted = hash.sha256(text)
+  var secret = context.db
+      .model(Secret)
+      .where({ app_id: app.id })
+      .all()
+      .find(@(each) => crypto.secure_equals(each.secret_hash, wanted))
+
+  if secret == nil {
+    return false
+  }
+
+  var now = db.now_ms()
+
+  if secret.used_at == nil or secret.used_at < now - _NOTE_EVERY {
+    db.change(context.db, secret, { used_at: now })
+  }
+
+  return true
+}

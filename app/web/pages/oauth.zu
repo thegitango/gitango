@@ -1,0 +1,404 @@
+/**
+ * @module app.web.pages.oauth
+ *
+ * The pages where users allow an app to access their account.
+ *
+ * An app opens `/login/oauth/authorize` with its request in the query. The user
+ * returns to the app with a code, or with an error from the standard.
+ */
+
+import .. ..db
+import .. ..domain.oauth_access
+import .. ..domain.oauth_apps
+import .. ..domain.oauth_devices
+import .. ..domain.oauth_scopes
+import .. ..errors { BadRequest, OauthError }
+import ..client
+import ..visit { Redirect }
+
+var _AUTHORIZE = '/login/oauth/authorize'
+var _DEVICE = '/login/device'
+
+# Browsers block a redirect to another site after a form was sent, because of our
+# content policy. For this long after signing in, in milliseconds, a page takes
+# the user back to the app instead.
+var _AFTER_FORM = 60000
+
+# The longest values that are stored with a code.
+var _LONGEST_NONCE = 1000
+
+/**
+ * @param HttpServer server
+ * @param Site site
+ */
+def register(server, site) {
+  server.get(_AUTHORIZE, site.page(_show))
+  server.post(_AUTHORIZE, site.page(_decide))
+  server.get(_DEVICE, site.page(_show_device))
+  server.post(_DEVICE, site.page(_look_up_device))
+  server.post('${_DEVICE}/answer', site.page(_answer_device))
+}
+
+/**
+ * The app that waits for the user to sign in.
+ *
+ * @param Visit visit
+ * @param string next: where the user goes after signing in
+ * @returns ?App
+ */
+def app_in(visit, next: string) {
+  var found = next.match(
+    '/^\\/login\\/oauth\\/authorize\\?(?:.*&)?client_id=([0-9A-Za-z]+)/',
+  )
+
+  return found ? oauth_apps.by_client_id(visit.context(), found[1]) : nil
+}
+
+# The app and the callback URL of a request. Without them, there's no place to
+# send an error to, so the user sees it.
+def _app_of(visit) {
+  var app = oauth_apps.by_client_id(visit.context(), visit.query('client_id'))
+
+  if app == nil {
+    raise BadRequest(
+      "This app isn't registered here. If you're its developer, check the client_id.",
+    )
+  }
+
+  var callback = visit.query('redirect_uri')
+
+  if callback.is_empty() and app.callbacks.length() == 1 {
+    callback = app.callbacks[0]
+  } else if !app.accepts(callback) {
+    raise BadRequest(
+      "${app.name} wants to continue on a page that isn't one of its callback URLs. " +
+          "If you're its developer, check the redirect_uri.",
+    )
+  }
+
+  return { app, callback }
+}
+
+# Checks the rest of the request.
+def _read(visit, app) {
+  var refuse = @(code, message) {
+    raise OauthError(code, message)
+  }
+  var type = visit.query('response_type')
+  var mode = visit.query('response_mode')
+  var challenge = visit.query('code_challenge')
+  var method = visit.query('code_challenge_method')
+  var nonce = visit.query('nonce')
+  var age = visit.query('max_age')
+
+  if !visit.query('request').is_empty() {
+    refuse('request_not_supported', "The request parameter isn't supported.")
+  }
+
+  if !visit.query('request_uri').is_empty() {
+    refuse(
+      'request_uri_not_supported',
+      "The request_uri parameter isn't supported.",
+    )
+  }
+
+  # GitHub has no `response_type`.
+  if !['', 'code'].contains(type) {
+    refuse('unsupported_response_type', 'The response_type must be code.')
+  }
+
+  if !['', 'query'].contains(mode) {
+    refuse('invalid_request', 'The response_mode must be query.')
+  }
+
+  if challenge.is_empty() {
+    if app.is_public {
+      refuse(
+        'invalid_request',
+        'Public apps have to send a code_challenge (PKCE).',
+      )
+    }
+  } else if method != 'S256' {
+    refuse('invalid_request', 'The code_challenge_method must be S256.')
+  } else if !challenge.match('/^[A-Za-z0-9_-]{43}$/') {
+    refuse('invalid_request', "The code_challenge isn't valid.")
+  }
+
+  if nonce.length() > _LONGEST_NONCE {
+    refuse('invalid_request', 'The nonce is too long.')
+  }
+
+  if !age.match('/^[0-9]{0,9}$/') {
+    refuse('invalid_request', 'The max_age must be a number of seconds.')
+  }
+
+  return {
+    scopes: oauth_scopes.read(visit.query('scope')),
+    prompts: visit.query('prompt').split(' '),
+    max_age: age.is_empty() ? nil : age.to_number() * 1000,
+    challenge: challenge.is_empty() ? nil : challenge,
+    nonce: nonce.is_empty() ? nil : nonce,
+  }
+}
+
+# Takes the user back to the app.
+def _send_back(visit, app, callback, values) {
+  var state = visit.query('state')
+  var query = values.clone()
+
+  if !state.is_empty() {
+    query['state'] = state
+  }
+
+  # Says which server has answered, for apps that use several (RFC 9207).
+  query['iss'] = visit.site.config.url()
+
+  var address = callback +
+      (callback.contains('?') ? '&' : '?') +
+      '&'.join(
+        query.keys().map(@(name) => '${name}=${client.encoded(query[name])}'),
+      )
+  var since = db.now_ms() - visit.session().get('fresh_at', 0)
+
+  visit.keep_secret()
+
+  if visit.request.is_safe() and since > _AFTER_FORM {
+    visit.response.redirect(address, 303)
+  } else {
+    visit.show('oauth/leaving.html', { app, address })
+  }
+}
+
+# The address of this page without the parameters that ask the user to sign in
+# again.
+def _address_after_sign_in(visit) {
+  var kept = []
+
+  for part in visit.request.query_string.split('&') {
+    var name = part.split('=')[0]
+
+    if name == 'prompt' {
+      var prompts = visit
+          .query('prompt')
+          .split(' ')
+          .filter(@(each) => !['login', 'select_account', ''].contains(each))
+
+      if !prompts.is_empty() {
+        kept.append('prompt=${client.encoded(" ".join(prompts))}')
+      }
+    } else if name != 'max_age' {
+      kept.append(part)
+    }
+  }
+
+  return '${_AUTHORIZE}?${"&".join(kept)}'
+}
+
+# Sends a visitor to the sign in page.
+def _ask_to_sign_in(visit) {
+  var next = client.encoded(_address_after_sign_in(visit))
+  var login = visit.query('login_hint')
+
+  if login.is_empty() {
+    login = visit.query('login')
+  }
+
+  raise Redirect(
+    '/sign-in?next=${next}' +
+        (login.is_empty() ? '' : '&login=${client.encoded(login)}'),
+  )
+}
+
+# Runs `action` with the app and its request, and sends errors back to the app.
+def _with_request(visit, action) {
+  var found = _app_of(visit)
+  var is_silent = visit.query('prompt').split(' ').contains('none')
+
+  # This comes before any error. Otherwise, a link to this page could take
+  # anyone to the website of the app without showing them anything.
+  if visit.account == nil and !is_silent {
+    _ask_to_sign_in(visit)
+  }
+
+  visit.response.headers.set('Cache-Control', 'no-store')
+
+  catch {
+    action(found.app, found.callback, _read(visit, found.app))
+  } as problem
+
+  if problem == nil {
+    return
+  }
+
+  if !instance_of(problem, OauthError) {
+    raise problem
+  }
+
+  _send_back(visit, found.app, found.callback, {
+    error: problem.code,
+    error_description: problem.message,
+  })
+}
+
+# Returns the user. Asks them to confirm their identity if the app wants that.
+def _check_user(visit, asked) {
+  var is_silent = asked.prompts.contains('none')
+
+  if visit.account == nil {
+    raise OauthError('login_required', "The user isn't signed in.")
+  }
+
+  if visit.viewer == nil and is_silent {
+    raise OauthError(
+      'interaction_required',
+      'The user has to confirm their email address.',
+    )
+  }
+
+  var person = visit.person()
+  var since = db.now_ms() - visit.session().get('fresh_at', 0)
+
+  if asked.prompts.contains('login') or
+      (asked.max_age != nil and since > asked.max_age) {
+    if is_silent {
+      raise OauthError('login_required', 'The user has to sign in again.')
+    }
+
+    raise Redirect(
+      '/confirm?next=${client.encoded(_address_after_sign_in(visit))}',
+    )
+  }
+
+  return person
+}
+
+# Gives the app access and takes the user back to it.
+def _finish(visit, app, callback, asked, scopes) {
+  var context = visit.context()
+
+  oauth_access.allow(context, app, scopes)
+  _send_back(visit, app, callback, {
+    code: oauth_access.new_code(context, app, {
+      scopes,
+      callback,
+      challenge: asked.challenge,
+      nonce: asked.nonce,
+      signed_in_at: visit.session().get('fresh_at', db.now_ms()),
+    }),
+  })
+}
+
+def _show(visit) {
+  _with_request(visit, @(app, callback, asked) {
+    var person = _check_user(visit, asked)
+    var scopes = oauth_scopes.allowed_for(asked.scopes, person)
+    var must_ask = asked.prompts.contains('consent') or
+        asked.prompts.contains('select_account') or
+        oauth_access.must_ask(visit.context(), app, person, scopes, callback)
+
+    if !must_ask {
+      _finish(visit, app, callback, asked, scopes)
+
+      return
+    }
+
+    if asked.prompts.contains('none') {
+      raise OauthError(
+        'consent_required',
+        "The user hasn't allowed this access yet.",
+      )
+    }
+
+    visit.show('oauth/authorize.html', {
+      app,
+      parts: oauth_scopes.describe(scopes),
+      action: '${_AUTHORIZE}?${visit.request.query_string}',
+      back: _address_after_sign_in(visit),
+      place: _place_of(callback),
+      device: nil,
+    })
+  })
+}
+
+# Where the user goes next, in a few words.
+def _place_of(callback) {
+  var found = callback.match('/^https?:\\/\\/([^\\/?#]+)/i')
+
+  if !found {
+    return 'an app on this device'
+  }
+
+  return callback.match(
+        '/^http:\\/\\/(localhost|127\\.0\\.0\\.1|\\[::1\\])([:\\/?]|$)/i',
+      )
+      ? 'an app on this device'
+      : found[1]
+}
+
+def _decide(visit) {
+  _with_request(visit, @(app, callback, asked) {
+    var person = visit.person()
+
+    if visit.form().get('answer', '') != 'allow' {
+      raise OauthError('access_denied', 'The user has denied access.')
+    }
+
+    _finish(
+      visit,
+      app,
+      callback,
+      asked,
+      oauth_scopes.allowed_for(asked.scopes, person),
+    )
+  })
+}
+
+def _show_code_form(visit, code, wrong) {
+  visit.show('oauth/device.html', { code, wrong })
+}
+
+def _show_device(visit) {
+  visit.person()
+  _show_code_form(visit, visit.query('user_code'), {})
+}
+
+# Runs `action` with the device for the code in the form.
+def _with_device(visit, action) {
+  visit.person()
+
+  var code = visit.form().get('user_code', '')
+
+  visit.attempt(@{
+    action(oauth_devices.find(visit.context(), code))
+  }, @(wrong) => _show_code_form(visit, code, wrong))
+}
+
+def _look_up_device(visit) {
+  _with_device(visit, @(device) {
+    visit.show('oauth/authorize.html', {
+      app: device.app,
+      parts: oauth_scopes.describe(
+        oauth_scopes.allowed_for(device.scopes, visit.viewer),
+      ),
+      action: '${_DEVICE}/answer',
+      back: _DEVICE,
+      place: nil,
+      device,
+    })
+  })
+}
+
+def _answer_device(visit) {
+  _with_device(visit, @(device) {
+    var is_allowed = visit.form().get('answer', '') == 'allow'
+
+    oauth_devices.answer(
+      visit.context(),
+      device,
+      is_allowed,
+      oauth_scopes.allowed_for(device.scopes, visit.viewer),
+      visit.session().get('fresh_at', db.now_ms()),
+    )
+    visit.show('oauth/device-done.html', { app: device.app, is_allowed })
+  })
+}

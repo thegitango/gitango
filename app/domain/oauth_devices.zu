@@ -1,0 +1,341 @@
+/**
+ * @module app.domain.oauth_devices
+ *
+ * Signing in to an app without a browser, such as a command line tool. The app
+ * shows a code, which the user enters in a browser on any device (RFC 8628).
+ */
+
+import crypto
+import hash
+import sql { UniqueViolation }
+import sql.model { Definition, Model }
+
+import ..db
+import ..errors { Invalid, OauthError }
+import .access_tokens
+import .accounts
+import .limits
+import .oauth_access
+import .oauth_apps { App }
+
+# How long a code is valid, in milliseconds.
+var _LIFETIME = 15 * 60000
+
+# How long an app has to wait before it asks again, in seconds, and what's added
+# if it doesn't.
+var _PAUSE = 5
+var _LONGER = 5
+
+# Timers aren't exact, so an app can be this much earlier, in milliseconds.
+var _LEEWAY = 500
+
+# How many codes an IP address can request in an hour.
+var _MOST = 100
+
+# Without vowels, so the codes can't contain words, and without letters and
+# digits that look alike.
+var _LETTERS = 'BCDFGHJKLMNPQRSTVWXZ'
+var _LENGTH = 8
+
+/**
+ * A device that waits for the user.
+ */
+class Device < Model {
+  var id
+  var device_hash
+  var user_code
+  var app_id
+  var scopes
+
+  /**
+   * `waiting`, `allowed` or `denied`.
+   * @type string
+   */
+  var state = 'waiting'
+
+  /**
+   * The user who has answered.
+   * @type ?number
+   */
+  var account_id
+  var signed_in_at
+  var pause
+  var asked_at
+  var expires_at
+
+  /**
+   * The app, if it's loaded.
+   * @type ?App
+   */
+  var app
+
+  static define(model: Definition) {
+    model.table('oauth_devices')
+    model.cast('scopes', 'json')
+    model.belongs_to('app', App, { foreign_key: 'app_id' })
+  }
+
+  /**
+   * The code as the user sees it, such as `WDJB-MJHT`.
+   *
+   * @returns string
+   */
+  shown_code() {
+    return _shown(self.user_code)
+  }
+}
+
+def _shown(code) {
+  return '${code[0, 4]}-${code[4, 8]}'
+}
+
+def _new_user_code() {
+  var code = ''
+
+  # Skips bytes above 239, which would make some letters more likely than
+  # others.
+  while code.length() < _LENGTH {
+    for byte in crypto.random_bytes(_LENGTH) {
+      if byte < 240 and code.length() < _LENGTH {
+        code += _LETTERS[byte % 20]
+      }
+    }
+  }
+
+  return code
+}
+
+def _check_app(app) {
+  if !app.allows_device {
+    raise OauthError(
+      'unauthorized_client',
+      'The device flow is turned off in the settings of this app.',
+    )
+  }
+}
+
+/**
+ * Creates the codes for a device.
+ *
+ * @param Context context
+ * @param App app
+ * @param list scopes
+ * @returns dict: the response of the standard
+ * @throws OauthError
+ * @throws TooMany
+ */
+def start(context, app, scopes: list) {
+  _check_app(app)
+  limits.take(
+    context,
+    'device codes from ${limits.place(context.address)}',
+    _MOST,
+    3600,
+  )
+
+  var text = access_tokens.random_text(40)
+  var code = nil
+
+  while code == nil {
+    code = _new_user_code()
+
+    catch {
+      db.write(context.db, @(conn) {
+        conn.model(Device).create({
+          device_hash: hash.sha256(text),
+          user_code: code,
+          app_id: app.id,
+          scopes,
+          state: 'waiting',
+          account_id: nil,
+          signed_in_at: nil,
+          pause: _PAUSE,
+          asked_at: nil,
+          expires_at: db.now_ms() + _LIFETIME,
+        })
+      })
+    } as problem {
+      if !instance_of(problem, UniqueViolation) {
+        raise problem
+      }
+
+      code = nil
+    }
+  }
+
+  var page = context.config.url('/login/device')
+
+  return {
+    device_code: text,
+    user_code: _shown(code),
+    verification_uri: page,
+    verification_uri_complete: '${page}?user_code=${_shown(code)}',
+    expires_in: _LIFETIME // 1000,
+    interval: _PAUSE,
+  }
+}
+
+/**
+ * Finds the device that shows a code.
+ *
+ * @param Context context
+ * @param string code: as the user entered it
+ * @returns Device
+ * @throws Invalid if there's none
+ * @throws TooMany after several wrong codes
+ */
+def find(context, code: string) {
+  var name = 'device code by ${context.actor.id}'
+
+  limits.check_mistakes(context, name)
+
+  var device = context.db.model(Device).include('app.owner').find_by({
+    user_code: code.upper().replace('/[^A-Z]/', ''),
+  })
+
+  if device == nil or
+      device.state != 'waiting' or
+      device.expires_at <= db.now_ms() {
+    limits.add_mistake(context, name)
+
+    raise Invalid(
+      'This code is invalid or has expired. Check the code on your device.',
+      'user_code',
+    )
+  }
+
+  return device
+}
+
+/**
+ * Saves the answer of the current user.
+ *
+ * @param Context context
+ * @param Device device
+ * @param bool is_allowed
+ * @param list scopes: the permissions that the user can give
+ * @param number signed_in_at: when the user signed in
+ * @throws Invalid if someone else has answered in the meantime
+ */
+def answer(
+  context,
+  device,
+  is_allowed: bool,
+  scopes: list,
+  signed_in_at: number,
+) {
+  db.write(context.db, @(conn) {
+    var count = conn.exec(
+      "update oauth_devices set state = ? where id = ? and state = 'waiting'",
+      [is_allowed ? 'allowed' : 'denied', device.id],
+    ).rows_affected
+
+    if count == 0 {
+      raise Invalid('This code was already used.', 'user_code')
+    }
+
+    device
+        .fill({
+          state: is_allowed ? 'allowed' : 'denied',
+          account_id: context.actor.id,
+          scopes,
+          signed_in_at,
+        })
+        .save(conn)
+
+    if is_allowed {
+      oauth_access.allow(context, device.app, scopes)
+    }
+  })
+}
+
+# Says that the app has to wait, or longer if it asks too often.
+def _hold_off(context, device) {
+  var now = db.now_ms()
+  var is_early = device.asked_at != nil and
+      now - device.asked_at < device.pause * 1000 - _LEEWAY
+
+  db.change(context.db, device, {
+    asked_at: now,
+    pause: is_early ? device.pause + _LONGER : device.pause,
+  })
+
+  return is_early
+      ? OauthError(
+          'slow_down',
+          'Wait ${device.pause} seconds between two requests.',
+        )
+      : OauthError(
+          'authorization_pending',
+          "The user hasn't entered the code yet.",
+        )
+}
+
+/**
+ * Exchanges a device code for tokens after the user has answered.
+ *
+ * @param Context context
+ * @param App app
+ * @param string text: the device code
+ * @returns dict: as from `oauth_access.issue()`
+ * @throws OauthError also while the user hasn't answered
+ */
+def trade(context, app, text: string) {
+  _check_app(app)
+
+  var device = context.db.model(Device).find_by({
+    device_hash: hash.sha256(text),
+  })
+
+  if device == nil or device.app_id != app.id {
+    raise OauthError('invalid_grant', 'The device code is invalid.')
+  }
+
+  if device.expires_at <= db.now_ms() {
+    raise OauthError('expired_token', 'The device code has expired.')
+  }
+
+  if device.state == 'waiting' {
+    raise _hold_off(context, device)
+  }
+
+  if device.state == 'denied' {
+    raise OauthError('access_denied', 'The user has denied access.')
+  }
+
+  var account = accounts.find(context, device.account_id)
+
+  if account.is_suspended() {
+    raise OauthError('access_denied', 'The account of the user is suspended.')
+  }
+
+  var answer = db.write(context.db, @(conn) {
+    var count = conn.exec('delete from oauth_devices where id = ?', [
+      device.id,
+    ]).rows_affected
+
+    # Only the first of several simultaneous requests gets tokens.
+    return count == 0
+        ? nil
+        : oauth_access.issue(context, app, account, {
+            scopes: device.scopes,
+            family: access_tokens.random_text(40),
+            signed_in_at: device.signed_in_at,
+          })
+  })
+
+  if answer == nil {
+    raise OauthError('invalid_grant', 'The device code was already used.')
+  }
+
+  return answer
+}
+
+/**
+ * Deletes expired codes.
+ *
+ * @param Connection conn
+ */
+def sweep(conn) {
+  conn.model(Device).where('expires_at < ?', [db.now_ms()]).delete()
+}

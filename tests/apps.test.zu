@@ -1,0 +1,1061 @@
+import base64
+import compress.zip { ZipArchive }
+import hash
+import json
+import jwt
+import test { * }
+
+import ..app.db
+import ..app.domain.access_tokens
+import ..app.domain.audit
+import ..app.domain.exports
+import ..app.domain.keychain
+import ..app.domain.members
+import ..app.domain.oauth_access
+import ..app.domain.oauth_apps
+import ..app.domain.oauth_devices
+import ..app.domain.oauth_scopes
+import ..app.domain.organizations
+import ..app.domain.people
+import ..app.domain.settings as server_settings
+import ..app.domain.signing_keys
+import ..app.domain.teams
+import ..app.errors {
+  Conflict,
+  Forbidden,
+  Invalid,
+  NotFound,
+  OauthError,
+  TooMany,
+}
+import ..app.jobs.care
+import ..app.jobs.queue { Job }
+import ..app.storage
+import ._support.databases { TestDatabase, label, servers }
+import ._support.people { make, problems_of, sent_mail, visitor, with_mail }
+import ._support.work { finish_jobs }
+
+var _SECOND = 1000
+var _DAY = 86400 * _SECOND
+var _HOME = 'https://wiki.example.com/callback'
+
+# The smallest PNG image.
+var _PICTURE = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='
+
+# The OAuth error code that `action` raises.
+def _refusal(action) {
+  catch {
+    action()
+  } as problem
+
+  if !instance_of(problem, OauthError) {
+    raise Error(
+      problem == nil
+          ? 'nothing was wrong'
+          : 'something else: ${problem.message}',
+    )
+  }
+
+  return problem.code
+}
+
+# A verifier of an app and its challenge (PKCE).
+var _VERIFIER = 'a' * 50
+var _CHALLENGE = base64
+    .encode(hash.sha256(_VERIFIER.to_bytes(), true))
+    .replace('+', '-', false)
+    .replace('/', '_', false)
+    .replace('=', '', false)
+
+describe('Permissions for apps', @{
+  var read = oauth_scopes.read
+
+  it('can be separated by spaces or commas', @{
+    expect(read('openid email,repo:read'))
+        .to_equal(['openid', 'email', 'repo:read'])
+    expect(read('')).to_equal([])
+    expect(read(nil)).to_equal([])
+  })
+
+  it('leave out the ones that others include', @{
+    expect(read('repo:read repo:admin repo:write org:read'))
+        .to_equal(['org:read', 'repo:admin'])
+    expect(read('openid openid')).to_equal(['openid'])
+  })
+
+  it('can have the names from GitHub', @{
+    expect(read('repo,read:org,user:email'))
+        .to_equal(['account:read', 'org:read', 'repo:admin'])
+    expect(read('public_repo')).to_equal(['repo:write'])
+  })
+
+  it('ignore unknown names', @{
+    expect(read('openid offline_access fly')).to_equal(['openid'])
+  })
+
+  it('know when they cover others', @{
+    var includes = oauth_scopes.includes
+
+    expect(includes(['openid', 'repo:write'], ['repo:read'])).to_be(true)
+    expect(includes(['openid', 'repo:read'], ['repo:write'])).to_be(false)
+    expect(includes(['repo:admin'], ['openid'])).to_be(false)
+    expect(includes([], [])).to_be(true)
+  })
+})
+
+for each in servers() {
+  var server = each
+
+  describe('Apps on ${label(server)}', @{
+    var database = nil
+    var conn = nil
+    var config = nil
+    var by = nil
+    var acme = nil
+
+    before_all(@{
+      database = TestDatabase(server)
+      conn = database.open()
+      config = with_mail(database, { url: 'https://git.example.com' })
+    })
+
+    after_all(@{
+      if conn != nil {
+        conn.close()
+      }
+
+      database.remove()
+    })
+
+    # Ada is an administrator and owns the organization. Ben and Cleo are users.
+    before_each(@{
+      for table in [
+        'mails',
+        'jobs',
+        'rate_limits',
+        'held_names',
+        'oauth_apps',
+        'signing_keys',
+        'accounts',
+        'audit_log',
+        'settings',
+      ] {
+        conn.delete(table)
+      }
+
+      var as_visitor = visitor(conn, config)
+
+      by = { visitor: as_visitor }
+
+      for name in ['ada', 'ben', 'cleo'] {
+        by[name] = as_visitor.acting(make(as_visitor, name))
+      }
+
+      acme = organizations.create(by.ada, by.ada.actor, { name: 'acme' })
+      conn.delete('mails')
+    })
+
+    var make_app = @(context, owner, more) {
+      var given = {
+        name: 'Wiki',
+        url: 'https://wiki.example.com',
+        callbacks: [_HOME],
+      }
+
+      if more != nil {
+        given.extend(more)
+      }
+
+      return oauth_apps.create(context, owner, given)
+    }
+
+    # Signs a user in to an app and returns the code.
+    var code_for = @(context, app, scopes, more) {
+      var asked = {
+        scopes,
+        callback: _HOME,
+        challenge: nil,
+        nonce: nil,
+        signed_in_at: db.now_ms(),
+      }
+
+      if more != nil {
+        asked.extend(more)
+      }
+
+      oauth_access.allow(context, app, scopes)
+
+      return oauth_access.new_code(context, app, asked)
+    }
+
+    var trade = @(app, code, more) {
+      var given = { code, callback: nil, verifier: nil }
+
+      if more != nil {
+        given.extend(more)
+      }
+
+      return oauth_access.trade_code(by.visitor, app, given)
+    }
+
+    var last_entry = @(account) => audit.sentence(
+      audit.about(by.ada, account, 1).records[0],
+    )
+
+    describe('created by a user', @{
+      it('gets a client ID and a secret that is only shown once', @{
+        var made = make_app(by.ben, by.ben.actor, { description: 'Our notes' })
+
+        expect(made.app.client_id).to_match('/^[0-9A-Za-z]{20}$/')
+        expect(made.app.owner.name).to_be('ben')
+        expect(made.app.description).to_be('Our notes')
+        expect(made.app.expires_tokens).to_be(true)
+        expect(made.secret.starts_with('gts_')).to_be(true)
+
+        var stored = oauth_apps.secrets_of(by.ben, made.app)
+
+        expect(stored.length()).to_be(1)
+        expect(stored[0].ending).to_be(made.secret[-4,])
+        expect(stored[0].secret_hash).not.to_be(made.secret)
+        expect(stored[0].to_dict().contains('secret_hash')).to_be(false)
+        expect(last_entry(by.ben.actor)).to_be('App Wiki created')
+      })
+
+      it('gets no secret if it runs on the devices of its users', @{
+        var made = make_app(by.ben, by.ben.actor, {
+          is_public: true,
+          callbacks: ['http://127.0.0.1/callback'],
+        })
+
+        expect(made.secret).to_be(nil)
+        expect(oauth_apps.secrets_of(by.ben, made.app)).to_equal([])
+        expect(@() => oauth_apps.add_secret(by.ben, made.app))
+            .to_raise_instance_of(Conflict)
+      })
+
+      it('needs a name, a homepage and a callback URL', @{
+        var problems = problems_of(
+          @() => oauth_apps.create(by.ben, by.ben.actor, {}),
+        )
+
+        expect(problems).to_equal({
+          name: 'Enter a name.',
+          url: 'Enter the homepage URL.',
+          callbacks: 'Enter at least one callback URL.',
+        })
+      })
+
+      it('needs no callback URL if users enter a code', @{
+        var made = make_app(by.ben, by.ben.actor, {
+          callbacks: [],
+          allows_device: true,
+        })
+
+        expect(made.app.callbacks).to_equal([])
+        expect(
+          problems_of(
+            @() => oauth_apps.edit(by.ben, made.app, { allows_device: false }),
+          ),
+        )
+            .to_equal({ callbacks: 'Enter at least one callback URL.' })
+      })
+
+      it('refuses callback URLs that are unsafe', @{
+        for address in [
+          'javascript:alert(1)',
+          'data:text/html,hello',
+          'wiki.example.com',
+          'https://',
+          'https://ada@wiki.example.com/',
+          'https://wiki.example.com/#top',
+          'https://wiki.example.com/a b',
+        ] {
+          expect(
+            problems_of(
+              @() => make_app(by.ben, by.ben.actor, {
+                callbacks: [address],
+              }),
+            ).keys(),
+          ).to_equal(['callbacks'])
+        }
+      })
+
+      it('accepts callback URLs of desktop apps and internal servers', @{
+        var made = make_app(by.ben, by.ben.actor, {
+          callbacks: [
+            'wiki://signed-in',
+            'com.example.wiki:/callback',
+            'http://grafana:3000/login',
+            ' https://wiki.example.com/a ',
+            '',
+          ],
+        })
+
+        expect(made.app.callbacks).to_equal([
+          'wiki://signed-in',
+          'com.example.wiki:/callback',
+          'http://grafana:3000/login',
+          'https://wiki.example.com/a',
+        ])
+      })
+
+      it('can return to any port on the device of the user', @{
+        var app = make_app(by.ben, by.ben.actor, {
+          callbacks: ['http://127.0.0.1', 'http://localhost/done', _HOME],
+        }).app
+
+        for address in [
+          'http://127.0.0.1',
+          'http://127.0.0.1:49152',
+          'http://127.0.0.1:49152/',
+          'http://localhost:3000/done',
+          _HOME,
+        ] {
+          expect([address, app.accepts(address)]).to_equal([address, true])
+        }
+
+        for address in [
+          'http://127.0.0.1:49152/done',
+          'http://127.0.0.1.example.com/',
+          'http://127.0.0.1@example.com/',
+          'http://localhost:3000/done/more',
+          'http://localhost:3000',
+          'https://localhost:3000/done',
+          _HOME + '/',
+          _HOME.replace('.com', '.com:8443', false),
+        ] {
+          expect([address, app.accepts(address)]).to_equal([address, false])
+        }
+      })
+
+      it('can only be managed by them and by administrators', @{
+        var app = make_app(by.ben, by.ben.actor).app
+
+        expect(@() => oauth_apps.of(by.cleo, by.ben.actor))
+            .to_raise_instance_of(NotFound)
+        expect(@() => oauth_apps.edit(by.cleo, app, { name: 'Mine' }))
+            .to_raise_instance_of(NotFound)
+        expect(@() => oauth_apps.find(by.cleo, by.cleo.actor, app.client_id))
+            .to_raise_instance_of(NotFound)
+        expect(@() => oauth_apps.find_any(by.cleo, app.client_id))
+            .to_raise_instance_of(Forbidden)
+
+        oauth_apps.edit(by.ada, oauth_apps.find_any(by.ada, app.client_id), {
+          name: 'Handbook',
+        })
+        expect(oauth_apps.of(by.ben, by.ben.actor)[0].name).to_be('Handbook')
+      })
+
+      it('can be limited to administrators', @{
+        server_settings.change(by.ada, { 'apps.creators': 'admins' })
+
+        expect(oauth_apps.can_create(by.ben)).to_be(false)
+        expect(@() => make_app(by.ben, by.ben.actor))
+            .to_raise_instance_of(Forbidden)
+        expect(make_app(by.ada, by.ada.actor).app.name).to_be('Wiki')
+      })
+
+      it('is deleted with its logo when they delete their account', @{
+        var app = make_app(by.ben, by.ben.actor).app
+
+        oauth_apps.set_picture(by.ben, app, base64.decode(_PICTURE))
+        expect(app.avatar).to_match('/^[0-9a-f]{40}$/')
+        conn.delete('jobs')
+        people.delete(by.ben, by.ben.actor)
+
+        expect(conn.count('oauth_apps', nil)).to_be(0)
+
+        var job = conn.model(Job).find_by({ kind: 'care.delete_files' })
+
+        expect(job.payload.files.length()).to_be(2)
+      })
+    })
+
+    describe('of an organization', @{
+      it('are managed by its owners', @{
+        members.put(by.ada, acme, by.ben.actor, 'member')
+
+        expect(@() => make_app(by.ben, acme)).to_raise_instance_of(Forbidden)
+        expect(@() => make_app(by.cleo, acme)).to_raise_instance_of(NotFound)
+
+        members.set_role(by.ada, acme, by.ben.actor, 'owner')
+
+        var app = make_app(by.ben, acme).app
+
+        expect(app.owner.name).to_be('acme')
+        expect(oauth_apps.of(by.ada, acme).map(@(one) => one.id))
+            .to_equal([app.id])
+      })
+    })
+
+    describe('of the server', @{
+      it('are managed by administrators', @{
+        expect(@() => make_app(by.ben, nil)).to_raise_instance_of(Forbidden)
+
+        var app = make_app(by.ada, nil, { is_trusted: true }).app
+
+        expect(app.owner_id).to_be(nil)
+        expect(app.is_trusted).to_be(true)
+      })
+
+      it('are the only ones that can be trusted by default', @{
+        expect(
+          problems_of(
+            @() => make_app(by.ben, by.ben.actor, { is_trusted: true }),
+          ),
+        )
+            .to_equal({ is_trusted: 'Only administrators can trust an app.' })
+
+        # An administrator can trust the app of someone else, and its owner
+        # can still change the rest.
+        var app = make_app(by.ben, by.ben.actor).app
+
+        oauth_apps.edit(by.ada, app, { is_trusted: true })
+        oauth_apps.edit(by.ben, app, { name: 'Notes', is_trusted: false })
+        app = oauth_apps.find(by.ben, by.ben.actor, app.client_id)
+
+        expect([app.name, app.is_trusted]).to_equal(['Notes', true])
+      })
+    })
+
+    it('can be moved to an organization', @{
+      var app = make_app(by.ada, by.ada.actor).app
+
+      oauth_apps.move(by.ada, app, acme)
+
+      expect(oauth_apps.of(by.ada, by.ada.actor)).to_equal([])
+      expect(oauth_apps.of(by.ada, acme).length()).to_be(1)
+      expect(last_entry(acme)).to_be('App Wiki transferred from ada to acme')
+
+      oauth_apps.move(by.ada, app, nil)
+      expect(oauth_apps.of(by.ada, nil).length()).to_be(1)
+      expect(oauth_apps.of(by.ada, acme)).to_equal([])
+      oauth_apps.move(by.ada, app, acme)
+      expect(@() => oauth_apps.move(by.ben, app, by.ben.actor))
+          .to_raise_instance_of(NotFound)
+    })
+
+    it('can be moved to the user and to organizations they own', @{
+      var app = make_app(by.ada, acme).app
+      var names = @(context, app) => oauth_apps
+          .new_owners(context, app)
+          .map(@(account) => account.name)
+
+      organizations.create(by.ben, by.ben.actor, { name: 'birch' })
+      members.put(by.ada, acme, by.ben.actor, 'member')
+
+      expect(names(by.ada, app)).to_equal(['ada'])
+      expect(names(by.ben, make_app(by.ben, by.ben.actor).app))
+          .to_equal(['birch'])
+    })
+
+    it('are listed for administrators with the number of users', @{
+      var wiki = make_app(by.ben, by.ben.actor).app
+
+      make_app(by.cleo, by.cleo.actor, { name: 'Calendar' })
+      make_app(by.ada, nil, { name: 'Server app' })
+      oauth_access.allow(by.ada, wiki, ['openid'])
+      oauth_access.allow(by.cleo, wiki, ['openid'])
+
+      var all = oauth_apps.of_everyone(by.ada, '', 1, 10)
+
+      expect(all.records.map(@(app) => app.name)).to_equal(['Calendar', 'Wiki'])
+      expect(oauth_apps.count_users(by.ada, all.records).get(wiki.id, 0))
+          .to_be(2)
+      expect(oauth_apps.of_everyone(by.ada, 'WIK', 1, 10).total).to_be(1)
+      expect(@() => oauth_apps.of_everyone(by.ben, '', 1, 10))
+          .to_raise_instance_of(Forbidden)
+    })
+
+    describe('secrets', @{
+      it('can be replaced without a break', @{
+        var made = make_app(by.ben, by.ben.actor)
+        var app = made.app
+        var second = oauth_apps.add_secret(by.ben, app)
+
+        expect(oauth_apps.is_secret(by.visitor, app, made.secret)).to_be(true)
+        expect(oauth_apps.is_secret(by.visitor, app, second.text)).to_be(true)
+        expect(@() => oauth_apps.add_secret(by.ben, app))
+            .to_raise_instance_of(Conflict)
+
+        var first = oauth_apps.secrets_of(by.ben, app)[1]
+
+        expect(first.used_at).not.to_be(nil)
+        oauth_apps.remove_secret(by.ben, app, first.id)
+
+        expect(oauth_apps.is_secret(by.visitor, app, made.secret)).to_be(false)
+        expect(oauth_apps.is_secret(by.visitor, app, second.text)).to_be(true)
+      })
+
+      it('only work for their own app', @{
+        var one = make_app(by.ben, by.ben.actor)
+        var other = make_app(by.ben, by.ben.actor, { name: 'Calendar' })
+
+        expect(oauth_apps.is_secret(by.visitor, one.app, other.secret))
+            .to_be(false)
+        expect(oauth_apps.is_secret(by.visitor, one.app, '')).to_be(false)
+      })
+    })
+
+    describe('that a user allows', @{
+      var app = nil
+
+      before_each(@{
+        app = make_app(by.ben, by.ben.actor).app
+      })
+
+      it('are recorded, and the user gets an email the first time', @{
+        oauth_access.allow(by.cleo, app, ['openid'])
+        oauth_access.allow(by.cleo, app, ['openid'])
+
+        var mails = sent_mail(conn)
+
+        expect(mails.length()).to_be(1)
+        expect(mails[0].subject)
+            .to_be('The app Wiki now has access to your account')
+        expect(last_entry(by.cleo.actor))
+            .to_be('The app Wiki got access to the account')
+
+        # The permissions add up.
+        oauth_access.allow(by.cleo, app, ['repo:read'])
+        oauth_access.allow(by.cleo, app, ['repo:write', 'email'])
+        expect(oauth_access.grant_of(by.cleo, app, by.cleo.actor).scopes)
+            .to_equal(['openid', 'email', 'repo:write'])
+      })
+
+      it("don't ask again for the same permissions", @{
+        var must_ask = @(scopes) => oauth_access.must_ask(
+          by.cleo,
+          app,
+          by.cleo.actor,
+          scopes,
+          _HOME,
+        )
+
+        expect(must_ask([])).to_be(true)
+        oauth_access.allow(by.cleo, app, ['openid', 'repo:write'])
+        expect(must_ask(['openid'])).to_be(false)
+        expect(must_ask(['repo:read'])).to_be(false)
+        expect(must_ask(['repo:admin'])).to_be(true)
+        expect(must_ask(['email'])).to_be(true)
+      })
+
+      it('always ask if they run on a device', @{
+        var local = make_app(by.ben, by.ben.actor, { is_public: true }).app
+
+        oauth_access.allow(by.cleo, local, [])
+
+        var must_ask = @(callback) => oauth_access.must_ask(
+          by.cleo,
+          local,
+          by.cleo.actor,
+          [],
+          callback,
+        )
+
+        expect(must_ask('http://127.0.0.1:4000/')).to_be(true)
+        expect(must_ask('wiki://signed-in')).to_be(true)
+        expect(must_ask(_HOME)).to_be(false)
+      })
+
+      it('never ask if an administrator trusts them', @{
+        oauth_apps.edit(by.ada, app, { is_trusted: true })
+
+        expect(oauth_access.must_ask(by.cleo, app, by.cleo.actor, [], _HOME))
+            .to_be(false)
+        oauth_access.allow(by.cleo, app, ['openid'])
+        expect(sent_mail(conn)).to_equal([])
+      })
+    })
+
+    describe('codes', @{
+      var app = nil
+
+      before_each(@{
+        app = make_app(by.ben, by.ben.actor).app
+      })
+
+      it('are exchanged for tokens', @{
+        var answer = trade(app, code_for(by.cleo, app, ['repo:read']))
+
+        expect(answer.token_type).to_be('bearer')
+        expect(answer.scope).to_be('repo:read')
+        expect(answer.expires_in).to_be(8 * 3600)
+        expect(answer.contains('id_token')).to_be(false)
+
+        var found = access_tokens.find(by.visitor, answer.access_token)
+
+        expect(found.account.name).to_be('cleo')
+        expect(found.token.allows('repo:read')).to_be(true)
+        expect(found.token.allows('repo:write')).to_be(false)
+
+        # Users don't see these tokens next to the ones they created.
+        expect(access_tokens.of(by.cleo, by.cleo.actor)).to_equal([])
+      })
+
+      it('only work once, and a second use revokes the tokens', @{
+        var code = code_for(by.cleo, app, ['openid'])
+        var answer = trade(app, code)
+
+        expect(_refusal(@() => trade(app, code))).to_be('invalid_grant')
+        expect(access_tokens.find(by.visitor, answer.access_token)).to_be(nil)
+        expect(
+          _refusal(
+            @() => oauth_access.refresh(by.visitor, app, answer.refresh_token),
+          ),
+        )
+            .to_be('invalid_grant')
+      })
+
+      it('only work for the app that asked', @{
+        var other = make_app(by.ben, by.ben.actor, { name: 'Calendar' }).app
+        var code = code_for(by.cleo, app, [])
+
+        expect(_refusal(@() => trade(other, code))).to_be('invalid_grant')
+        expect(_refusal(@() => trade(app, 'made up'))).to_be('invalid_grant')
+        expect(
+          _refusal(
+            @() => trade(app, code, {
+              callback: 'https://wiki.example.com/other',
+            }),
+          ),
+        )
+            .to_be('invalid_grant')
+        expect(trade(app, code, { callback: _HOME }).scope).to_be('')
+      })
+
+      it('expire after 10 minutes', @{
+        var code = code_for(by.cleo, app, [])
+
+        conn.update('oauth_codes', { expires_at: db.now_ms() - 1 })
+        expect(_refusal(@() => trade(app, code))).to_be('invalid_grant')
+      })
+
+      it('need the secret they were requested with', @{
+        var code = @() => code_for(by.cleo, app, [], { challenge: _CHALLENGE })
+        var one = code()
+
+        expect(_refusal(@() => trade(app, one))).to_be('invalid_grant')
+        expect(_refusal(@() => trade(app, one, { verifier: 'b' * 50 })))
+            .to_be('invalid_grant')
+        expect(trade(app, one, { verifier: _VERIFIER }).token_type)
+            .to_be('bearer')
+
+        # An app that sends a verifier always notices if someone has removed
+        # the challenge from its request.
+        var bare = code_for(by.cleo, app, [])
+
+        expect(_refusal(@() => trade(app, bare, { verifier: _VERIFIER })))
+            .to_be('invalid_grant')
+      })
+
+      it('stop working when the user is suspended or revokes access', @{
+        var code = code_for(by.cleo, app, [])
+
+        people.suspend(by.ada, by.cleo.actor)
+        expect(_refusal(@() => trade(app, code))).to_be('invalid_grant')
+        people.restore(by.ada, by.cleo.actor)
+
+        oauth_access.revoke(by.cleo, app, by.cleo.actor)
+        expect(_refusal(@() => trade(app, code))).to_be('invalid_grant')
+      })
+    })
+
+    describe('refresh tokens', @{
+      var app = nil
+      var first = nil
+
+      before_each(@{
+        app = make_app(by.ben, by.ben.actor).app
+        first = trade(app, code_for(by.cleo, app, ['openid', 'repo:write']))
+      })
+
+      var refresh = @(text, scopes) => oauth_access.refresh(
+        by.visitor,
+        app,
+        text,
+        scopes,
+      )
+
+      it('replace the access token', @{
+        var second = refresh(first.refresh_token)
+
+        expect(second.scope).to_be('openid repo:write')
+        expect(second.contains('id_token')).to_be(true)
+        expect(access_tokens.find(by.visitor, first.access_token)).to_be(nil)
+        expect(access_tokens.find(by.visitor, second.access_token).account.name)
+            .to_be('cleo')
+      })
+
+      it('can ask for fewer permissions, but never for more', @{
+        var second = refresh(first.refresh_token, ['repo:read'])
+
+        expect(second.scope).to_be('repo:read')
+
+        # The next one can have all of them again.
+        var third = refresh(second.refresh_token)
+
+        expect(third.scope).to_be('openid repo:write')
+        expect(_refusal(@() => refresh(third.refresh_token, ['repo:admin'])))
+            .to_be('invalid_scope')
+      })
+
+      it('revoke everything if they are used twice', @{
+        var second = refresh(first.refresh_token)
+
+        # Two servers of the same app can be this close.
+        expect(_refusal(@() => refresh(first.refresh_token)))
+            .to_be('invalid_grant')
+        expect(access_tokens.find(by.visitor, second.access_token)).not
+            .to_be(nil)
+
+        conn.update(
+          'refresh_tokens',
+          { used_at: db.now_ms() - 61 * _SECOND },
+          { token_hash: hash.sha256(first.refresh_token) },
+        )
+        expect(_refusal(@() => refresh(first.refresh_token)))
+            .to_be('invalid_grant')
+        expect(access_tokens.find(by.visitor, second.access_token)).to_be(nil)
+        expect(_refusal(@() => refresh(second.refresh_token)))
+            .to_be('invalid_grant')
+      })
+
+      it('are not given out if the tokens of the app never expire', @{
+        oauth_apps.edit(by.ben, app, { expires_tokens: false })
+
+        var answers = []
+
+        for _ in 0..12 {
+          answers.append(trade(app, code_for(by.cleo, app, ['openid'])))
+        }
+
+        expect(answers[0].contains('refresh_token')).to_be(false)
+        expect(answers[0].contains('expires_in')).to_be(false)
+
+        # Only the newest 10 are kept.
+        var works = answers.map(@(answer) {
+          return access_tokens.find(by.visitor, answer.access_token) != nil
+        })
+
+        expect(works.count(false)).to_be(2)
+        expect(works.last()).to_be(true)
+      })
+    })
+
+    it('lose access when the user revokes it', @{
+      var app = make_app(by.ben, by.ben.actor).app
+      var answer = trade(app, code_for(by.cleo, app, ['openid']))
+
+      expect(
+        oauth_access.of(by.cleo, by.cleo.actor).map(@(grant) => grant.app.name),
+      ).to_equal(['Wiki'])
+      oauth_access.revoke(by.cleo, app, by.cleo.actor)
+
+      expect(oauth_access.of(by.cleo, by.cleo.actor)).to_equal([])
+      expect(access_tokens.find(by.visitor, answer.access_token)).to_be(nil)
+      expect(conn.count('refresh_tokens', nil)).to_be(0)
+      expect(last_entry(by.cleo.actor)).to_be('Access of the app Wiki revoked')
+      expect(@() => oauth_access.revoke(by.cleo, app, by.cleo.actor))
+          .to_raise_instance_of(NotFound)
+    })
+
+    it('lose access to all accounts when their owner wants it', @{
+      var app = make_app(by.ben, by.ben.actor).app
+      var other = make_app(by.ben, by.ben.actor).app
+      var answer = trade(app, code_for(by.cleo, app, ['openid']))
+      var kept = trade(other, code_for(by.cleo, other, ['openid']))
+
+      trade(app, code_for(by.ada, app, ['openid']))
+      code_for(by.ben, app, ['openid'])
+
+      expect(@() => oauth_access.revoke_all(by.cleo, app))
+          .to_raise_instance_of(NotFound)
+      expect(oauth_access.revoke_all(by.ben, app)).to_be(3)
+
+      expect(access_tokens.find(by.visitor, answer.access_token)).to_be(nil)
+      expect(access_tokens.find(by.visitor, kept.access_token)).not.to_be(nil)
+      expect(conn.count('refresh_tokens', { app_id: app.id })).to_be(0)
+      expect(conn.count('oauth_codes', { app_id: app.id })).to_be(0)
+      expect(last_entry(by.ben.actor))
+          .to_be('Access of the app Wiki revoked for all users')
+    })
+
+    it('can check, replace and revoke their tokens', @{
+      var app = make_app(by.ben, by.ben.actor).app
+      var other = make_app(by.ben, by.ben.actor, { name: 'Calendar' }).app
+      var answer = trade(app, code_for(by.cleo, app, ['openid']))
+      var look = @(one, text) => oauth_access.look(by.visitor, one, text)
+
+      expect(look(app, answer.access_token).account.name).to_be('cleo')
+      expect(look(app, answer.refresh_token).kind).to_be('refresh')
+      expect(look(other, answer.access_token)).to_be(nil)
+
+      var fresh = oauth_access.replace(by.visitor, app, answer.access_token)
+
+      expect(look(app, answer.access_token)).to_be(nil)
+      expect(look(app, fresh.text).account.name).to_be('cleo')
+
+      # Another app can't do anything with them.
+      oauth_access.revoke_token(by.visitor, other, fresh.text)
+      expect(look(app, fresh.text)).not.to_be(nil)
+      oauth_access.revoke_token(by.visitor, app, fresh.text)
+      expect(look(app, fresh.text)).to_be(nil)
+      expect(look(app, answer.refresh_token)).to_be(nil)
+    })
+
+    describe('ID tokens', @{
+      it('can be checked with the published keys', @{
+        var app = make_app(by.ben, by.ben.actor).app
+        var moment = db.now_ms() - 5 * _SECOND
+
+        people.edit(by.cleo, by.cleo.actor, { display_name: 'Cleo Park' })
+
+        var answer = trade(
+          app,
+          code_for(
+            by.cleo,
+            app,
+            ['openid', 'profile', 'email'],
+            { nonce: 'n-123', signed_in_at: moment },
+          ),
+        )
+        var keys = jwt.Jwks({ keys: signing_keys.published(by.visitor) })
+        var claims = jwt.verify_with_jwks(answer.id_token, keys, {
+          algorithms: [jwt.RS256],
+          issuer: 'https://git.example.com',
+          audience: app.client_id,
+        })
+
+        expect(claims.sub).to_be('${by.cleo.actor.id}')
+        expect(claims.name).to_be('Cleo Park')
+        expect(claims.preferred_username).to_be('cleo')
+        expect(claims.profile).to_be('https://git.example.com/cleo')
+        expect(claims.email).to_be('cleo@example.com')
+        expect(claims.email_verified).to_be(true)
+        expect(claims.nonce).to_be('n-123')
+        expect(claims.auth_time).to_be(moment // _SECOND)
+        expect(claims.contains('groups')).to_be(false)
+      })
+
+      it('can contain the organizations and teams', @{
+        members.put(by.ada, acme, by.cleo.actor, 'member')
+
+        var core = teams.create(by.ada, acme, { name: 'Core' })
+
+        teams.add_member(by.ada, core, by.cleo.actor, 'member')
+
+        var app = make_app(by.ben, by.ben.actor).app
+        var answer = trade(app, code_for(by.cleo, app, ['openid', 'groups']))
+        var claims = jwt.decode(answer.id_token).payload
+
+        expect(claims.groups).to_equal(['acme', 'acme/core'])
+        expect(claims.contains('email')).to_be(false)
+      })
+    })
+
+    describe('signing keys', @{
+      var names = @() => signing_keys
+          .published(by.visitor)
+          .map(@(key) => key.kid)
+      var key_of = @() => jwt
+          .header(signing_keys.sign(by.visitor, { sub: '1' }, 60))
+          .kid
+
+      it('are replaced after 90 days, and published before they are used', @{
+        var old = key_of()
+
+        expect(names()).to_equal([old])
+        signing_keys.renew(by.visitor)
+        expect(names()).to_equal([old])
+
+        conn.update('signing_keys', { created_at: db.now_ms() - 91 * _DAY })
+        signing_keys.renew(by.visitor)
+
+        expect(names().length()).to_be(2)
+        expect(key_of()).to_be(old)
+
+        # A day later, the new one is used.
+        var fresh = names()[0]
+        var age = @(days) => conn.update(
+          'signing_keys',
+          { created_at: db.now_ms() - days * _DAY },
+          { name: fresh },
+        )
+
+        age(1.1)
+        signing_keys.renew(by.visitor)
+        expect(key_of()).to_be(fresh)
+        expect(names()).to_contain(old)
+
+        age(4)
+        signing_keys.renew(by.visitor)
+        expect(names()).to_equal([fresh])
+      })
+
+      it('still work after the encryption key is rotated', @{
+        var name = key_of()
+
+        expect(keychain.change(by.ada).lost).to_be(0)
+
+        # The context remembers the old keys.
+        var later = visitor(conn, config)
+
+        expect(jwt.header(signing_keys.sign(later, { sub: '1' }, 60)).kid)
+            .to_be(name)
+      })
+    })
+
+    describe('device codes', @{
+      var app = nil
+
+      before_each(@{
+        app = make_app(
+          by.ben,
+          by.ben.actor,
+          { is_public: true, allows_device: true, callbacks: [] },
+        ).app
+      })
+
+      var start = @(scopes) => oauth_devices.start(by.visitor, app, scopes)
+      var ask = @(started) => oauth_devices.trade(
+        by.visitor,
+        app,
+        started.device_code,
+      )
+
+      # Pretends that the app has waited.
+      var wait = @() => conn.update('oauth_devices', { asked_at: nil })
+
+      it('sign in an app without a browser', @{
+        var started = start(['repo:read'])
+
+        expect(started.user_code)
+            .to_match('/^[B-DF-HJ-NP-TV-Z]{4}-[B-DF-HJ-NP-TV-Z]{4}$/')
+        expect(started.verification_uri)
+            .to_be('https://git.example.com/login/device')
+        expect(started.interval).to_be(5)
+        expect(_refusal(@() => ask(started))).to_be('authorization_pending')
+
+        var device = oauth_devices.find(
+          by.cleo,
+          started.user_code.lower().replace('-', ' ', false),
+        )
+
+        expect(device.app.name).to_be('Wiki')
+        oauth_devices.answer(by.cleo, device, true, device.scopes, db.now_ms())
+
+        var answer = ask(started)
+
+        expect(answer.scope).to_be('repo:read')
+        expect(access_tokens.find(by.visitor, answer.access_token).account.name)
+            .to_be('cleo')
+        expect(oauth_access.grant_of(by.cleo, app, by.cleo.actor)).not
+            .to_be(nil)
+
+        # They work once.
+        expect(_refusal(@() => ask(started))).to_be('invalid_grant')
+      })
+
+      it('tell the app that the user said no', @{
+        var started = start([])
+
+        oauth_devices.answer(
+          by.cleo,
+          oauth_devices.find(by.cleo, started.user_code),
+          false,
+          [],
+          db.now_ms(),
+        )
+
+        expect(_refusal(@() => ask(started))).to_be('access_denied')
+        expect(oauth_access.grant_of(by.cleo, app, by.cleo.actor)).to_be(nil)
+        expect(@() => oauth_devices.find(by.ben, started.user_code))
+            .to_raise_instance_of(Invalid)
+      })
+
+      it('slow down apps that ask too often', @{
+        var started = start([])
+
+        expect(_refusal(@() => ask(started))).to_be('authorization_pending')
+        expect(_refusal(@() => ask(started))).to_be('slow_down')
+        expect(conn.find_one('oauth_devices', nil).pause).to_be(10)
+        wait()
+        expect(_refusal(@() => ask(started))).to_be('authorization_pending')
+      })
+
+      it('expire after 15 minutes', @{
+        var started = start([])
+
+        conn.update('oauth_devices', { expires_at: db.now_ms() - 1 })
+
+        expect(_refusal(@() => ask(started))).to_be('expired_token')
+        expect(@() => oauth_devices.find(by.cleo, started.user_code))
+            .to_raise_instance_of(Invalid)
+      })
+
+      it("can't be guessed", @{
+        for _ in 0..5 {
+          expect(@() => oauth_devices.find(by.cleo, 'BBBB-BBBB'))
+              .to_raise_instance_of(Invalid)
+        }
+
+        expect(@() => oauth_devices.find(by.cleo, 'BBBB-BBBB'))
+            .to_raise_instance_of(TooMany)
+      })
+
+      it('need the setting of the app', @{
+        var other = make_app(by.ben, by.ben.actor).app
+
+        expect(_refusal(@() => oauth_devices.start(by.visitor, other, [])))
+            .to_be('unauthorized_client')
+      })
+    })
+
+    it('are part of the data export', @{
+      var app = make_app(by.ben, by.ben.actor).app
+
+      oauth_access.allow(by.ben, app, ['openid'])
+
+      exports.request(by.ben, by.ben.actor)
+      finish_jobs(conn, config)
+
+      var archive = ZipArchive(
+        storage
+            .open(config)
+            .path_of(exports.download(by.ben, by.ben.actor).storage_key),
+      )
+          .read()
+      var made = json.decode(archive.files[1].data.to_string())
+
+      expect(made.apps_with_access[0].name).to_be('Wiki')
+      expect(made.own_apps[0].client_id).to_be(app.client_id)
+    })
+
+    it('leave nothing behind that has expired', @{
+      var app = make_app(by.ben, by.ben.actor, { allows_device: true }).app
+      var past = db.now_ms() - 1
+
+      trade(app, code_for(by.cleo, app, ['openid']))
+      oauth_devices.start(by.visitor, app, [])
+
+      var tables = [
+        'access_tokens',
+        'refresh_tokens',
+        'oauth_codes',
+        'oauth_devices',
+      ]
+      var counts = @() => tables.map(@(table) => conn.count(table, nil))
+
+      care.outdated(by.visitor, {})
+      expect(counts()).to_equal([1, 1, 1, 1])
+
+      for table in tables {
+        conn.update(table, { expires_at: past })
+      }
+
+      care.outdated(by.visitor, {})
+      expect(counts()).to_equal([0, 0, 0, 0])
+    })
+  })
+}
