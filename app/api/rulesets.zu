@@ -1,0 +1,435 @@
+/**
+ * @module app.api.rulesets
+ *
+ * Endpoints for the rules of repositories and organizations.
+ */
+
+import ..domain.access
+import ..domain.accounts { Account }
+import ..domain.repositories
+import ..domain.rulesets
+import ..errors { Invalid, NotFound }
+import ..words { either }
+import .code { ready_in }
+import .endpoint { Endpoint }
+import .organizations { organization_in }
+import .repositories { repository_in }
+import .rule_shapes {
+  ENFORCEMENTS,
+  RESULT,
+  RULE,
+  RULESET,
+  RULESET_BRIEF,
+  read_bypasses,
+  read_patterns,
+  read_rules,
+}
+
+# GitHub's names for the outcomes that the list of results can show.
+var _RESULTS = { fail: 'blocked', bypass: 'bypassed', pass: 'reported' }
+
+var _CONDITIONS = ['include', 'exclude', 'repositories']
+
+# The repository or organization in the path. Only its owners can see the rules of
+# an organization.
+def _place_in(call) {
+  if call.param('org').is_empty() {
+    return repository_in(call)
+  }
+
+  var organization = organization_in(call)
+
+  access.check_owner(call.context(), organization)
+
+  return organization
+}
+
+# Whether the user can change the rules.
+def _is_admin(call, place) {
+  return instance_of(place, Account) or
+      access.can(call.context(), place, 'admin')
+}
+
+# Everyone with access to a repository can see the rules that are enforced, as on
+# the website.
+def _visible(call, place) {
+  return _is_admin(call, place)
+      ? rulesets.of(call.context(), place)
+      : rulesets
+            .in_use(call.context(), place)
+            .filter(@(ruleset) => ruleset.is_active())
+}
+
+def _find(call, place) {
+  var id = call.id('id')
+  var found = _visible(call, place).find(@(ruleset) => ruleset.id == id)
+
+  if found == nil {
+    raise NotFound('Ruleset not found.')
+  }
+
+  return found
+}
+
+def _give(call, place, ruleset) {
+  var context = call.context()
+  var bypass = nil
+
+  if !instance_of(place, Account) {
+    bypass = rulesets.can_bypass(context, place, ruleset, false)
+        ? 'always'
+        : rulesets.can_bypass(context, place, ruleset, true)
+        ? 'pull_requests_only'
+        : 'never'
+  }
+
+  call.give({ place, ruleset, is_admin: _is_admin(call, place), bypass })
+}
+
+def _list(call) {
+  var place = _place_in(call)
+  var all = _visible(call, place)
+
+  # The ones of the organization are included unless they're turned off.
+  if !instance_of(place, Account) and
+      call.query('includes_parents') == 'false' {
+    all = all.filter(@(ruleset) => ruleset.repository_id != nil)
+  }
+
+  call.give_part_of(all.map(@(ruleset) => { place, ruleset }))
+}
+
+# The request body as `rulesets` expects it. `ruleset` is `nil` for a new one.
+def _given_in(call, ruleset) {
+  var given = call.given
+  var target = given.get('target', nil)
+  var found = {}
+  var conditions = given.get('conditions', nil)
+
+  for name in ['name', 'target'] {
+    if given.get(name, nil) != nil {
+      found[name] = given[name]
+    }
+  }
+
+  if given.get('mode', nil) != nil {
+    for mode, name in ENFORCEMENTS {
+      if name == given.mode {
+        found['mode'] = mode
+      }
+    }
+
+    if !found.contains('mode') {
+      raise Invalid(
+        'enforcement must be ${either(ENFORCEMENTS.values())}.',
+        'enforcement',
+      )
+    }
+  }
+
+  if conditions != nil {
+    var names = conditions.get('ref_name', nil)
+    var places = conditions.get('repository_name', nil)
+
+    if names != nil {
+      for part in ['include', 'exclude'] {
+        if names.get(part, nil) != nil {
+          found[part] = read_patterns(names[part])
+        }
+      }
+    }
+
+    if places != nil {
+      found['repositories'] = places
+    }
+  }
+
+  if given.get('rules', nil) != nil {
+    found['rules'] = read_rules(
+      given.rules,
+      ruleset != nil ? ruleset.target : target == nil ? 'branch' : target,
+    )
+  }
+
+  if given.get('bypasses', nil) != nil {
+    found['bypasses'] = read_bypasses(given.bypasses)
+  }
+
+  return found
+}
+
+# Creates a ruleset, or changes the given one.
+def _save(call, place, ruleset) {
+  var context = call.context()
+  var given = _given_in(call, ruleset)
+
+  catch {
+    if ruleset == nil {
+      ruleset = rulesets.create(context, place, given)
+    } else {
+      rulesets.edit(context, place, ruleset, given)
+    }
+  } as problem {
+    if !instance_of(problem, Invalid) {
+      raise problem
+    }
+
+    # The patterns are in one field here.
+    raise Invalid(
+      problem.errors.map(@(error) {
+        return {
+          field: _CONDITIONS.contains(error.field) ? 'conditions' : error.field,
+          message: error.message,
+        }
+      }),
+    )
+  }
+
+  _give(call, place, ruleset)
+}
+
+def _edit(call) {
+  var place = _place_in(call)
+
+  _save(call, place, _find(call, place))
+}
+
+def _delete(call) {
+  var place = _place_in(call)
+
+  rulesets.delete(call.context(), place, _find(call, place))
+  call.give_nothing()
+}
+
+def _list_results(call) {
+  var context = call.context()
+  var chosen = call.choice(
+    'rule_suite_result',
+    _RESULTS.keys() + ['all'],
+    'all',
+  )
+  var list = rulesets.results(
+    context,
+    _place_in(call),
+    chosen == 'all' ? nil : _RESULTS[chosen],
+    call.page(),
+    call.page_size(),
+  )
+  var places = {}
+
+  for repository in repositories.visible_of(
+    context,
+    list.records.map(@(result) => result.repository_id).unique(),
+  ) {
+    places[repository.id] = repository
+  }
+
+  list['records'] = list.records.map(
+    @(result) => { result, repository: places.get(result.repository_id, nil) },
+  )
+  call.give_page(list)
+}
+
+def _show_result(call) {
+  var context = call.context()
+  var result = rulesets.result(context, _place_in(call), call.id('id'))
+
+  call.give({
+    result,
+    repository: repositories.visible_of(context, [
+      result.repository_id,
+    ]).first(),
+  })
+}
+
+def _list_for_branch(call) {
+  var repository = ready_in(call)
+  var name = call.param('branch')
+  var found = []
+
+  for ruleset in rulesets.in_use(call.context(), repository) {
+    if ruleset.is_active() and ruleset.applies_to(repository, 'branch', name) {
+      for kind, settings in ruleset.rules {
+        found.append({ repository, ruleset, kind, settings })
+      }
+    }
+  }
+
+  call.give_part_of(found)
+}
+
+var _PATTERNS = {
+  include: {
+    type: 'string[]',
+    about: 'Names or patterns, such as refs/heads/release/*, ~ALL for everything or ~DEFAULT_BRANCH for the default branch',
+  },
+  exclude: { type: 'string[]', about: 'Exceptions' },
+}
+
+# The fields of a ruleset. `is_new` is for one that doesn't exist yet.
+def _fields(is_new) {
+  var fields = {
+    name: { type: 'string', about: 'Name', needed: is_new },
+    enforcement: {
+      type: 'string',
+      about: '${either(ENFORCEMENTS.values())}. Rulesets with evaluate only list what they would block. Defaults to active.',
+      known_as: 'mode',
+    },
+    conditions: {
+      type: 'object',
+      about: 'What the rules apply to',
+      fields: {
+        ref_name: {
+          type: 'object',
+          about: 'Branches or tags. Not needed for pushes.',
+          fields: _PATTERNS,
+        },
+        repository_name: {
+          type: 'object',
+          about: 'Repositories, for the rulesets of an organization. Defaults to all.',
+          fields: _PATTERNS,
+        },
+      },
+    },
+    rules: {
+      type: 'object[]',
+      about: 'Rules. All of them are replaced.',
+      fields: {
+        type: {
+          type: 'string',
+          about: 'Type of the rule, as in the response',
+          needed: true,
+        },
+        parameters: {
+          type: 'object',
+          about: 'Settings of the rule, as in the response',
+        },
+      },
+    },
+    bypass_actors: {
+      type: 'object[]',
+      about: 'Who can bypass the rules. All of them are replaced.',
+      known_as: 'bypasses',
+      fields: {
+        actor_id: {
+          type: 'integer',
+          about: 'ID of the user or team. For RepositoryRole, 2 is maintain, 4 is write and 5 is admin.',
+        },
+        actor_type: {
+          type: 'string',
+          about: 'User, Team, RepositoryRole, OrganizationAdmin or DeployKey',
+          needed: true,
+        },
+        bypass_mode: {
+          type: 'string',
+          about: 'always or pull_request. Defaults to always.',
+        },
+      },
+    },
+  }
+
+  if is_new {
+    fields['target'] = {
+      type: 'string',
+      about: 'branch, tag or push. Defaults to branch.',
+    }
+  }
+
+  return fields
+}
+
+# The endpoints for a repository or an organization.
+def _endpoints_at(home, name, read, write) {
+  return [
+    Endpoint('GET', '${home}/rulesets', {
+      about: 'List the rulesets of ${name}',
+      is_open: read == nil,
+      scope: read,
+      query: read == nil
+          ? {
+              includes_parents: 'false to leave out the rulesets of the organization',
+            }
+          : {},
+      gives: RULESET_BRIEF,
+      is_list: true,
+      is_paged: true,
+      run: _list,
+    }),
+
+    Endpoint('POST', '${home}/rulesets', {
+      about: 'Create a ruleset for ${name}',
+      scope: write,
+      takes: _fields(true),
+      gives: RULESET,
+      status: 201,
+      run: @(call) => _save(call, _place_in(call), nil),
+    }),
+
+    Endpoint('GET', '${home}/rulesets/:id', {
+      about: 'Get a ruleset of ${name}',
+      is_open: read == nil,
+      scope: read,
+      gives: RULESET,
+      run: @(call) {
+        var place = _place_in(call)
+
+        _give(call, place, _find(call, place))
+      },
+    }),
+
+    Endpoint('PUT', '${home}/rulesets/:id', {
+      about: 'Update a ruleset of ${name}. Missing fields stay unchanged.',
+      scope: write,
+      takes: _fields(false),
+      gives: RULESET,
+      run: _edit,
+    }),
+
+    Endpoint('DELETE', '${home}/rulesets/:id', {
+      about: 'Delete a ruleset of ${name}',
+      scope: write,
+      status: 204,
+      run: _delete,
+    }),
+
+    Endpoint('GET', '${home}/rulesets/rule-suites', {
+      about: 'List the pushes and merges of the last 30 days that did not follow the rules of ${name}',
+      scope: write,
+      query: {
+        rule_suite_result: 'fail, bypass, pass or all. Defaults to all.',
+      },
+      gives: RESULT,
+      is_list: true,
+      is_paged: true,
+      run: _list_results,
+    }),
+
+    Endpoint('GET', '${home}/rulesets/rule-suites/:id', {
+      about: 'Get a push or merge that did not follow the rules of ${name}',
+      scope: write,
+      gives: RESULT,
+      run: _show_result,
+    }),
+  ]
+}
+
+/**
+ * @type list
+ */
+var ENDPOINTS = _endpoints_at(
+      '/repos/:owner/:repo',
+      'a repository',
+      nil,
+      'repo:admin',
+    ) +
+    _endpoints_at('/orgs/:org', 'an organization', 'org:admin', 'org:admin') +
+    [
+      Endpoint('GET', '/repos/:owner/:repo/rules/branches/*branch', {
+        about: 'List the rules that apply to a branch. The branch does not have to exist.',
+        is_open: true,
+        gives: RULE,
+        is_list: true,
+        is_paged: true,
+        run: _list_for_branch,
+      }),
+    ]

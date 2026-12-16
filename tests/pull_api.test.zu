@@ -1,0 +1,1457 @@
+import json
+import os
+import test { * }
+
+import ..app.db
+import ..app.domain.access_tokens
+import ..app.domain.collaborators
+import ..app.domain.edits
+import ..app.domain.members
+import ..app.domain.organizations
+import ..app.domain.repositories
+import ..app.domain.rulesets
+import ..app.domain.teams
+import ..app.git.refs
+import ..app.git.store
+import ..app.git.trees
+import ._support.api { Api }
+import ._support.databases { TestDatabase, label, servers }
+import ._support.gitango { Gitango }
+import ._support.people { make, visitor, with_mail }
+import ._support.work { finish_jobs }
+
+# A file with the lines "line 1" to "line 30", and some of them changed.
+def lines(changes) {
+  var all = []
+
+  for number in 1..31 {
+    all.append(
+      changes != nil and changes.contains('${number}')
+          ? changes['${number}']
+          : 'line ${number}',
+    )
+  }
+
+  return '\n'.join(all) + '\n'
+}
+
+for each in servers() {
+  var server = each
+
+  describe('The pull request API on ${label(server)}', @{
+    var database = nil
+    var gitango = nil
+    var conn = nil
+    var settings = nil
+    var context = nil
+    var api = nil
+    var by = {}
+    var engine = nil
+    var here = '/repos/northlight/engine'
+
+    before_all(@{
+      database = TestDatabase(server)
+      settings = with_mail(database)
+      gitango = Gitango(
+        database.settings({
+          'mail.url': 'smtp://127.0.0.1:1',
+          'api.limit': '0',
+          'api.anonymous_limit': '0',
+        }),
+      )
+      conn = db.open(database.config())
+      api = Api(gitango)
+    })
+
+    after_all(@{
+      if api != nil {
+        api.close()
+      }
+
+      if conn != nil {
+        conn.close()
+      }
+
+      if gitango != nil {
+        gitango.stop()
+      }
+
+      database.remove()
+    })
+
+    def token_for(name, scopes) {
+      return access_tokens.make(by[name], by[name].actor, {
+        name: 'Test',
+        scopes,
+        days: 7,
+      }).token
+    }
+
+    # Ada owns the organization with the repository, Ben can write, and Dee can
+    # only read.
+    before_each(@{
+      for table in [
+        'rate_limits',
+        'held_names',
+        'jobs',
+        'mails',
+        'repositories',
+        'accounts',
+      ] {
+        conn.delete(table)
+      }
+
+      context = visitor(conn, settings)
+
+      for name in ['ada', 'ben', 'dee'] {
+        by[name] = context.acting(make(context, name))
+        api.tokens[name] = token_for(name, ['repo:admin', 'org:admin'])
+      }
+
+      var organization = organizations.create(by.ada, by.ada.actor, {
+        name: 'northlight',
+      })
+
+      members.put(context, organization, by.ben.actor, 'member')
+      engine = repositories.create(by.ada, {
+        owner: organization,
+        name: 'engine',
+        visibility: 'public',
+        readme: true,
+      })
+      collaborators.put(by.ada, engine, by.ben.actor, 'write', by.ada.actor)
+      save('ada', 'main', { 'pump.txt': lines() }, 'Add the pump')
+    })
+
+    def folder() {
+      return store.path_of(database.config(), engine.id)
+    }
+
+    def tip(branch) {
+      var found = refs.branch(folder(), branch)
+
+      return found == nil ? nil : found.commit
+    }
+
+    def text_of(branch, path) {
+      return trees
+          .content(folder(), trees.find(folder(), tip(branch), path).id)
+          .to_string()
+    }
+
+    # Commits files to a branch, which is created if it doesn't exist.
+    def save(name, branch, files, message) {
+      var is_new = tip(branch) == nil
+      var given = {
+        branch: is_new ? 'main' : branch,
+        message,
+        changes: files.keys().map(
+          @(path) => files[path] == nil
+              ? { path, is_deleted: true }
+              : { path, content: files[path].to_bytes() },
+        ),
+      }
+
+      if is_new {
+        given['new_branch'] = branch
+      }
+
+      var made = edits.commit(by[name], engine, given).commit
+
+      finish_jobs(conn, settings)
+
+      return made
+    }
+
+    def open(name, branch, more) {
+      var body = { title: 'Stop the leak', head: branch }
+
+      if more != nil {
+        body.extend(more)
+      }
+
+      var made = api.got(name, 'POST', '${here}/pulls', body)
+
+      finish_jobs(conn, settings)
+
+      return made
+    }
+
+    # A branch that changes line 10, with a pull request.
+    def leak(more) {
+      save('ben', 'leak', {
+        'pump.txt': lines({ '10': 'fixed' }),
+      }, 'Fix line 10')
+
+      return open('ben', 'leak', more)
+    }
+
+    def show(number) {
+      return api.got('ada', 'GET', '${here}/pulls/${number}')
+    }
+
+    def add_rules(rules, more) {
+      var given = {
+        name: 'Main',
+        include: ['main'],
+        rules,
+      }
+
+      if more != nil {
+        given.extend(more)
+      }
+
+      rulesets.create(by.ada, engine, given)
+    }
+
+    describe('for pull requests', @{
+      it('opens them', @{
+        var head = save('ben', 'leak', {
+          'pump.txt': lines({ '10': 'fixed' }),
+        }, 'Fix line 10')
+        var made = open('ben', 'leak', { body: 'Line 10 leaks.', draft: true })
+
+        expect([made.number, made.state, made.draft, made.title, made.body])
+            .to_equal([1, 'open', true, 'Stop the leak', 'Line 10 leaks.'])
+        expect([made.head.label, made.head.sha, made.base.ref, made.base.sha])
+            .to_equal(['northlight:leak', head, 'main', tip('main')])
+        expect([made.commits, made.changed_files, made.additions])
+            .to_equal([1, 1, 1])
+        expect([made.mergeable, made.mergeable_state, made.merged])
+            .to_equal([true, 'draft', false])
+        expect([made.user.login, made.author_association])
+            .to_equal(['ben', 'COLLABORATOR'])
+        expect(made.head.repo.full_name).to_be('northlight/engine')
+        expect(made.html_url).to_end_with('/northlight/engine/pull/1')
+        expect(made['_links'].statuses.href).to_end_with('/statuses/${head}')
+      })
+
+      it('opens them with everything that the form has', @{
+        var team = teams.create(by.ada, engine.owner, { name: 'Web' })
+
+        teams.set_repository(by.ada, team, engine, 'write')
+        api.got('ada', 'POST', '${here}/labels', { name: 'leak' })
+        api.got('ada', 'POST', '${here}/milestones', { title: '1.0' })
+        save('ben', 'leak', { 'a.txt': 'a\n' }, 'Add a')
+
+        var made = open('ada', 'leak', {
+          labels: ['leak'],
+          assignees: ['ben'],
+          milestone: 1,
+          reviewers: ['ben'],
+          team_reviewers: ['web'],
+        })
+
+        expect(made.labels.map(@(each) => each.name)).to_equal(['leak'])
+        expect([made.assignee.login, made.milestone.title])
+            .to_equal(['ben', '1.0'])
+        expect(made.requested_reviewers.map(@(each) => each.login))
+            .to_equal(['ben'])
+        expect(made.requested_teams.map(@(each) => each.slug)).to_equal(['web'])
+      })
+
+      it('opens them from a fork', @{
+        api.got('dee', 'POST', '${here}/forks')
+        finish_jobs(conn, settings)
+
+        var fork = repositories.named(by.dee, 'dee', 'engine')
+
+        edits.commit(by.dee, fork, {
+          branch: 'main',
+          new_branch: 'leak',
+          message: 'Fix line 10',
+          changes: [
+            {
+              path: 'pump.txt',
+              content: lines({ '10': 'fixed' }).to_bytes(),
+            },
+          ],
+        })
+
+        var made = open('dee', 'dee:leak', { maintainer_can_modify: true })
+
+        expect([made.head.label, made.head.repo.full_name])
+            .to_equal(['dee:leak', 'dee/engine'])
+        expect(made.maintainer_can_modify).to_be_true()
+        expect(api.list(nil, '${here}/pulls?head=dee:leak', 'number'))
+            .to_equal([1])
+        expect(api.list(nil, '${here}/pulls?head=ada:leak', 'number'))
+            .to_equal([])
+
+        # The repository of a private fork is only shown to people with access.
+        api.got('dee', 'PATCH', '/repos/dee/engine', { private: true })
+        expect(show(1).head.repo).to_be_nil()
+        expect(show(1).head.label).to_be('dee:leak')
+        expect(api.got('dee', 'GET', '${here}/pulls/1').head.repo.full_name)
+            .to_be('dee/engine')
+
+        # GitHub has a separate field for the fork.
+        api.got('dee', 'PATCH', '${here}/pulls/1', { state: 'closed' })
+
+        var again = open('dee', 'leak', { head_repo: 'dee/engine' })
+
+        expect(again.head.label).to_be('dee:leak')
+      })
+
+      it('refuses wrong ones', @{
+        var refused = @(body) => api.refused(
+          422,
+          'ben',
+          'POST',
+          '${here}/pulls',
+          body,
+        )
+
+        expect(refused({ title: 'Nothing' })).to_start_with('head: ')
+        expect(refused({ title: 'Nothing', head: 'nope' }))
+            .to_start_with('head: ')
+        expect(refused({ title: 'Nothing', head: 'main' }))
+            .to_start_with('head: ')
+        leak()
+        expect(refused({ title: 'Again', head: 'leak' }))
+            .to_start_with('head: ')
+        expect(refused({ title: 'Again', head: 'leak', base: 'nope' }))
+            .to_start_with('base: ')
+        expect(refused({ title: '', head: 'leak' })).to_start_with('title: ')
+      })
+
+      it('lists them', @{
+        leak({ draft: true })
+        save('ben', 'next', { 'next.txt': 'next\n' }, 'Start the next one')
+        save('ben', 'docs', { 'docs.txt': 'docs\n' }, 'Add docs')
+        open('ben', 'docs', { title: 'Add docs', base: 'next' })
+
+        var numbers = @(query) => api.list(
+          nil,
+          '${here}/pulls${query}',
+          'number',
+        )
+
+        expect(numbers('')).to_equal([2, 1])
+        expect(numbers('?direction=asc')).to_equal([1, 2])
+        expect(numbers('?base=next')).to_equal([2])
+        expect(numbers('?head=leak')).to_equal([1])
+        expect(numbers('?head=northlight:leak')).to_equal([1])
+        expect(numbers('?per_page=1&page=2')).to_equal([1])
+        api.got('ben', 'PATCH', '${here}/pulls/1', { state: 'closed' })
+        expect(numbers('')).to_equal([2])
+        expect(numbers('?state=closed')).to_equal([1])
+        expect(numbers('?state=all&sort=updated&direction=desc'))
+            .to_equal([1, 2])
+        expect(api.ask(nil, 'GET', '${here}/pulls?state=merged').status)
+            .to_be(422)
+      })
+
+      it('changes them', @{
+        leak()
+        save('ada', 'next', { 'next.txt': 'next\n' }, 'Start the next one')
+
+        var path = '${here}/pulls/1'
+        var changed = api.got('ben', 'PATCH', path, {
+          title: 'Stop every leak',
+          body: 'All of them.',
+          base: 'next',
+          draft: true,
+        })
+
+        expect([changed.title, changed.body, changed.base.ref, changed.draft])
+            .to_equal(['Stop every leak', 'All of them.', 'next', true])
+        expect(api.got('ben', 'PATCH', path, { draft: false }).draft)
+            .to_be_false()
+
+        # Nothing is changed if one of the changes is wrong.
+        expect(
+          api.refused(422, 'ben', 'PATCH', path, {
+            title: 'Wrong',
+            base: 'nope',
+          }),
+        )
+            .to_start_with('base: ')
+        expect(show(1).title).to_be('Stop every leak')
+
+        var closed = api.got('ben', 'PATCH', path, { state: 'closed' })
+
+        expect([
+          closed.state,
+          closed.merged,
+          closed.mergeable,
+          closed.mergeable_state,
+        ])
+            .to_equal(['closed', false, nil, 'unknown'])
+        expect(closed.closed_at).not.to_be_nil()
+        expect(api.got('ben', 'PATCH', path, { state: 'open' }).state)
+            .to_be('open')
+        expect(api.refused(422, 'ben', 'PATCH', path, { state: 'merged' }))
+            .to_be('state: state must be open or closed.')
+      })
+
+      it('lists commits and files', @{
+        leak()
+        save('ben', 'leak', {
+          'README.md': '# Pump\n',
+          'new.txt': 'new\n',
+        }, 'Write about it')
+
+        var path = '${here}/pulls/1'
+
+        expect(
+          api
+              .got(nil, 'GET', '${path}/commits')
+              .map(@(each) => each.commit.message),
+        )
+            .to_equal(['Fix line 10', 'Write about it'])
+        expect(
+          api
+              .got(nil, 'GET', '${path}/commits?per_page=1&page=2')
+              .map(@(each) => each.commit.message),
+        )
+            .to_equal(['Write about it'])
+
+        var files = api.got(nil, 'GET', '${path}/files')
+
+        expect(files.map(@(each) => [each.filename, each.status]))
+            .to_equal([
+              ['README.md', 'modified'],
+              ['new.txt', 'added'],
+              ['pump.txt', 'modified'],
+            ])
+        expect(files[2].patch).to_contain('-line 10\n+fixed')
+        expect(api.list(nil, '${path}/files?per_page=2&page=2', 'filename'))
+            .to_equal(['pump.txt'])
+
+        # The pull requests of a commit, a branch or a path with slashes.
+        for ref in [tip('leak'), 'leak'] {
+          expect(api.list(nil, '${here}/commits/${ref}/pulls', 'number'))
+              .to_equal([1])
+        }
+
+        expect(api.list(nil, '${here}/commits/main/pulls', 'number'))
+            .to_equal([])
+      })
+
+      it('gives the changes as text', @{
+        leak()
+
+        var text = @(type) {
+          var answer = api.ask(nil, 'GET', '${here}/pulls/1', nil, {
+            accept: 'application/vnd.github.${type}',
+          })
+
+          expect(answer.status).to_be(200)
+
+          return answer.as_text()
+        }
+
+        expect(text('diff')).to_start_with('diff --git a/pump.txt b/pump.txt')
+        expect(text('patch')).to_contain('Subject: [PATCH] Fix line 10')
+        expect(json.decode(text('v3+json')).number).to_be(1)
+      })
+
+      it('marks files as viewed', @{
+        save('ben', 'leak', {
+          'pump.txt': lines({ '10': 'fixed' }),
+          'docs/guide.md': '# Guide\n',
+        }, 'Fix line 10')
+        open('ben', 'leak')
+
+        var path = '${here}/pulls/1/viewed-files'
+
+        api.got('ada', 'PUT', '${path}/docs/guide.md')
+        expect(api.got('ada', 'GET', path)).to_equal(['docs/guide.md'])
+        expect(api.got('ben', 'GET', path)).to_equal([])
+        expect(api.ask('ada', 'PUT', '${path}/nope.txt').status).to_be(404)
+
+        # Changed files have to be viewed again.
+        save('ben', 'leak', { 'docs/guide.md': '# The guide\n' }, 'Rename it')
+        expect(api.got('ada', 'GET', path)).to_equal([])
+        api.got('ada', 'PUT', '${path}/pump.txt')
+        api.got('ada', 'DELETE', '${path}/pump.txt')
+        expect(api.got('ada', 'GET', path)).to_equal([])
+        expect(api.ask(nil, 'GET', path).status).to_be(401)
+      })
+
+      it('asks for reviews', @{
+        var team = teams.create(by.ada, engine.owner, { name: 'Web' })
+
+        teams.set_repository(by.ada, team, engine, 'write')
+        leak()
+
+        var path = '${here}/pulls/1/requested_reviewers'
+        var asked = api.got('ben', 'POST', path, {
+          reviewers: ['ada'],
+          team_reviewers: ['web'],
+        })
+
+        expect(asked.requested_reviewers.map(@(each) => each.login))
+            .to_equal(['ada'])
+
+        var found = api.got(nil, 'GET', path)
+
+        expect([found.users[0].login, found.teams[0].slug])
+            .to_equal(['ada', 'web'])
+        api.got('ben', 'DELETE', path, {
+          reviewers: ['ada'],
+        })
+        found = api.got(nil, 'GET', path)
+        expect([found.users, found.teams.length()]).to_equal([[], 1])
+
+        # The author can't review their own changes.
+        expect(
+          api.refused(422, 'ben', 'POST', path, {
+            reviewers: ['ben'],
+          }),
+        ).to_start_with('reviewers: ')
+        expect(
+          api.refused(422, 'ben', 'POST', path, {
+            reviewers: ['nobody'],
+          }),
+        ).to_start_with('reviewers: ')
+        expect(
+          api.ask('dee', 'POST', path, {
+            reviewers: ['ada'],
+          }).status,
+        ).to_be(403)
+
+        # People who were asked get a notification about it.
+        api.got('ben', 'POST', path, {
+          reviewers: ['ada'],
+        })
+        finish_jobs(conn, settings)
+        api.tokens['ada'] = token_for('ada', ['account:write', 'repo:admin'])
+
+        var told = api.got('ada', 'GET', '/notifications')
+
+        expect([told[0].reason, told[0].subject.type])
+            .to_equal(['review_requested', 'PullRequest'])
+        expect(told[0].subject.url).to_end_with('${here}/pulls/1')
+        expect(api.got('ada', 'GET', '${here}/issues/1/subscription').reason)
+            .to_be('review_requested')
+      })
+    })
+
+    describe('for merging', @{
+      it('merges with every method', @{
+        api.got('ada', 'PATCH', here, { allow_fast_forward: true })
+
+        for method in ['merge', 'squash', 'rebase', 'fast_forward'] {
+          var before = tip('main')
+          var head = save('ben', method, {
+            '${method}.txt': 'new\n',
+          }, 'Add ${method}')
+          var number = open('ben', method, { title: 'Try ${method}' }).number
+          var path = '${here}/pulls/${number}'
+
+          expect(api.ask(nil, 'GET', '${path}/merge').status).to_be(404)
+
+          var result = api.got('ben', 'PUT', '${path}/merge', {
+            merge_method: method,
+            commit_title: ['merge', 'squash'].contains(method)
+                ? 'Merge ${method}'
+                : nil,
+            sha: head,
+          })
+
+          expect([result.merged, result.sha]).to_equal([true, tip('main')])
+          api.got(nil, 'GET', '${path}/merge')
+
+          var shown = show(number)
+
+          expect([
+            shown.state,
+            shown.merged,
+            shown.merge_method,
+            shown.merged_by.login,
+            shown.merge_commit_sha,
+          ])
+              .to_equal(['closed', true, method, 'ben', tip('main')])
+
+          var made = api.got(nil, 'GET', '${here}/commits/main')
+
+          expect(made.commit.message).to_be(
+            ['merge', 'squash'].contains(method)
+                ? made.commit.message
+                : 'Add ${method}',
+          )
+          expect(made.commit.message.split('\n')[0]).to_be(
+            ['merge', 'squash'].contains(method)
+                ? 'Merge ${method}'
+                : 'Add ${method}',
+          )
+          expect(made.parents.map(@(each) => each.sha))
+              .to_equal(method == 'merge' ? [before, head] : [before])
+        }
+      })
+
+      it('refuses to merge', @{
+        leak({ draft: true })
+
+        var path = '${here}/pulls/1/merge'
+
+        # Drafts, conflicts and unmet rules.
+        expect(api.refused(405, 'ben', 'PUT', path)).to_contain('draft')
+        api.got('ben', 'PATCH', '${here}/pulls/1', { draft: false })
+        expect(api.refused(403, 'dee', 'PUT', path)).not.to_be('')
+        expect(api.ask(nil, 'PUT', path).status).to_be(401)
+        expect(
+          api.refused(422, 'ben', 'PUT', path, { merge_method: 'octopus' }),
+        ).to_start_with('merge_method: ')
+
+        # Someone pushed another commit.
+        var seen = tip('leak')
+
+        save('ben', 'leak', { 'new.txt': 'new\n' }, 'Add a file')
+        api.refused(409, 'ben', 'PUT', path, { sha: seen })
+        add_rules(
+          {
+            pull_request: { approvals: 1 },
+          },
+          {
+            bypasses: [
+              { level: 'admin', is_for_pulls: true },
+            ],
+          },
+        )
+
+        var blocked = show(1)
+
+        expect([blocked.mergeable, blocked.mergeable_state])
+            .to_equal([true, 'blocked'])
+        expect(blocked.blocked_by.length()).to_be(1)
+        api.refused(405, 'ben', 'PUT', path)
+        expect(api.ask('ben', 'PUT', path, { bypass_rules: true }).status)
+            .to_be(405)
+        api.refused(405, 'ada', 'PUT', path)
+        expect(api.got('ada', 'PUT', path, { bypass_rules: true }).merged)
+            .to_be_true()
+        api.refused(405, 'ada', 'PUT', path)
+      })
+
+      it('merges automatically', @{
+        leak()
+
+        var path = '${here}/pulls/1/auto-merge'
+
+        api.refused(409, 'ben', 'PUT', path)
+        api.got('ada', 'PATCH', here, { allow_auto_merge: true })
+        add_rules({
+          checks: {
+            names: ['ci/test'],
+          },
+        })
+
+        var shown = api.got('ben', 'PUT', path, {
+          merge_method: 'squash',
+          commit_title: 'Stop it',
+        })
+
+        expect([
+          shown.auto_merge.enabled_by.login,
+          shown.auto_merge.merge_method,
+          shown.auto_merge.commit_title,
+        ])
+            .to_equal(['ben', 'squash', 'Stop it'])
+        expect(api.got('ben', 'DELETE', path).auto_merge).to_be_nil()
+        api.got('ben', 'PUT', path, { merge_method: 'squash' })
+        api.got('ben', 'POST', '${here}/statuses/${tip("leak")}', {
+          state: 'success',
+          context: 'ci/test',
+        })
+        finish_jobs(conn, settings)
+        expect([show(1).merged, show(1).merge_method])
+            .to_equal([true, 'squash'])
+      })
+
+      it('updates the branch', @{
+        leak()
+        save('ada', 'main', { 'new.txt': 'new\n' }, 'Add a file')
+
+        var path = '${here}/pulls/1/update-branch'
+
+        api.refused(409, 'ben', 'PUT', path, { expected_head_sha: tip('main') })
+
+        var result = api.got('ben', 'PUT', path, {
+          expected_head_sha: tip('leak'),
+        })
+
+        expect(result.sha).to_be(tip('leak'))
+        expect(text_of('leak', 'new.txt')).to_be('new\n')
+        save('ada', 'main', { 'next.txt': 'next\n' }, 'Add another file')
+        api.got('ben', 'PUT', path, { update_method: 'rebase' })
+        expect(text_of('leak', 'next.txt')).to_be('next\n')
+        api.refused(422, 'ben', 'PUT', path, { update_method: 'magic' })
+        expect(api.ask('dee', 'PUT', path).status).to_be(403)
+      })
+
+      it('resolves conflicts', @{
+        leak()
+        save('ada', 'main', {
+          'pump.txt': lines({ '10': 'other' }),
+        }, 'Change line 10')
+
+        var shown = show(1)
+
+        expect([shown.mergeable, shown.mergeable_state])
+            .to_equal([false, 'dirty'])
+
+        var path = '${here}/pulls/1/conflicts'
+        var found = api.got('ben', 'GET', path)
+
+        expect([found.head, found.base, found.files.length()])
+            .to_equal([tip('leak'), tip('main'), 1])
+        expect(found.files[0].text).to_contain('<<<<<<<')
+        expect(
+          api.refused(422, 'ben', 'POST', path, {
+            head: found.head,
+            base: found.base,
+            files: [
+              { path: 'pump.txt', text: found.files[0].text },
+            ],
+          }),
+        ).not.to_be('')
+
+        var result = api.got('ben', 'POST', path, {
+          head: found.head,
+          base: found.base,
+          files: [
+            {
+              path: 'pump.txt',
+              text: lines({ '10': 'both' }),
+            },
+          ],
+        })
+
+        expect(result.sha).to_be(tip('leak'))
+        finish_jobs(conn, settings)
+        expect(show(1).mergeable).to_be_true()
+        expect(text_of('leak', 'pump.txt')).to_contain('both')
+        expect(
+          api.refused(422, 'ben', 'POST', path, {
+            head: found.head,
+            base: found.base,
+            files: [
+              { path: 'pump.txt' },
+            ],
+          }),
+        ).to_be('files[0].text: files[0].text is required.')
+      })
+
+      it('reverts and copies merged ones', @{
+        leak()
+
+        var path = '${here}/pulls/1'
+
+        api.refused(409, 'ben', 'POST', '${path}/revert')
+        save('ada', 'stable', { 'stable.txt': 'stable\n' }, 'Start stable')
+        api.got('ben', 'PUT', '${path}/merge')
+
+        var revert = api.got('ben', 'POST', '${path}/revert')
+
+        expect([revert.number, revert.base.ref]).to_equal([2, 'main'])
+        expect(text_of(revert.head.ref, 'pump.txt')).to_be(lines())
+
+        var copy = api.got('ben', 'POST', '${path}/cherry-pick', {
+          branch: 'stable',
+        })
+
+        expect([copy.number, copy.base.ref]).to_equal([3, 'stable'])
+        expect(text_of(copy.head.ref, 'pump.txt')).to_contain('fixed')
+        expect(
+          api.refused(404, 'ben', 'POST', '${path}/cherry-pick', {
+            branch: 'nope',
+          }),
+        )
+            .to_be("The branch nope doesn't exist.")
+      })
+
+      it('uses the merge queue', @{
+        add_rules({
+          checks: {
+            names: ['ci/test'],
+          },
+          merge_queue: {},
+        })
+        leak()
+        save('ben', 'docs', { 'docs.txt': 'docs\n' }, 'Add docs')
+        open('ben', 'docs', { title: 'Add docs' })
+
+        for branch in ['leak', 'docs'] {
+          api.got('ben', 'POST', '${here}/statuses/${tip(branch)}', {
+            state: 'success',
+            context: 'ci/test',
+          })
+        }
+
+        var entry = api.got('ben', 'PUT', '${here}/pulls/1/merge-queue')
+
+        expect(
+          [entry.position, entry.added_by.login, entry.pull_request.number],
+        ).to_equal([1, 'ben', 1])
+        entry = api.got('ada', 'PUT', '${here}/pulls/2/merge-queue', {
+          jump: true,
+        })
+        expect(entry.position).to_be(1)
+
+        var queue = '${here}/merge-queue/main'
+
+        expect(
+          api.got(nil, 'GET', queue).map(@(each) => each.pull_request.number),
+        ).to_equal([2, 1])
+        api.got('ben', 'DELETE', '${here}/pulls/1/merge-queue')
+        expect(api.got(nil, 'GET', queue).length()).to_be(1)
+        expect(api.got(nil, 'GET', '${here}/merge-queue/other')).to_equal([])
+        expect(api.ask('dee', 'PUT', '${here}/pulls/1/merge-queue').status)
+            .to_be(403)
+      })
+    })
+
+    describe('for reviews', @{
+      it('submits them at once', @{
+        leak()
+
+        var path = '${here}/pulls/1/reviews'
+        var review = api.got('ada', 'POST', path, {
+          event: 'REQUEST_CHANGES',
+          body: 'Not yet.',
+          comments: [
+            { path: 'pump.txt', line: 10, body: 'Why?' },
+            {
+              path: 'pump.txt',
+              start_line: 8,
+              start_side: 'LEFT',
+              line: 10,
+              side: 'LEFT',
+              body: 'This was fine.',
+            },
+          ],
+        })
+
+        expect([review.state, review.body, review.commit_id])
+            .to_equal(['CHANGES_REQUESTED', 'Not yet.', tip('leak')])
+
+        var comments = api.got(nil, 'GET', '${path}/${review.id}/comments')
+
+        expect(comments.map(@(each) => [each.side, each.start_line, each.line]))
+            .to_equal([
+              ['RIGHT', nil, 10],
+              ['LEFT', 8, 10],
+            ])
+        expect(comments[0].diff_hunk).to_contain('+fixed')
+        expect(comments[0].pull_request_review_id).to_be(review.id)
+        expect(show(1).review_comments).to_be(2)
+        api.got('ada', 'POST', path, { event: 'APPROVE' })
+        expect(api.list(nil, path, 'state'))
+            .to_equal(['CHANGES_REQUESTED', 'APPROVED'])
+      })
+
+      it('submits them later', @{
+        leak()
+
+        var path = '${here}/pulls/1/reviews'
+        var review = api.got('ada', 'POST', path, {
+          body: 'Looks good.',
+          comments: [
+            { path: 'pump.txt', line: 10, body: 'Nice' },
+          ],
+        })
+
+        expect([review.state, review.submitted_at]).to_equal(['PENDING', nil])
+
+        # Only the reviewer sees it.
+        expect(api.got('ben', 'GET', path)).to_equal([])
+        expect(api.got('ben', 'GET', '${here}/pulls/1/comments')).to_equal([])
+        expect(api.got('ada', 'GET', path).length()).to_be(1)
+        expect(api.got('ada', 'GET', '${here}/pulls/1/comments').length())
+            .to_be(1)
+        expect(api.ask('ben', 'GET', '${path}/${review.id}').status).to_be(404)
+        api.refused(422, 'ada', 'POST', path, { event: 'APPROVE' })
+        expect(
+          api.refused(422, 'ada', 'POST', '${path}/${review.id}/events', {
+            event: 'MAYBE',
+          }),
+        )
+            .to_start_with('event: ')
+
+        var done = api.got('ada', 'POST', '${path}/${review.id}/events', {
+          event: 'APPROVE',
+        })
+
+        expect([done.state, done.body]).to_equal(['APPROVED', 'Looks good.'])
+        expect(done.submitted_at).not.to_be_nil()
+        api.refused(422, 'ada', 'POST', '${path}/${review.id}/events', {
+          event: 'APPROVE',
+        })
+        expect(api.got('ben', 'GET', '${here}/pulls/1/comments').length())
+            .to_be(1)
+      })
+
+      it('adds nothing if a comment is wrong', @{
+        leak()
+
+        var path = '${here}/pulls/1/reviews'
+
+        expect(
+          api.refused(422, 'ada', 'POST', path, {
+            event: 'COMMENT',
+            comments: [
+              { path: 'pump.txt', line: 10, body: 'Why?' },
+              { path: 'nope.txt', line: 1, body: 'Why?' },
+            ],
+          }),
+        ).to_start_with('path: ')
+        expect(api.got('ada', 'GET', path)).to_equal([])
+        expect(api.got('ada', 'GET', '${here}/pulls/1/comments')).to_equal([])
+        expect(
+          api.refused(422, 'ada', 'POST', path, {
+            event: 'COMMENT',
+            comments: [
+              { path: 'pump.txt', line: 10 },
+            ],
+          }),
+        ).to_start_with('comments[0].body: ')
+      })
+
+      it('edits, dismisses and deletes them', @{
+        leak()
+
+        var path = '${here}/pulls/1/reviews'
+        var review = api.got('ada', 'POST', path, {
+          event: 'REQUEST_CHANGES',
+          body: 'No',
+        })
+        var one = '${path}/${review.id}'
+
+        expect(api.got('ada', 'PUT', one, { body: 'Not yet.' }).body)
+            .to_be('Not yet.')
+        expect(
+          api.got('ada', 'PUT', one, { hidden_reason: 'spam' }).hidden_reason,
+        ).to_be('spam')
+        expect(api.got('ada', 'PUT', one, { hidden_reason: nil }).hidden_reason)
+            .to_be_nil()
+        api.refused(422, 'ada', 'PUT', one, {})
+
+        var dismissed = api.got('ada', 'PUT', '${one}/dismissals', {
+          message: 'Outdated',
+        })
+
+        expect([dismissed.state, dismissed.dismissal_message])
+            .to_equal(['DISMISSED', 'Outdated'])
+
+        # Only pending reviews can be deleted.
+        expect(api.ask('ada', 'DELETE', one).status).to_be(409)
+
+        var pending = api.got('ada', 'POST', path)
+
+        expect(api.got('ada', 'DELETE', '${path}/${pending.id}').state)
+            .to_be('PENDING')
+        expect(api.got('ada', 'GET', path).length()).to_be(1)
+      })
+
+      it('keeps authors from approving their own changes', @{
+        leak()
+        api.refused(422, 'ben', 'POST', '${here}/pulls/1/reviews', {
+          event: 'APPROVE',
+        })
+        expect(
+          api.got('ben', 'POST', '${here}/pulls/1/reviews', {
+            event: 'COMMENT',
+            body: 'Please look at line 10.',
+          }).state,
+        )
+            .to_be('COMMENTED')
+      })
+
+      it('has conversations about the changes', @{
+        leak()
+
+        var path = '${here}/pulls/1/comments'
+        var first = api.got('ada', 'POST', path, {
+          path: 'pump.txt',
+          line: 10,
+          side: 'RIGHT',
+          commit_id: tip('leak'),
+          body: 'Why?',
+        })
+
+        expect([first.line, first.subject_type, first.body])
+            .to_equal([10, 'line', 'Why?'])
+
+        var answer = api.got('ben', 'POST', '${path}/${first.id}/replies', {
+          body: 'It leaks.',
+        })
+
+        expect(answer.in_reply_to_id).to_be(first.id)
+        expect(answer.thread_id).to_be(first.thread_id)
+        expect(
+          api.got('ada', 'POST', path, {
+            in_reply_to: answer.id,
+            body: 'I see.',
+          }).in_reply_to_id,
+        )
+            .to_be(first.id)
+
+        var about_file = api.got('ada', 'POST', path, {
+          path: 'pump.txt',
+          subject_type: 'file',
+          body: 'Rename it?',
+        })
+
+        expect([about_file.line, about_file.subject_type])
+            .to_equal([nil, 'file'])
+        expect(api.list(nil, path, 'body'))
+            .to_equal(['Why?', 'It leaks.', 'I see.', 'Rename it?'])
+        expect(api.list(nil, '${here}/pulls/comments?direction=desc', 'body'))
+            .to_equal(['Rename it?', 'I see.', 'It leaks.', 'Why?'])
+        expect(
+          api.refused(422, 'ada', 'POST', path, {
+            path: 'pump.txt',
+            body: 'Where?',
+          }),
+        )
+            .to_start_with('line: ')
+        expect(
+          api.refused(422, 'ada', 'POST', path, {
+            path: 'pump.txt',
+            line: 10,
+            side: 'MIDDLE',
+            body: 'Where?',
+          }),
+        )
+            .to_start_with('side: ')
+
+        # Conversations.
+        var threads = '${here}/pulls/1/threads'
+        var all = api.got(nil, 'GET', threads)
+
+        expect(
+          all.map(
+            @(each) => [each.line, each.comments.length(), each.is_resolved],
+          ),
+        )
+            .to_equal([
+              [10, 3, false],
+              [nil, 1, false],
+            ])
+
+        var one = '${threads}/${all[0].id}'
+        var resolved = api.got('ben', 'PUT', '${one}/resolution')
+
+        expect([resolved.is_resolved, resolved.resolved_by.login])
+            .to_equal([true, 'ben'])
+        expect(api.got(nil, 'GET', one).is_resolved).to_be_true()
+        expect(api.got('ben', 'DELETE', '${one}/resolution').is_resolved)
+            .to_be_false()
+        expect(api.ask('dee', 'PUT', '${one}/resolution').status).to_be(403)
+      })
+
+      it('edits, hides and deletes comments', @{
+        leak()
+
+        var path = '${here}/pulls/comments'
+        var made = api.got('ada', 'POST', '${here}/pulls/1/comments', {
+          path: 'pump.txt',
+          line: 10,
+          body: 'Why?',
+        })
+        var one = '${path}/${made.id}'
+
+        expect(api.got('ada', 'PATCH', one, { body: 'Why not?' }).body)
+            .to_be('Why not?')
+        expect(api.ask('dee', 'PATCH', one, { body: 'Ha' }).status).to_be(403)
+        expect(
+          api.got('ada', 'PATCH', one, {
+            hidden_reason: 'resolved',
+          }).hidden_reason,
+        )
+            .to_be('resolved')
+        api.got('ada', 'DELETE', one)
+        expect(api.ask(nil, 'GET', one).status).to_be(404)
+        expect(api.got(nil, 'GET', '${here}/pulls/1/threads')).to_equal([])
+      })
+
+      it('counts reactions', @{
+        leak()
+
+        var comment = api.got('ada', 'POST', '${here}/pulls/1/comments', {
+          path: 'pump.txt',
+          line: 10,
+          body: 'Nice',
+        })
+        var review = api.got('ada', 'POST', '${here}/pulls/1/reviews', {
+          event: 'APPROVE',
+          body: 'Good',
+        })
+
+        for path in [
+          '${here}/pulls/comments/${comment.id}',
+          '${here}/pulls/1/reviews/${review.id}',
+          '${here}/issues/1',
+        ] {
+          var reaction = api.got('dee', 'POST', '${path}/reactions', {
+            content: 'heart',
+          })
+
+          expect(api.got(nil, 'GET', path).reactions.heart).to_be(1)
+          expect(
+            api
+                .got(nil, 'GET', '${path}/reactions')
+                .map(@(each) => each.user.login),
+          )
+              .to_equal(['dee'])
+          api.got('dee', 'DELETE', '${path}/reactions/${reaction.id}')
+          expect(api.got(nil, 'GET', path).reactions.total_count).to_be(0)
+        }
+      })
+
+      it('commits suggestions', @{
+        leak()
+
+        var comment = api.got('ada', 'POST', '${here}/pulls/1/comments', {
+          path: 'pump.txt',
+          line: 10,
+          body: 'Better:\n```suggestion\nsealed\n```',
+        })
+        var path = '${here}/pulls/1/suggestions'
+
+        expect(
+          api.refused(422, 'ben', 'POST', path, {
+            suggestions: [
+              { comment_id: comment.id, position: 3 },
+            ],
+          }),
+        ).not.to_be('')
+
+        var result = api.got('ben', 'POST', path, {
+          suggestions: [
+            { comment_id: comment.id },
+          ],
+          commit_title: 'Seal it',
+        })
+
+        expect(result.sha).to_be(tip('leak'))
+        expect(text_of('leak', 'pump.txt')).to_be(lines({ '10': 'sealed' }))
+        expect(api.got(nil, 'GET', '${here}/commits/leak').commit.message)
+            .to_start_with('Seal it')
+        expect(
+          api
+              .got(nil, 'GET', '${here}/pulls/comments/${comment.id}')
+              .applied_in_sha,
+        )
+            .to_be(result.sha)
+      })
+    })
+
+    describe('for status checks', @{
+      it('reports and combines them', @{
+        leak()
+
+        var head = tip('leak')
+        var path = '${here}/statuses/${head}'
+        var made = api.got('ben', 'POST', path, {
+          state: 'pending',
+          context: 'ci/build',
+          description: 'Building',
+          target_url: 'https://ci.example.com/1',
+        })
+
+        expect([made.state, made.context, made.description, made.target_url])
+            .to_equal([
+              'pending',
+              'ci/build',
+              'Building',
+              'https://ci.example.com/1',
+            ])
+        expect(made.creator.login).to_be('ben')
+        api.got('ben', 'POST', path, { state: 'success' })
+
+        var both = api.got(nil, 'GET', '${here}/commits/leak/status')
+
+        expect([both.state, both.sha, both.total_count])
+            .to_equal(['pending', head, 2])
+        api.got('ben', 'POST', path, { state: 'success', context: 'ci/build' })
+        both = api.got(nil, 'GET', '${here}/commits/${head}/status')
+        expect([both.state, both.total_count]).to_equal(['success', 2])
+        expect(both.statuses.map(@(each) => each['context']).sort())
+            .to_equal(['ci/build', 'default'])
+
+        # Older results are kept.
+        expect(api.got(nil, 'GET', path).length()).to_be(3)
+        expect(
+          api.list(nil, '${here}/commits/leak/statuses?per_page=2', 'state'),
+        ).to_equal(['success', 'success'])
+        expect(api.refused(422, 'ben', 'POST', path, { state: 'great' }))
+            .to_start_with('state: ')
+        expect(api.ask('dee', 'POST', path, { state: 'success' }).status)
+            .to_be(403)
+        expect(
+          api.ask('ben', 'POST', '${here}/statuses/${"0" * 40}', {
+            state: 'success',
+          }).status,
+        )
+            .to_be(404)
+        expect(api.got(nil, 'GET', '${here}/commits/main/status').state)
+            .to_be('pending')
+      })
+
+      it('shows in the state of a pull request', @{
+        leak()
+
+        var report = @(state) {
+          api.got('ben', 'POST', '${here}/statuses/${tip("leak")}', { state })
+          finish_jobs(conn, settings)
+
+          return show(1).mergeable_state
+        }
+
+        expect(show(1).mergeable_state).to_be('clean')
+        expect(report('failure')).to_be('unstable')
+        expect(report('success')).to_be('clean')
+      })
+
+      it('lists the errors in CODEOWNERS', @{
+        save('ada', 'main', {
+          'CODEOWNERS': '* @ada\ndocs/ @nobody\n',
+        }, 'Add owners')
+
+        var found = api.got('ben', 'GET', '${here}/codeowners/errors').errors
+
+        expect([found.length(), found[0].line, found[0].path, found[0].source])
+            .to_equal([1, 2, 'CODEOWNERS', 'docs/ @nobody'])
+        expect(
+          api.got('ben', 'GET', '${here}/codeowners/errors?ref=main').errors,
+        ).not.to_be_empty()
+        expect(api.ask('dee', 'GET', '${here}/codeowners/errors').status)
+            .to_be(403)
+      })
+    })
+
+    describe('for issues', @{
+      it('includes pull requests', @{
+        leak({ draft: true })
+        api.got('ada', 'POST', '${here}/issues', { title: 'It leaks' })
+
+        var all = api.got(nil, 'GET', '${here}/issues')
+
+        expect(all.map(@(each) => each.number)).to_equal([2, 1])
+        expect(all[0].contains('pull_request')).to_be_false()
+        expect([all[1].draft, all[1].pull_request.merged_at])
+            .to_equal([true, nil])
+        expect(all[1].pull_request.url).to_end_with('${here}/pulls/1')
+        expect(api.list(nil, '${here}/issues?pulls=false', 'number'))
+            .to_equal([2])
+
+        # They can be changed as issues too.
+        var changed = api.got('ada', 'PATCH', '${here}/issues/1', {
+          assignees: ['ben'],
+          state: 'closed',
+        })
+
+        expect([changed.state, changed.state_reason]).to_equal(['closed', nil])
+        expect(changed.assignees[0].login).to_be('ben')
+        api.got('ben', 'PATCH', '${here}/issues/1', { state: 'open' })
+      })
+
+      it('works for pull requests when issues are turned off', @{
+        leak()
+        api.got('ada', 'POST', '${here}/issues', { title: 'It leaks' })
+        api.got('ada', 'POST', '${here}/issues/2/comments', { body: 'Yes' })
+        api.got('ada', 'PATCH', here, { has_issues: false })
+
+        var made = api.got('dee', 'POST', '${here}/issues/1/comments', {
+          body: 'Thank you!',
+        })
+
+        expect(made.html_url).to_contain('/northlight/engine/pull/1#')
+        expect(api.list(nil, '${here}/issues', 'number')).to_equal([1])
+        expect(api.list(nil, '${here}/issues/comments', 'body'))
+            .to_equal(['Thank you!'])
+        expect(
+          api.got('dee', 'PATCH', '${here}/issues/comments/${made.id}', {
+            body: 'Thanks!',
+          }).body,
+        )
+            .to_be('Thanks!')
+        expect(show(1).comments).to_be(1)
+        expect(api.ask(nil, 'GET', '${here}/issues/2').status).to_be(404)
+      })
+
+      it('refuses what only issues have', @{
+        leak()
+        expect(api.ask('ada', 'PUT', '${here}/issues/1/pin').status).to_be(409)
+        expect(api.ask('ada', 'DELETE', '${here}/issues/1').status).to_be(409)
+        expect(
+          api.ask('ada', 'POST', '${here}/issues/1/transfer', {
+            repository: 'northlight/engine',
+          }).status,
+        )
+            .to_be(422)
+      })
+    })
+
+    it('lists what happened', @{
+      var team = teams.create(by.ada, engine.owner, { name: 'Web' })
+
+      teams.set_repository(by.ada, team, engine, 'write')
+      save('ada', 'next', { 'next.txt': 'next\n' }, 'Start the next one')
+      leak({ draft: true })
+      api.got('ben', 'PATCH', '${here}/pulls/1', { draft: false, base: 'next' })
+      api.got('ben', 'POST', '${here}/pulls/1/requested_reviewers', {
+        reviewers: ['ada'],
+        team_reviewers: ['web'],
+      })
+
+      # Events, reviews and comments from the same millisecond have no order.
+      os.sleep(0.002)
+
+      var review = api.got('ada', 'POST', '${here}/pulls/1/reviews', {
+        event: 'REQUEST_CHANGES',
+        body: 'No',
+      })
+
+      os.sleep(0.002)
+      api.got('ada', 'PUT', '${here}/pulls/1/reviews/${review.id}/dismissals', {
+        message: 'Wrong one',
+      })
+      os.sleep(0.002)
+      api.got('dee', 'POST', '${here}/issues/1/comments', { body: 'Hm' })
+      save('ben', 'leak', { 'new.txt': 'new\n' }, 'Add a file')
+      api.got('ben', 'PUT', '${here}/pulls/1/merge', { merge_method: 'squash' })
+      finish_jobs(conn, settings)
+
+      var all = api.got(nil, 'GET', '${here}/issues/1/timeline?per_page=100')
+      var one = @(name) => all.find(@(each) => each.event == name)
+
+      expect(all.map(@(each) => each.event)).to_equal([
+        'committed',
+        'base_ref_changed',
+        'ready_for_review',
+        'review_requested',
+        'review_requested',
+        'reviewed',
+        'review_dismissed',
+        'commented',
+        'committed',
+        'merged',
+        'closed',
+      ])
+      expect(
+        [one('committed').commits_count, one('committed').commits[0].message],
+      ).to_equal([1, 'Fix line 10'])
+      expect(one('base_ref_changed').change)
+          .to_equal({ from: 'main', to: 'next' })
+      expect(one('review_requested').requested_reviewer.login).to_be('ada')
+      expect(all[4].requested_team.slug).to_be('web')
+      expect([one('reviewed').state, one('reviewed').body])
+          .to_equal(['DISMISSED', 'No'])
+      expect(one('review_dismissed').dismissed_review).to_equal({
+        review_id: review.id,
+        state: 'CHANGES_REQUESTED',
+        dismissal_message: 'Wrong one',
+      })
+      expect([one('merged').ref, one('merged').merge_method])
+          .to_equal(['next', 'squash'])
+      expect(one('merged').commit_id).to_be(tip('next'))
+      expect(api.list(nil, '${here}/issues/events?per_page=2', 'event'))
+          .to_equal(['closed', 'merged'])
+    })
+
+    it('changes how pull requests are merged', @{
+      var shown = api.got('ada', 'GET', here)
+
+      expect([
+        shown.allow_merge_commit,
+        shown.allow_fast_forward,
+        shown.default_merge_method,
+        shown.squash_merge_commit_message,
+      ])
+          .to_equal([true, false, 'merge', 'COMMIT_MESSAGES'])
+      shown = api.got('ada', 'PATCH', here, {
+        allow_merge_commit: false,
+        allow_rebase_merge: false,
+        delete_branch_on_merge: true,
+        allow_update_branch: true,
+        squash_merge_commit_title: 'PR_TITLE',
+        squash_merge_commit_message: 'PR_BODY',
+      })
+      expect([
+        shown.allow_merge_commit,
+        shown.allow_squash_merge,
+        shown.delete_branch_on_merge,
+        shown.allow_update_branch,
+        shown.default_merge_method,
+        shown.squash_merge_commit_title,
+        shown.squash_merge_commit_message,
+      ])
+          .to_equal([false, true, true, true, 'squash', 'PR_TITLE', 'PR_BODY'])
+      expect(
+        api.refused(422, 'ada', 'PATCH', here, { allow_squash_merge: false }),
+      ).to_start_with('default_merge_method: ')
+      expect(
+        api.refused(422, 'ada', 'PATCH', here, {
+          merge_commit_title: 'SOMETHING',
+        }),
+      )
+          .to_be(
+            'merge_commit_title: merge_commit_title must be MERGE_MESSAGE or PR_TITLE.',
+          )
+      leak({ body: 'It leaked.' })
+      api.got('ben', 'PUT', '${here}/pulls/1/merge')
+      finish_jobs(conn, settings)
+      expect(api.got(nil, 'GET', '${here}/commits/main').commit.message)
+          .to_be('Stop the leak (#1)\n\nIt leaked.')
+      expect(tip('leak')).to_be_nil()
+    })
+
+    it('checks rights and scopes', @{
+      leak()
+      expect(api.ask('dee', 'PATCH', '${here}/pulls/1', { title: 'X' }).status)
+          .to_be(403)
+      expect(api.ask(nil, 'PATCH', '${here}/pulls/1', { title: 'X' }).status)
+          .to_be(401)
+      api.tokens['ben'] = token_for('ben', ['repo:read'])
+      expect(api.ask('ben', 'GET', '${here}/pulls/1').status).to_be(200)
+
+      for request in [
+        [
+          'PATCH',
+          '/pulls/1',
+          { title: 'X' },
+        ],
+        ['PUT', '/pulls/1/merge', {}],
+        [
+          'POST',
+          '/pulls/1/reviews',
+          { event: 'COMMENT', body: 'X' },
+        ],
+        [
+          'POST',
+          '/statuses/${tip("leak")}',
+          { state: 'success' },
+        ],
+      ] {
+        expect([
+          request[1],
+          api.ask('ben', request[0], here + request[1], request[2]).status,
+        ])
+            .to_equal([request[1], 403])
+      }
+
+      repositories.set_visibility(by.ada, engine, 'private')
+
+      for path in [
+        '/pulls',
+        '/pulls/1',
+        '/pulls/1/files',
+        '/pulls/1/reviews',
+        '/pulls/comments',
+        '/commits/leak/status',
+        '/merge-queue/main',
+        '/rulesets',
+      ] {
+        expect([path, api.ask('dee', 'GET', here + path).status])
+            .to_equal([path, 404])
+        expect([path, api.ask(nil, 'GET', here + path).status])
+            .to_equal([path, 404])
+      }
+    })
+  })
+}

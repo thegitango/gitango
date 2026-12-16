@@ -1,0 +1,636 @@
+import test { * }
+
+import ..app.db
+import ..app.domain.access_tokens
+import ..app.domain.collaborators
+import ..app.domain.edits
+import ..app.domain.organizations
+import ..app.domain.repositories
+import ..app.domain.teams
+import ._support.api { Api }
+import ._support.databases { TestDatabase, label, servers }
+import ._support.gitango { Gitango }
+import ._support.people { make, visitor, with_mail }
+import ._support.work { finish_jobs }
+
+for each in servers() {
+  var server = each
+
+  describe('The rules API on ${label(server)}', @{
+    var database = nil
+    var gitango = nil
+    var conn = nil
+    var settings = nil
+    var context = nil
+    var api = nil
+    var by = {}
+    var engine = nil
+    var northlight = nil
+    var here = '/repos/northlight/engine/rulesets'
+    var shared = '/orgs/northlight/rulesets'
+
+    before_all(@{
+      database = TestDatabase(server)
+      settings = with_mail(database)
+      gitango = Gitango(
+        database.settings({
+          'mail.url': 'smtp://127.0.0.1:1',
+          'api.limit': '0',
+          'api.anonymous_limit': '0',
+        }),
+      )
+      conn = db.open(database.config())
+      api = Api(gitango)
+    })
+
+    after_all(@{
+      if api != nil {
+        api.close()
+      }
+
+      if conn != nil {
+        conn.close()
+      }
+
+      if gitango != nil {
+        gitango.stop()
+      }
+
+      database.remove()
+    })
+
+    def token_for(name, scopes) {
+      return access_tokens.make(by[name], by[name].actor, {
+        name: 'Test',
+        scopes,
+        days: 7,
+      }).token
+    }
+
+    # Ada owns the organization with the repository, Ben can write, and Dee can
+    # only read.
+    before_each(@{
+      for table in [
+        'rate_limits',
+        'held_names',
+        'jobs',
+        'mails',
+        'repositories',
+        'accounts',
+      ] {
+        conn.delete(table)
+      }
+
+      context = visitor(conn, settings)
+
+      for name in ['ada', 'ben', 'dee'] {
+        by[name] = context.acting(make(context, name))
+        api.tokens[name] = token_for(name, ['repo:admin', 'org:admin'])
+      }
+
+      northlight = organizations.create(by.ada, by.ada.actor, {
+        name: 'northlight',
+      })
+      engine = repositories.create(by.ada, {
+        owner: northlight,
+        name: 'engine',
+        visibility: 'public',
+        readme: true,
+      })
+      collaborators.put(by.ada, engine, by.ben.actor, 'write', by.ada.actor)
+    })
+
+    # Tries to commit to a branch. Returns the error, or nil.
+    def commit(name, branch) {
+      catch {
+        edits.commit(by[name], engine, {
+          branch,
+          message: 'Add notes',
+          changes: [
+            { path: 'notes.txt', content: 'Notes by ${name}\n'.to_bytes() },
+          ],
+        })
+      } as problem
+
+      finish_jobs(conn, settings)
+
+      return problem == nil ? nil : problem.message
+    }
+
+    it('creates rulesets as they are on GitHub', @{
+      var team = teams.create(by.ada, northlight, { name: 'Web' })
+      var made = api.got('ada', 'POST', here, {
+        name: 'Main',
+        target: 'branch',
+        enforcement: 'active',
+        bypass_actors: [
+          { actor_id: 5, actor_type: 'RepositoryRole', bypass_mode: 'always' },
+          {
+            actor_id: team.id,
+            actor_type: 'Team',
+            bypass_mode: 'pull_request',
+          },
+          { actor_type: 'DeployKey' },
+        ],
+        conditions: {
+          ref_name: {
+            include: ['~DEFAULT_BRANCH', 'refs/heads/release/*'],
+            exclude: ['refs/heads/release/old'],
+          },
+        },
+        rules: [
+          { type: 'deletion' },
+          { type: 'non_fast_forward' },
+          {
+            type: 'pull_request',
+            parameters: {
+              required_approving_review_count: 2,
+              dismiss_stale_reviews_on_push: true,
+              require_code_owner_review: false,
+              require_last_push_approval: false,
+              required_review_thread_resolution: true,
+              allowed_merge_methods: ['squash', 'rebase'],
+            },
+          },
+          {
+            type: 'required_status_checks',
+            parameters: {
+              strict_required_status_checks_policy: true,
+              required_status_checks: [
+                { context: 'ci/test' },
+              ],
+            },
+          },
+          {
+            type: 'merge_queue',
+            parameters: {
+              merge_method: 'SQUASH',
+              max_entries_to_build: 5,
+              grouping_strategy: 'HEADGREEN',
+            },
+          },
+          {
+            type: 'commit_message_pattern',
+            parameters: { operator: 'regex', pattern: '^[A-Z]', negate: false },
+          },
+        ],
+      })
+
+      expect([made.name, made.target, made.enforcement, made.source_type])
+          .to_equal(['Main', 'branch', 'active', 'Repository'])
+      expect([made.source, made.current_user_can_bypass])
+          .to_equal(['northlight/engine', 'always'])
+      expect(made.conditions)
+          .to_equal({
+            ref_name: {
+              include: ['~DEFAULT_BRANCH', 'refs/heads/release/*'],
+              exclude: ['refs/heads/release/old'],
+            },
+          })
+      expect(
+        made.bypass_actors.map(
+          @(each) => [each.actor_type, each.actor_id, each.bypass_mode],
+        ),
+      )
+          .to_equal([
+            ['RepositoryRole', 5, 'always'],
+            ['Team', team.id, 'pull_request'],
+            ['DeployKey', nil, 'always'],
+          ])
+
+      var rules = {}
+
+      for rule in made.rules {
+        rules[rule.type] = rule.get('parameters', nil)
+      }
+
+      expect(rules.keys()).to_equal([
+        'deletion',
+        'non_fast_forward',
+        'pull_request',
+        'required_status_checks',
+        'merge_queue',
+        'commit_message_pattern',
+      ])
+      expect(rules.deletion).to_be_nil()
+      expect([
+        rules.pull_request.required_approving_review_count,
+        rules.pull_request.dismiss_stale_reviews_on_push,
+        rules.pull_request.required_review_thread_resolution,
+        rules.pull_request.allowed_merge_methods,
+      ])
+          .to_equal([
+            2,
+            true,
+            true,
+            ['squash', 'rebase'],
+          ])
+      expect(rules.required_status_checks)
+          .to_equal({
+            required_status_checks: [
+              { context: 'ci/test' },
+            ],
+            strict_required_status_checks_policy: true,
+          })
+      expect([
+        rules.merge_queue.merge_method,
+        rules.merge_queue.max_entries_to_build,
+        rules.merge_queue.grouping_strategy,
+        rules.merge_queue.min_entries_to_merge,
+      ])
+          .to_equal(['SQUASH', 5, 'HEADGREEN', 1])
+      expect(rules.commit_message_pattern.pattern).to_be('^[A-Z]')
+
+      # The response can be sent back.
+      var again = api.got('ada', 'PUT', '${here}/${made.id}', {
+        name: made.name,
+        enforcement: made.enforcement,
+        conditions: made.conditions,
+        rules: made.rules,
+        bypass_actors: made.bypass_actors,
+      })
+
+      again.remove('updated_at')
+      made.remove('updated_at')
+      expect(again).to_equal(made)
+    })
+
+    it('creates rules for tags and pushes', @{
+      var tags = api.got('ada', 'POST', here, {
+        name: 'Versions',
+        target: 'tag',
+        conditions: {
+          ref_name: {
+            include: ['refs/tags/v*'],
+          },
+        },
+        rules: [
+          {
+            type: 'tag_name_pattern',
+            parameters: { operator: 'starts_with', pattern: 'v' },
+          },
+        ],
+      })
+
+      expect(tags.conditions.ref_name)
+          .to_equal({
+            include: ['refs/tags/v*'],
+            exclude: [],
+          })
+      expect(tags.rules[0].type).to_be('tag_name_pattern')
+
+      var pushes = api.got('ada', 'POST', here, {
+        name: 'Files',
+        target: 'push',
+        rules: [
+          {
+            type: 'file_path_restriction',
+            parameters: {
+              restricted_file_paths: ['secrets/**'],
+            },
+          },
+          {
+            type: 'file_extension_restriction',
+            parameters: {
+              restricted_file_extensions: ['exe'],
+            },
+          },
+          {
+            type: 'max_file_size',
+            parameters: { max_file_size: 10 },
+          },
+          {
+            type: 'max_file_path_length',
+            parameters: { max_file_path_length: 200 },
+          },
+        ],
+      })
+
+      expect(pushes.conditions).to_equal({})
+      expect(pushes.rules.map(@(rule) => rule.parameters))
+          .to_equal([
+            {
+              restricted_file_paths: ['secrets/**'],
+            },
+            {
+              restricted_file_extensions: ['exe'],
+            },
+            { max_file_size: 10 },
+            { max_file_path_length: 200 },
+          ])
+      expect(api.list('ada', here, 'name')).to_equal(['Versions', 'Files'])
+    })
+
+    it('changes and deletes rulesets', @{
+      var made = api.got('ada', 'POST', here, {
+        name: 'Main',
+        conditions: {
+          ref_name: {
+            include: ['refs/heads/main'],
+          },
+        },
+        rules: [
+          { type: 'pull_request' },
+        ],
+      })
+      var one = '${here}/${made.id}'
+
+      expect(commit('ben', 'main')).not.to_be_nil()
+
+      # Missing fields stay the same.
+      var changed = api.got('ada', 'PUT', one, { enforcement: 'disabled' })
+
+      expect([changed.enforcement, changed.name, changed.rules.length()])
+          .to_equal(['disabled', 'Main', 1])
+      expect(commit('ben', 'main')).to_be_nil()
+      api.got('ada', 'DELETE', one)
+      expect(api.ask('ada', 'GET', one).status).to_be(404)
+      expect(api.got('ada', 'GET', here)).to_equal([])
+    })
+
+    it('explains what is wrong', @{
+      var refused = @(body) => api.refused(422, 'ada', 'POST', here, body)
+      var body = @(more) {
+        var all = {
+          name: 'Main',
+          conditions: {
+            ref_name: {
+              include: ['~ALL'],
+            },
+          },
+        }
+
+        all.extend(more)
+
+        return all
+      }
+
+      expect(refused({ name: 'Main' })).to_start_with('conditions: ')
+      expect(refused(body({ name: '' }))).to_start_with('name: ')
+      expect(refused(body({ target: 'fork' }))).to_start_with('target: ')
+      expect(
+        refused(body({ enforcement: 'maybe' })),
+      ).to_be('enforcement: enforcement must be active, evaluate or disabled.')
+      expect(
+        refused(
+          body({
+            rules: [
+              { type: 'magic' },
+            ],
+          }),
+        ),
+      ).to_be('rules: There is no rule named magic.')
+      expect(
+        refused(
+          body({
+            rules: [
+              { type: 'max_file_size' },
+            ],
+          }),
+        ),
+      ).to_be("rules: The rule max_file_size doesn't apply to branches.")
+      expect(
+        refused(
+          body({
+            rules: [{}],
+          }),
+        ),
+      ).to_be('rules[0].type: rules[0].type is required.')
+      expect(
+        refused(
+          body({
+            bypass_actors: [
+              { actor_type: 'RepositoryRole', actor_id: 1 },
+            ],
+          }),
+        ),
+      ).to_start_with('bypass_actors: ')
+      expect(
+        refused(
+          body({
+            bypass_actors: [
+              { actor_type: 'User', actor_id: 123456 },
+            ],
+          }),
+        ),
+      ).to_be("bypass_actors: This user doesn't exist.")
+    })
+
+    it('shares the rules of an organization', @{
+      var made = api.got('ada', 'POST', shared, {
+        name: 'Everywhere',
+        enforcement: 'active',
+        conditions: {
+          ref_name: {
+            include: ['~DEFAULT_BRANCH'],
+          },
+          repository_name: {
+            include: ['eng*'],
+            exclude: [],
+          },
+        },
+        rules: [
+          { type: 'deletion' },
+          { type: 'non_fast_forward' },
+        ],
+      })
+
+      expect([made.source_type, made.source])
+          .to_equal(['Organization', 'northlight'])
+      expect(made.conditions.repository_name.include).to_equal(['eng*'])
+      expect(made.contains('current_user_can_bypass')).to_be_false()
+      api.got('ada', 'POST', here, {
+        name: 'Main',
+        conditions: {
+          ref_name: {
+            include: ['refs/heads/main'],
+          },
+        },
+        rules: [
+          { type: 'required_linear_history' },
+        ],
+      })
+      expect(api.list('ada', here, 'name')).to_equal(['Everywhere', 'Main'])
+      expect(api.list('ada', '${here}?includes_parents=false', 'name'))
+          .to_equal(['Main'])
+      expect(api.list('ada', shared, 'name')).to_equal(['Everywhere'])
+
+      # They can only be changed in the organization.
+      expect(
+        api.refused(409, 'ada', 'PUT', '${here}/${made.id}', { name: 'Mine' }),
+      ).to_contain('organization')
+      expect(
+        api.got('ada', 'PUT', '${shared}/${made.id}', { name: 'All' }).name,
+      ).to_be('All')
+
+      # All rules of a branch.
+      var rules = api.got(
+        nil,
+        'GET',
+        '/repos/northlight/engine/rules/branches/main',
+      )
+
+      expect(
+        rules
+            .map(@(each) => [each.type, each.ruleset_source_type])
+            .sort(@(a, b) => a[0].compare(b[0])),
+      )
+          .to_equal([
+            ['deletion', 'Organization'],
+            ['non_fast_forward', 'Organization'],
+            ['required_linear_history', 'Repository'],
+          ])
+      expect(
+        api.got(
+          nil,
+          'GET',
+          '/repos/northlight/engine/rules/branches/feature/one',
+        ),
+      )
+          .to_equal([])
+      api.got('ada', 'DELETE', '${shared}/${made.id}')
+      expect(api.got('ada', 'GET', shared)).to_equal([])
+    })
+
+    it('lists what did not follow the rules', @{
+      api.got('ada', 'POST', here, {
+        name: 'Main',
+        conditions: {
+          ref_name: {
+            include: ['refs/heads/main'],
+          },
+        },
+        rules: [
+          { type: 'pull_request' },
+        ],
+        bypass_actors: [
+          { actor_type: 'RepositoryRole', actor_id: 5 },
+        ],
+      })
+      api.got('ada', 'POST', here, {
+        name: 'Trial',
+        enforcement: 'evaluate',
+        conditions: {
+          ref_name: {
+            include: ['~ALL'],
+          },
+        },
+        rules: [
+          {
+            type: 'commit_message_pattern',
+            parameters: { operator: 'starts_with', pattern: 'ENG-' },
+          },
+        ],
+      })
+      commit('ben', 'main')
+      commit('ada', 'main')
+
+      var suites = '${here}/rule-suites'
+      var all = api.got('ada', 'GET', suites)
+
+      expect(
+        all
+            .map(
+              @(each) => [
+                each.ruleset_name,
+                each.actor_name,
+                each.result,
+                each.evaluation_result,
+              ],
+            )
+            .sort(@(a, b) => (a[0] + a[1]).compare(b[0] + b[1])),
+      )
+          .to_equal([
+            ['Main', 'ada', 'bypass', nil],
+            ['Main', 'ben', 'fail', nil],
+            ['Trial', 'ada', 'pass', 'fail'],
+            ['Trial', 'ben', 'pass', 'fail'],
+          ])
+      expect(api.list('ada', '${suites}?rule_suite_result=fail', 'actor_name'))
+          .to_equal(['ben'])
+
+      var one = api.got('ada', 'GET', '${suites}/${all[0].id}')
+
+      expect([one.repository_name, one.ref])
+          .to_equal(['northlight/engine', 'refs/heads/main'])
+      expect(one.problems).not.to_be_empty()
+      expect(api.ask('ada', 'GET', '${suites}/999999').status).to_be(404)
+      expect(api.ask('ben', 'GET', suites).status).to_be(403)
+      expect(api.got('ada', 'GET', '${shared}/rule-suites')).to_equal([])
+    })
+
+    it('shows protected branches', @{
+      edits.create_branch(by.ada, engine, { name: 'feature', start: 'main' })
+      api.got('ada', 'POST', here, {
+        name: 'Main',
+        conditions: {
+          ref_name: {
+            include: ['refs/heads/main'],
+          },
+        },
+        rules: [
+          { type: 'deletion' },
+        ],
+      })
+
+      var branches = '/repos/northlight/engine/branches'
+
+      expect(
+        api
+            .got(nil, 'GET', branches)
+            .map(@(each) => [each.name, each['protected']])
+            .sort(@(a, b) => a[0].compare(b[0])),
+      )
+          .to_equal([
+            ['feature', false],
+            ['main', true],
+          ])
+      expect(api.list(nil, '${branches}?protected=true', 'name'))
+          .to_equal(['main'])
+      expect(api.got(nil, 'GET', '${branches}/main')['protected']).to_be_true()
+    })
+
+    it('shows everyone the rules, but not who can bypass them', @{
+      var made = api.got('ada', 'POST', here, {
+        name: 'Main',
+        conditions: {
+          ref_name: {
+            include: ['~ALL'],
+          },
+        },
+        rules: [
+          { type: 'deletion' },
+        ],
+        bypass_actors: [
+          { actor_type: 'User', actor_id: by.ben.actor.id },
+        ],
+      })
+      var hidden = api.got('ada', 'POST', here, {
+        name: 'Trial',
+        enforcement: 'evaluate',
+        conditions: {
+          ref_name: {
+            include: ['~ALL'],
+          },
+        },
+      })
+      var one = '${here}/${made.id}'
+
+      expect(api.list(nil, here, 'name')).to_equal(['Main'])
+      expect(api.got(nil, 'GET', one).contains('bypass_actors')).to_be_false()
+      expect(api.got('ada', 'GET', one).bypass_actors[0].actor_id)
+          .to_be(by.ben.actor.id)
+      expect(api.got('ben', 'GET', one).current_user_can_bypass).to_be('always')
+      expect(api.got('dee', 'GET', one).current_user_can_bypass).to_be('never')
+      expect(api.ask('dee', 'GET', '${here}/${hidden.id}').status).to_be(404)
+      expect(api.ask('ben', 'PUT', one, { name: 'Mine' }).status).to_be(403)
+      expect(api.ask('ben', 'DELETE', one).status).to_be(403)
+      expect(api.ask('ben', 'POST', here, { name: 'Mine' }).status).to_be(403)
+      expect(api.ask(nil, 'GET', shared).status).to_be(401)
+      expect(api.ask('dee', 'GET', shared).status).to_be(404)
+      api.tokens['ada'] = token_for('ada', ['repo:write'])
+      expect(api.ask('ada', 'DELETE', one).status).to_be(403)
+      expect(api.ask('ada', 'GET', shared).status).to_be(403)
+    })
+  })
+}

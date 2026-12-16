@@ -1,0 +1,641 @@
+/**
+ * @module app.api.reviews
+ *
+ * Endpoints for reviews of pull requests, and for comments and conversations
+ * about their changes.
+ */
+
+import ..db
+import ..domain.comments
+import ..domain.review_threads
+import ..domain.reviews
+import ..errors { Invalid, NotFound }
+import ..words { either }
+import .endpoint { Endpoint }
+import .pull_records { of_comments, of_reviews, of_threads }
+import .pull_shapes { REVIEW, REVIEW_COMMENT, THREAD }
+import .pulls { pull_in }
+import .repositories { repository_in }
+
+# GitHub's names for the results, when a review is submitted.
+var _EVENTS = {
+  APPROVE: 'approved',
+  REQUEST_CHANGES: 'changes_requested',
+  COMMENT: 'commented',
+}
+
+var _SIDES = { LEFT: 'old', RIGHT: 'new' }
+
+# Reviews.
+
+def _give_review(call, pull, review) {
+  call.give(of_reviews(call, pull, [review])[0])
+}
+
+def _result_in(call) {
+  var event = call.given.get('event', nil)
+
+  if event != nil and !_EVENTS.contains(event) {
+    raise Invalid('event must be ${either(_EVENTS.keys())}.', 'event')
+  }
+
+  return event == nil ? nil : _EVENTS[event]
+}
+
+def _list(call) {
+  var context = call.context()
+  var pull = pull_in(call)
+  var all = reviews.of(context, pull)
+  var started = reviews.pending(context, pull)
+
+  if started != nil {
+    all.append(started)
+  }
+
+  var page = call.page()
+  var size = call.page_size()
+
+  call.give_page({
+    records: of_reviews(call, pull, call.part_of(all, page, size)),
+    page,
+    pages: (all.length() / size).ceil().max(1),
+  })
+}
+
+# What a comment is about, as `review_threads.start()` expects it.
+def _place_of(given) {
+  var side = given.get('side', nil)
+  var type = given.get('subject_type', nil)
+  var place = { path: given.get('path', nil) }
+
+  if type != nil and type != 'line' and type != 'file' {
+    raise Invalid('subject_type must be line or file.', 'subject_type')
+  }
+
+  for name in ['side', 'start_side'] {
+    var value = given.get(name, nil)
+
+    if value != nil and !_SIDES.contains(value) {
+      raise Invalid('${name} must be LEFT or RIGHT.', name)
+    }
+  }
+
+  if given.get('start_side', nil) != nil and
+      given.start_side != (side == nil ? 'RIGHT' : side) {
+    raise Invalid('start_side must be the same as side.', 'start_side')
+  }
+
+  if type != 'file' {
+    if given.get('line', nil) == nil {
+      raise Invalid('line is required.', 'line')
+    }
+
+    place['line'] = given.line
+    place['start_line'] = given.get('start_line', nil)
+    place['side'] = side == nil ? 'new' : _SIDES[side]
+  }
+
+  return place
+}
+
+# Creates a review with its comments. It's only submitted with an `event`.
+def _create(call) {
+  var context = call.context()
+  var pull = pull_in(call)
+  var given = call.given
+  var state = _result_in(call)
+  var commit = given.get('commit', nil)
+  var all = given.get('comments', nil)
+  var review = nil
+
+  if reviews.pending(context, pull) != nil {
+    raise Invalid('You already have a review that is not submitted.')
+  }
+
+  catch {
+    for each in all == nil ? [] : all {
+      var comment = _place_of(each)
+
+      comment.extend({
+        body: each.body,
+        to: commit,
+        via: 'api',
+        in_review: true,
+      })
+      review_threads.start(context, pull, comment)
+    }
+
+    if state != nil {
+      review = reviews.submit(context, pull, {
+        state,
+        body: given.get('body', nil),
+        commit,
+        via: 'api',
+      })
+    } else {
+      review = reviews.start(context, pull, 'api')
+
+      if given.get('body', nil) != nil {
+        reviews.edit(context, pull, review, { body: given.body })
+      }
+    }
+  } as problem
+
+  if problem != nil {
+    # The comments that were added before the problem.
+    var started = reviews.pending(context, pull)
+
+    if started != nil {
+      reviews.discard(context, pull, started)
+    }
+
+    raise problem
+  }
+
+  _give_review(call, pull, review)
+}
+
+# The review in the path.
+def _review_in(call, pull) {
+  return reviews.find(call.context(), pull, call.id('review'))
+}
+
+def _edit(call) {
+  var context = call.context()
+  var pull = pull_in(call)
+  var review = _review_in(call, pull)
+  var given = call.given
+
+  if given.get('body', nil) == nil and !given.contains('reason') {
+    raise Invalid('body is required.', 'body')
+  }
+
+  db.write(context.db, @(_conn) {
+    if given.get('body', nil) != nil {
+      reviews.edit(context, pull, review, given)
+    }
+
+    if given.contains('reason') {
+      reviews.hide(context, pull, review, given.reason)
+    }
+  })
+
+  _give_review(call, pull, review)
+}
+
+def _submit(call) {
+  var context = call.context()
+  var pull = pull_in(call)
+  var review = _review_in(call, pull)
+  var body = call.given.get('body', nil)
+
+  if review.state != 'pending' {
+    raise Invalid('This review is already submitted.')
+  }
+
+  _give_review(
+    call,
+    pull,
+    reviews.submit(context, pull, {
+      state: _result_in(call),
+      body: body == nil ? review.body : body,
+      via: 'api',
+    }),
+  )
+}
+
+# Comments.
+
+def _give_comment(call, repository, comment) {
+  call.give(of_comments(call, repository, [comment])[0])
+}
+
+# Lists comments. `given` says which, as in `review_threads.listed()`.
+def _list_comments(call, repository, given) {
+  given.extend({ page: call.page(), size: call.page_size() })
+
+  var list = review_threads.listed(call.context(), given)
+
+  list['records'] = of_comments(call, repository, list.records)
+  call.give_page(list)
+}
+
+# The order and the limits in the query.
+def _order_in(call) {
+  return {
+    order: call.choice('sort', ['created', 'updated'], 'created'),
+    is_up: call.choice('direction', ['asc', 'desc'], 'asc') == 'asc',
+    since: call.moment('since'),
+  }
+}
+
+# The conversation that has a comment.
+def _thread_with(call, pull, id) {
+  var found = review_threads.comment_in(
+    call.context(),
+    pull.issue.repository,
+    id,
+  )
+
+  if found.pull.issue.id != pull.issue.id {
+    raise NotFound('Comment not found.')
+  }
+
+  return found.thread
+}
+
+def _reply(call, pull, id) {
+  _give_comment(
+    call,
+    pull.issue.repository,
+    review_threads.reply(call.context(), pull, _thread_with(call, pull, id), {
+      body: call.given.body,
+      via: 'api',
+    }),
+  )
+}
+
+def _comment(call) {
+  var pull = pull_in(call)
+  var given = call.given
+
+  if given.get('in_reply_to', nil) != nil {
+    _reply(call, pull, given.in_reply_to)
+
+    return
+  }
+
+  var values = _place_of(given)
+
+  values.extend({ body: given.body, to: given.get('commit', nil), via: 'api' })
+  _give_comment(
+    call,
+    pull.issue.repository,
+    review_threads.start(call.context(), pull, values),
+  )
+}
+
+# The comment in the path, with its pull request.
+def _comment_in(call) {
+  return review_threads.comment_in(
+    call.context(),
+    repository_in(call),
+    call.id('id'),
+  )
+}
+
+def _edit_comment(call) {
+  var context = call.context()
+  var given = call.given
+  var found = _comment_in(call)
+
+  if given.get('body', nil) == nil and !given.contains('reason') {
+    raise Invalid('body is required.', 'body')
+  }
+
+  db.write(context.db, @(_conn) {
+    if given.get('body', nil) != nil {
+      review_threads.edit(context, found.pull, found.comment, given)
+    }
+
+    if given.contains('reason') {
+      review_threads.hide(context, found.pull, found.comment, given.reason)
+    }
+  })
+
+  _give_comment(call, found.pull.issue.repository, found.comment)
+}
+
+# Conversations.
+
+def _set_resolved(call, is_resolved) {
+  var context = call.context()
+  var pull = pull_in(call)
+  var thread = review_threads.find(context, pull, call.id('thread'))
+
+  review_threads.set_resolved(context, pull, thread, is_resolved)
+  call.give(
+    of_threads(call, pull, [review_threads.find(context, pull, thread.id)])[0],
+  )
+}
+
+var _ORDER = {
+  sort: 'created or updated. Defaults to created.',
+  direction: 'asc or desc. Defaults to asc.',
+  since: 'Only comments that were added or changed after this date and time',
+}
+var _BODY = { type: 'string', about: 'Text in Markdown', needed: true }
+var _HIDDEN = {
+  type: 'string',
+  about: '${either(comments.HIDDEN.keys())} to hide it, or null to show it again',
+  known_as: 'reason',
+}
+
+# What a comment is about.
+var _PLACE = {
+  path: { type: 'string', about: 'File', needed: true },
+  line: {
+    type: 'integer',
+    about: 'Line of the file. Not needed for a comment on the whole file.',
+  },
+  side: {
+    type: 'string',
+    about: 'RIGHT for the new version of the file, LEFT for the old one. Defaults to RIGHT.',
+  },
+  start_line: {
+    type: 'integer',
+    about: 'First line, for a comment on several lines',
+  },
+  start_side: { type: 'string', about: 'The same as side' },
+  subject_type: { type: 'string', about: 'line or file. Defaults to line.' },
+}
+
+def _place_with(more) {
+  var fields = _PLACE.clone()
+
+  fields.extend(more)
+
+  return fields
+}
+
+# The path isn't needed for an answer.
+def _comment_fields() {
+  return _place_with({
+    body: _BODY,
+    path: { type: 'string', about: 'File. Not needed for an answer.' },
+    commit_id: {
+      type: 'string',
+      about: 'Commit that you looked at. Defaults to the latest one.',
+      known_as: 'commit',
+    },
+    in_reply_to: {
+      type: 'integer',
+      about: 'ID of a comment to answer. The other fields about the place are ignored then.',
+    },
+  })
+}
+
+var _REVIEWS = '/repos/:owner/:repo/pulls/:number/reviews'
+var _COMMENTS = '/repos/:owner/:repo/pulls/comments'
+
+/**
+ * @type list
+ */
+var ENDPOINTS = [
+  Endpoint('GET', _REVIEWS, {
+    about: 'List the reviews of a pull request, with the oldest first. Yours is included if it is not submitted yet.',
+    is_open: true,
+    gives: REVIEW,
+    is_list: true,
+    is_paged: true,
+    run: _list,
+  }),
+
+  Endpoint('POST', _REVIEWS, {
+    about: 'Review a pull request. Without an event, the review stays pending until you submit it.',
+    scope: 'repo:write',
+    takes: {
+      event: { type: 'string', about: 'APPROVE, REQUEST_CHANGES or COMMENT' },
+      body: {
+        type: 'string',
+        about: 'Text in Markdown. Required for REQUEST_CHANGES and COMMENT if there are no comments.',
+      },
+      commit_id: {
+        type: 'string',
+        about: 'Commit that you reviewed. Defaults to the latest one.',
+        known_as: 'commit',
+      },
+      comments: {
+        type: 'object[]',
+        about: 'Comments on the changes',
+        fields: _place_with({ body: _BODY }),
+      },
+    },
+    gives: REVIEW,
+    run: _create,
+  }),
+
+  Endpoint('GET', '${_REVIEWS}/:review', {
+    about: 'Get a review',
+    is_open: true,
+    gives: REVIEW,
+    run: @(call) {
+      var pull = pull_in(call)
+
+      _give_review(call, pull, _review_in(call, pull))
+    },
+  }),
+
+  Endpoint('PUT', '${_REVIEWS}/:review', {
+    about: 'Edit the text of a review, or hide it',
+    scope: 'repo:write',
+    takes: {
+      body: { type: 'string', about: 'Text in Markdown' },
+      hidden_reason: _HIDDEN,
+    },
+    gives: REVIEW,
+    run: _edit,
+  }),
+
+  Endpoint('DELETE', '${_REVIEWS}/:review', {
+    about: 'Delete a review that is not submitted yet, with its comments',
+    scope: 'repo:write',
+    gives: REVIEW,
+    run: @(call) {
+      var pull = pull_in(call)
+      var review = _review_in(call, pull)
+
+      reviews.discard(call.context(), pull, review)
+      _give_review(call, pull, review)
+    },
+  }),
+
+  Endpoint('GET', '${_REVIEWS}/:review/comments', {
+    about: 'List the comments of a review',
+    is_open: true,
+    gives: REVIEW_COMMENT,
+    is_list: true,
+    is_paged: true,
+    run: @(call) {
+      var pull = pull_in(call)
+
+      _list_comments(call, pull.issue.repository, {
+        pull,
+        review: _review_in(call, pull),
+      })
+    },
+  }),
+
+  Endpoint('POST', '${_REVIEWS}/:review/events', {
+    about: 'Submit a review',
+    scope: 'repo:write',
+    takes: {
+      event: {
+        type: 'string',
+        about: 'APPROVE, REQUEST_CHANGES or COMMENT',
+        needed: true,
+      },
+      body: { type: 'string', about: 'Text in Markdown' },
+    },
+    gives: REVIEW,
+    run: _submit,
+  }),
+
+  Endpoint('PUT', '${_REVIEWS}/:review/dismissals', {
+    about: 'Dismiss a review, so that it does not count anymore',
+    scope: 'repo:write',
+    takes: {
+      message: { type: 'string', about: 'Reason', needed: true },
+    },
+    gives: REVIEW,
+    run: @(call) {
+      var context = call.context()
+      var pull = pull_in(call)
+      var review = _review_in(call, pull)
+
+      reviews.dismiss(context, pull, review, call.given.message)
+      _give_review(call, pull, reviews.find(context, pull, review.id))
+    },
+  }),
+
+  Endpoint('GET', _COMMENTS, {
+    about: 'List the comments on the changes of all pull requests in a repository',
+    is_open: true,
+    query: _ORDER,
+    gives: REVIEW_COMMENT,
+    is_list: true,
+    is_paged: true,
+    run: @(call) {
+      var repository = repository_in(call)
+      var given = _order_in(call)
+
+      given['repository'] = repository
+      _list_comments(call, repository, given)
+    },
+  }),
+
+  Endpoint('GET', '${_COMMENTS}/:id', {
+    about: 'Get a comment on the changes of a pull request',
+    is_open: true,
+    gives: REVIEW_COMMENT,
+    run: @(call) {
+      var found = _comment_in(call)
+
+      _give_comment(call, found.pull.issue.repository, found.comment)
+    },
+  }),
+
+  Endpoint('PATCH', '${_COMMENTS}/:id', {
+    about: 'Edit or hide a comment on the changes of a pull request',
+    scope: 'repo:write',
+    takes: {
+      body: { type: 'string', about: 'Text in Markdown' },
+      hidden_reason: _HIDDEN,
+    },
+    gives: REVIEW_COMMENT,
+    run: _edit_comment,
+  }),
+
+  Endpoint('DELETE', '${_COMMENTS}/:id', {
+    about: 'Delete a comment on the changes of a pull request',
+    scope: 'repo:write',
+    status: 204,
+    run: @(call) {
+      var found = _comment_in(call)
+
+      review_threads.delete(call.context(), found.pull, found.comment)
+      call.give_nothing()
+    },
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/pulls/:number/comments', {
+    about: 'List the comments on the changes of a pull request',
+    is_open: true,
+    query: _ORDER,
+    gives: REVIEW_COMMENT,
+    is_list: true,
+    is_paged: true,
+    run: @(call) {
+      var pull = pull_in(call)
+      var given = _order_in(call)
+
+      given['pull'] = pull
+      _list_comments(call, pull.issue.repository, given)
+    },
+  }),
+
+  Endpoint('POST', '/repos/:owner/:repo/pulls/:number/comments', {
+    about: 'Comment on the changes of a pull request. If you have a pending review, the comment is added to it.',
+    scope: 'repo:write',
+    takes: _comment_fields(),
+    gives: REVIEW_COMMENT,
+    status: 201,
+    run: _comment,
+  }),
+
+  Endpoint('POST', '/repos/:owner/:repo/pulls/:number/comments/:id/replies', {
+    about: 'Answer a comment on the changes of a pull request',
+    scope: 'repo:write',
+    takes: { body: _BODY },
+    gives: REVIEW_COMMENT,
+    status: 201,
+    run: @(call) => _reply(call, pull_in(call), call.id('id')),
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/pulls/:number/threads', {
+    about: 'List the conversations about the changes of a pull request',
+    is_open: true,
+    gives: THREAD,
+    is_list: true,
+    is_paged: true,
+    run: @(call) {
+      var pull = pull_in(call)
+      var all = review_threads.of(call.context(), pull)
+      var page = call.page()
+      var size = call.page_size()
+
+      call.give_page({
+        records: of_threads(call, pull, call.part_of(all, page, size)),
+        page,
+        pages: (all.length() / size).ceil().max(1),
+      })
+    },
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/pulls/:number/threads/:thread', {
+    about: 'Get a conversation',
+    is_open: true,
+    gives: THREAD,
+    run: @(call) {
+      var pull = pull_in(call)
+
+      call.give(
+        of_threads(call, pull, [
+          review_threads.find(call.context(), pull, call.id('thread')),
+        ])[0],
+      )
+    },
+  }),
+
+  Endpoint(
+    'PUT',
+    '/repos/:owner/:repo/pulls/:number/threads/:thread/resolution',
+    {
+      about: 'Resolve a conversation',
+      scope: 'repo:write',
+      gives: THREAD,
+      run: @(call) => _set_resolved(call, true),
+    },
+  ),
+
+  Endpoint(
+    'DELETE',
+    '/repos/:owner/:repo/pulls/:number/threads/:thread/resolution',
+    {
+      about: 'Open a resolved conversation again',
+      scope: 'repo:write',
+      gives: THREAD,
+      run: @(call) => _set_resolved(call, false),
+    },
+  ),
+]

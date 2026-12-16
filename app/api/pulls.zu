@@ -1,0 +1,858 @@
+/**
+ * @module app.api.pulls
+ *
+ * Endpoints for pull requests, for merging them, and for the merge queue.
+ */
+
+import ..db
+import ..domain.auto_merge
+import ..domain.code
+import ..domain.issue_search
+import ..domain.issues
+import ..domain.merge_queue
+import ..domain.merging
+import ..domain.pull_branches
+import ..domain.pulls
+import ..domain.reviews
+import ..errors { Conflict, GitangoError, Invalid, NotFound }
+import ..git.diffs
+import ..words { either }
+import .code { place_in, ready_in }
+import .code_shapes { CHANGED_FILE, COMMIT }
+import .commits { give_patch, read_changes }
+import .endpoint { Endpoint }
+import .pull_records { of_pull, of_pulls }
+import .pull_shapes
+import .pull_shapes { PULL, PULL_BRIEF }
+import .repositories { repository_in }
+import .shapes { NAME }
+
+var _SORTS = { created: 'created', updated: 'updated', popularity: 'comments' }
+
+/**
+ * Raised if a pull request can't be merged. GitHub's API uses this status too.
+ */
+class NotMergeable < GitangoError {
+  @new(message: string) {
+    parent(message)
+    self.status = 405
+    self.code = 'not_mergeable'
+  }
+}
+
+/**
+ * The pull request in the path.
+ *
+ * @param Call call
+ * @returns Pull
+ * @throws NotFound
+ */
+def pull_in(call) {
+  return pulls.numbered(call.context(), repository_in(call), call.id('number'))
+}
+
+/**
+ * Responds with a pull request in its current state.
+ *
+ * @param Call call
+ * @param Pull pull
+ * @param ?number status
+ */
+def give_pull(call, pull, status: ?number) {
+  var id = pull.issue.id
+
+  call.give(of_pull(call, pulls.by_issues(call.context(), [id])[id]), status)
+}
+
+# Lists.
+
+def _list(call) {
+  var repository = repository_in(call)
+  var state = call.choice('state', ['open', 'closed', 'all'], 'open')
+  var sort = call.choice('sort', _SORTS.keys(), 'created')
+  var direction = call.choice('direction', [
+    'asc',
+    'desc',
+  ], sort == 'created' ? 'desc' : 'asc')
+  var terms = [
+    ['is', 'pr'],
+    ['sort', '${_SORTS[sort]}-${direction}'],
+  ]
+
+  if state != 'all' {
+    terms.append(['state', state])
+  }
+
+  for name in ['base', 'head'] {
+    if !call.query(name).is_empty() {
+      terms.append([name, call.query(name)])
+    }
+  }
+
+  var list = issue_search.find(
+    call.context(),
+    repository,
+    {
+      terms: terms.map(@(term) {
+        return { name: term[0], value: term[1], is_not: false }
+      }),
+      words: [],
+    },
+    call.page(),
+    call.page_size(),
+    {},
+  )
+
+  list['records'] = of_pulls(call, list.records.map(@(issue) => issue.pull))
+  call.give_page(list)
+}
+
+def _show(call) {
+  var pull = pull_in(call)
+
+  if !call.wants('diff') and !call.wants('patch') {
+    give_pull(call, pull)
+
+    return
+  }
+
+  give_patch(
+    call,
+    code.folder_of(call.context(), pull.issue.repository),
+    diffs.arguments_between(
+      pull.start_commit,
+      pull.head_commit,
+      call.wants('patch'),
+    ),
+  )
+}
+
+def _list_commits(call) {
+  var context = call.context()
+  var pull = pull_in(call)
+  var page = call.page()
+  var size = call.page_size()
+
+  call.link_pages(
+    page,
+    page * size < pull.commits,
+    (pull.commits / size).ceil().max(1),
+  )
+  call.give(
+    code.with_comments(
+      context,
+      pull.issue.repository,
+      pulls.commits_of(context, pull, (page - 1) * size, size),
+    ),
+  )
+}
+
+def _list_files(call) {
+  var pull = pull_in(call)
+  var repository = pull.issue.repository
+  var folder = code.folder_of(call.context(), repository)
+  var all = diffs.changes(folder, pull.start_commit, pull.head_commit)
+  var page = call.page()
+  var size = call.page_size()
+  var files = call.part_of(all, page, size)
+
+  read_changes(folder, pull.start_commit, pull.head_commit, files)
+  call.link_pages(
+    page,
+    page * size < all.length(),
+    (all.length() / size).ceil().max(1),
+  )
+  call.give(
+    files.map(@(change) => { repository, commit: pull.head_commit, change }),
+  )
+}
+
+def _list_with_commit(call) {
+  var context = call.context()
+  var repository = ready_in(call)
+  var found = repository.is_empty()
+      ? []
+      : pulls
+            .with_commit(
+              context,
+              repository,
+              place_in(call, repository, call.param('ref')).ref.commit,
+            )
+            .map(@(pull) => pull.issue)
+
+  issues.add_details(context, found)
+
+  var page = call.page()
+  var size = call.page_size()
+
+  call.give_page({
+    records: of_pulls(
+      call,
+      call.part_of(found, page, size).map(@(issue) => issue.pull),
+    ),
+    page,
+    pages: (found.length() / size).ceil().max(1),
+  })
+}
+
+# Changes.
+
+# The names for `reviews`. Teams are sent without the organization.
+def _reviewers_in(call, repository) {
+  var given = call.given
+  var people = given.get('reviewers', nil)
+  var teams = given.get('team_reviewers', nil)
+
+  return (people == nil ? [] : people) +
+      (teams == nil ? [] : teams).map(
+        @(name) => name.contains('/')
+            ? name
+            : '${repository.owner.name}/${name}',
+      )
+}
+
+def _create(call) {
+  var repository = repository_in(call)
+  var given = {}
+
+  for name, value in call.given {
+    if value != nil {
+      given[name] = value
+    }
+  }
+
+  # GitHub uses the fork of an organization with this field. The owner is enough
+  # here, because an account only has one fork of a repository.
+  var fork = given.get('head_repo', nil)
+
+  if fork != nil and given.head.index_of(':') == -1 {
+    given['head'] = '${fork.split("/")[0]}:${given.head}'
+  }
+
+  given['reviewers'] = _reviewers_in(call, repository)
+  give_pull(call, pulls.create(call.context(), repository, given))
+}
+
+# All changes are made together or not at all.
+def _edit(call) {
+  var context = call.context()
+  var pull = pull_in(call)
+  var given = call.given
+  var state = given.get('state', nil)
+  var details = {}
+
+  if state != nil and !['open', 'closed'].contains(state) {
+    raise Invalid('state must be open or closed.', 'state')
+  }
+
+  if given.get('title', nil) != nil {
+    details['title'] = given.title
+  }
+
+  if given.contains('body') {
+    details['body'] = given.body
+  }
+
+  db.write(context.db, @(_conn) {
+    if !details.is_empty() {
+      issues.edit(context, pull.issue, details)
+    }
+
+    if given.get('base', nil) != nil {
+      pulls.set_base(context, pull, given.base)
+    }
+
+    if given.get('is_draft', nil) != nil {
+      pulls.set_draft(context, pull, given.is_draft)
+    }
+
+    if given.get('allows_edits', nil) != nil {
+      pulls.set_edits(context, pull, given.allows_edits)
+    }
+
+    if state == 'open' {
+      issues.reopen(context, pull.issue)
+    } else if state == 'closed' {
+      issues.close(context, pull.issue)
+    }
+  })
+
+  give_pull(call, pull)
+}
+
+# Merging.
+
+def _check_merged(call) {
+  if !pull_in(call).is_merged() {
+    raise NotFound("This pull request isn't merged.")
+  }
+
+  call.give_nothing()
+}
+
+# The method and the message from the request body.
+def _chosen_in(call) {
+  var given = call.given
+  var chosen = {}
+
+  for name in ['method', 'title', 'text'] {
+    if given.get(name, nil) != nil {
+      chosen[name] = given[name]
+    }
+  }
+
+  return chosen
+}
+
+def _merge(call) {
+  var context = call.context()
+  var pull = pull_in(call)
+  var seen = call.given.get('commit', nil)
+  var chosen = _chosen_in(call)
+
+  chosen['commit'] = seen
+  chosen['bypasses'] = call.given.get('bypass', false) == true
+
+  catch {
+    merging.merge(context, pull, chosen)
+  } as problem
+
+  if problem != nil {
+    # New commits are a conflict. Everything else has to be fixed first.
+    raise instance_of(problem, Conflict) and
+            (seen == nil or seen == pull.head_commit)
+        ? NotMergeable(problem.message)
+        : problem
+  }
+
+  call.give(pulls.numbered(context, pull.issue.repository, pull.issue.number))
+}
+
+def _update(call) {
+  var context = call.context()
+  var pull = pull_in(call)
+  var method = call.given.get('method', nil)
+
+  var commit = pull_branches.update(context, pull, {
+    method: method == nil ? 'merge' : method,
+    commit: call.given.get('commit', nil),
+  })
+
+  call.give({ pull, commit })
+}
+
+# Conflicts.
+
+def _solve(call) {
+  var pull = pull_in(call)
+  var given = call.given
+  var files = {}
+
+  for file in given.files {
+    files[file.path] = file.text
+  }
+
+  call.give({
+    pull,
+    commit: pull_branches.solve(call.context(), pull, {
+      head: given.head,
+      base: given.base,
+      files,
+    }),
+  })
+}
+
+def _apply(call) {
+  var pull = pull_in(call)
+  var chosen = _chosen_in(call)
+
+  chosen['suggestions'] = call.given.suggestions.map(@(each) {
+    var position = each.get('position', nil)
+
+    return { comment: each.comment, position: position == nil ? 0 : position }
+  })
+
+  catch {
+    call.give({
+      pull,
+      commit: pull_branches.apply_suggestions(call.context(), pull, chosen),
+    })
+  } as problem {
+    # The path is right, but a comment in the request body isn't.
+    raise instance_of(problem, NotFound)
+        ? Invalid(problem.message, 'suggestions')
+        : problem
+  }
+}
+
+# Files that the user has seen.
+
+def _list_viewed(call) {
+  var context = call.context()
+  var pull = pull_in(call)
+
+  call.give(
+    pulls.viewed(
+      context,
+      pull,
+      diffs.changes(
+        code.folder_of(context, pull.issue.repository),
+        pull.start_commit,
+        pull.head_commit,
+      ),
+    ),
+  )
+}
+
+def _set_viewed(call, is_viewed) {
+  pulls.set_viewed(call.context(), pull_in(call), call.param('path'), is_viewed)
+  call.give_nothing()
+}
+
+# The merge queue.
+
+def _entries(call, repository, branch) {
+  var all = merge_queue.of(call.context(), repository, branch)
+  var homes = of_pulls(call, all.map(@(entry) => entry.pull))
+
+  return all.map(@(entry, i) => { entry, position: i + 1, home: homes[i] })
+}
+
+def _add_to_queue(call) {
+  var context = call.context()
+  var pull = pull_in(call)
+  var is_first = call.given.get('is_first', false) == true
+  var entry = merge_queue.entry_of(context, pull)
+
+  if entry != nil and is_first {
+    merge_queue.move_first(context, pull)
+  } else {
+    entry = merge_queue.add(context, pull, is_first)
+  }
+
+  call.give(
+    _entries(
+      call,
+      pull.issue.repository,
+      entry.branch,
+    ).filter(@(each) => each.entry.id == entry.id)[0],
+  )
+}
+
+var _METHOD = {
+  type: 'string',
+  about: '${either(merging.METHODS.keys())}. Defaults to the first one that the repository allows.',
+  known_as: 'method',
+}
+var _TITLE = {
+  type: 'string',
+  about: 'First line of the commit message. Defaults to the settings of the repository.',
+  known_as: 'title',
+}
+var _TEXT = {
+  type: 'string',
+  about: 'Rest of the commit message',
+  known_as: 'text',
+}
+var _REVIEWERS = { type: 'string[]', about: 'Usernames' }
+var _TEAMS = {
+  type: 'string[]',
+  about: 'Teams of the organization, by their name in URLs',
+}
+
+/**
+ * @type list
+ */
+var ENDPOINTS = [
+  Endpoint('GET', '/repos/:owner/:repo/pulls', {
+    about: 'List pull requests',
+    is_open: true,
+    query: {
+      state: 'open, closed or all. Defaults to open.',
+      head: 'Only with changes from this branch, such as fix/login or ada:fix/login',
+      base: 'Only for this base branch',
+      sort: 'created, updated or popularity, the number of comments. Defaults to created.',
+      direction: 'asc or desc. Defaults to desc for created, and to asc for others.',
+    },
+    gives: PULL_BRIEF,
+    is_list: true,
+    is_paged: true,
+    run: _list,
+  }),
+
+  Endpoint('POST', '/repos/:owner/:repo/pulls', {
+    about: 'Open a pull request. Labels, assignees, the milestone and reviewers are ignored without triage access.',
+    scope: 'repo:write',
+    takes: {
+      title: { type: 'string', about: 'Title', needed: true },
+      head: {
+        type: 'string',
+        about: 'Branch with the changes. Use owner:branch for a fork.',
+        needed: true,
+      },
+      base: {
+        type: 'string',
+        about: 'Branch to merge into. Defaults to the default branch.',
+      },
+      head_repo: {
+        type: 'string',
+        about: 'Fork with the changes, such as ada/engine. Not needed if head has the owner.',
+      },
+      body: { type: 'string', about: 'Description in Markdown' },
+      draft: {
+        type: 'boolean',
+        about: 'Set to true to open a draft',
+        known_as: 'is_draft',
+      },
+      maintainer_can_modify: {
+        type: 'boolean',
+        about: 'Set to true to let people with write access push to the branch of your fork',
+        known_as: 'allows_edits',
+      },
+      labels: { type: 'string[]', about: 'Names of labels' },
+      assignees: { type: 'string[]', about: 'Usernames' },
+      milestone: { type: 'integer', about: 'Number of a milestone' },
+      reviewers: _REVIEWERS,
+      team_reviewers: _TEAMS,
+    },
+    gives: PULL,
+    status: 201,
+    run: _create,
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/pulls/:number', {
+    about: 'Get a pull request. Accept application/vnd.github.diff or application/vnd.github.patch to get the changes as text.',
+    is_open: true,
+    gives: PULL,
+    run: _show,
+  }),
+
+  Endpoint('PATCH', '/repos/:owner/:repo/pulls/:number', {
+    about: 'Update, close or reopen a pull request',
+    scope: 'repo:write',
+    takes: {
+      title: { type: 'string', about: 'Title' },
+      body: { type: 'string', about: 'Description in Markdown' },
+      state: { type: 'string', about: 'open or closed' },
+      base: { type: 'string', about: 'Another branch to merge into' },
+      draft: {
+        type: 'boolean',
+        about: 'Set to true for a draft, or to false if it is ready for review',
+        known_as: 'is_draft',
+      },
+      maintainer_can_modify: {
+        type: 'boolean',
+        about: 'Whether people with write access can push to the branch of the fork',
+        known_as: 'allows_edits',
+      },
+    },
+    gives: PULL,
+    run: _edit,
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/pulls/:number/commits', {
+    about: 'List the commits of a pull request, with the oldest first',
+    is_open: true,
+    gives: COMMIT,
+    is_list: true,
+    is_paged: true,
+    run: _list_commits,
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/pulls/:number/files', {
+    about: 'List the changed files of a pull request',
+    is_open: true,
+    gives: CHANGED_FILE,
+    is_list: true,
+    is_paged: true,
+    run: _list_files,
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/commits/*ref/pulls', {
+    about: 'List the pull requests with a commit',
+    is_open: true,
+    gives: PULL_BRIEF,
+    is_list: true,
+    is_paged: true,
+    run: _list_with_commit,
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/pulls/:number/merge', {
+    about: 'Check if a pull request was merged',
+    is_open: true,
+    status: 204,
+    run: _check_merged,
+  }),
+
+  Endpoint('PUT', '/repos/:owner/:repo/pulls/:number/merge', {
+    about: 'Merge a pull request. Responds with 405 if it does not meet all requirements, and with 409 if it has newer commits than sha.',
+    scope: 'repo:write',
+    takes: {
+      merge_method: _METHOD,
+      commit_title: _TITLE,
+      commit_message: _TEXT,
+      sha: {
+        type: 'string',
+        about: 'Latest commit that you have seen. The pull request is only merged if it has no newer ones.',
+        known_as: 'commit',
+      },
+      bypass_rules: {
+        type: 'boolean',
+        about: 'Set to true to merge it although it does not meet the rules, if you can bypass them',
+        known_as: 'bypass',
+      },
+    },
+    gives: pull_shapes.MERGED,
+    run: _merge,
+  }),
+
+  Endpoint('PUT', '/repos/:owner/:repo/pulls/:number/auto-merge', {
+    about: 'Merge a pull request as soon as it meets all requirements',
+    scope: 'repo:write',
+    takes: {
+      merge_method: _METHOD,
+      commit_title: _TITLE,
+      commit_message: _TEXT,
+    },
+    gives: PULL,
+    run: @(call) {
+      var pull = pull_in(call)
+
+      auto_merge.start(call.context(), pull, _chosen_in(call))
+      give_pull(call, pull)
+    },
+  }),
+
+  Endpoint('DELETE', '/repos/:owner/:repo/pulls/:number/auto-merge', {
+    about: 'Turn off auto merge for a pull request',
+    scope: 'repo:write',
+    gives: PULL,
+    run: @(call) {
+      var pull = pull_in(call)
+
+      auto_merge.stop(call.context(), pull)
+      give_pull(call, pull)
+    },
+  }),
+
+  Endpoint('PUT', '/repos/:owner/:repo/pulls/:number/update-branch', {
+    about: 'Add the latest commits of the base branch to the branch of a pull request',
+    scope: 'repo:write',
+    takes: {
+      expected_head_sha: {
+        type: 'string',
+        about: 'Latest commit that you have seen. The branch is only updated if it has no newer ones.',
+        known_as: 'commit',
+      },
+      update_method: {
+        type: 'string',
+        about: 'merge or rebase. Defaults to merge.',
+        known_as: 'method',
+      },
+    },
+    gives: pull_shapes.UPDATED,
+    status: 202,
+    run: _update,
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/pulls/:number/conflicts', {
+    about: 'Get the files with conflicts, with the changes of both branches between markers',
+    scope: 'repo:write',
+    gives: pull_shapes.CONFLICTS,
+    run: @(call) {
+      call.give(pull_branches.conflicts(call.context(), pull_in(call)))
+    },
+  }),
+
+  Endpoint('POST', '/repos/:owner/:repo/pulls/:number/conflicts', {
+    about: 'Resolve conflicts. This merges the base branch into the branch of the pull request.',
+    scope: 'repo:write',
+    takes: {
+      head: {
+        type: 'string',
+        about: 'head from the list of conflicts',
+        needed: true,
+      },
+      base: {
+        type: 'string',
+        about: 'base from the list of conflicts',
+        needed: true,
+      },
+      files: {
+        type: 'object[]',
+        about: 'All files with conflicts',
+        needed: true,
+        fields: {
+          path: { type: 'string', about: 'Path', needed: true },
+          text: {
+            type: 'string',
+            about: 'New content, without markers',
+            needed: true,
+          },
+        },
+      },
+    },
+    gives: pull_shapes.UPDATED,
+    status: 201,
+    run: _solve,
+  }),
+
+  Endpoint('POST', '/repos/:owner/:repo/pulls/:number/suggestions', {
+    about: 'Commit suggested changes from comments to the branch of a pull request',
+    scope: 'repo:write',
+    takes: {
+      suggestions: {
+        type: 'object[]',
+        about: 'Suggestions to commit together',
+        needed: true,
+        fields: {
+          comment_id: {
+            type: 'integer',
+            about: 'ID of the comment',
+            needed: true,
+            known_as: 'comment',
+          },
+          position: {
+            type: 'integer',
+            about: 'Position of the suggestion in the comment, starting at 0. Defaults to 0.',
+          },
+        },
+      },
+      commit_title: {
+        type: 'string',
+        about: 'First line of the commit message',
+        known_as: 'title',
+      },
+      commit_message: _TEXT,
+    },
+    gives: pull_shapes.UPDATED,
+    status: 201,
+    run: _apply,
+  }),
+
+  Endpoint('POST', '/repos/:owner/:repo/pulls/:number/revert', {
+    about: 'Open a pull request that undoes the changes of a merged one',
+    scope: 'repo:write',
+    gives: PULL,
+    status: 201,
+    run: @(call) {
+      give_pull(call, pull_branches.revert(call.context(), pull_in(call)))
+    },
+  }),
+
+  Endpoint('POST', '/repos/:owner/:repo/pulls/:number/cherry-pick', {
+    about: 'Open a pull request with the changes of a merged one for another branch',
+    scope: 'repo:write',
+    takes: {
+      branch: { type: 'string', about: 'Branch to merge into', needed: true },
+    },
+    gives: PULL,
+    status: 201,
+    run: @(call) {
+      give_pull(
+        call,
+        pull_branches.copy(call.context(), pull_in(call), call.given.branch),
+      )
+    },
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/pulls/:number/viewed-files', {
+    about: 'List the files that you marked as viewed and that have not changed since',
+    scope: 'repo:read',
+    gives: NAME,
+    is_list: true,
+    run: _list_viewed,
+  }),
+
+  Endpoint('PUT', '/repos/:owner/:repo/pulls/:number/viewed-files/*path', {
+    about: 'Mark a file as viewed',
+    scope: 'repo:read',
+    status: 204,
+    run: @(call) => _set_viewed(call, true),
+  }),
+
+  Endpoint('DELETE', '/repos/:owner/:repo/pulls/:number/viewed-files/*path', {
+    about: 'Mark a file as not viewed',
+    scope: 'repo:read',
+    status: 204,
+    run: @(call) => _set_viewed(call, false),
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/pulls/:number/requested_reviewers', {
+    about: 'List the people and teams who were asked for a review and have not reviewed it yet',
+    is_open: true,
+    gives: pull_shapes.REQUESTS,
+    run: @(call) {
+      call.give(reviews.requests_of(call.context(), pull_in(call)))
+    },
+  }),
+
+  Endpoint('POST', '/repos/:owner/:repo/pulls/:number/requested_reviewers', {
+    about: 'Ask people and teams for a review',
+    scope: 'repo:write',
+    takes: { reviewers: _REVIEWERS, team_reviewers: _TEAMS },
+    gives: PULL,
+    status: 201,
+    run: @(call) {
+      var pull = pull_in(call)
+
+      reviews.request(
+        call.context(),
+        pull,
+        _reviewers_in(call, pull.issue.repository),
+      )
+      give_pull(call, pull)
+    },
+  }),
+
+  Endpoint('DELETE', '/repos/:owner/:repo/pulls/:number/requested_reviewers', {
+    about: 'Remove people and teams from the reviewers',
+    scope: 'repo:write',
+    takes: { reviewers: _REVIEWERS, team_reviewers: _TEAMS },
+    gives: PULL,
+    run: @(call) {
+      var pull = pull_in(call)
+
+      reviews.remove_requests(
+        call.context(),
+        pull,
+        _reviewers_in(call, pull.issue.repository),
+      )
+      give_pull(call, pull)
+    },
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/merge-queue/*branch', {
+    about: 'List the pull requests in the merge queue of a branch, in order',
+    is_open: true,
+    gives: pull_shapes.QUEUE_ENTRY,
+    is_list: true,
+    run: @(call) {
+      call.give(_entries(call, repository_in(call), call.param('branch')))
+    },
+  }),
+
+  Endpoint('PUT', '/repos/:owner/:repo/pulls/:number/merge-queue', {
+    about: 'Add a pull request to the merge queue',
+    scope: 'repo:write',
+    takes: {
+      jump: {
+        type: 'boolean',
+        about: 'Set to true to put it first. Needs admin access.',
+        known_as: 'is_first',
+      },
+    },
+    gives: pull_shapes.QUEUE_ENTRY,
+    run: _add_to_queue,
+  }),
+
+  Endpoint('DELETE', '/repos/:owner/:repo/pulls/:number/merge-queue', {
+    about: 'Remove a pull request from the merge queue',
+    scope: 'repo:write',
+    status: 204,
+    run: @(call) {
+      merge_queue.remove(call.context(), pull_in(call))
+      call.give_nothing()
+    },
+  }),
+]
