@@ -1,0 +1,71 @@
+# Notifications
+
+Gitango notifies you about issues and releases that matter to you, on the website
+and by email.
+
+## What you get
+
+You get notifications about an issue when you:
+
+* opened it or commented on it
+* are assigned to it
+* are mentioned, or a team you belong to is
+* select **Subscribe** in its sidebar
+* watch the repository
+
+Select **Unsubscribe** to stop them. You get notifications again if someone
+mentions or assigns you, or when you comment.
+
+## Watch a repository
+
+Use the **Watch** menu at the top of a repository:
+
+| Option | Notifications |
+| --- | --- |
+| Participating and mentions | Only issues you take part in or are mentioned in |
+| All activity | Everything in this repository |
+| Ignore | None, not even mentions |
+| Custom | The events you select, and issues you take part in |
+
+You automatically watch repositories that you create and the ones that someone
+adds you to with write access. To change this, go to **Settings >
+Notifications**. The same page lists all repositories you watch.
+
+## Read your notifications
+
+Select the bell at the top of the page. It has a dot when something is unread.
+
+| View | Shows |
+| --- | --- |
+| Inbox | Everything you haven't marked as done |
+| Unread | What you haven't opened yet |
+| Saved | What you saved for later |
+| Done | What you marked as done |
+
+Each issue has one notification. A new comment marks it as unread and moves it
+back to the inbox. Opening the issue marks it as read.
+
+Notifications that are done are deleted after 150 days without new activity,
+unless you saved them.
+
+## Email
+
+Go to **Settings > Notifications** to choose which notifications you also get by
+email:
+
+| Option | Emails |
+| --- | --- |
+| Issues you take part in | When you opened it, commented, were assigned or were mentioned |
+| Repositories you watch | New issues, comments and releases |
+| Your own activity | A copy of what you write yourself |
+
+Emails about the same issue belong to one conversation, so email apps show them
+together. Each email has a link to unsubscribe.
+
+### Reply by email
+
+If your server supports it, you can reply to a notification to add a comment. The
+footer of the email says whether you can. The quoted text and your signature are
+left out, and attachments aren't added.
+
+Don't forward these emails. The reply address belongs to your account.

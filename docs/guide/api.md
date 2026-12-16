@@ -187,6 +187,87 @@ header.
 | `GET /releases/assets/:id/download` | Download a file |
 | `PATCH /releases/assets/:id`, `DELETE /releases/assets/:id` | Rename or delete a file |
 
+### Issues
+
+The endpoints below start with `/repos/:owner/:repo`, except for the first one.
+
+| Endpoint | Description |
+| --- | --- |
+| `GET /issues`, `GET /user/issues`, `GET /orgs/:org/issues` | List your issues in all repositories, in your own ones, or in an organization. Use `filter` to choose between `assigned`, `created`, `mentioned`, `subscribed` and `all`. |
+| `GET /issues` | List the issues of a repository. Filter them with `state`, `labels`, `assignee`, `creator`, `mentioned`, `milestone` and `since`. |
+| `POST /issues` | Open an issue |
+| `GET /issues/:number` | Get an issue |
+| `PATCH /issues/:number` | Update, close or reopen an issue |
+| `DELETE /issues/:number` | Delete an issue |
+| `GET /issues/:number/timeline` | List comments and events |
+| `GET /issues/:number/events`, `GET /issues/events` | List the events of an issue or of all issues |
+| `PUT /issues/:number/lock`, `DELETE /issues/:number/lock` | Lock or unlock a conversation |
+| `PUT /issues/:number/pin`, `DELETE /issues/:number/pin` | Pin or unpin an issue |
+| `POST /issues/:number/transfer` | Move an issue to another repository |
+| `GET /assignees` | List the people who can be assigned |
+| `POST /issues/:number/assignees`, `DELETE /issues/:number/assignees` | Assign people or remove them |
+
+### Comments and reactions
+
+| Endpoint | Description |
+| --- | --- |
+| `GET /issues/:number/comments`, `GET /issues/comments` | List the comments on an issue or on all issues |
+| `POST /issues/:number/comments` | Comment on an issue |
+| `GET /issues/comments/:id` | Get a comment |
+| `PATCH /issues/comments/:id`, `DELETE /issues/comments/:id` | Edit, hide or delete a comment |
+| `GET /issues/:number/reactions` | List reactions |
+| `POST /issues/:number/reactions` | Add a reaction: `+1`, `-1`, `laugh`, `hooray`, `confused`, `heart`, `rocket` or `eyes` |
+| `DELETE /issues/:number/reactions/:id` | Remove your reaction |
+
+The reactions to comments are at `/issues/comments/:id/reactions`, and for
+comments on commits at `/comments/:id/reactions`.
+
+### Labels and milestones
+
+| Endpoint | Description |
+| --- | --- |
+| `GET /labels`, `POST /labels` | List or create labels |
+| `GET /labels/:name`, `PATCH /labels/:name`, `DELETE /labels/:name` | Get, update or delete a label |
+| `GET /issues/:number/labels` | List the labels of an issue |
+| `POST /issues/:number/labels`, `PUT /issues/:number/labels` | Add labels to an issue, or replace them |
+| `DELETE /issues/:number/labels/:name` | Remove a label from an issue |
+| `GET /milestones`, `POST /milestones` | List or create milestones |
+| `GET /milestones/:number`, `PATCH /milestones/:number`, `DELETE /milestones/:number` | Get, update or delete a milestone |
+
+The labels for new repositories of an organization are at `/orgs/:org/labels`.
+
+### Child issues and dependencies
+
+| Endpoint | Description |
+| --- | --- |
+| `GET /issues/:number/sub_issues`, `POST /issues/:number/sub_issues` | List or add child issues |
+| `DELETE /issues/:number/sub_issue` | Remove a child issue |
+| `PATCH /issues/:number/sub_issues/priority` | Move a child issue to another position |
+| `GET /issues/:number/parent` | Get the parent issue |
+| `GET /issues/:number/dependencies/blocked_by`, `POST /issues/:number/dependencies/blocked_by` | List or add blocking issues |
+| `DELETE /issues/:number/dependencies/blocked_by/:id` | Remove a blocking issue |
+| `GET /issues/:number/dependencies/blocking` | List the issues that an issue blocks |
+| `GET /issues/:number/duplicates` | List the duplicates of an issue |
+
+These endpoints use the `id` of the other issue, not its number.
+
+### Notifications
+
+| Endpoint | Description |
+| --- | --- |
+| `GET /notifications` | List unread notifications. Add `?all=true` for the ones you read. |
+| `PUT /notifications` | Mark all notifications as read |
+| `GET /repos/:owner/:repo/notifications` | List notifications about a repository |
+| `GET /notifications/threads/:id` | Get a notification |
+| `PATCH /notifications/threads/:id` | Mark a notification as read. Send `unread`, `saved` or `done` to change it. |
+| `DELETE /notifications/threads/:id` | Mark a notification as done |
+| `PUT /notifications/threads/:id/subscription` | Turn notifications about an issue on or off |
+| `PUT /repos/:owner/:repo/issues/:number/subscription` | The same without a notification |
+| `GET /user/subscriptions` | List the repositories you watch |
+| `GET /repos/:owner/:repo/subscribers` | List the people who watch a repository |
+| `PUT /repos/:owner/:repo/subscription`, `DELETE /repos/:owner/:repo/subscription` | Watch, ignore or stop watching a repository |
+| `GET /user/blocks`, `PUT /user/blocks/:name`, `DELETE /user/blocks/:name` | List, block or unblock users. For an organization, use `/orgs/:org/blocks`. |
+
 ### Server
 
 | Endpoint | Description |
@@ -238,6 +319,24 @@ curl https://git.example.com/api/v1/repos/ada/engine/contents/VERSION \
   --data '{ "message": "Set the version", "content": "MS4xLjAK", "branch": "main" }'
 ```
 
+### Open and close an issue
+
+```sh
+curl https://git.example.com/api/v1/repos/ada/engine/issues \
+  --header "Authorization: Bearer gtp_..." \
+  --data '{ "title": "The fan is too loud", "labels": ["bug"], "assignees": ["ada"] }'
+```
+
+To close it, send the state and a reason: `completed`, `not_planned` or
+`duplicate`.
+
+```sh
+curl https://git.example.com/api/v1/repos/ada/engine/issues/12 \
+  --request PATCH \
+  --header "Authorization: Bearer gtp_..." \
+  --data '{ "state": "closed", "state_reason": "not_planned" }'
+```
+
 ### Upload a file to a release
 
 Send the file as the request body:
@@ -258,8 +357,8 @@ curl "https://git.example.com/api/v1/repos/ada/engine/releases/12/assets?name=en
 | `org:read` | View your organizations, their members and teams |
 | `org:write` | Invite people, and manage members and teams |
 | `org:admin` | Full access to your organizations, including settings and deletion |
-| `repo:read` | View and clone your private repositories and internal ones |
-| `repo:write` | Push to repositories, change files, branches and releases, and create new repositories |
+| `repo:read` | View and clone your private repositories and internal ones, read issues, watch repositories and manage your notifications |
+| `repo:write` | Push to repositories, change files, branches, issues and releases, write comments, and create new repositories |
 | `repo:admin` | Full access, including settings, collaborators, deploy keys and deletion |
 
 A token never has more access than you do. All tokens can read public

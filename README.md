@@ -4,8 +4,8 @@ Self hosted Git repositories, code review and CI.
 
 Gitango is in development. You can host repositories, push and clone over HTTPS
 and SSH, browse and edit code in the browser, compare changes and publish
-releases. Organizations and teams share repositories. Issues and pull requests
-are next.
+releases. Organizations and teams share repositories. Issues have labels,
+milestones, templates, child issues and notifications. Pull requests are next.
 
 ## Getting started
 
@@ -45,6 +45,8 @@ For users:
 * [Browse and edit code](docs/guide/code.md)
 * [Commits, branches and tags](docs/guide/history.md)
 * [Releases](docs/guide/releases.md)
+* [Issues](docs/guide/issues.md)
+* [Notifications](docs/guide/notifications.md)
 * [Clone and push](docs/guide/git.md)
 * [Large files](docs/guide/large-files.md)
 * [Access tokens and the API](docs/guide/api.md)
