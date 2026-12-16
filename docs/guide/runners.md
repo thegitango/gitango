@@ -118,6 +118,18 @@ HTTPS_PROXY = "http://proxy.example.com:3128"
 
 A new label in `images` also has to be added to the runner in the settings on the website.
 
+### Use Docker in jobs
+
+Steps can only use `docker build` and `docker run` if `docker.socket` is `true`. They then use
+the Docker of the machine, which can't find the folders of the job by their path. Add the
+volumes of the job instead:
+
+```yaml
+- run: docker run --rm --volumes-from "${{ job.container.id }}" -w "$PWD" alpine ls
+```
+
+If you can't change a workflow that mounts `$PWD`, run it on a runner with `--host`.
+
 ### Download Zuri from a mirror
 
 If the version of Zuri in a container differs from the one on the machine, the runner
