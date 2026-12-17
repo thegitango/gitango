@@ -69,7 +69,7 @@ the rules, or that bypassed them.
 | Option | Effect |
 | --- | --- |
 | Required approvals | How many people with write access must approve, up to 10 |
-| Require review from code owners | The [owners](reviews.md#code-owners) of changed files must approve |
+| Require review from code owners | The [owners](reviews.md#code-owners) of changed files must approve. [Sections](reviews.md#sections) can need several approvals. |
 | Dismiss approvals when new commits are pushed | Reviewers have to approve again |
 | Require approval of the latest push | Someone other than the person who pushed last must approve |
 | Require resolved conversations | All conversations about the changes must be resolved |

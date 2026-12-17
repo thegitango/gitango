@@ -89,6 +89,7 @@ We recommend this once you work on Gitango. These features only work with its ow
 
 | Feature | Name |
 | --- | --- |
+| [Require several approvals from code owners](reviews.md#sections) | Sections in `.tango/CODEOWNERS` |
 | [Require approvals for some files](rules.md#approvals) | `tango-approvals` |
 | [Label pull requests by their files](rules.md#labels) | `tango-label` |
 | [Limit the size of files](rules.md#sizes) | `tango-max-size` |

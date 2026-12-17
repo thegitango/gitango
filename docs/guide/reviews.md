@@ -92,6 +92,43 @@ Code owners aren't asked while a pull request is a draft. To make their approval
 requirement, turn on **Require review from code owners** in a
 [rule](rules.md).
 
+#### Sections
+
+Sections group owners, and can require more than one approval:
+
+```text
+*.ts              @ada
+
+[Security][2] @acme/security @ben
+/auth/
+/billing/keys/    @acme/security @cy
+
+[Docs]
+*.md              @acme/writers
+
+^[Design]
+*.css             @dee
+```
+
+| Line | Effect |
+| --- | --- |
+| `[Docs]` | Starts a section. It needs one approval for each file. |
+| `[Security][2]` | The section needs two approvals, or any number up to 10 |
+| `[Security] @ada @ben` | These are the owners of all lines in the section that don't have any |
+| `^[Design]` | The owners are asked for a review, but their approval isn't required |
+
+The last matching line of every section counts. Above, `auth/login.ts` needs an approval
+from `@ada` and two from the owners of the security section. One person can approve for
+several sections.
+
+Authors can't approve their own pull request, so add more owners than a section needs.
+Sections with the same name are combined, and the highest number counts. To start a
+pattern with a bracket, write a slash first, such as `/[Dd]ocs @ada`.
+
+Sections only work in `.tango/CODEOWNERS`.
+
+#### Approvals without owners
+
 To require a number of approvals for some files, see
 [Rules for files](rules.md#rules-for-files).
 
