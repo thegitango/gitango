@@ -18,7 +18,8 @@ For pull requests, this includes reviews, merges and new commits. If you only
 watch the repository, you aren't notified about new commits.
 
 You get notifications about comments on your snippets, and on the snippets you
-commented on or were mentioned in.
+commented on or were mentioned in, and about the status updates of the
+[projects](projects.md#status-updates) that you subscribed to.
 
 You also get one if a run that you started fails, if you can approve a
 [deployment](deployments.md#protect-an-environment) that is waiting, or if you can
@@ -69,7 +70,7 @@ email:
 
 | Option | Emails |
 | --- | --- |
-| Issues, pull requests and discussions you take part in | When you opened it, commented, or were assigned, mentioned or asked for a review. Comments on snippets are included. |
+| Issues, pull requests and discussions you take part in | When you opened it, commented, or were assigned, mentioned or asked for a review. Comments on snippets and status updates of projects are included. |
 | Repositories you watch | New issues, pull requests, discussions, comments and releases, and changes of the wiki if you selected them |
 | Your own activity | A copy of what you write yourself |
 | Workflow runs and approvals | A workflow run that you started fails, a deployment is waiting for your review, or a [settings file](settings-file.md#who-can-apply-changes) is waiting for you to apply it |

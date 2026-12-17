@@ -1,0 +1,1171 @@
+/**
+ * @module app.domain.projects
+ *
+ * Projects: tables, boards and roadmaps of issues, pull requests and drafts, with
+ * fields of their own. A person or an organization owns each one.
+ *
+ * Public projects can be seen by everyone. The owner of a person's project and the
+ * owners of an organization can do everything. Members of the organization get the
+ * base role of the project, and people and teams can get a role of their own.
+ * Issues and pull requests in a project still follow the access of their
+ * repository.
+ */
+
+import sql.model { Definition, Model }
+
+import ..db
+import ..errors { Forbidden, Invalid, NotFound, SignInNeeded }
+import ..search.texts
+import .access
+import .accounts { Account }
+import .audit
+import .blocks
+import .checks { Checks }
+import .events
+import .limits
+import .teams { Team }
+
+/**
+ * A project.
+ */
+class Project < Model {
+  var id
+  var owner_id
+  var number
+  var title
+  var short_description
+  var readme
+  var is_public = false
+
+  # What all members of an organization can do, or `nil` for nothing.
+  var base_role
+  var status_field_id
+  var is_template = false
+  var creator_id
+  var closed_at
+  var created_at
+  var updated_at
+
+  /**
+   * @type Account
+   */
+  var owner
+
+  /**
+   * @type ?Account
+   */
+  var creator
+
+  /**
+   * What the current user can do: `read`, `write` or `admin`. Set by `check()`,
+   * `role_of()` and the lists.
+   * @type ?string
+   */
+  var role
+
+  static define(model: Definition) {
+    model.table('projects')
+    model.cast('is_public', 'bool')
+    model.cast('is_template', 'bool')
+    model.transient(['role'])
+    model.belongs_to('owner', Account)
+    model.belongs_to('creator', Account)
+  }
+
+  /**
+   * @returns string
+   */
+  path() {
+    return '/${self.owner.name}/projects/${self.number}'
+  }
+
+  /**
+   * @returns bool
+   */
+  is_closed() {
+    return self.closed_at != nil
+  }
+
+  /**
+   * Whether the current user can do something.
+   *
+   * @param string least: `read`, `write` or `admin`
+   * @returns bool
+   */
+  allows(least: string) {
+    return includes(self.role, least)
+  }
+}
+
+/**
+ * A role that a person or a team has in a project.
+ */
+class Grant < Model {
+  var id
+  var project_id
+  var account_id
+  var team_id
+  var role
+  var created_at
+
+  /**
+   * @type ?Account
+   */
+  var account
+
+  /**
+   * @type ?Team
+   */
+  var team
+
+  static define(model: Definition) {
+    model.table('project_access')
+    model.belongs_to('account', Account)
+    model.belongs_to('team', Team)
+  }
+}
+
+/**
+ * The roles, from the lowest.
+ *
+ * @type list
+ */
+var ROLES = ['read', 'write', 'admin']
+
+/**
+ * What each role allows.
+ *
+ * @type dict
+ */
+var ABOUT_ROLES = {
+  read: 'Can see the project and its items',
+  write: 'Can also add items and change them, the fields and the views',
+  admin: 'Can also change the settings, the access and the rules, and delete the project',
+}
+
+/**
+ * The layouts of views.
+ *
+ * @type list
+ */
+var LAYOUTS = ['table', 'board', 'roadmap']
+
+# How many projects someone can create in an hour.
+var _PER_HOUR = 30
+
+# The longest README.
+var _LONGEST_README = 65536
+
+# The teams of a user and the teams above them, for the projects they give access to.
+var _THROUGH_TEAMS = 'from project_access ' +
+    'join team_ancestors on ancestor_id = project_access.team_id ' +
+    'join team_members on team_members.team_id = team_ancestors.team_id ' +
+    'where team_members.account_id = ?'
+
+def _rank(role) {
+  return role == nil ? -1 : ROLES.index_of(role)
+}
+
+def _higher(one, other) {
+  return _rank(one) >= _rank(other) ? one : other
+}
+
+/**
+ * Whether a role allows something.
+ *
+ * @param ?string role
+ * @param string least
+ * @returns bool
+ */
+def includes(role: ?string, least: string) {
+  return role != nil and _rank(role) >= _rank(least)
+}
+
+def _marks(values) {
+  return ', '.join(['?'] * values.length())
+}
+
+# Whether the current user only gets what visitors get.
+def _is_visitor(context) {
+  var token = context.token
+
+  return context.actor == nil or
+      context.actor.is_suspended() or
+      context.job != nil or
+      (token != nil and !token.allows('project:read'))
+}
+
+# The roles that people and teams give the current user, by project.
+def _granted(context, ids) {
+  var found = {}
+
+  if ids.is_empty() {
+    return found
+  }
+
+  var marks = _marks(ids)
+
+  for row in context.db.fetch_all(
+    'select project_id, role from project_access ' +
+        'where account_id = ? and project_id in (${marks}) ' +
+        'union all select project_access.project_id, project_access.role ' +
+        '${_THROUGH_TEAMS} and project_access.project_id in (${marks})',
+    [context.actor.id] + ids + [context.actor.id] + ids,
+  ) {
+    found[row.project_id] = _higher(found.get(row.project_id, nil), row.role)
+  }
+
+  return found
+}
+
+/**
+ * Sets what the current user can do in each project.
+ *
+ * @param Context context
+ * @param list projects: with their owners
+ * @returns list: the same projects
+ */
+def with_roles(context, projects: list) {
+  if _is_visitor(context) {
+    for project in projects {
+      project.role = project.is_public ? 'read' : nil
+    }
+
+    return projects
+  }
+
+  var actor = context.actor
+  var granted = _granted(context, projects.map(@(project) => project.id))
+  var standings = {}
+
+  for project in projects {
+    if project.owner.is_organization() and
+        !standings.contains(project.owner_id) {
+      standings[project.owner_id] = access.standing_in(context, project.owner)
+    }
+  }
+
+  var token = context.token
+
+  for project in projects {
+    var role = nil
+
+    if project.owner_id == actor.id {
+      role = 'admin'
+    } else if project.owner.is_organization() {
+      var standing = standings[project.owner_id]
+
+      if !standing.is_blocked {
+        role = standing.role == 'owner'
+            ? 'admin'
+            : standing.role == nil
+            ? nil
+            : project.base_role
+
+        role = _higher(role, granted.get(project.id, nil))
+      }
+    } else {
+      role = granted.get(project.id, nil)
+    }
+
+    if role != nil and token != nil and !token.allows('project:write') {
+      role = 'read'
+    }
+
+    project.role = _higher(role, project.is_public ? 'read' : nil)
+  }
+
+  return projects
+}
+
+/**
+ * What the current user can do in a project.
+ *
+ * @param Context context
+ * @param Project project
+ * @returns ?string: `read`, `write`, `admin`, or `nil` if they can't see it
+ */
+def role_of(context, project) {
+  return with_roles(context, [project])[0].role
+}
+
+/**
+ * What another person can do in a project. The role of the current user stays.
+ *
+ * @param Context context
+ * @param Project project
+ * @param Account account
+ * @returns ?string
+ */
+def role_for(context, project, account) {
+  var mine = project.role
+  var found = role_of(context.acting(account), project)
+
+  project.role = mine
+
+  return found
+}
+
+/**
+ * The SQL condition for the projects that the current user can see.
+ *
+ * @param Context context
+ * @returns list: the condition and its parameters, for `where()`
+ */
+def visible(context) {
+  if _is_visitor(context) {
+    return ['is_public = true', []]
+  }
+
+  var id = context.actor.id
+
+  # Organizations that require two factor authentication don't count without it.
+  var unlocked = context.is_protected()
+      ? ''
+      : ' and owner_id not in ' +
+            '(select account_id from org_settings where needs_two_factor = true)'
+
+  return access.either([
+    ['is_public = true', []],
+    [
+      'owner_id = ?',
+      [id],
+    ],
+    [
+      '(owner_id in (select org_id from org_members ' +
+          "where account_id = ? and role = 'owner') or " +
+          '(base_role is not null and ' +
+          'owner_id in (select org_id from org_members where account_id = ?)) or ' +
+          'id in (select project_id from project_access where account_id = ?) or ' +
+          'id in (select project_access.project_id ${_THROUGH_TEAMS}))' +
+          unlocked,
+      [id, id, id, id],
+    ],
+  ])
+}
+
+/**
+ * Raises an error unless the current user can do something in a project, and sets
+ * `role`.
+ *
+ * @param Context context
+ * @param Project project
+ * @param string least: `read`, `write` or `admin`
+ * @throws NotFound if they can't see it
+ * @throws SignInNeeded
+ * @throws Forbidden
+ */
+def check(context, project, least: string) {
+  var role = role_of(context, project)
+
+  if role == nil {
+    raise NotFound('Project not found.')
+  }
+
+  if includes(role, least) {
+    return
+  }
+
+  if context.actor == nil {
+    raise SignInNeeded('Sign in to change this project.')
+  }
+
+  if context.job != nil {
+    raise Forbidden("Jobs can't change projects.")
+  }
+
+  var token = context.token
+
+  if token != nil and !token.allows('project:write') {
+    raise Forbidden('This token needs the permission project:write.')
+  }
+
+  raise Forbidden(
+    least == 'admin' and includes(role, 'write')
+        ? 'Only admins of this project can do this.'
+        : "You can't change this project.",
+  )
+}
+
+/**
+ * Raises an error unless the current user can create projects for an account: their
+ * own, or an organization they belong to.
+ *
+ * @param Context context
+ * @param Account owner
+ * @throws SignInNeeded
+ * @throws Forbidden
+ */
+def check_create(context, owner) {
+  var actor = context.actor
+
+  if actor == nil {
+    raise SignInNeeded('Sign in to create a project.')
+  }
+
+  if context.job != nil {
+    raise Forbidden("Jobs can't create projects.")
+  }
+
+  var token = context.token
+
+  if token != nil and !token.allows('project:write') {
+    raise Forbidden('This token needs the permission project:write.')
+  }
+
+  if actor.is_suspended() {
+    raise Forbidden('Your account is suspended.')
+  }
+
+  if owner.is_organization() {
+    access.check_member(context, owner)
+  } else if owner.id != actor.id {
+    raise Forbidden("You can't create projects for ${owner.name}.")
+  }
+}
+
+def _all(context) {
+  return context.db.model(Project).include(['owner', 'creator'])
+}
+
+/**
+ * Finds a project by its ID, without checking permissions.
+ *
+ * @param Context context
+ * @param number id
+ * @returns ?Project
+ */
+def by_id(context, id: number) {
+  return _all(context).find_by({ id })
+}
+
+/**
+ * Finds a project by its owner and number.
+ *
+ * @param Context context
+ * @param Account owner
+ * @param number number
+ * @returns Project: with `role`
+ * @throws NotFound if it doesn't exist or the current user can't see it
+ */
+def numbered(context, owner, number: number) {
+  var project = _all(context).find_by({ owner_id: owner.id, number })
+
+  if project == nil {
+    raise NotFound('Project not found.')
+  }
+
+  check(context, project, 'read')
+
+  return project
+}
+
+/**
+ * The orders of lists.
+ *
+ * @type dict
+ */
+var ORDERS = {
+  'updated-desc': ['Recently updated', 'updated_at desc'],
+  'created-desc': ['Newest', 'created_at desc'],
+  'created-asc': ['Oldest', 'created_at asc'],
+  'title-asc': ['Name', 'title asc'],
+}
+
+/**
+ * The projects of an account that the current user can see.
+ *
+ * @param Context context
+ * @param Account owner
+ * @param dict given: `words`, `state` (`open`, `closed` or `all`), `templates`
+ *    (`true` for templates only), `sort`, one of `ORDERS`, `page` and `size`
+ * @returns dict: `records`, `page`, `pages` and `total`
+ */
+def listed(context, owner, given: dict) {
+  var visible = visible(context)
+  var found = _all(context)
+      .where({ owner_id: owner.id })
+      .where(visible[0], visible[1])
+  var state = given.get('state', 'open')
+
+  if state == 'open' {
+    found = found.where('closed_at is null')
+  } else if state == 'closed' {
+    found = found.where('closed_at is not null')
+  }
+
+  if given.get('templates', false) {
+    found = found.where('is_template = true')
+  }
+
+  var words = given.get('words', '').trim()
+
+  if !words.is_empty() {
+    for word in words
+        .lower()
+        .split(' ')
+        .filter(@(each) => !each.is_empty())
+        .take(10) {
+      found = found.where("lower(title) like ? escape '!'", [
+        '%' + word.replace('/([%_!])/', '!$1') + '%',
+      ])
+    }
+  }
+
+  var order = ORDERS.get(given.get('sort', 'updated-desc'), nil)
+
+  if order == nil {
+    order = ORDERS['updated-desc']
+  }
+
+  var result = found
+      .order([order[1], 'id desc'])
+      .page(given.get('page', 1), given.get('size', 30))
+
+  with_roles(context, result.records)
+
+  return result
+}
+
+/**
+ * The number of open projects of an account that the current user can see.
+ *
+ * @param Context context
+ * @param Account owner
+ * @returns number
+ */
+def count_of(context, owner) {
+  var visible = visible(context)
+
+  return context.db
+      .model(Project)
+      .where({ owner_id: owner.id })
+      .where('closed_at is null')
+      .where(visible[0], visible[1])
+      .count()
+}
+
+/**
+ * The projects that a repository shows, which the current user can see.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param ?string state: `open`, `closed` or `nil` for all
+ * @returns list
+ */
+def linked_to(context, repository, state: ?string) {
+  var visible = visible(context)
+  var found = _all(context)
+      .where(
+        'id in (select project_id from project_repositories where repository_id = ?)',
+        [repository.id],
+      )
+      .where(visible[0], visible[1])
+
+  if state == 'open' {
+    found = found.where('closed_at is null')
+  } else if state == 'closed' {
+    found = found.where('closed_at is not null')
+  }
+
+  return with_roles(context, found.order(['updated_at desc']).all())
+}
+
+/**
+ * The open projects that the current user can add an issue of a repository to:
+ * their own, the ones of the owner of the repository and the ones it shows.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param ?string words: a part of the title
+ * @returns list: up to 50
+ */
+def writable_for(context, repository, words: ?string) {
+  if _is_visitor(context) {
+    return []
+  }
+
+  var visible = visible(context)
+  var found = _all(context)
+      .where(
+        'owner_id = ? or owner_id = ? or id in ' +
+            '(select project_id from project_repositories where repository_id = ?)',
+        [context.actor.id, repository.owner_id, repository.id],
+      )
+      .where('closed_at is null')
+      .where(visible[0], visible[1])
+
+  if words != nil and !words.trim().is_empty() {
+    found = found.where("lower(title) like ? escape '!'", [
+      '%' + words.trim().lower().replace('/([%_!])/', '!$1') + '%',
+    ])
+  }
+
+  return with_roles(
+    context,
+    found.order(['updated_at desc']).limit(200).all(),
+  ).filter(@(project) => project.allows('write')).take(50)
+}
+
+def _read(context, given, project, owner) {
+  var checks = Checks(given)
+  var is_new = project == nil
+  var values = {}
+
+  if is_new or given.contains('title') {
+    values['title'] = checks.line(
+      'title',
+      'The name',
+      255,
+      'Enter a name for the project.',
+    )
+  }
+
+  if given.contains('short_description') {
+    values['short_description'] = checks.line(
+      'short_description',
+      'The description',
+      255,
+    )
+  }
+
+  if given.contains('readme') {
+    values['readme'] = checks.text('readme', 'The README', _LONGEST_README)
+  }
+
+  if given.contains('is_public') {
+    if !is_bool(given.is_public) {
+      checks.add('is_public', 'Choose whether the project is public.')
+    } else {
+      values['is_public'] = given.is_public
+    }
+  }
+
+  if given.contains('base_role') {
+    var role = given.base_role
+
+    if !owner.is_organization() {
+      checks.add(
+        'base_role',
+        'Only projects of organizations have a base role.',
+      )
+    } else if role != nil and !ROLES.contains(role) {
+      checks.add('base_role', 'Choose read, write, admin or no access.')
+    } else {
+      values['base_role'] = role
+    }
+  }
+
+  if given.contains('is_template') {
+    if !is_bool(given.is_template) {
+      checks.add('is_template', 'Choose whether the project is a template.')
+    } else if given.is_template and !owner.is_organization() {
+      checks.add(
+        'is_template',
+        'Only projects of organizations can be templates.',
+      )
+    } else {
+      values['is_template'] = given.is_template
+    }
+  }
+
+  checks.done()
+
+  return values
+}
+
+/**
+ * Creates a project with the usual fields, a view and rules, or with those of
+ * another project.
+ *
+ * @param Context context
+ * @param Account owner: a person or an organization
+ * @param dict given: `title`, and optionally `short_description`, `readme`,
+ *    `is_public`, `base_role`, `layout` of the first view, one of `LAYOUTS`, and
+ *    `template`, a project to copy, with `with_drafts` to copy its drafts too
+ * @returns Project
+ * @throws Invalid
+ * @throws Forbidden
+ */
+def create(context, owner, given: dict) {
+  check_create(context, owner)
+
+  var values = _read(context, given, nil, owner)
+  var layout = given.get('layout', 'table')
+  var template = given.get('template', nil)
+
+  if !LAYOUTS.contains(layout) {
+    raise Invalid([
+      { field: 'layout', message: 'Choose a table, a board or a roadmap.' },
+    ])
+  }
+
+  if template != nil {
+    check(context, template, 'read')
+  }
+
+  limits.take(context, 'projects by ${context.limit_name()}', _PER_HOUR, 3600)
+
+  var now = db.now_ms()
+
+  values['owner_id'] = owner.id
+  values['creator_id'] = context.actor.id
+  values['created_at'] = now
+  values['updated_at'] = now
+
+  if !values.contains('base_role') and owner.is_organization() {
+    values['base_role'] = template == nil ? 'write' : template.base_role
+  }
+
+  if !values.contains('readme') and template != nil {
+    values['readme'] = template.readme
+  }
+
+  if !values.contains('short_description') and template != nil {
+    values['short_description'] = template.short_description
+  }
+
+  return db.write(context.db, @(conn) {
+    # Locks the owner, so two projects can't get the same number.
+    conn.exec('update accounts set id = id where id = ?', [owner.id])
+    values['number'] = (conn.fetch_value(
+              'select max(number) from projects where owner_id = ?',
+              [owner.id],
+            ) or
+            0) +
+        1
+
+    var project = conn.model(Project).create(values)
+
+    project.owner = owner
+    project.creator = context.actor
+    project.role = 'admin'
+
+    import .project_fields
+    import .project_rules
+    import .project_views
+    import .project_updates
+
+    if template == nil {
+      var status = project_fields.add_defaults(context, project)
+
+      project_views.add(context, project, { name: 'View 1', layout }, true)
+      project_rules.add_defaults(context, project, status)
+    } else {
+      import .project_items
+
+      var fields = project_fields.copy(context, template, project)
+
+      project_views.copy(context, template, project, fields)
+      project_rules.copy(context, template, project, fields)
+
+      if given.get('with_drafts', false) {
+        project_items.copy_drafts(context, template, project, fields)
+      }
+    }
+
+    project_updates.subscribe(conn, project.id, context.actor.id)
+    _index(conn, project)
+    announce(context, project, 'created')
+
+    return project
+  })
+}
+
+/**
+ * Changes a project. The settings need an admin.
+ *
+ * @param Context context
+ * @param Project project
+ * @param dict given: `title`, `short_description`, `readme`, `is_public`,
+ *    `base_role`, `is_template` and `state`, `open` or `closed`
+ * @returns Project
+ * @throws Invalid
+ * @throws Forbidden
+ */
+def edit(context, project, given: dict) {
+  check(context, project, 'admin')
+
+  var values = _read(context, given, project, project.owner)
+  var state = given.get('state', nil)
+
+  if state != nil {
+    if state == 'closed' {
+      if !project.is_closed() {
+        values['closed_at'] = db.now_ms()
+      }
+    } else if state == 'open' {
+      if project.is_closed() {
+        values['closed_at'] = nil
+      }
+    } else {
+      raise Invalid([
+        { field: 'state', message: 'Choose open or closed.' },
+      ])
+    }
+  }
+
+  var before = {
+    title: project.title,
+    short_description: project.short_description,
+    readme: project.readme,
+    is_public: project.is_public,
+  }
+
+  values['updated_at'] = db.now_ms()
+
+  return db.write(context.db, @(conn) {
+    db.change(conn, project, values)
+
+    if values.contains('is_public') and
+        values.is_public != before.is_public and
+        project.owner.is_organization() {
+      audit.record(context, 'project.visibility', project.owner, {
+        project: project.title,
+        visibility: project.is_public ? 'public' : 'private',
+      })
+    }
+
+    _index(conn, project)
+
+    if values.contains('closed_at') {
+      announce(context, project, project.is_closed() ? 'closed' : 'reopened')
+    }
+
+    var changes = {}
+
+    for name in ['title', 'short_description', 'readme', 'is_public'] {
+      if values.contains(name) and values[name] != before[name] {
+        changes[name == 'is_public' ? 'public' : name] = { from: before[name] }
+      }
+    }
+
+    if !changes.is_empty() {
+      announce(context, project, 'edited', { changes })
+    }
+
+    return project
+  })
+}
+
+/**
+ * Marks that something in a project changed.
+ *
+ * @param Connection conn
+ * @param Project project
+ */
+def touch(conn, project) {
+  var now = db.now_ms()
+
+  conn.update('projects', { updated_at: now }, { id: project.id })
+  project.updated_at = now
+}
+
+/**
+ * Deletes a project with its items, fields and views. Issues stay.
+ *
+ * @param Context context
+ * @param Project project
+ * @throws Forbidden
+ */
+def delete(context, project) {
+  check(context, project, 'admin')
+  db.write(context.db, @(conn) {
+    announce(context, project, 'deleted', nil, true)
+
+    if project.owner.is_organization() {
+      audit.record(context, 'project.delete', project.owner, {
+        project: project.title,
+      })
+    }
+
+    texts.remove(
+      conn,
+      'project',
+      { owner_id: project.owner_id },
+      [project.number.to_string()],
+    )
+
+    conn.delete('projects', { id: project.id })
+  })
+}
+
+def _index(conn, project) {
+  texts.put(
+    conn,
+    'project',
+    { owner_id: project.owner_id },
+    [
+      {
+        target: project.number.to_string(),
+        title: project.title,
+        body:
+            '${project.short_description == nil ? "" : project.short_description}\n' +
+            (project.readme == nil ? '' : project.readme),
+        version: nil,
+      },
+    ],
+  )
+}
+
+/**
+ * Announces a change of a project to the webhooks of its organization.
+ *
+ * @param Context context
+ * @param Project project
+ * @param string action: such as `created`
+ * @param ?dict details
+ * @param ?bool is_now: as in `events.announce()`
+ */
+def announce(context, project, action: string, details: ?dict, is_now: ?bool) {
+  if !project.owner.is_organization() {
+    return
+  }
+
+  var about = details == nil ? {} : details.clone()
+
+  about['project'] = project.id
+  events.announce(context, 'projects_v2', action, project.owner, about, is_now)
+}
+
+/**
+ * The people and teams with a role of their own.
+ *
+ * @param Context context
+ * @param Project project
+ * @returns list: of `Grant`, people first
+ */
+def grants_of(context, project) {
+  check(context, project, 'admin')
+
+  return context.db
+      .model(Grant)
+      .include(['account', 'team.organization'])
+      .where({ project_id: project.id })
+      .all()
+      .sort(@(a, b) {
+        var one = a.account == nil ? '1${a.team.name}' : '0${a.account.name}'
+        var other = b.account == nil ? '1${b.team.name}' : '0${b.account.name}'
+
+        return one.lower().compare(other.lower())
+      })
+}
+
+def _check_role(role) {
+  if !ROLES.contains(role) {
+    raise Invalid([
+      { field: 'role', message: 'Choose read, write or admin.' },
+    ])
+  }
+}
+
+def _record_access(context, project, who, role) {
+  if project.owner.is_organization() {
+    audit.record(context, 'project.access', project.owner, {
+      project: project.title,
+      who,
+      role: role == nil ? 'no access' : role,
+    })
+  }
+}
+
+/**
+ * Gives a person a role in a project, or changes it.
+ *
+ * @param Context context
+ * @param Project project
+ * @param Account account: a person
+ * @param string role
+ * @throws Invalid
+ * @throws Forbidden
+ */
+def grant_person(context, project, account, role: string) {
+  check(context, project, 'admin')
+  _check_role(role)
+
+  if account.is_organization() {
+    raise Invalid([
+      { field: 'name', message: 'Choose a person or a team.' },
+    ])
+  }
+
+  if account.id == project.owner_id {
+    raise Invalid([
+      { field: 'name', message: '${account.name} owns this project.' },
+    ])
+  }
+
+  if blocks.has_blocked(context, [project.owner_id], account.id) {
+    raise Forbidden(
+      "${project.owner.name} has blocked ${account.name}, so they can't get access.",
+    )
+  }
+
+  db.write(context.db, @(conn) {
+    db.put(
+      conn,
+      'project_access',
+      { project_id: project.id, account_id: account.id },
+      { role, created_at: db.now_ms() },
+    )
+    _record_access(context, project, account.name, role)
+  })
+}
+
+/**
+ * Gives a team of the organization that owns a project a role, or changes it.
+ *
+ * @param Context context
+ * @param Project project
+ * @param Team team
+ * @param string role
+ * @throws Invalid
+ * @throws Forbidden
+ */
+def grant_team(context, project, team, role: string) {
+  check(context, project, 'admin')
+  _check_role(role)
+
+  if team.org_id != project.owner_id {
+    raise Invalid([
+      {
+        field: 'name',
+        message: 'Only teams of ${project.owner.name} can get access.',
+      },
+    ])
+  }
+
+  db.write(context.db, @(conn) {
+    db.put(
+      conn,
+      'project_access',
+      { project_id: project.id, team_id: team.id },
+      { role, created_at: db.now_ms() },
+    )
+    _record_access(context, project, '${project.owner.name}/${team.slug}', role)
+  })
+}
+
+/**
+ * Takes away the role of a person or a team.
+ *
+ * @param Context context
+ * @param Project project
+ * @param Grant grant
+ * @throws Forbidden
+ */
+def revoke(context, project, grant) {
+  check(context, project, 'admin')
+
+  if grant.project_id != project.id {
+    raise NotFound('Not found.')
+  }
+
+  db.write(context.db, @(conn) {
+    conn.delete('project_access', { id: grant.id })
+    _record_access(
+      context,
+      project,
+      grant.account == nil
+          ? '${project.owner.name}/${grant.team.slug}'
+          : grant.account.name,
+      nil,
+    )
+  })
+}
+
+/**
+ * Finds a role that a person or a team has in a project.
+ *
+ * @param Context context
+ * @param Project project
+ * @param number id
+ * @returns Grant
+ * @throws NotFound
+ */
+def grant_by_id(context, project, id: number) {
+  var grant = context.db.model(Grant).include(['account', 'team']).find_by({
+    id,
+    project_id: project.id,
+  })
+
+  if grant == nil {
+    raise NotFound('Not found.')
+  }
+
+  return grant
+}
+
+/**
+ * The repositories that show a project, which the current user can see.
+ *
+ * @param Context context
+ * @param Project project
+ * @returns list
+ */
+def repositories_of(context, project) {
+  import .repositories { Repository }
+
+  var visible = access.visible(context)
+
+  return context.db
+      .model(Repository)
+      .include('owner')
+      .where(
+        'id in (select repository_id from project_repositories where project_id = ?)',
+        [project.id],
+      )
+      .where('deleted_at is null')
+      .where(visible[0], visible[1])
+      .order(['name asc'])
+      .all()
+}
+
+def _check_link(context, project, repository) {
+  check(context, project, 'admin')
+
+  if repository.owner_id != project.owner_id {
+    raise Invalid([
+      {
+        field: 'repository',
+        message: 'Only repositories of ${project.owner.name} can show this project.',
+      },
+    ])
+  }
+
+  access.check(context, repository, 'write')
+}
+
+/**
+ * Shows a project in the Projects tab of a repository of the same owner.
+ *
+ * @param Context context
+ * @param Project project
+ * @param Repository repository
+ * @throws Invalid
+ * @throws Forbidden
+ */
+def link(context, project, repository) {
+  _check_link(context, project, repository)
+  db.add_if_missing(context.db, 'project_repositories', {
+    project_id: project.id,
+    repository_id: repository.id,
+    created_at: db.now_ms(),
+  })
+}
+
+/**
+ * Stops showing a project in a repository.
+ *
+ * @param Context context
+ * @param Project project
+ * @param Repository repository
+ * @throws Forbidden
+ */
+def unlink(context, project, repository) {
+  _check_link(context, project, repository)
+  context.db.delete('project_repositories', {
+    project_id: project.id,
+    repository_id: repository.id,
+  })
+}

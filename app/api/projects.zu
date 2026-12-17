@@ -1,0 +1,1556 @@
+/**
+ * @module app.api.projects
+ *
+ * Endpoints for projects. Tools made for GitHub find them at the same addresses,
+ * below `/orgs/:org/projectsV2` and `/users/:name/projectsV2`.
+ */
+
+import ..dates
+import ..domain.accounts
+import ..domain.issues
+import ..domain.organizations
+import ..domain.project_fields
+import ..domain.project_filter
+import ..domain.project_items
+import ..domain.project_rules
+import ..domain.project_updates
+import ..domain.project_views
+import ..domain.projects
+import ..domain.repositories
+import ..domain.teams
+import ..errors { Invalid, NotFound }
+import .endpoint { Endpoint }
+import .issue_records { of_issues }
+import .issue_shapes { ISSUE }
+import .people { person_in }
+import .project_shapes {
+  COLLABORATOR,
+  DRAFT,
+  FIELD,
+  ITEM,
+  PROJECT,
+  RULE,
+  STATUS_NAMES,
+  STATUS_UPDATE,
+  SUBSCRIPTION,
+  VIEW,
+}
+import .pull_records { of_pulls }
+import .pull_shapes { PULL_BRIEF }
+import .repositories { described, repository_in }
+import .shapes { REPOSITORY }
+
+# The owners of projects in addresses, with the words for them in descriptions.
+var _PLACES = [
+  ['/orgs/:org/projectsV2', 'an organization'],
+  ['/users/:name/projectsV2', 'a user'],
+]
+
+var _HERE = '/:project'
+
+# The owner in the address. Like on GitHub, a user can also be given by their ID.
+def _owner_in(call) {
+  var context = call.context()
+  var organization = call.param('org')
+
+  if !organization.is_empty() {
+    return organizations.named(context, organization)
+  }
+
+  var name = call.param('name')
+
+  catch {
+    return person_in(call)
+  } as problem
+
+  if !instance_of(problem, NotFound) or !name.match('/^\\d{1,18}$/') {
+    raise problem
+  }
+
+  var account = accounts.find(context, name.to_number())
+
+  if account == nil or account.is_organization() or account.is_suspended() {
+    raise problem
+  }
+
+  return account
+}
+
+def _find(call) {
+  return projects.numbered(call.context(), _owner_in(call), call.id('project'))
+}
+
+def _give_project(call, project, status: ?number) {
+  var latest = project_updates.latest(call.context(), [project])
+
+  call.give({ project, latest: latest.get(project.id, nil) }, status)
+}
+
+def _list(call) {
+  var context = call.context()
+  var found = projects.listed(context, _owner_in(call), {
+    words: call.query('q'),
+    state: call.choice('state', ['open', 'closed', 'all'], 'all'),
+    sort: call.choice('sort', projects.ORDERS.keys(), 'updated-desc'),
+    page: call.page(),
+    size: call.page_size(),
+  })
+  var latest = project_updates.latest(context, found.records)
+
+  found['records'] = found.records.map(@(project) {
+    return { project, latest: latest.get(project.id, nil) }
+  })
+  call.give_page(found)
+}
+
+# Reads `base_role`, where `none` means no role.
+def _with_role(given) {
+  if given.get('base_role', nil) == 'none' {
+    given['base_role'] = nil
+  }
+
+  return given
+}
+
+def _create(call) {
+  var context = call.context()
+  var owner = _owner_in(call)
+  var given = _with_role(call.given.clone())
+  var number = given.get('template', nil)
+
+  if number != nil {
+    given['template'] = projects.numbered(context, owner, number)
+  }
+
+  _give_project(call, projects.create(context, owner, given), 201)
+}
+
+def _change(call) {
+  var project = _find(call)
+
+  _give_project(
+    call,
+    projects.edit(call.context(), project, _with_role(call.given.clone())),
+  )
+}
+
+var _PROJECT_FIELDS = {
+  title: { type: 'string', about: 'Name' },
+  short_description: { type: 'string', about: 'Short description' },
+  readme: { type: 'string', about: 'README in Markdown' },
+  public: {
+    type: 'boolean',
+    about: 'Whether everyone can see it',
+    known_as: 'is_public',
+  },
+  base_role: {
+    type: 'string',
+    about: 'What members of the organization can do: read, write, admin or none',
+  },
+}
+
+var _CREATE = _PROJECT_FIELDS.clone()
+
+_CREATE['title'] = { type: 'string', about: 'Name', needed: true }
+_CREATE.extend({
+  layout: {
+    type: 'string',
+    about: 'Layout of the first view: table, board or roadmap. The default is table.',
+  },
+  template: {
+    type: 'integer',
+    about: 'Number of a project of the same owner to copy, with its fields, views and rules',
+  },
+  with_drafts: {
+    type: 'boolean',
+    about: 'Whether to copy the drafts of the template too',
+  },
+})
+
+var _CHANGE = _PROJECT_FIELDS.clone()
+
+_CHANGE.extend({
+  state: { type: 'string', about: 'open or closed' },
+  is_template: {
+    type: 'boolean',
+    about: 'Whether it is a template for other projects of the organization',
+  },
+})
+
+# The name of an option from a request. GitHub gives names as `{ raw, html }`.
+def _raw(value) {
+  return is_dict(value) ? value.get('raw', nil) : value
+}
+
+# The settings of a field from a request, with the names of `project_fields`.
+def _field_given(call) {
+  var given = call.given
+  var found = {}
+
+  for name in ['name', 'kind'] {
+    if given.contains(name) {
+      found[name] = given[name]
+    }
+  }
+
+  var options = given.get('single_select_options', nil)
+
+  if options != nil {
+    found['options'] = options.map(@(option) {
+      var color = option.get('color', nil)
+
+      return {
+        id: option.get('id', nil),
+        name: _raw(option.get('name', nil)),
+        color: color == nil ? nil : color.lower(),
+        description: _raw(option.get('description', nil)),
+      }
+    })
+  }
+
+  var setup = given.get('iteration_configuration', nil)
+
+  if setup != nil {
+    for name in ['start_date', 'duration', 'iterations'] {
+      if setup.contains(name) {
+        found[name] = setup[name]
+      }
+    }
+
+    if found.contains('iterations') {
+      found['iterations'] = found.iterations.map(@(iteration) {
+        return {
+          id: iteration.get('id', nil),
+          title: _raw(iteration.get('title', nil)),
+          start_date: iteration.get('start_date', nil),
+          duration: iteration.get('duration', nil),
+        }
+      })
+    }
+  }
+
+  return found
+}
+
+# Renames the fields of errors to the ones of the request.
+def _as_request(change) {
+  catch {
+    return change()
+  } as problem
+
+  if !instance_of(problem, Invalid) {
+    raise problem
+  }
+
+  raise Invalid(
+    problem.errors.map(@(error) {
+      var name = error.field == nil ? nil : error.field.split('.')[0]
+
+      return {
+        field: name == 'options'
+            ? 'single_select_options'
+            : ['start_date', 'duration', 'iterations'].contains(name)
+            ? 'iteration_configuration'
+            : name == 'kind'
+            ? 'data_type'
+            : error.field,
+        message: error.message,
+      }
+    }),
+  )
+}
+
+def _give_field(call, project, field, status: ?number) {
+  call.give({ project, field }, status)
+}
+
+var _OPTIONS = {
+  type: 'object[]',
+  about: 'Options of a single select field. Options that stay keep their id.',
+  fields: {
+    id: { type: 'string', about: 'ID of an option that stays' },
+    name: { type: 'string', about: 'Name' },
+    color: {
+      type: 'string',
+      about: 'GRAY, BLUE, GREEN, YELLOW, ORANGE, RED, PINK or PURPLE',
+    },
+    description: { type: 'string', about: 'Description' },
+  },
+}
+
+var _ITERATIONS = {
+  type: 'object',
+  about: 'Iterations of an iteration field',
+  fields: {
+    start_date: {
+      type: 'string',
+      about: 'First day of the first iteration, such as 2026-01-05, when iterations is missing',
+    },
+    duration: {
+      type: 'integer',
+      about: 'Usual length of an iteration in days. The default is 14.',
+    },
+    iterations: {
+      type: 'object[]',
+      about: 'The iterations. Without them, the field gets three iterations from start_date.',
+      fields: {
+        id: { type: 'string', about: 'ID of an iteration that stays' },
+        title: { type: 'string', about: 'Title' },
+        start_date: { type: 'string', about: 'First day, such as 2026-01-05' },
+        duration: { type: 'integer', about: 'Length in days' },
+      },
+    },
+  },
+}
+
+# The fields that a request asks for: IDs separated by commas in `fields`, or
+# `fields[]` several times. Without them, only the title.
+def _wanted(call, all) {
+  var ids = []
+
+  for name in ['fields', 'fields[]'] {
+    for value in call.request.query.get(name, []) {
+      for part in value.split(',') {
+        if !part.trim().is_empty() {
+          ids.append(part.trim())
+        }
+      }
+    }
+  }
+
+  if ids.is_empty() {
+    return all.filter(@(field) => field.kind == 'title')
+  }
+
+  var found = []
+
+  for id in ids.unique() {
+    var field = all.find(@(each) => each.id.to_string() == id)
+
+    if field == nil {
+      raise Invalid('fields must have IDs of fields of this project.', 'fields')
+    }
+
+    found.append(field)
+  }
+
+  return found
+}
+
+/**
+ * The records for `ITEM`, with the content as the API shows issues and pull
+ * requests.
+ *
+ * @param Call call
+ * @param Project project
+ * @param list items: with their details
+ * @param list fields: whose values it shows
+ * @returns list
+ */
+def items_of(call, project, items: list, fields: list) {
+  var shown = {}
+  var visible = items.filter(@(item) => item.issue != nil)
+
+  for record in of_issues(
+    call,
+    visible
+        .filter(@(item) => item.issue.kind == 'issue')
+        .map(@(item) => item.issue),
+    true,
+  ) {
+    shown[record.issue.id] = ISSUE.of(call, record)
+  }
+
+  for record in of_pulls(
+    call,
+    visible
+        .filter(@(item) => item.issue.kind == 'pull')
+        .map(@(item) => item.issue.pull),
+  ) {
+    shown[record.pull.issue_id] = PULL_BRIEF.of(call, record)
+  }
+
+  return items.map(@(item) {
+    return {
+      project,
+      item,
+      fields,
+      content: item.is_draft()
+          ? DRAFT.of(call, item)
+          : shown.get(item.issue_id, nil),
+    }
+  })
+}
+
+def _give_item(call, project, item, status: ?number) {
+  var fields = _wanted(call, project_fields.of(call.context(), project))
+
+  call.give(items_of(call, project, [item], fields)[0], status)
+}
+
+# Sends one page of items.
+def _give_items(call, project, items, fields) {
+  var page = call.page_of(items)
+
+  page['records'] = items_of(call, project, page.records, fields)
+  call.give_page(page)
+}
+
+def _filter_of(call, fields) {
+  var actor = call.context().actor
+  var filter = project_filter.prepare(call.query('q'), fields, {
+    today: dates.today(),
+    me: actor == nil ? nil : actor.name.lower(),
+  })
+
+  if !filter.problems.is_empty() {
+    raise Invalid(
+      "q has names that this project doesn't know: ${', '.join(filter.problems)}.",
+      'q',
+    )
+  }
+
+  return filter
+}
+
+def _list_items(call) {
+  var context = call.context()
+  var project = _find(call)
+  var fields = project_fields.of(context, project)
+  var filter = _filter_of(call, fields)
+  var archived = call.choice('archived', ['true', 'false'], 'false') == 'true'
+  var items = project_items
+      .of(context, project, archived)
+      .filter(@(item) => project_filter.matches(filter, item))
+
+  _give_items(call, project, items, _wanted(call, fields))
+}
+
+def _item_in(call, project) {
+  return project_items.find(call.context(), project, call.id('item'))
+}
+
+def _add_item(call) {
+  var context = call.context()
+  var project = _find(call)
+  var given = call.given
+  var type = given.get('type', nil)
+  var kind = type == 'Issue' ? 'issue' : type == 'PullRequest' ? 'pull' : nil
+
+  if kind == nil {
+    raise Invalid('type must be Issue or PullRequest.', 'type')
+  }
+
+  var issue = nil
+
+  if given.get('id', nil) != nil {
+    issue = issues.by_id(context, given.id)
+  } else if [
+    'owner',
+    'repo',
+    'number',
+  ].every(@(name) => given.get(name, nil) != nil) {
+    var repository = repositories.named(context, given.owner, given.repo)
+
+    issue = issues.numbered(context, repository, given.number)
+  } else {
+    raise Invalid(
+      'Send the id of the issue, or its owner, repo and number.',
+      'id',
+    )
+  }
+
+  if issue == nil or issue.kind != kind {
+    raise NotFound(
+      kind == 'pull' ? 'Pull request not found.' : 'Issue not found.',
+    )
+  }
+
+  _give_item(
+    call,
+    project,
+    project_items.add_issue(context, project, issue),
+    201,
+  )
+}
+
+def _change_item(call) {
+  var context = call.context()
+  var project = _find(call)
+  var item = _item_in(call, project)
+  var given = call.given
+  var draft = {}
+
+  for name in ['title', 'body', 'assignees'] {
+    if given.contains(name) {
+      draft[name] = given[name]
+    }
+  }
+
+  if !draft.is_empty() {
+    item = project_items.edit_draft(context, project, item, draft)
+  }
+
+  var changes = given.get('fields', [])
+
+  if !changes.is_empty() {
+    var all = project_fields.of(context, project)
+
+    var read = changes.map(@(change) {
+      var field = all.find(@(each) => each.id == change.get('id', nil))
+
+      if field == nil {
+        raise Invalid(
+          'fields must have IDs of fields of this project.',
+          'fields',
+        )
+      }
+
+      return { field, value: change.get('value', nil) }
+    })
+
+    catch {
+      project_items.set_values(context, project, item, read)
+    } as problem
+
+    # The message names the field.
+    if instance_of(problem, Invalid) {
+      raise Invalid(problem.errors[0].message, 'fields')
+    } else if problem != nil {
+      raise problem
+    }
+  }
+
+  var archived = given.get('archived', nil)
+
+  if archived == true {
+    project_items.archive(context, project, item)
+  } else if archived == false {
+    project_items.restore(context, project, item)
+  }
+
+  _give_item(call, project, project_items.find(context, project, item.id))
+}
+
+def _move_item(call) {
+  var context = call.context()
+  var project = _find(call)
+  var item = _item_in(call, project)
+
+  project_items.move(context, project, item, call.given.get('after', nil))
+  _give_item(call, project, project_items.find(context, project, item.id))
+}
+
+def _convert_item(call) {
+  var context = call.context()
+  var project = _find(call)
+  var item = _item_in(call, project)
+  var parts = call.given.repository.split('/')
+
+  if parts.length() != 2 {
+    raise Invalid(
+      'repository must be the owner and the name, such as acme/engine.',
+      'repository',
+    )
+  }
+
+  _give_item(
+    call,
+    project,
+    project_items.convert(
+      context,
+      project,
+      item,
+      repositories.named(context, parts[0], parts[1]),
+    ),
+  )
+}
+
+def _add_draft(call) {
+  var project = _find(call)
+
+  _give_item(
+    call,
+    project,
+    project_items.add_draft(call.context(), project, call.sent()),
+    201,
+  )
+}
+
+def _view_in(call, project) {
+  return project_views.numbered(call.context(), project, call.id('view'))
+}
+
+def _give_view(call, project, view, status: ?number) {
+  call.give({ project, view }, status)
+}
+
+var _VIEW_FIELDS = {
+  name: { type: 'string', about: 'Name' },
+  layout: { type: 'string', about: 'table, board or roadmap' },
+  filter: { type: 'string', about: 'Filter of the items' },
+  visible_fields: {
+    type: 'integer[]',
+    about: 'IDs of the fields that it shows. An empty array shows the usual ones.',
+  },
+  sort_by: {
+    type: 'any',
+    about: 'Up to two fields to sort by, each as the field ID with asc or desc, such as [[12, "desc"]]',
+  },
+  group_by: { type: 'integer[]', about: 'ID of a field that groups the items' },
+  vertical_group_by: {
+    type: 'integer[]',
+    about: 'ID of a single select or iteration field whose values are the columns of a board',
+  },
+  settings: {
+    type: 'object',
+    about: 'sums, the IDs of number fields to add up, limits, the most items of each column by the ID of the option or iteration, and roadmap, with start and target, the IDs of date or iteration fields, and zoom: month, quarter or year',
+  },
+}
+
+var _VIEW_CHANGE = _VIEW_FIELDS.clone()
+
+_VIEW_CHANGE['position'] = {
+  type: 'integer',
+  about: 'Place among the views, from 1 for the first',
+}
+
+# Empty lists mean the usual fields.
+def _view_given(call) {
+  var given = call.given.clone()
+
+  for name in ['visible_fields', 'sort_by', 'group_by', 'vertical_group_by'] {
+    if given.contains(name) and
+        is_list(given[name]) and
+        given[name].is_empty() {
+      given[name] = nil
+    }
+  }
+
+  return given
+}
+
+def _change_view(call) {
+  var context = call.context()
+  var project = _find(call)
+  var view = _view_in(call, project)
+  var given = _view_given(call)
+  var place = given.get('position', nil)
+
+  given.remove('position')
+
+  if !given.is_empty() {
+    view = project_views.edit(context, project, view, given)
+  }
+
+  if place != nil {
+    project_views.move(context, project, view, place)
+  }
+
+  _give_view(
+    call,
+    project,
+    project_views.numbered(context, project, view.number),
+  )
+}
+
+def _view_items(call) {
+  var context = call.context()
+  var project = _find(call)
+  var view = _view_in(call, project)
+  var fields = project_fields.of(context, project)
+  var shown = project_views.apply(
+    context,
+    project,
+    fields,
+    project_items.of(context, project),
+    project_views.settings_of(project, view, fields, {}),
+  )
+
+  _give_items(call, project, shown.items, _wanted(call, fields))
+}
+
+def _update_in(call, project) {
+  return project_updates.find(call.context(), project, call.id('update'))
+}
+
+def _give_update(call, project, update, status: ?number) {
+  call.give({ project, update }, status)
+}
+
+def _update_given(call) {
+  var given = call.given.clone()
+  var status = given.get('status', nil)
+
+  if status != nil {
+    var name = STATUS_NAMES.get(status.upper(), nil)
+
+    if name == nil {
+      raise Invalid(
+        'status must be ON_TRACK, AT_RISK, OFF_TRACK, COMPLETE or INACTIVE.',
+        'status',
+      )
+    }
+
+    given['status'] = name
+  }
+
+  return given
+}
+
+var _UPDATE_FIELDS = {
+  status: {
+    type: 'string',
+    about: 'ON_TRACK, AT_RISK, OFF_TRACK, COMPLETE or INACTIVE',
+  },
+  start_date: { type: 'string', about: 'Start date, such as 2026-01-31' },
+  target_date: { type: 'string', about: 'Target date, such as 2026-03-31' },
+  body: { type: 'string', about: 'Text in Markdown' },
+}
+
+def _rule_in(call, project) {
+  return project_rules.find(call.context(), project, call.id('rule'))
+}
+
+def _give_rule(call, project, rule, status: ?number) {
+  call.give({ project, rule }, status)
+}
+
+# The repository of a rule, by its name. It belongs to the owner of the project.
+def _rule_given(call, project) {
+  var given = call.given.clone()
+  var name = given.get('repository', nil)
+
+  if name != nil {
+    given['repository'] = repositories.named(
+      call.context(),
+      project.owner.name,
+      name.split('/').last(),
+    )
+  }
+
+  return given
+}
+
+var _RULE_FIELDS = {
+  enabled: { type: 'boolean', about: 'Whether it is on', known_as: 'is_on' },
+  filter: {
+    type: 'string',
+    about: 'Filter of the items that it changes or adds, such as is:issue label:bug',
+  },
+  repository: {
+    type: 'string',
+    about: 'Name of a repository of the owner, for rules that add items',
+  },
+}
+
+var _SETS = _RULE_FIELDS.clone()
+
+_SETS.extend({
+  field_id: {
+    type: 'integer',
+    about: 'ID of the single select field that it sets, for rules that set a value',
+  },
+  value: {
+    type: 'string',
+    about: 'ID of the option that it sets, for rules that set a value',
+  },
+})
+
+var _ADDS = _RULE_FIELDS.clone()
+
+_ADDS['repository'] = {
+  type: 'string',
+  about: 'Name of a repository of the owner',
+  needed: true,
+}
+_ADDS['filter'] = {
+  type: 'string',
+  about: 'Filter of the issues and pull requests to add, such as is:issue label:bug',
+  needed: true,
+}
+
+def _collaborators(call) {
+  var context = call.context()
+  var project = _find(call)
+
+  call.give_part_of(
+    projects.grants_of(context, project).map(@(grant) => ({ project, grant })),
+  )
+}
+
+def _grant_of(call, project, check) {
+  var grant = projects.grants_of(call.context(), project).find(check)
+
+  if grant == nil {
+    raise NotFound('This project gives them no role.')
+  }
+
+  return { project, grant }
+}
+
+def _put_person(call) {
+  var context = call.context()
+  var project = _find(call)
+  var account = person_in(call, 'other')
+
+  projects.grant_person(context, project, account, call.given.role)
+  call.give(
+    _grant_of(call, project, @(grant) => grant.account_id == account.id),
+  )
+}
+
+def _remove_person(call) {
+  var context = call.context()
+  var project = _find(call)
+  var account = person_in(call, 'other')
+
+  projects.revoke(
+    context,
+    project,
+    _grant_of(call, project, @(grant) => grant.account_id == account.id).grant,
+  )
+  call.give_nothing()
+}
+
+def _team_in(call, project) {
+  return teams.named(call.context(), project.owner, call.param('team'))
+}
+
+def _put_team(call) {
+  var context = call.context()
+  var project = _find(call)
+  var team = _team_in(call, project)
+
+  projects.grant_team(context, project, team, call.given.role)
+  call.give(_grant_of(call, project, @(grant) => grant.team_id == team.id))
+}
+
+def _remove_team(call) {
+  var context = call.context()
+  var project = _find(call)
+  var team = _team_in(call, project)
+
+  projects.revoke(
+    context,
+    project,
+    _grant_of(call, project, @(grant) => grant.team_id == team.id).grant,
+  )
+  call.give_nothing()
+}
+
+def _linked_repository(call, project) {
+  return repositories.named(
+    call.context(),
+    project.owner.name,
+    call.param('repo'),
+  )
+}
+
+def _give_subscription(call, project) {
+  call.give({
+    project,
+    is_on: project_updates.is_subscribed(call.context(), project),
+  })
+}
+
+def _subscribe(call, is_on) {
+  var project = _find(call)
+
+  project_updates.set_subscription(call.context(), project, is_on)
+
+  if is_on {
+    _give_subscription(call, project)
+  } else {
+    call.give_nothing()
+  }
+}
+
+var _ROLE = {
+  role: { type: 'string', about: 'read, write or admin', needed: true },
+}
+
+# The endpoints for one kind of owner.
+def _for_place(place, owner) {
+  var here = place + _HERE
+  var found = [
+    Endpoint('GET', place, {
+      about: 'List the projects of ${owner}',
+      is_open: true,
+      query: {
+        q: 'Words in the name',
+        state: 'open, closed or all. The default is all.',
+        sort: 'updated-desc, created-desc, created-asc or title-asc',
+      },
+      gives: PROJECT,
+      is_list: true,
+      is_paged: true,
+      run: _list,
+    }),
+
+    Endpoint('POST', place, {
+      about: 'Create a project for ${owner}',
+      scope: 'project:write',
+      takes: _CREATE,
+      gives: PROJECT,
+      status: 201,
+      run: _create,
+    }),
+
+    Endpoint('GET', here, {
+      about: 'Get a project',
+      is_open: true,
+      gives: PROJECT,
+      run: @(call) => _give_project(call, _find(call)),
+    }),
+
+    Endpoint('PATCH', here, {
+      about: 'Update a project. Only its admins can.',
+      scope: 'project:write',
+      takes: _CHANGE,
+      gives: PROJECT,
+      run: _change,
+    }),
+
+    Endpoint('DELETE', here, {
+      about: 'Delete a project with its views, fields and drafts. Issues and pull requests stay.',
+      scope: 'project:write',
+      status: 204,
+      run: @(call) {
+        projects.delete(call.context(), _find(call))
+        call.give_nothing()
+      },
+    }),
+
+    Endpoint('GET', '${here}/fields', {
+      about: 'List the fields of a project',
+      is_open: true,
+      gives: FIELD,
+      is_list: true,
+      is_paged: true,
+      run: @(call) {
+        var project = _find(call)
+
+        call.give_part_of(
+          project_fields
+              .of(call.context(), project)
+              .map(@(field) => ({ project, field })),
+        )
+      },
+    }),
+
+    Endpoint('POST', '${here}/fields', {
+      about: 'Add a custom field to a project',
+      scope: 'project:write',
+      takes: {
+        name: { type: 'string', about: 'Name', needed: true },
+        data_type: {
+          type: 'string',
+          about: 'text, number, date, single_select or iteration',
+          needed: true,
+          known_as: 'kind',
+        },
+        single_select_options: _OPTIONS,
+        iteration_configuration: _ITERATIONS,
+      },
+      gives: FIELD,
+      status: 201,
+      run: @(call) {
+        var project = _find(call)
+        var field = _as_request(
+          @() => project_fields.create(
+            call.context(),
+            project,
+            _field_given(call),
+          ),
+        )
+
+        _give_field(call, project, field, 201)
+      },
+    }),
+
+    Endpoint('GET', '${here}/fields/:field', {
+      about: 'Get a field of a project',
+      is_open: true,
+      gives: FIELD,
+      run: @(call) {
+        var project = _find(call)
+
+        _give_field(
+          call,
+          project,
+          project_fields.find(call.context(), project, call.id('field')),
+        )
+      },
+    }),
+
+    Endpoint('PATCH', '${here}/fields/:field', {
+      about: 'Update a custom field, or the options of Status. Values of options and iterations that you leave out are cleared.',
+      scope: 'project:write',
+      takes: {
+        name: { type: 'string', about: 'Name' },
+        single_select_options: _OPTIONS,
+        iteration_configuration: _ITERATIONS,
+      },
+      gives: FIELD,
+      run: @(call) {
+        var context = call.context()
+        var project = _find(call)
+        var field = project_fields.find(context, project, call.id('field'))
+
+        _give_field(
+          call,
+          project,
+          _as_request(
+            @() => project_fields.edit(
+              context,
+              project,
+              field,
+              _field_given(call),
+            ),
+          ),
+        )
+      },
+    }),
+
+    Endpoint('DELETE', '${here}/fields/:field', {
+      about: 'Delete a custom field with its values',
+      scope: 'project:write',
+      status: 204,
+      run: @(call) {
+        var context = call.context()
+        var project = _find(call)
+
+        project_fields.delete(
+          context,
+          project,
+          project_fields.find(context, project, call.id('field')),
+        )
+        call.give_nothing()
+      },
+    }),
+
+    Endpoint('GET', '${here}/items', {
+      about: 'List the items of a project in their order. Issues and pull requests in repositories that you can\'t see have no content.',
+      is_open: true,
+      query: {
+        q: 'Filter, such as is:open label:bug status:"In progress"',
+        fields: 'IDs of the fields to show, separated by commas, or fields[] for each. Without it, only the title.',
+        archived: 'true for the archived items',
+      },
+      gives: ITEM,
+      is_list: true,
+      is_paged: true,
+      run: _list_items,
+    }),
+
+    Endpoint('POST', '${here}/items', {
+      about: 'Add an issue or a pull request to a project. One that is there already comes back from the archive.',
+      scope: 'project:write',
+      takes: {
+        type: { type: 'string', about: 'Issue or PullRequest', needed: true },
+        id: { type: 'integer', about: 'ID of the issue or pull request' },
+        owner: {
+          type: 'string',
+          about: 'Owner of the repository, instead of id',
+        },
+        repo: {
+          type: 'string',
+          about: 'Name of the repository, instead of id',
+        },
+        number: {
+          type: 'integer',
+          about: 'Number of the issue or pull request, instead of id',
+        },
+      },
+      gives: ITEM,
+      status: 201,
+      run: _add_item,
+    }),
+
+    Endpoint('GET', '${here}/items/:item', {
+      about: 'Get an item of a project',
+      is_open: true,
+      query: {
+        fields: 'IDs of the fields to show, separated by commas, or fields[] for each. Without it, only the title.',
+      },
+      gives: ITEM,
+      run: @(call) {
+        var project = _find(call)
+
+        _give_item(call, project, _item_in(call, project))
+      },
+    }),
+
+    Endpoint('PATCH', '${here}/items/:item', {
+      about: 'Update the values of fields of an item, archive it, or change a draft',
+      scope: 'project:write',
+      query: {
+        fields: 'IDs of the fields to show in the response, as for getting an item',
+      },
+      takes: {
+        fields: {
+          type: 'object[]',
+          about: 'The values to change',
+          fields: {
+            id: { type: 'integer', about: 'ID of the field', needed: true },
+            value: {
+              type: 'string|number',
+              about: 'Text, a number, a date such as 2026-01-31, or the ID or name of an option or iteration. Null clears it.',
+            },
+          },
+        },
+        archived: {
+          type: 'boolean',
+          about: 'true to archive it, false to bring it back',
+        },
+        title: { type: 'string', about: 'Title of a draft' },
+        body: { type: 'string', about: 'Text of a draft in Markdown' },
+        assignees: {
+          type: 'string[]',
+          about: 'Usernames of the assignees of a draft',
+        },
+      },
+      gives: ITEM,
+      run: _change_item,
+    }),
+
+    Endpoint('DELETE', '${here}/items/:item', {
+      about: 'Remove an item from a project. Drafts are deleted, issues and pull requests stay.',
+      scope: 'project:write',
+      status: 204,
+      run: @(call) {
+        var project = _find(call)
+
+        project_items.remove(call.context(), project, _item_in(call, project))
+        call.give_nothing()
+      },
+    }),
+
+    Endpoint('POST', '${here}/items/:item/move', {
+      about: 'Move an item after another one, or to the top',
+      scope: 'project:write',
+      takes: {
+        after_id: {
+          type: 'integer',
+          about: 'ID of the item to put it after. Leave it out or send null for the top.',
+          known_as: 'after',
+        },
+      },
+      gives: ITEM,
+      run: _move_item,
+    }),
+
+    Endpoint('POST', '${here}/items/:item/convert', {
+      about: 'Turn a draft into an issue. It keeps its place and its values.',
+      scope: 'project:write',
+      takes: {
+        repository: {
+          type: 'string',
+          about: 'Repository of the new issue, such as acme/engine',
+          needed: true,
+        },
+      },
+      gives: ITEM,
+      run: _convert_item,
+    }),
+
+    Endpoint('POST', '${here}/drafts', {
+      about: 'Add a draft, an item that only the project has',
+      scope: 'project:write',
+      takes: {
+        title: { type: 'string', about: 'Title', needed: true },
+        body: { type: 'string', about: 'Text in Markdown' },
+        assignees: {
+          type: 'string[]',
+          about: 'Usernames of up to 10 people who can see the project',
+        },
+      },
+      gives: ITEM,
+      status: 201,
+      run: _add_draft,
+    }),
+
+    Endpoint('GET', '${here}/views', {
+      about: 'List the views of a project in their order',
+      is_open: true,
+      gives: VIEW,
+      is_list: true,
+      is_paged: true,
+      run: @(call) {
+        var project = _find(call)
+
+        call.give_part_of(
+          project_views
+              .of(call.context(), project)
+              .map(@(view) => ({ project, view })),
+        )
+      },
+    }),
+
+    Endpoint('POST', '${here}/views', {
+      about: 'Add a view to a project',
+      scope: 'project:write',
+      takes: _VIEW_FIELDS,
+      gives: VIEW,
+      status: 201,
+      run: @(call) {
+        var project = _find(call)
+
+        _give_view(
+          call,
+          project,
+          project_views.add(call.context(), project, _view_given(call)),
+          201,
+        )
+      },
+    }),
+
+    Endpoint('GET', '${here}/views/:view', {
+      about: 'Get a view of a project',
+      is_open: true,
+      gives: VIEW,
+      run: @(call) {
+        var project = _find(call)
+
+        _give_view(call, project, _view_in(call, project))
+      },
+    }),
+
+    Endpoint('PATCH', '${here}/views/:view', {
+      about: 'Update a view, or move it to another place',
+      scope: 'project:write',
+      takes: _VIEW_CHANGE,
+      gives: VIEW,
+      run: _change_view,
+    }),
+
+    Endpoint('DELETE', '${here}/views/:view', {
+      about: 'Delete a view. A project keeps at least one.',
+      scope: 'project:write',
+      status: 204,
+      run: @(call) {
+        var project = _find(call)
+
+        project_views.delete(call.context(), project, _view_in(call, project))
+        call.give_nothing()
+      },
+    }),
+
+    Endpoint('GET', '${here}/views/:view/items', {
+      about: 'List the items that a view shows, with its filter and in its order',
+      is_open: true,
+      query: {
+        fields: 'IDs of the fields to show, separated by commas, or fields[] for each. Without it, only the title.',
+      },
+      gives: ITEM,
+      is_list: true,
+      is_paged: true,
+      run: _view_items,
+    }),
+
+    Endpoint('GET', '${here}/status_updates', {
+      about: 'List the status updates of a project, the newest first',
+      is_open: true,
+      gives: STATUS_UPDATE,
+      is_list: true,
+      is_paged: true,
+      run: @(call) {
+        var project = _find(call)
+        var found = project_updates.of(
+          call.context(),
+          project,
+          call.page(),
+          call.page_size(),
+        )
+
+        found['records'] = found.records.map(@(update) => ({ project, update }))
+        call.give_page(found)
+      },
+    }),
+
+    Endpoint('POST', '${here}/status_updates', {
+      about: 'Post a status update. People who subscribed to the project get a notification.',
+      scope: 'project:write',
+      takes: _UPDATE_FIELDS,
+      gives: STATUS_UPDATE,
+      status: 201,
+      run: @(call) {
+        var project = _find(call)
+
+        _give_update(
+          call,
+          project,
+          project_updates.create(call.context(), project, _update_given(call)),
+          201,
+        )
+      },
+    }),
+
+    Endpoint('GET', '${here}/status_updates/:update', {
+      about: 'Get a status update',
+      is_open: true,
+      gives: STATUS_UPDATE,
+      run: @(call) {
+        var project = _find(call)
+
+        _give_update(call, project, _update_in(call, project))
+      },
+    }),
+
+    Endpoint('PATCH', '${here}/status_updates/:update', {
+      about: 'Update a status update. Its author and admins of the project can.',
+      scope: 'project:write',
+      takes: _UPDATE_FIELDS,
+      gives: STATUS_UPDATE,
+      run: @(call) {
+        var context = call.context()
+        var project = _find(call)
+
+        _give_update(
+          call,
+          project,
+          project_updates.edit(
+            context,
+            project,
+            _update_in(call, project),
+            _update_given(call),
+          ),
+        )
+      },
+    }),
+
+    Endpoint('DELETE', '${here}/status_updates/:update', {
+      about: 'Delete a status update',
+      scope: 'project:write',
+      status: 204,
+      run: @(call) {
+        var project = _find(call)
+
+        project_updates.delete(
+          call.context(),
+          project,
+          _update_in(call, project),
+        )
+        call.give_nothing()
+      },
+    }),
+
+    Endpoint('GET', '${here}/subscription', {
+      about: 'Find out whether you get notifications about the status updates of a project',
+      scope: 'project:read',
+      gives: SUBSCRIPTION,
+      run: @(call) => _give_subscription(call, _find(call)),
+    }),
+
+    Endpoint('PUT', '${here}/subscription', {
+      about: 'Get notifications about the status updates of a project',
+      scope: 'project:read',
+      gives: SUBSCRIPTION,
+      run: @(call) => _subscribe(call, true),
+    }),
+
+    Endpoint('DELETE', '${here}/subscription', {
+      about: 'Stop notifications about the status updates of a project',
+      scope: 'project:read',
+      status: 204,
+      run: @(call) => _subscribe(call, false),
+    }),
+
+    Endpoint('GET', '${here}/rules', {
+      about: 'List the rules of a project',
+      is_open: true,
+      gives: RULE,
+      is_list: true,
+      is_paged: true,
+      run: @(call) {
+        var project = _find(call)
+
+        call.give_part_of(
+          project_rules
+              .of(call.context(), project)
+              .map(@(rule) => ({ project, rule })),
+        )
+      },
+    }),
+
+    Endpoint('POST', '${here}/rules', {
+      about: 'Add a rule that adds new issues and pull requests of a repository that match a filter. Only admins of the project can.',
+      scope: 'project:write',
+      takes: _ADDS,
+      gives: RULE,
+      status: 201,
+      run: @(call) {
+        var project = _find(call)
+
+        _give_rule(
+          call,
+          project,
+          project_rules.add(
+            call.context(),
+            project,
+            _rule_given(call, project),
+          ),
+          201,
+        )
+      },
+    }),
+
+    Endpoint('PATCH', '${here}/rules/:rule', {
+      about: 'Update a rule, or turn it on or off. Only admins of the project can.',
+      scope: 'project:write',
+      takes: _SETS,
+      gives: RULE,
+      run: @(call) {
+        var context = call.context()
+        var project = _find(call)
+
+        _give_rule(
+          call,
+          project,
+          project_rules.edit(
+            context,
+            project,
+            _rule_in(call, project),
+            _rule_given(call, project),
+          ),
+        )
+      },
+    }),
+
+    Endpoint('DELETE', '${here}/rules/:rule', {
+      about: 'Delete a rule that adds items. The other rules can only be turned off.',
+      scope: 'project:write',
+      status: 204,
+      run: @(call) {
+        var project = _find(call)
+
+        project_rules.delete(call.context(), project, _rule_in(call, project))
+        call.give_nothing()
+      },
+    }),
+
+    Endpoint('GET', '${here}/collaborators', {
+      about: 'List the people and teams with a role in a project. Only its admins can.',
+      scope: 'project:read',
+      gives: COLLABORATOR,
+      is_list: true,
+      is_paged: true,
+      run: _collaborators,
+    }),
+
+    Endpoint('PUT', '${here}/collaborators/:other', {
+      about: 'Give a user a role in a project, or change it',
+      scope: 'project:write',
+      takes: _ROLE,
+      gives: COLLABORATOR,
+      run: _put_person,
+    }),
+
+    Endpoint('DELETE', '${here}/collaborators/:other', {
+      about: 'Remove the role of a user in a project',
+      scope: 'project:write',
+      status: 204,
+      run: _remove_person,
+    }),
+
+    Endpoint('GET', '${here}/repositories', {
+      about: 'List the repositories that show a project on their Projects tab',
+      is_open: true,
+      gives: REPOSITORY,
+      is_list: true,
+      is_paged: true,
+      run: @(call) {
+        var project = _find(call)
+
+        call.give_part_of(
+          described(call, projects.repositories_of(call.context(), project)),
+        )
+      },
+    }),
+
+    Endpoint('PUT', '${here}/repositories/:repo', {
+      about: 'Show a project on the Projects tab of a repository of its owner',
+      scope: 'project:write',
+      status: 204,
+      run: @(call) {
+        var project = _find(call)
+
+        projects.link(
+          call.context(),
+          project,
+          _linked_repository(call, project),
+        )
+        call.give_nothing()
+      },
+    }),
+
+    Endpoint('DELETE', '${here}/repositories/:repo', {
+      about: 'Stop showing a project on the Projects tab of a repository',
+      scope: 'project:write',
+      status: 204,
+      run: @(call) {
+        var project = _find(call)
+
+        projects.unlink(
+          call.context(),
+          project,
+          _linked_repository(call, project),
+        )
+        call.give_nothing()
+      },
+    }),
+  ]
+
+  return found
+}
+
+/**
+ * The endpoints.
+ *
+ * @type list
+ */
+var ENDPOINTS = _for_place(_PLACES[0][0], _PLACES[0][1]) +
+    [
+      Endpoint('PUT', '${_PLACES[0][0]}${_HERE}/teams/:team', {
+        about: 'Give a team of the organization a role in a project, or change it',
+        scope: 'project:write',
+        takes: _ROLE,
+        gives: COLLABORATOR,
+        run: _put_team,
+      }),
+
+      Endpoint('DELETE', '${_PLACES[0][0]}${_HERE}/teams/:team', {
+        about: 'Remove the role of a team in a project',
+        scope: 'project:write',
+        status: 204,
+        run: _remove_team,
+      }),
+    ] +
+    _for_place(_PLACES[1][0], _PLACES[1][1]) +
+    [
+      Endpoint('GET', '/repos/:owner/:repo/projectsV2', {
+        about: 'List the projects that a repository shows on its Projects tab',
+        is_open: true,
+        query: { state: 'open, closed or all. The default is open.' },
+        gives: PROJECT,
+        is_list: true,
+        is_paged: true,
+        run: @(call) {
+          var context = call.context()
+          var state = call.choice('state', ['open', 'closed', 'all'], 'open')
+          var found = projects.linked_to(
+            context,
+            repository_in(call),
+            state == 'all' ? nil : state,
+          )
+          var latest = project_updates.latest(context, found)
+
+          call.give_part_of(
+            found.map(
+              @(project) => ({ project, latest: latest.get(project.id, nil) }),
+            ),
+          )
+        },
+      }),
+    ]

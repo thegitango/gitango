@@ -177,6 +177,26 @@ curl https://git.example.com/api/v1/repos/ada/engine/pulls/18/reviews \
   }'
 ```
 
+### Add an issue to a project
+
+```sh
+curl https://git.example.com/api/v1/orgs/acme/projectsV2/1/items \
+  --header "Authorization: Bearer gtp_..." \
+  --data '{ "type": "Issue", "owner": "acme", "repo": "engine", "number": 12 }'
+```
+
+The answer has the ID of the new item. To set its status, send the ID of the field,
+from `GET /orgs/acme/projectsV2/1/fields`, and the name of an option:
+
+```sh
+curl https://git.example.com/api/v1/orgs/acme/projectsV2/1/items/3071 \
+  --request PATCH \
+  --header "Authorization: Bearer gtp_..." \
+  --data '{ "fields": [{ "id": 812, "value": "In progress" }] }'
+```
+
+The projects of a person are at `/users/ada/projectsV2` instead.
+
 ### Protect a branch
 
 This ruleset requires a pull request with one approval and the check `ci/test`:
@@ -250,6 +270,8 @@ curl "https://git.example.com/api/v1/repos/ada/engine/releases/12/assets?name=en
 | `repo:read` | View and clone your private repositories and internal ones, read issues, watch repositories and manage your notifications |
 | `repo:write` | Push to repositories, change files, branches, issues and releases, open, review and merge pull requests, report status checks, write comments, and create new repositories |
 | `repo:admin` | Full access, including settings, rules, webhooks, collaborators, deploy keys and deletion |
+| `project:read` | View private projects, and manage your notifications about status updates |
+| `project:write` | Create, change and delete projects, add items and change their fields, and post status updates |
 | `snippet:read` | List your hidden snippets and stars, and manage your notifications about snippets |
 | `snippet:write` | Create, change, star, fork and delete snippets, comment on them, and push to them with Git |
 | `server:admin` | Manage the server, including users, settings, webhooks and OAuth apps. Only administrators can use it. |

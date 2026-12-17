@@ -1,0 +1,1024 @@
+import compress.zip
+import json
+import os
+import test { * }
+
+import ..app.dates
+import ..app.paths
+import ..app.domain.access_tokens
+import ..app.domain.discussions
+import ..app.domain.exports
+import ..app.domain.issues
+import ..app.domain.members
+import ..app.domain.organizations
+import ..app.domain.project_fields
+import ..app.domain.project_filter
+import ..app.domain.project_items
+import ..app.domain.project_rules
+import ..app.domain.project_updates
+import ..app.domain.project_views
+import ..app.domain.projects
+import ..app.domain.repositories
+import ..app.domain.teams
+import ..app.domain.timeline
+import ..app.domain.triage
+import ..app.storage
+import ..app.errors { Conflict, Forbidden, Invalid, NotFound, SignInNeeded }
+import ._support.databases { TestDatabase, empty, label, servers }
+import ._support.people { make, problems_of, sent_mail, visitor, with_mail }
+import ._support.work { finish_jobs }
+
+for each in servers() {
+  var server = each
+
+  describe('Projects on ${label(server)}', @{
+    var database = nil
+    var conn = nil
+    var settings = nil
+
+    # A context for each user, by username, and one without a user.
+    var by = nil
+    var as_visitor = nil
+    var acme = nil
+    var engine = nil
+    var site = nil
+
+    before_all(@{
+      database = TestDatabase(server)
+      conn = database.open()
+      settings = with_mail(database, { url: 'https://git.example.com' })
+    })
+
+    after_all(@{
+      if conn != nil {
+        conn.close()
+      }
+
+      database.remove()
+    })
+
+    # Ada owns the organization Acme with its private repository engine, and her own
+    # public repository site. Ben and Cy are members of Acme, Dee isn't.
+    before_each(@{
+      # Repositories go first. PostgreSQL can't delete an organization and the
+      # person who closed one of its issues in the same statement.
+      empty(conn, [
+        'mails',
+        'jobs',
+        'rate_limits',
+        'held_names',
+        'repositories',
+        'accounts',
+      ])
+
+      as_visitor = visitor(conn, settings)
+      by = {}
+
+      for name in ['ada', 'ben', 'cy', 'dee'] {
+        by[name] = as_visitor.acting(make(as_visitor, name))
+      }
+
+      conn.exec('update emails set confirmed_address = address')
+      acme = organizations.create(by.ada, by.ada.actor, { name: 'acme' })
+      members.put(by.ada, acme, by.ben.actor, 'member')
+      members.put(by.ada, acme, by.cy.actor, 'member')
+      engine = repositories.create(by.ada, {
+        owner: acme,
+        name: 'engine',
+        visibility: 'private',
+      })
+      site = repositories.create(by.ada, { name: 'site', visibility: 'public' })
+      forget()
+    })
+
+    def forget() {
+      conn.delete('jobs')
+      conn.delete('mails')
+    }
+
+    def names(list) {
+      return list.map(@(each) => each.name)
+    }
+
+    def titles(items) {
+      return items.map(@(item) => item.name())
+    }
+
+    def field_named(project, name) {
+      return project_fields
+          .of(by.ada, project)
+          .find(@(field) => field.name == name)
+    }
+
+    def option_id(field, name) {
+      return field.options().find(@(option) => option.name == name).id
+    }
+
+    def status_of(project, item) {
+      var field = field_named(project, 'Status')
+      var found = project_items.find(by.ada, project, item.id)
+
+      var option = field.option(found.value(field.id))
+
+      return option == nil ? nil : option.name
+    }
+
+    def issue(repository, title, who) {
+      return issues.create(who == nil ? by.ada : who, repository, { title })
+    }
+
+    def team_project() {
+      return projects.create(by.ada, acme, { title: 'Launch' })
+    }
+
+    it('starts with the usual fields, a view and rules', @{
+      var project = projects.create(by.ada, by.ada.actor, { title: 'Roadmap' })
+
+      expect(project.number).to_be(1)
+      expect(project.is_public).to_be(false)
+      expect(project.base_role).to_be_nil()
+      expect(names(project_fields.of(by.ada, project))).to_equal([
+        'Title',
+        'Assignees',
+        'Status',
+        'Labels',
+        'Linked pull requests',
+        'Milestone',
+        'Repository',
+        'Reviewers',
+        'Parent issue',
+        'Child issues',
+      ])
+
+      var status = field_named(project, 'Status')
+
+      expect(project.status_field_id).to_be(status.id)
+      expect(names(status.options())).to_equal(['Todo', 'In progress', 'Done'])
+      expect(
+        project_views
+            .of(by.ada, project)
+            .map(@(view) => [view.number, view.name, view.layout]),
+      )
+          .to_equal([
+            [1, 'View 1', 'table'],
+          ])
+
+      var rules = project_rules.of(by.ada, project)
+
+      expect(rules.map(@(rule) => rule.kind)).to_equal([
+        'item_added',
+        'item_reopened',
+        'item_closed',
+        'pull_merged',
+        'review_approved',
+        'changes_requested',
+        'auto_archive',
+      ])
+      expect(rules.filter(@(rule) => rule.is_on).map(@(rule) => rule.kind))
+          .to_equal(['item_closed', 'pull_merged'])
+      expect(rules[2].value).to_be(option_id(status, 'Done'))
+
+      var other = projects.create(by.ada, by.ada.actor, {
+        title: 'Board',
+        layout: 'board',
+      })
+
+      expect(other.number).to_be(2)
+      expect(project_views.of(by.ada, other)[0].layout).to_be('board')
+      expect(team_project().base_role).to_be('write')
+    })
+
+    it('checks what a new project gets', @{
+      expect(
+        problems_of(@{
+          projects.create(by.ada, by.ada.actor, { title: ' ' })
+        }),
+      ).to_equal({ title: 'Enter a name for the project.' })
+      expect(
+        problems_of(@{
+          projects.create(by.ada, by.ada.actor, {
+            title: 'Mine',
+            is_template: true,
+            base_role: 'read',
+          })
+        }),
+      ).to_equal({ base_role: 'Only projects of organizations have a base role.', is_template: 'Only projects of organizations can be templates.' })
+      expect(@{
+        projects.create(by.ada, by.ben.actor, { title: 'Theirs' })
+      }).to_raise_instance_of(Forbidden)
+      expect(@{
+        projects.create(by.dee, acme, { title: 'Theirs' })
+      }).to_raise_instance_of(NotFound)
+      expect(@{
+        projects.create(as_visitor, acme, { title: 'Theirs' })
+      }).to_raise_instance_of(SignInNeeded)
+      expect(projects.create(by.ben, acme, { title: 'Ours' }).creator_id)
+          .to_be(by.ben.actor.id)
+    })
+
+    it('shows private projects only to people with access', @{
+      var hidden = projects.create(by.ada, by.ada.actor, { title: 'Hidden' })
+      var shown = projects.create(by.ada, by.ada.actor, {
+        title: 'Shown',
+        is_public: true,
+      })
+
+      expect(projects.numbered(by.ada, by.ada.actor, 1).role).to_be('admin')
+      expect(@{
+        projects.numbered(by.ben, by.ada.actor, hidden.number)
+      }).to_raise_instance_of(NotFound)
+      expect(@{
+        projects.numbered(as_visitor, by.ada.actor, hidden.number)
+      }).to_raise_instance_of(NotFound)
+      expect(projects.numbered(as_visitor, by.ada.actor, shown.number).role)
+          .to_be('read')
+
+      var listed = @(context) => projects
+          .listed(context, by.ada.actor, {})
+          .records
+          .map(@(project) => project.title)
+
+      expect(listed(by.ada)).to_equal(['Shown', 'Hidden'])
+      expect(listed(by.ben)).to_equal(['Shown'])
+      expect(listed(as_visitor)).to_equal(['Shown'])
+      expect(projects.count_of(by.ben, by.ada.actor)).to_be(1)
+
+      # Ben can see it once he gets a role.
+      projects.grant_person(by.ada, hidden, by.ben.actor, 'write')
+      expect(listed(by.ben)).to_equal(['Shown', 'Hidden'])
+      expect(projects.numbered(by.ben, by.ada.actor, hidden.number).role)
+          .to_be('write')
+      expect(@{
+        projects.edit(by.ben, hidden, { title: 'Mine' })
+      }).to_raise_instance_of(Forbidden)
+
+      # A token without project:read only sees public projects.
+      var limited = as_visitor.acting(by.ben.actor)
+
+      limited.token = access_tokens.AccessToken({
+        scopes: ['repo:admin'],
+      })
+      expect(listed(limited)).to_equal(['Shown'])
+      limited.token.scopes = ['project:read']
+      expect(listed(limited)).to_equal(['Shown', 'Hidden'])
+      expect(projects.role_of(limited, hidden)).to_be('read')
+      expect(@{
+        project_items.add_draft(limited, hidden, { title: 'Try' })
+      }).to_raise(Forbidden('This token needs the permission project:write.'))
+      limited.token.scopes = ['project:write']
+      expect(projects.role_of(limited, hidden)).to_be('write')
+
+      projects.edit(by.ada, hidden, { state: 'closed' })
+      expect(listed(by.ada)).to_equal(['Shown'])
+      expect(
+        projects
+            .listed(by.ada, by.ada.actor, { state: 'closed' })
+            .records
+            .map(@(project) => project.title),
+      )
+          .to_equal(['Hidden'])
+      expect(
+        projects
+            .listed(by.ada, by.ada.actor, { state: 'all', words: 'SHO' })
+            .records
+            .map(@(project) => project.title),
+      )
+          .to_equal(['Shown'])
+    })
+
+    it('gives members of an organization the base role', @{
+      var project = team_project()
+
+      expect(projects.role_of(by.ada, project)).to_be('admin')
+      expect(projects.role_of(by.ben, project)).to_be('write')
+      expect(projects.role_of(by.dee, project)).to_be_nil()
+
+      projects.edit(by.ada, project, { base_role: nil })
+      expect(projects.role_of(by.ben, project)).to_be_nil()
+      expect(projects.listed(by.ben, acme, {}).records).to_equal([])
+
+      # A team gives its members a role, and so does a team above theirs.
+      var core = teams.create(by.ada, acme, { name: 'core' })
+      var inner = teams.create(by.ada, acme, { name: 'inner', above: core })
+
+      teams.add_member(by.ada, inner, by.cy.actor, 'member')
+      projects.grant_team(by.ada, project, core, 'read')
+      expect(projects.role_of(by.cy, project)).to_be('read')
+      expect(projects.listed(by.cy, acme, {}).total).to_be(1)
+
+      projects.grant_person(by.ada, project, by.cy.actor, 'admin')
+      expect(projects.role_of(by.cy, project)).to_be('admin')
+      expect(
+        projects
+            .grants_of(by.ada, project)
+            .map(
+              @(grant) => [
+                grant.account == nil ? nil : grant.account.name,
+                grant.team == nil ? nil : grant.team.slug,
+                grant.role,
+              ],
+            ),
+      )
+          .to_equal([
+            ['cy', nil, 'admin'],
+            [nil, 'core', 'read'],
+          ])
+
+      for grant in projects.grants_of(by.ada, project) {
+        projects.revoke(by.ada, project, grant)
+      }
+
+      expect(projects.role_of(by.cy, project)).to_be_nil()
+      expect(
+        problems_of(@{
+          projects.grant_person(by.ada, project, acme, 'read')
+        }),
+      ).to_equal({ name: 'Choose a person or a team.' })
+      expect(@{
+        projects.grant_person(by.ada, project, by.ben.actor, 'owner')
+      }).to_raise_instance_of(Invalid)
+
+      var log = conn.fetch_column(
+        "select action from audit_log where action like 'project.%' order by id",
+      )
+
+      expect(log).to_equal([
+        'project.access',
+        'project.access',
+        'project.access',
+        'project.access',
+      ])
+    })
+
+    it('adds issues, pull requests and drafts in their order', @{
+      var project = team_project()
+      var first = issue(engine, 'Fix the brakes')
+      var item = project_items.add_issue(by.ben, project, first)
+      var draft = project_items.add_draft(by.ben, project, {
+        title: 'Plan the launch',
+        body: 'Ask @cy first',
+        assignees: ['cy'],
+      })
+
+      expect(item.kind()).to_be('issue')
+      expect(item.issue.title).to_be('Fix the brakes')
+      expect(item.creator.name).to_be('ben')
+      expect(draft.kind()).to_be('draft')
+      expect(names(draft.details.assignees)).to_equal(['cy'])
+      expect(titles(project_items.of(by.ada, project)))
+          .to_equal(['Fix the brakes', 'Plan the launch'])
+
+      # Adding it again keeps the item.
+      expect(project_items.add_issue(by.ben, project, first).id).to_be(item.id)
+      expect(project_items.count_of(by.ada, project)).to_be(2)
+
+      # The issue records it in its timeline.
+      expect(
+        timeline
+            .read(by.ada, first.id, 0, 100)
+            .filter(@(entry) => instance_of(entry, timeline.Event))
+            .map(@(event) => event.kind),
+      )
+          .to_contain('added_to_project_v2')
+
+      project_items.move(by.ben, project, draft, nil)
+      expect(titles(project_items.of(by.ada, project)))
+          .to_equal(['Plan the launch', 'Fix the brakes'])
+
+      # Many moves to the same place keep the order.
+      var third = project_items.add_draft(by.ben, project, { title: 'Third' })
+
+      for _ in 1..60 {
+        project_items.move(by.ben, project, third, draft.id)
+        project_items.move(by.ben, project, third, item.id)
+      }
+
+      project_items.move(by.ben, project, third, draft.id)
+      expect(titles(project_items.of(by.ada, project)))
+          .to_equal(['Plan the launch', 'Third', 'Fix the brakes'])
+
+      expect(
+        problems_of(@{
+          project_items.add_draft(by.ben, project, {
+            title: 'Ask',
+            assignees: ['dee'],
+          })
+        }),
+      ).to_equal({ assignees: "dee can't see this project." })
+      expect(@{
+        project_items.add_draft(by.dee, project, { title: 'Mine' })
+      }).to_raise_instance_of(NotFound)
+    })
+
+    it('hides issues that someone can\'t see', @{
+      var project = projects.create(by.ada, by.ada.actor, {
+        title: 'Shared',
+        is_public: true,
+      })
+      var secret = issue(engine, 'Secret plan')
+
+      project_items.add_issue(by.ada, project, secret)
+      project_items.add_issue(by.ada, project, issue(site, 'Public bug'))
+
+      var shown = project_items.of(by.dee, project)
+
+      expect(shown.map(@(item) => [item.is_hidden, item.kind(), item.name()]))
+          .to_equal([
+            [true, 'issue', ''],
+            [false, 'issue', 'Public bug'],
+          ])
+      expect(@{
+        project_items.add_issue(by.dee, project, secret)
+      }).to_raise_instance_of(Forbidden)
+      projects.grant_person(by.ada, project, by.dee.actor, 'write')
+      expect(@{
+        project_items.add_issue(by.dee, project, secret)
+      }).to_raise_instance_of(NotFound)
+    })
+
+    it('turns a draft into an issue', @{
+      var project = team_project()
+      var draft = project_items.add_draft(by.ben, project, {
+        title: 'Write the docs',
+        body: 'All of them',
+        assignees: ['cy'],
+      })
+      var size = field_named(project, 'Status')
+
+      project_items.set_values(by.ben, project, draft, [
+        { field: size, value: 'In progress' },
+      ])
+
+      var item = project_items.convert(by.ada, project, draft, engine)
+
+      expect(item.kind()).to_be('issue')
+      expect(item.issue.title).to_be('Write the docs')
+      expect(item.issue.body).to_be('All of them')
+      expect(names(item.issue.assignees)).to_equal(['cy'])
+      expect(status_of(project, item)).to_be('In progress')
+      expect(@{
+        project_items.convert(by.ben, project, item, engine)
+      }).to_raise_instance_of(Invalid)
+    })
+
+    it('stores values of custom fields', @{
+      var project = team_project()
+      var item = project_items.add_issue(by.ben, project, issue(engine, 'One'))
+      var points = project_fields.create(by.ben, project, {
+        name: 'Story points',
+        kind: 'number',
+      })
+      var due = project_fields.create(by.ben, project, {
+        name: 'Due',
+        kind: 'date',
+      })
+      var notes = project_fields.create(by.ben, project, {
+        name: 'Notes',
+        kind: 'text',
+      })
+      var sprint = project_fields.create(by.ben, project, {
+        name: 'Sprint',
+        kind: 'iteration',
+        start_date: '2026-12-07',
+        duration: 7,
+      })
+      var size = project_fields.create(by.ben, project, {
+        name: 'Size',
+        kind: 'single_select',
+        options: [
+          { name: 'Small', color: 'green' },
+          { name: 'Large', color: 'red', description: 'Takes a week' },
+        ],
+      })
+
+      expect(sprint.iterations().map(@(each) => [each.title, each.start_date]))
+          .to_equal([
+            ['Iteration 1', '2026-12-07'],
+            ['Iteration 2', '2026-12-14'],
+            ['Iteration 3', '2026-12-21'],
+          ])
+      expect(size.options().map(@(each) => [each.name, each.color]))
+          .to_equal([
+            ['Small', 'green'],
+            ['Large', 'red'],
+          ])
+
+      project_items.set_values(by.ben, project, item, [
+        { field: points, value: '5.0' },
+        { field: due, value: '2026-12-24' },
+        { field: notes, value: 'Check with Cy' },
+        { field: sprint, value: 'Iteration 2' },
+        { field: size, value: 'large' },
+      ])
+
+      var found = project_items.find(by.ada, project, item.id)
+
+      expect(found.value(points.id)).to_be('5')
+      expect(found.value(due.id)).to_be('2026-12-24')
+      expect(found.value(notes.id)).to_be('Check with Cy')
+      expect(found.value(sprint.id)).to_be(sprint.iterations()[1].id)
+      expect(found.value(size.id)).to_be(size.options()[1].id)
+
+      expect(
+        problems_of(@{
+          project_items.set_values(by.ben, project, found, [
+            { field: points, value: 'many' },
+          ])
+        }),
+      ).to_equal({ value: 'Story points: Enter a number.' })
+      expect(
+        problems_of(@{
+          project_items.set_values(by.ben, project, found, [
+            { field: size, value: 'Huge' },
+          ])
+        }),
+      ).to_equal({ value: 'Size: Choose one of the options.' })
+      expect(
+        problems_of(@{
+          project_fields.create(by.ben, project, { name: 'size', kind: 'text' })
+        }),
+      ).to_equal({ name: 'The field size already exists.' })
+      expect(
+        problems_of(@{
+          project_fields.create(by.ben, project, {
+            name: 'Label',
+            kind: 'text',
+          })
+        }),
+      ).to_equal({ name: 'Filters use Label for something else. Choose another name.' })
+
+      # Removing an option clears its values.
+      project_fields.edit(by.ben, project, size, {
+        options: [size.options()[0]],
+      })
+      expect(project_items.find(by.ada, project, item.id).value(size.id))
+          .to_be_nil()
+
+      project_fields.delete(by.ben, project, points)
+      expect(
+        project_items.find(by.ada, project, item.id).values.contains(points.id),
+      ).to_be(false)
+      expect(@{
+        project_fields.delete(by.ben, project, field_named(project, 'Labels'))
+      }).to_raise_instance_of(Invalid)
+      expect(conn.count('project_values', { field_id: points.id })).to_be(0)
+    })
+
+    it('records changes of the status in the timeline', @{
+      var project = team_project()
+      var first = issue(engine, 'Fix the brakes')
+      var item = project_items.add_issue(by.ben, project, first)
+      var status = field_named(project, 'Status')
+
+      project_items.set_values(by.ben, project, item, [
+        { field: status, value: 'In progress' },
+      ])
+
+      var events = timeline
+          .read(by.ada, first.id, 0, 100)
+          .filter(@(entry) => instance_of(entry, timeline.Event))
+          .filter(@(event) => event.kind == 'project_v2_item_status_changed')
+
+      expect(events.map(@(event) => [event.details.from, event.details.to]))
+          .to_equal([
+            [nil, 'In progress'],
+          ])
+    })
+
+    it('runs the rules of a project', @{
+      var project = team_project()
+      var status = field_named(project, 'Status')
+      var rules = project_rules.of(by.ada, project)
+      var added = rules.find(@(rule) => rule.kind == 'item_added')
+      var reopened = rules.find(@(rule) => rule.kind == 'item_reopened')
+
+      project_rules.edit(by.ada, project, added, { is_on: true })
+      project_rules.edit(by.ada, project, reopened, {
+        is_on: true,
+        value: option_id(status, 'In progress'),
+      })
+
+      var first = issue(engine, 'Fix the brakes')
+      var item = project_items.add_issue(by.ben, project, first)
+
+      expect(status_of(project, item)).to_be('Todo')
+
+      issues.close(by.ada, first, nil, nil)
+      expect(status_of(project, item)).to_be('Done')
+
+      # Gitango made the change.
+      var change = conn.fetch_one(
+        'select actor_id from timeline_events ' +
+            "where kind = 'project_v2_item_status_changed' order by id desc",
+      )
+
+      expect(change.actor_id).to_be_nil()
+
+      issues.reopen(by.ada, issues.by_id(by.ada, first.id))
+      expect(status_of(project, item)).to_be('In progress')
+
+      expect(
+        problems_of(@{
+          project_rules.edit(by.ada, project, added, { value: 'nope' })
+        }),
+      ).to_equal({ value: 'Choose one of the options of Status.' })
+      expect(@{
+        project_rules.edit(by.ben, project, added, { is_on: false })
+      }).to_raise_instance_of(Forbidden)
+    })
+
+    it('adds new issues that match a filter', @{
+      var project = team_project()
+      var rule = project_rules.add(by.ada, project, {
+        repository: engine,
+        filter: 'is:issue label:bug',
+      })
+
+      expect(rule.is_on).to_be(true)
+
+      var plain = issue(engine, 'Plain')
+      var bug = issues.create(by.ada, engine, {
+        title: 'Broken',
+        labels: ['bug'],
+      })
+
+      expect(titles(project_items.of(by.ada, project))).to_equal(['Broken'])
+
+      # Issues that get the label later are added too.
+      triage.set_labels(by.ada, plain, ['bug'])
+      expect(titles(project_items.of(by.ada, project)))
+          .to_equal(['Broken', 'Plain'])
+      expect(project_items.of(by.ada, project)[0].creator).to_be_nil()
+
+      expect(
+        problems_of(@{
+          project_rules.add(by.ada, project, {
+            repository: site,
+            filter: 'is:issue',
+          })
+        }),
+      ).to_equal({ repository: 'Choose a repository of acme.' })
+      expect(
+        problems_of(@{
+          project_rules.add(by.ada, project, {
+            repository: engine,
+            filter: 'colour:red',
+          })
+        }),
+      ).to_equal({ filter: "The filter has names that this project doesn't know: colour." })
+
+      project_rules.delete(by.ada, project, rule)
+      issues.create(by.ada, engine, {
+        title: 'Later',
+        labels: ['bug'],
+      })
+      expect(project_items.count_of(by.ada, project)).to_be(2)
+      expect(bug.number).to_be(2)
+    })
+
+    it('archives old items once a day', @{
+      var project = team_project()
+      var old = issue(engine, 'Old')
+      var fresh = issue(engine, 'Fresh')
+
+      project_items.add_issue(by.ada, project, old)
+      project_items.add_issue(by.ada, project, fresh)
+      issues.close(by.ada, old, nil, nil)
+      conn.update(
+        'issues',
+        { updated_at: dates.start_of(dates.add_days(dates.today(), -20)) },
+        { id: old.id },
+      )
+
+      var rule = project_rules
+          .of(by.ada, project)
+          .find(@(each) => each.kind == 'auto_archive')
+
+      project_rules.edit(by.ada, project, rule, { is_on: true })
+      project_rules.archive_old(by.ada, {})
+      expect(titles(project_items.of(by.ada, project))).to_equal(['Fresh'])
+      expect(titles(project_items.of(by.ada, project, true))).to_equal(['Old'])
+
+      var archived = project_items.of(by.ada, project, true)[0]
+
+      project_items.restore(by.ada, project, archived)
+      expect(project_items.count_of(by.ada, project)).to_be(2)
+    })
+
+    it('filters, sorts and groups items in views', @{
+      var project = team_project()
+      var status = field_named(project, 'Status')
+      var points = project_fields.create(by.ada, project, {
+        name: 'Points',
+        kind: 'number',
+      })
+      var one = project_items.add_issue(
+        by.ada,
+        project,
+        issues.create(by.ada, engine, {
+          title: 'One',
+          labels: ['bug'],
+          assignees: ['ben'],
+        }),
+      )
+      var two = project_items.add_draft(by.ada, project, { title: 'Two' })
+      var three = project_items.add_issue(
+        by.ada,
+        project,
+        issue(engine, 'Three'),
+      )
+
+      project_items.set_values(by.ada, project, one, [
+        { field: status, value: 'Done' },
+        { field: points, value: '3' },
+      ])
+      project_items.set_values(by.ada, project, two, [
+        { field: status, value: 'Todo' },
+        { field: points, value: '8' },
+      ])
+      project_items.set_values(by.ada, project, three, [
+        { field: points, value: '1' },
+      ])
+
+      var fields = project_fields.of(by.ada, project)
+      var view = project_views.of(by.ada, project)[0]
+      var items = project_items.of(by.ben, project)
+      var shown = @(tried) {
+        var settings = project_views.settings_of(project, view, fields, tried)
+
+        return project_views.apply(by.ben, project, fields, items, settings)
+      }
+      var listed = @(tried) => titles(shown(tried).items)
+
+      expect(listed({})).to_equal(['One', 'Two', 'Three'])
+      expect(listed({ filter: 'is:draft' })).to_equal(['Two'])
+      expect(listed({ filter: '-is:draft' })).to_equal(['One', 'Three'])
+      expect(listed({ filter: 'label:bug' })).to_equal(['One'])
+      expect(listed({ filter: 'assignee:@me' })).to_equal(['One'])
+      expect(listed({ filter: 'points:>2' })).to_equal(['One', 'Two'])
+      expect(listed({ filter: 'points:2..5' })).to_equal(['One'])
+      expect(listed({ filter: 'status:Todo,Done' })).to_equal(['One', 'Two'])
+      expect(listed({ filter: 'no:status' })).to_equal(['Three'])
+      expect(listed({ filter: 'thr' })).to_equal(['Three'])
+      expect(listed({ filter: 'repo:acme/engine' })).to_equal(['One', 'Three'])
+      expect(shown({ filter: 'colour:red' }).problems).to_equal(['colour'])
+      expect(
+        listed({
+          sort_by: [
+            [points.id, 'desc'],
+          ],
+        }),
+      ).to_equal(['Two', 'One', 'Three'])
+
+      var grouped = shown({
+        group_by: [status.id],
+      })
+
+      expect(grouped.groups.map(@(group) => [group.name, titles(group.items)]))
+          .to_equal([
+            [
+              'Todo',
+              ['Two'],
+            ],
+            ['In progress', []],
+            [
+              'Done',
+              ['One'],
+            ],
+            [
+              'No Status',
+              ['Three'],
+            ],
+          ])
+
+      var board = shown({
+        layout: 'board',
+        settings: {
+          sums: [points.id],
+        },
+      })
+
+      expect(board.columns.map(@(column) => [column.name, column.count]))
+          .to_equal([
+            ['No Status', 1],
+            ['Todo', 1],
+            ['In progress', 0],
+            ['Done', 1],
+          ])
+      expect(board.sums[0].total).to_be(12)
+    })
+
+    it('understands the filters of the guide', @{
+      var project = team_project()
+
+      for name, kind in {
+        Estimate: 'number',
+        'Target date': 'date',
+        Sprint: 'iteration',
+      } {
+        project_fields.create(by.ada, project, { name, kind })
+      }
+
+      var guide = file(
+        os.join_paths(paths.root(), 'docs', 'guide', 'projects.md'),
+      ).read().split('## Filter items')[1].split('\n## ')[0]
+      var examples = guide
+          .split('\n')
+          .filter(@(line) => line.starts_with('| `'))
+          .map(@(line) => line.split('`')[1])
+
+      expect(examples.length()).to_be(17)
+
+      for example in examples {
+        var found = project_filter.prepare(
+          example,
+          project_fields.of(by.ada, project),
+          { today: '2026-12-17', me: 'ada' },
+        )
+
+        expect([example, found.problems]).to_equal([example, []])
+        expect(found.terms.length() + found.words.length())
+            .to_be_greater_than(0)
+      }
+    })
+
+    it('keeps views in their order', @{
+      var project = team_project()
+      var second = project_views.add(by.ben, project, {
+        name: 'Board',
+        layout: 'board',
+        filter: 'is:open',
+      })
+      var third = project_views.duplicate(by.ben, project, second)
+
+      expect(third.name).to_be('Board copy')
+      expect(third.number).to_be(3)
+      project_views.move(by.ben, project, third, 1)
+      expect(names(project_views.of(by.ada, project)))
+          .to_equal(['Board copy', 'View 1', 'Board'])
+      expect(
+        problems_of(@{
+          project_views.edit(by.ben, project, second, { layout: 'list' })
+        }),
+      ).to_equal({ layout: 'Choose a table, a board or a roadmap.' })
+
+      project_views.delete(by.ben, project, second)
+      project_views.delete(by.ben, project, third)
+      expect(@{
+        project_views.delete(
+          by.ben,
+          project,
+          project_views.of(by.ada, project)[0],
+        )
+      }).to_raise_instance_of(Conflict)
+    })
+
+    it('copies a template', @{
+      var template = team_project()
+
+      projects.edit(by.ada, template, {
+        is_template: true,
+        readme: 'How we plan',
+      })
+      project_fields.create(by.ada, template, { name: 'Risk', kind: 'text' })
+      project_views.add(by.ada, template, { name: 'Board', layout: 'board' })
+      project_items.add_draft(by.ada, template, { title: 'Kick off' })
+
+      var copy = projects.create(by.ben, acme, {
+        title: 'Next launch',
+        template,
+        with_drafts: true,
+      })
+
+      expect(copy.readme).to_be('How we plan')
+      expect(copy.is_template).to_be(false)
+      expect(names(project_fields.of(by.ada, copy)).last()).to_be('Risk')
+      expect(names(project_views.of(by.ada, copy)))
+          .to_equal(['View 1', 'Board'])
+      expect(titles(project_items.of(by.ada, copy))).to_equal(['Kick off'])
+      expect(copy.status_field_id).to_be(field_named(copy, 'Status').id)
+      expect(
+        projects
+            .listed(by.ben, acme, { templates: true })
+            .records
+            .map(@(project) => project.title),
+      )
+          .to_equal(['Launch'])
+    })
+
+    it('posts status updates to subscribers', @{
+      var project = team_project()
+
+      project_updates.set_subscription(by.ben, project, true)
+      project_updates.set_subscription(by.dee, project, true)
+
+      var update = project_updates.create(by.ada, project, {
+        status: 'at_risk',
+        target_date: '2027-01-31',
+        body: 'The brakes need another week. @cy, can you help?',
+      })
+
+      expect(update.status_name()).to_be('At risk')
+      finish_jobs(conn, settings)
+
+      var told = sent_mail(conn)
+          .map(@(message) => message.recipient.split('@')[0])
+
+      # Dee can't see the project, and Ada wrote it.
+      expect(told.sort()).to_equal(['ben', 'cy'])
+      expect(
+        conn.fetch_column(
+          'select account_id from notifications where project_id = ? order by account_id',
+          [project.id],
+        ),
+      )
+          .to_equal([by.ben.actor.id, by.cy.actor.id])
+      expect(project_updates.latest(by.ada, [project])[project.id].id)
+          .to_be(update.id)
+
+      expect(
+        problems_of(@{
+          project_updates.create(by.ada, project, {
+            start_date: '2027-02-01',
+            target_date: '2027-01-01',
+          })
+        }),
+      ).to_equal({ target_date: "The target date can't be before the start date." })
+      expect(
+        problems_of(@{
+          project_updates.create(by.ada, project, {})
+        }),
+      ).to_equal({ status: 'Choose a status or write an update.' })
+      expect(@{
+        project_updates.edit(by.ben, project, update, { body: 'Mine' })
+      }).to_raise_instance_of(Forbidden)
+      project_updates.delete(by.ada, project, update)
+      expect(conn.count('project_updates')).to_be(0)
+    })
+
+    it('leaves projects when an issue becomes a discussion', @{
+      var project = team_project()
+
+      repositories.edit(by.ada, engine, { has_discussions: true })
+
+      var first = issue(engine, 'Question')
+
+      project_items.add_issue(by.ada, project, first)
+      discussions.from_issue(
+        by.ada,
+        first,
+        discussions.category_named(by.ada, engine, 'general'),
+      )
+      expect(project_items.count_of(by.ada, project)).to_be(0)
+    })
+
+    it('exports the projects of an account', @{
+      var project = projects.create(by.ada, by.ada.actor, { title: 'Mine' })
+      var points = project_fields.create(by.ada, project, {
+        name: 'Points',
+        kind: 'number',
+      })
+      var draft = project_items.add_draft(by.ada, project, { title: 'Plan' })
+
+      project_items.set_values(by.ada, project, draft, [
+        { field: points, value: '3' },
+        { field: field_named(project, 'Status'), value: 'Todo' },
+      ])
+      project_items.add_issue(by.ada, project, issue(site, 'Bug'))
+
+      exports.request(by.ada, by.ada.actor)
+      finish_jobs(conn, settings)
+
+      var row = exports.download(by.ada, by.ada.actor)
+      var archive = zip.ZipArchive(
+        storage.open(settings).path_of(row.storage_key),
+      ).read()
+      var file = archive.files.find(
+        @(each) => each.directory.is_empty() and each.name == 'projects.json',
+      )
+      var found = json.decode(file.data.to_string())
+
+      expect(found.map(@(each) => each.title)).to_equal(['Mine'])
+      expect(found[0].fields.map(@(each) => each.name))
+          .to_equal(['Status', 'Points'])
+      expect(found[0].items).to_equal([
+        {
+          type: 'draft',
+          title: 'Plan',
+          body: nil,
+          issue: nil,
+          archived: false,
+          fields: { Status: 'Todo', Points: 3 },
+        },
+        {
+          type: 'issue',
+          title: nil,
+          body: nil,
+          issue: 'ada/site#1',
+          archived: false,
+          fields: {},
+        },
+      ])
+    })
+  })
+}

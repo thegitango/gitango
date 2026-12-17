@@ -88,8 +88,8 @@ their permissions. Revoke the access of apps that you no longer use. See
 ## Export or delete your account
 
 In **Settings > Account**, you can export your data as a ZIP file. It has your
-account data, the issues of your repositories, and the issues and comments you
-wrote elsewhere. The files of your repositories aren't included. To back up those,
+account data, the issues of your repositories, your projects and snippets, and the
+issues and comments you wrote elsewhere. The files of your repositories aren't included. To back up those,
 [clone them](git.md).
 
 You can also delete your account there. This permanently deletes your

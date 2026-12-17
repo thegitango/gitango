@@ -166,6 +166,9 @@ Webhooks of an organization or the server can also get these events:
 | `organization` | `created`, `renamed`, `deleted`, `member_invited`, `member_added`, `member_removed` |
 | `team` | `created`, `edited`, `deleted`, `added_to_repository`, `removed_from_repository` |
 | `membership` | `added`, `removed` |
+| `projects_v2` | `created`, `edited`, `closed`, `reopened`, `deleted` |
+| `projects_v2_item` | `created`, `edited`, `reordered`, `archived`, `restored`, `converted`, `deleted` |
+| `projects_v2_status_update` | `created`, `edited`, `deleted` |
 | `user` | `created`, `deleted`. Only for webhooks of the server. |
 
 A push that changes more than 50 branches and tags at once doesn't send events.

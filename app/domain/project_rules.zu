@@ -1,0 +1,760 @@
+/**
+ * @module app.domain.project_rules
+ *
+ * What happens in a project by itself: a field gets a value when an item is added,
+ * closed, reopened, merged or reviewed, new issues of a repository are added, and
+ * old items are archived.
+ *
+ * Gitango makes these changes, so the timeline of an issue shows it instead of the
+ * person whose action started them.
+ */
+
+import sql.model { Definition, Model }
+
+import ..db
+import ..errors { Conflict, Invalid, NotFound }
+import .access
+import .checks { Checks }
+import .project_fields
+import .project_filter
+import .projects
+import .repositories { Repository }
+
+/**
+ * A rule.
+ */
+class Rule < Model {
+  var id
+  var project_id
+  var kind
+  var is_on = false
+
+  # The field and the value that it sets.
+  var field_id
+  var value
+
+  # Which items it's for, and the repository of the issues that it adds.
+  var filter
+  var repository_id
+  var created_at
+  var updated_at
+
+  /**
+   * @type ?Repository
+   */
+  var repository
+
+  static define(model: Definition) {
+    model.table('project_rules')
+    model.cast('is_on', 'bool')
+    model.belongs_to('repository', Repository)
+  }
+
+  /**
+   * Whether it sets a value.
+   *
+   * @returns bool
+   */
+  sets_value() {
+    return KINDS[self.kind].sets
+  }
+}
+
+/**
+ * The kinds of rules, in their order, with their names and what they do.
+ *
+ * @type dict
+ */
+var KINDS = {
+  item_added: {
+    title: 'Item added to project',
+    about: 'Sets a value when an item is added.',
+    sets: true,
+  },
+  item_reopened: {
+    title: 'Item reopened',
+    about: 'Sets a value when an issue or pull request is reopened.',
+    sets: true,
+  },
+  item_closed: {
+    title: 'Item closed',
+    about: 'Sets a value when an issue or pull request is closed.',
+    sets: true,
+  },
+  pull_merged: {
+    title: 'Pull request merged',
+    about: 'Sets a value when a pull request is merged.',
+    sets: true,
+  },
+  review_approved: {
+    title: 'Code review approved',
+    about: 'Sets a value when a review approves a pull request.',
+    sets: true,
+  },
+  changes_requested: {
+    title: 'Changes requested',
+    about: 'Sets a value when a review asks for changes to a pull request.',
+    sets: true,
+  },
+  auto_add: {
+    title: 'Add issues and pull requests',
+    about: 'Adds issues and pull requests of a repository when they match a filter.',
+    sets: false,
+  },
+  auto_archive: {
+    title: 'Archive items',
+    about: 'Archives items that match a filter, once a day.',
+    sets: false,
+  },
+}
+
+/**
+ * How many rules that add items a project can have.
+ *
+ * @type number
+ */
+var MOST_ADDING = 5
+
+# The changes in the timeline that make rules set a value.
+var _BY_EVENT = {
+  reopened: 'item_reopened',
+  closed: 'item_closed',
+  merged: 'pull_merged',
+}
+
+# The changes after which issues are added if they match a filter now.
+var _UPDATES = [
+  'reopened',
+  'labeled',
+  'unlabeled',
+  'assigned',
+  'unassigned',
+  'milestoned',
+  'demilestoned',
+  'ready_for_review',
+  'convert_to_draft',
+]
+
+# The filters that new rules get.
+var _FILTERS = {
+  item_added: 'is:issue,pr',
+  item_reopened: 'is:issue,pr',
+  item_closed: 'is:issue,pr',
+  auto_archive: 'is:closed updated:<@today-14d',
+}
+
+/**
+ * Adds the rules that a new project has. Closed and merged items get the last
+ * option of Status, and the others are off.
+ *
+ * @param Context context
+ * @param Project project
+ * @param ?Field status
+ */
+def add_defaults(context, project, status) {
+  var now = db.now_ms()
+  var options = status == nil ? [] : status.options()
+  var first = options.is_empty() ? nil : options[0].id
+  var last = options.is_empty() ? nil : options.last().id
+
+  for kind, about in KINDS {
+    if kind == 'auto_add' {
+      continue
+    }
+
+    var value = ['item_closed', 'pull_merged'].contains(kind)
+        ? last
+        : ['item_added', 'item_reopened'].contains(kind)
+        ? first
+        : nil
+
+    context.db.insert_many('project_rules', [
+      {
+        project_id: project.id,
+        kind,
+        is_on: value != nil and ['item_closed', 'pull_merged'].contains(kind),
+        field_id: about.sets and status != nil ? status.id : nil,
+        value,
+        filter: _FILTERS.get(kind, nil),
+        repository_id: nil,
+        created_at: now,
+        updated_at: now,
+      },
+    ])
+  }
+}
+
+/**
+ * Copies the rules of a project to a new one.
+ *
+ * @param Context context
+ * @param Project from
+ * @param Project to
+ * @param dict fields: the new fields by the ID of the old ones
+ */
+def copy(context, from, to, fields: dict) {
+  var now = db.now_ms()
+
+  for rule in of(context, from) {
+    var field = fields.get(rule.field_id, nil)
+
+    context.db.insert_many('project_rules', [
+      {
+        project_id: to.id,
+        kind: rule.kind,
+        is_on: rule.is_on and (!rule.sets_value() or field != nil),
+        field_id: field == nil ? nil : field.id,
+        value: rule.value,
+        filter: rule.filter,
+        repository_id: rule.repository_id,
+        created_at: now,
+        updated_at: now,
+      },
+    ])
+  }
+}
+
+def _order(a, b) {
+  var keys = KINDS.keys()
+  var found = keys.index_of(a.kind) - keys.index_of(b.kind)
+
+  return found == 0 ? a.id - b.id : found
+}
+
+/**
+ * The rules of a project, in their order.
+ *
+ * @param Context context
+ * @param Project project
+ * @returns list
+ */
+def of(context, project) {
+  return context.db
+      .model(Rule)
+      .include('repository.owner')
+      .where({ project_id: project.id })
+      .all()
+      .sort(_order)
+}
+
+/**
+ * Finds a rule of a project.
+ *
+ * @param Context context
+ * @param Project project
+ * @param number id
+ * @returns Rule
+ * @throws NotFound
+ */
+def find(context, project, id: number) {
+  var rule = context.db.model(Rule).include('repository.owner').find_by({
+    id,
+    project_id: project.id,
+  })
+
+  if rule == nil {
+    raise NotFound('Rule not found.')
+  }
+
+  return rule
+}
+
+def _read(context, project, rule, given) {
+  var checks = Checks(given)
+  var values = {}
+  var kind = rule == nil ? 'auto_add' : rule.kind
+  var fields = project_fields.of(context, project)
+
+  if given.contains('is_on') {
+    if !is_bool(given.is_on) {
+      checks.add('is_on', 'Choose whether the rule is on.')
+    } else {
+      values['is_on'] = given.is_on
+    }
+  }
+
+  if KINDS[kind].sets {
+    var field = rule == nil
+        ? nil
+        : fields.find(@(each) => each.id == rule.field_id)
+
+    if given.contains('field_id') {
+      field = fields.find(@(each) => each.id == given.field_id)
+
+      if field == nil or field.kind != 'single_select' {
+        checks.add('field_id', 'Choose a single select field.')
+        field = nil
+      }
+
+      values['field_id'] = field == nil ? nil : field.id
+    }
+
+    if given.contains('value') or given.contains('field_id') {
+      var value = given.get('value', nil)
+
+      if field != nil and value != nil and field.option(value) == nil {
+        checks.add('value', 'Choose one of the options of ${field.name}.')
+      }
+
+      values['value'] = field == nil ? nil : value
+    }
+  }
+
+  if kind == 'auto_add' and (rule == nil or given.contains('repository')) {
+    var repository = given.get('repository', nil)
+
+    if repository == nil {
+      checks.add('repository', 'Choose a repository.')
+    } else if repository.owner_id != project.owner_id {
+      checks.add('repository', 'Choose a repository of ${project.owner.name}.')
+    } else if !access.can(context, repository, 'read') {
+      checks.add('repository', 'Repository not found.')
+    } else {
+      values['repository_id'] = repository.id
+    }
+  }
+
+  if given.contains('filter') or (rule == nil and kind == 'auto_add') {
+    var filter = checks.line('filter', 'The filter', 1024)
+
+    if filter != nil {
+      var prepared = project_filter.prepare(filter, fields, {
+        today: '2026-01-01',
+        me: nil,
+      })
+
+      if !prepared.problems.is_empty() {
+        checks.add(
+          'filter',
+          'The filter has names that this project doesn\'t know: ${", ".join(prepared.problems)}.',
+        )
+      }
+    } else if kind == 'auto_add' or kind == 'auto_archive' {
+      checks.add('filter', 'Enter a filter, such as is:issue label:bug.')
+    }
+
+    values['filter'] = filter
+  }
+
+  checks.done()
+
+  return values
+}
+
+def _check_ready(rule, values) {
+  var is_on = values.get('is_on', rule.is_on)
+  var field = values.contains('field_id') ? values.field_id : rule.field_id
+  var value = values.contains('value') ? values.value : rule.value
+
+  if is_on and rule.sets_value() and (field == nil or value == nil) {
+    raise Invalid([
+      { field: 'value', message: 'Choose the value that the rule sets.' },
+    ])
+  }
+}
+
+/**
+ * Changes a rule.
+ *
+ * @param Context context
+ * @param Project project
+ * @param Rule rule
+ * @param dict given: `is_on`, and `field_id` and `value` for rules that set a
+ *    value, `filter`, and `repository` for rules that add items
+ * @returns Rule
+ * @throws Invalid
+ */
+def edit(context, project, rule, given: dict) {
+  projects.check(context, project, 'admin')
+
+  var values = _read(context, project, rule, given)
+
+  _check_ready(rule, values)
+  values['updated_at'] = db.now_ms()
+
+  return db.write(context.db, @(conn) {
+    db.change(conn, rule, values)
+    projects.touch(conn, project)
+
+    return find(context, project, rule.id)
+  })
+}
+
+/**
+ * Adds a rule that adds new issues and pull requests of a repository.
+ *
+ * @param Context context
+ * @param Project project
+ * @param dict given: `repository`, `filter` and `is_on`
+ * @returns Rule
+ * @throws Invalid
+ * @throws Conflict if the project has too many
+ */
+def add(context, project, given: dict) {
+  projects.check(context, project, 'admin')
+
+  var values = _read(context, project, nil, given)
+  var now = db.now_ms()
+
+  return db.write(context.db, @(conn) {
+    if conn.count('project_rules', {
+          project_id: project.id,
+          kind: 'auto_add',
+        }) >=
+        MOST_ADDING {
+      raise Conflict(
+        "A project can't have more than ${MOST_ADDING} rules that add items.",
+      )
+    }
+
+    values['project_id'] = project.id
+    values['kind'] = 'auto_add'
+    values['is_on'] = values.get('is_on', true)
+    values['created_at'] = now
+    values['updated_at'] = now
+
+    var rule = conn.model(Rule).create(values)
+
+    projects.touch(conn, project)
+
+    return find(context, project, rule.id)
+  })
+}
+
+/**
+ * Deletes a rule that adds items. The others can only be turned off.
+ *
+ * @param Context context
+ * @param Project project
+ * @param Rule rule
+ * @throws Invalid
+ */
+def delete(context, project, rule) {
+  projects.check(context, project, 'admin')
+
+  if rule.kind != 'auto_add' {
+    raise Conflict(
+      'Only rules that add items can be deleted. Turn this rule off instead.',
+    )
+  }
+
+  db.write(context.db, @(conn) {
+    conn.delete('project_rules', { id: rule.id })
+    projects.touch(conn, project)
+  })
+}
+
+/**
+ * Turns off the rules that set a field, before it's deleted.
+ *
+ * @param Connection conn
+ * @param Project project
+ * @param Field field
+ */
+def forget_field(conn, project, field) {
+  conn.update(
+    'project_rules',
+    { is_on: false, field_id: nil, value: nil, updated_at: db.now_ms() },
+    { project_id: project.id, field_id: field.id },
+  )
+}
+
+/**
+ * Turns off the rules that set options or iterations that were removed.
+ *
+ * @param Connection conn
+ * @param Field field
+ * @param list gone: their IDs
+ */
+def forget_values(conn, field, gone: list) {
+  conn.update(
+    'project_rules',
+    { is_on: false, value: nil, updated_at: db.now_ms() },
+    { field_id: field.id, value: gone },
+  )
+}
+
+# Changes that rules make are made by Gitango.
+def _as_gitango(context) {
+  return context.acting(nil)
+}
+
+def _today() {
+  import ..dates
+
+  return dates.today()
+}
+
+def _fits(rule, fields, item) {
+  if rule.filter == nil {
+    return true
+  }
+
+  var filter = project_filter.prepare(rule.filter, fields, {
+    today: _today(),
+    me: nil,
+  })
+
+  return filter.problems.is_empty() and project_filter.matches(filter, item)
+}
+
+# Sets the value of a rule for an item, if it fits the filter.
+def _apply(context, rule, project, item, fields) {
+  if !rule.is_on or rule.field_id == nil or rule.value == nil {
+    return
+  }
+
+  var field = fields.find(@(each) => each.id == rule.field_id)
+
+  if field == nil or
+      field.option(rule.value) == nil or
+      !_fits(rule, fields, item) {
+    return
+  }
+
+  import .project_items
+
+  project_items.put_value(
+    _as_gitango(context),
+    project,
+    item,
+    field,
+    rule.value,
+  )
+}
+
+/**
+ * Sets the value of the rule for new items, if it has none yet. Call this in
+ * `db.write()`.
+ *
+ * @param Context context
+ * @param Project project
+ * @param Item item
+ */
+def on_added(context, project, item) {
+  var rule = context.db.model(Rule).find_by({
+    project_id: project.id,
+    kind: 'item_added',
+    is_on: true,
+  })
+
+  if rule == nil or rule.field_id == nil {
+    return
+  }
+
+  import .project_items
+
+  project_items.add_details(context, [item], true)
+
+  if item.value(rule.field_id) == nil {
+    _apply(context, rule, project, item, project_fields.of(context, project))
+  }
+}
+
+# The items of an issue in projects whose rule of a kind is on.
+def _ruled(context, issue_id, kind) {
+  var rows = context.db.fetch_all(
+    'select project_rules.id as rule_id, project_items.id as item_id ' +
+        'from project_rules join project_items ' +
+        'on project_items.project_id = project_rules.project_id ' +
+        'where project_items.issue_id = ? and project_rules.kind = ? ' +
+        'and project_rules.is_on = true and project_items.archived_at is null',
+    [issue_id, kind],
+  )
+
+  if rows.is_empty() {
+    return
+  }
+
+  import .project_items
+
+  var rules = context.db.model(Rule).where({
+    id: rows.map(@(row) => row.rule_id),
+  }).all()
+  var items = project_items.add_details(
+    context,
+    context.db.model(project_items.Item).where({
+      id: rows.map(@(row) => row.item_id),
+    }).all(),
+    true,
+  )
+
+  for rule in rules {
+    var project = context.db.model(projects.Project).include('owner').find_by({
+      id: rule.project_id,
+    })
+    var fields = project_fields.of(context, project)
+
+    for item in items.filter(@(each) => each.project_id == project.id) {
+      _apply(context, rule, project, item, fields)
+    }
+  }
+}
+
+/**
+ * Applies the rules after a change in the timeline of an issue. `timeline.add()`
+ * calls this in the same `db.write()`.
+ *
+ * @param Context context
+ * @param number issue_id
+ * @param string kind: of the event, such as `closed`
+ * @param dict details
+ */
+def react(context, issue_id: number, kind: string, details: dict) {
+  var rule_kind = _BY_EVENT.get(kind, nil)
+
+  if rule_kind == 'item_closed' {
+    var reason = context.db.fetch_value(
+      'select reason from issues where id = ?',
+      [issue_id],
+    )
+
+    # Merged pull requests have a rule of their own.
+    if reason != 'merged' {
+      _ruled(context, issue_id, rule_kind)
+    }
+  } else if rule_kind != nil {
+    _ruled(context, issue_id, rule_kind)
+  }
+
+  if _UPDATES.contains(kind) {
+    _add_if_fits(context, issue_id)
+  }
+}
+
+/**
+ * Applies the rules after a review of a pull request. Call this in `db.write()`.
+ *
+ * @param Context context
+ * @param Issue issue
+ * @param string state: of the review, such as `approved`
+ */
+def on_review(context, issue, state: string) {
+  if state == 'approved' {
+    _ruled(context, issue.id, 'review_approved')
+  } else if state == 'changes_requested' {
+    _ruled(context, issue.id, 'changes_requested')
+  }
+}
+
+/**
+ * Adds a new issue or pull request to the projects whose rules want it. Call this
+ * in `db.write()`.
+ *
+ * @param Context context
+ * @param Issue issue
+ */
+def on_new(context, issue) {
+  _add_if_fits(context, issue.id)
+}
+
+def _add_if_fits(context, issue_id) {
+  var rules = context.db.model(Rule).where(
+    "kind = 'auto_add' and is_on = true and repository_id = " +
+        '(select repository_id from issues where id = ?)',
+    [issue_id],
+  ).all()
+
+  if rules.is_empty() {
+    return
+  }
+
+  import .issues
+  import .project_items
+
+  var issue = issues.with_ids(context, [issue_id]).get(issue_id, nil)
+
+  if issue == nil or issue.kind == 'discussion' {
+    return
+  }
+
+  var gitango = _as_gitango(context)
+
+  for rule in rules {
+    if context.db.count('project_items', {
+          project_id: rule.project_id,
+          issue_id,
+        }) >
+        0 {
+      continue
+    }
+
+    var project = context.db.model(projects.Project).include('owner').find_by({
+      id: rule.project_id,
+    })
+
+    if project.is_closed() {
+      continue
+    }
+
+    var fields = project_fields.of(context, project)
+    var item = project_items.Item()
+
+    item.issue_id = issue.id
+    item.project_id = project.id
+    item.created_at = issue.created_at
+    item.updated_at = issue.updated_at
+    project_items.add_details(context, [item], true)
+
+    if _fits(rule, fields, item) {
+      project_items.add_issue_now(gitango, project, issue)
+    }
+  }
+}
+
+/**
+ * Archives the items that match the rules for archiving. This runs once a day.
+ *
+ * @param JobContext context
+ * @param dict _payload
+ */
+def archive_old(context, _payload: dict) {
+  import .project_items
+
+  var rules = context.db.model(Rule).where({
+    kind: 'auto_archive',
+    is_on: true,
+  }).all()
+  var gitango = _as_gitango(context)
+
+  for rule in rules {
+    var project = context.db.model(projects.Project).include('owner').find_by({
+      id: rule.project_id,
+    })
+    var fields = project_fields.of(context, project)
+
+    if !_fits_any(rule, fields) {
+      continue
+    }
+
+    var items = project_items.add_details(
+      context,
+      context.db
+          .model(project_items.Item)
+          .where({ project_id: project.id })
+          .where('archived_at is null')
+          .all(),
+      true,
+    )
+
+    for item in items {
+      if _fits(rule, fields, item) {
+        db.write(context.db, @(conn) {
+          project_items.archive_now(gitango, project, item)
+        })
+      }
+    }
+  }
+}
+
+# A rule for archiving needs a filter that this project understands.
+def _fits_any(rule, fields) {
+  if rule.filter == nil {
+    return false
+  }
+
+  return project_filter
+      .prepare(rule.filter, fields, { today: _today(), me: nil })
+      .problems
+      .is_empty()
+}

@@ -1,0 +1,395 @@
+/**
+ * @module app.domain.project_updates
+ *
+ * Status updates of a project: whether it's on track, with dates and a text. People
+ * who subscribe to a project get a notification for each new one.
+ */
+
+import sql.model { Definition, Model }
+import uuid
+
+import ..dates
+import ..db
+import ..errors { Forbidden, NotFound, SignInNeeded }
+import ..jobs.queue
+import .accounts { Account }
+import .checks { Checks }
+import .events
+import .projects
+import .texts
+
+/**
+ * A status update.
+ */
+class Update < Model {
+  var id
+  var project_id
+  var author_id
+  var status
+  var start_date
+  var target_date
+  var body
+  var created_at
+  var updated_at
+
+  /**
+   * @type ?Account
+   */
+  var author
+
+  static define(model: Definition) {
+    model.table('project_updates')
+    model.belongs_to('author', Account)
+  }
+
+  /**
+   * The name of the status, or `nil`.
+   *
+   * @returns ?string
+   */
+  status_name() {
+    return self.status == nil ? nil : STATUSES[self.status]
+  }
+}
+
+/**
+ * The statuses, with their names.
+ *
+ * @type dict
+ */
+var STATUSES = {
+  on_track: 'On track',
+  at_risk: 'At risk',
+  off_track: 'Off track',
+  complete: 'Complete',
+  inactive: 'Inactive',
+}
+
+def _all(context) {
+  return context.db.model(Update).include('author')
+}
+
+/**
+ * The status updates of a project, the newest first.
+ *
+ * @param Context context
+ * @param Project project: which the current user can see
+ * @param number page
+ * @param ?number size
+ * @returns dict: `records`, `page`, `pages` and `total`
+ */
+def of(context, project, page: number, size: ?number) {
+  return _all(context)
+      .where({ project_id: project.id })
+      .order(['created_at desc', 'id desc'])
+      .page(page, size == nil ? 30 : size)
+}
+
+/**
+ * The latest status update of each project.
+ *
+ * @param Context context
+ * @param list all: projects
+ * @returns dict: by the ID of the project
+ */
+def latest(context, all: list) {
+  var found = {}
+
+  if all.is_empty() {
+    return found
+  }
+
+  var ids = all.map(@(project) => project.id)
+
+  for update in _all(context)
+      .where(
+        'id in (select max(id) from project_updates where project_id in (${", ".join(["?"] * ids.length())}) group by project_id)',
+        ids,
+      )
+      .all() {
+    found[update.project_id] = update
+  }
+
+  return found
+}
+
+/**
+ * Finds a status update of a project.
+ *
+ * @param Context context
+ * @param Project project
+ * @param number id
+ * @returns Update
+ * @throws NotFound
+ */
+def find(context, project, id: number) {
+  var update = _all(context).find_by({ id, project_id: project.id })
+
+  if update == nil {
+    raise NotFound('Status update not found.')
+  }
+
+  return update
+}
+
+def _read(given, update) {
+  var checks = Checks(given)
+  var values = {}
+
+  if update == nil or given.contains('status') {
+    var status = given.get('status', nil)
+
+    if status != nil and !STATUSES.contains(status) {
+      checks.add(
+        'status',
+        'Choose on track, at risk, off track, complete or inactive.',
+      )
+    }
+
+    values['status'] = status
+  }
+
+  for name in ['start_date', 'target_date'] {
+    if update == nil or given.contains(name) {
+      var value = given.get(name, nil)
+      var day = value == nil or (is_string(value) and value.trim().is_empty())
+          ? nil
+          : dates.read(value)
+
+      if day == nil and
+          value != nil and
+          !(is_string(value) and value.trim().is_empty()) {
+        checks.add(name, 'Enter a date, such as 2026-01-31.')
+      }
+
+      values[name] = day
+    }
+  }
+
+  var start = values.get('start_date', update == nil ? nil : update.start_date)
+  var target = values.get(
+    'target_date',
+    update == nil ? nil : update.target_date,
+  )
+
+  if start != nil and target != nil and target.compare(start) < 0 {
+    checks.add('target_date', "The target date can't be before the start date.")
+  }
+
+  if update == nil or given.contains('body') {
+    values['body'] = texts.read(checks, 'body', 'The text')
+  }
+
+  if update == nil and
+      values.status == nil and
+      values.body == nil and
+      start == nil and
+      target == nil {
+    checks.add('status', 'Choose a status or write an update.')
+  }
+
+  checks.done()
+
+  return values
+}
+
+/**
+ * Adds a status update, and tells the people who subscribed.
+ *
+ * @param Context context
+ * @param Project project
+ * @param dict given: `status`, one of `STATUSES`, `start_date`, `target_date` and
+ *    `body`
+ * @returns Update
+ * @throws Invalid
+ */
+def create(context, project, given: dict) {
+  projects.check(context, project, 'write')
+
+  var values = _read(given, nil)
+  var now = db.now_ms()
+
+  values['project_id'] = project.id
+  values['author_id'] = context.actor.id
+  values['created_at'] = now
+  values['updated_at'] = now
+
+  return db.write(context.db, @(conn) {
+    var update = conn.model(Update).create(values)
+
+    update.author = context.actor
+    subscribe(conn, project.id, context.actor.id)
+    projects.touch(conn, project)
+    _announce(context, project, update, 'created')
+    queue.enqueue(conn, 'notices.project', {
+      once: uuid.v4(),
+      update: update.id,
+      actor: context.actor.id,
+    })
+
+    return update
+  })
+}
+
+def _check_author(context, project, update) {
+  projects.check(context, project, 'write')
+
+  if context.actor.id != update.author_id and !project.allows('admin') {
+    raise Forbidden(
+      'Only the author and admins of the project can change this.',
+    )
+  }
+}
+
+/**
+ * Changes a status update.
+ *
+ * @param Context context
+ * @param Project project
+ * @param Update update
+ * @param dict given: as in `create()`
+ * @returns Update
+ * @throws Invalid
+ */
+def edit(context, project, update, given: dict) {
+  _check_author(context, project, update)
+
+  var values = _read(given, update)
+  var changes = {}
+
+  for name in ['status', 'start_date', 'target_date', 'body'] {
+    if values.contains(name) and values[name] != getprop(update, name) {
+      changes[name] = { from: getprop(update, name) }
+    }
+  }
+
+  values['updated_at'] = db.now_ms()
+
+  return db.write(context.db, @(conn) {
+    db.change(conn, update, values)
+    _announce(context, project, update, 'edited', nil, changes)
+
+    return update
+  })
+}
+
+/**
+ * Deletes a status update.
+ *
+ * @param Context context
+ * @param Project project
+ * @param Update update
+ */
+def delete(context, project, update) {
+  _check_author(context, project, update)
+  db.write(context.db, @(conn) {
+    _announce(context, project, update, 'deleted', true)
+    conn.delete('project_updates', { id: update.id })
+  })
+}
+
+def _announce(context, project, update, action, is_now, changes) {
+  if project.owner.is_organization() {
+    events.announce(
+      context,
+      'projects_v2_status_update',
+      action,
+      project.owner,
+      { project: project.id, update: update.id, changes },
+      is_now,
+    )
+  }
+}
+
+/**
+ * Turns on the notifications about the status updates of a project for someone.
+ *
+ * @param Connection conn
+ * @param number project_id
+ * @param number account_id
+ */
+def subscribe(conn, project_id: number, account_id: number) {
+  db.put(
+    conn,
+    'project_subscriptions',
+    { project_id, account_id },
+    { is_on: true, created_at: db.now_ms() },
+  )
+}
+
+/**
+ * Turns them off.
+ *
+ * @param Connection conn
+ * @param number project_id
+ * @param number account_id
+ */
+def unsubscribe(conn, project_id: number, account_id: number) {
+  db.put(
+    conn,
+    'project_subscriptions',
+    { project_id, account_id },
+    { is_on: false, created_at: db.now_ms() },
+  )
+}
+
+/**
+ * Whether the current user gets notifications about the status updates of a
+ * project.
+ *
+ * @param Context context
+ * @param Project project
+ * @returns bool
+ */
+def is_subscribed(context, project) {
+  if context.actor == nil {
+    return false
+  }
+
+  return context.db.fetch_value(
+        'select count(*) from project_subscriptions ' +
+            'where project_id = ? and account_id = ? and is_on = true',
+        [project.id, context.actor.id],
+      ) >
+      0
+}
+
+/**
+ * Turns the notifications of the current user about a project on or off.
+ *
+ * @param Context context
+ * @param Project project: which they can see
+ * @param bool is_on
+ */
+def set_subscription(context, project, is_on: bool) {
+  if context.actor == nil {
+    raise SignInNeeded()
+  }
+
+  var token = context.token
+
+  if token != nil and !token.allows('project:read') {
+    raise Forbidden('This token needs the permission project:read.')
+  }
+
+  if is_on {
+    subscribe(context.db, project.id, context.actor.id)
+  } else {
+    unsubscribe(context.db, project.id, context.actor.id)
+  }
+}
+
+/**
+ * The people who get notifications about the status updates of a project.
+ *
+ * @param Context context
+ * @param Project project
+ * @returns list: of account IDs
+ */
+def subscribers_of(context, project) {
+  return context.db.fetch_column(
+    'select account_id from project_subscriptions ' +
+        'where project_id = ? and is_on = true order by account_id',
+    [project.id],
+  )
+}

@@ -1,0 +1,1181 @@
+/**
+ * @module app.domain.project_items
+ *
+ * The items of a project: issues, pull requests and drafts, with the values of
+ * their custom fields and their order.
+ *
+ * Issues and pull requests keep the access of their repository. Someone who can see
+ * a project but not the repository of an item sees the values of its custom fields,
+ * and nothing about the issue.
+ */
+
+import sql.model { Definition, Model }
+
+import ..db
+import ..errors { Conflict, Invalid, NotFound }
+import .access
+import .accounts { Account }
+import .checks { Checks }
+import .events
+import .issues
+import .issues { Issue }
+import .positions
+import .project_fields
+import .projects
+import .texts
+import .timeline
+
+/**
+ * An item.
+ */
+class Item < Model {
+  var id
+  var project_id
+
+  # The issue or pull request. Drafts have none, and their own title and body.
+  var issue_id
+  var title
+  var body
+  var assignee_ids
+  var creator_id
+  var position
+  var archived_at
+  var created_at
+  var updated_at
+
+  /**
+   * @type ?Issue
+   */
+  var issue
+
+  /**
+   * @type ?Account
+   */
+  var creator
+
+  /**
+   * The values of the custom fields, by the ID of the field. Set by `of()` and
+   * `find()`.
+   * @type dict
+   */
+  var values = {}
+
+  /**
+   * Whether the current user can't see the issue. Then `issue` is `nil`.
+   * @type bool
+   */
+  var is_hidden = false
+
+  /**
+   * What the built in fields show, set by `of()` and `find()`: `assignees` of a
+   * draft, `reviewers`, `linked_pulls`, `above`, the parent issue, and `children`, the progress of
+   * the child issues.
+   * @type dict
+   */
+  var details = {}
+
+  static define(model: Definition) {
+    model.table('project_items')
+    model.cast('assignee_ids', 'json')
+    model.transient(['values', 'is_hidden', 'details'])
+    model.belongs_to('issue', Issue)
+    model.belongs_to('creator', Account)
+  }
+
+  /**
+   * `issue`, `pull` or `draft`.
+   *
+   * @returns string
+   */
+  kind() {
+    return self.issue_id == nil
+        ? 'draft'
+        : self.issue == nil
+        ? self.details.get('kind', 'issue')
+        : self.issue.kind
+  }
+
+  /**
+   * @returns bool
+   */
+  is_draft() {
+    return self.issue_id == nil
+  }
+
+  /**
+   * @returns bool
+   */
+  is_archived() {
+    return self.archived_at != nil
+  }
+
+  /**
+   * The title of the draft or the issue. Empty if the issue is hidden.
+   *
+   * @returns string
+   */
+  name() {
+    return self.is_draft()
+        ? self.title
+        : self.issue == nil
+        ? ''
+        : self.issue.title
+  }
+
+  /**
+   * The value of a custom field.
+   *
+   * @param number field_id
+   * @returns ?string
+   */
+  value(field_id: number) {
+    return self.values.get(field_id, nil)
+  }
+}
+
+/**
+ * The most items in a project, archived ones included.
+ *
+ * @type number
+ */
+var MOST = 10000
+
+# How many issues to load at once.
+var _BATCH = 500
+
+def _marks(values) {
+  return ', '.join(['?'] * values.length())
+}
+
+def _in_batches(ids, body) {
+  var rest = ids
+
+  while !rest.is_empty() {
+    var batch = rest.take(_BATCH)
+
+    body(batch)
+    rest = rest[batch.length(),]
+  }
+}
+
+# The values of the custom fields of some items.
+def _add_values(context, items) {
+  var by_id = {}
+
+  for item in items {
+    item.values = {}
+    by_id[item.id] = item
+  }
+
+  _in_batches(items.map(@(item) => item.id), @(batch) {
+    for row in context.db.fetch_all(
+      'select item_id, field_id, value from project_values ' +
+          'where item_id in (${_marks(batch)})',
+      batch,
+    ) {
+      by_id[row.item_id].values[row.field_id] = row.value
+    }
+  })
+}
+
+# The people and teams who are asked to review pull requests, by the ID of the
+# issue. Each has the `account` or the `team`, and the `name` that filters use,
+# such as `ada` or `acme/core`.
+def _reviewers(context, ids) {
+  import .teams { Team }
+
+  var rows = []
+
+  _in_batches(ids, @(batch) {
+    rows.extend(
+      context.db.fetch_all(
+        'select issue_id, account_id, team_id from review_requests ' +
+            'where issue_id in (${_marks(batch)}) order by id',
+        batch,
+      ),
+    )
+  })
+
+  var people = {}
+  var groups = {}
+  var wanted = rows.map(@(row) => row.account_id).compact().unique()
+  var wanted_teams = rows.map(@(row) => row.team_id).compact().unique()
+
+  if !wanted.is_empty() {
+    for account in context.db.model(Account).where({ id: wanted }).all() {
+      people[account.id] = account
+    }
+  }
+
+  if !wanted_teams.is_empty() {
+    for team in context.db.model(Team).include('organization').where({
+      id: wanted_teams,
+    }).all() {
+      groups[team.id] = team
+    }
+  }
+
+  var found = {}
+
+  for row in rows {
+    var account = people.get(row.account_id, nil)
+    var team = groups.get(row.team_id, nil)
+
+    if account == nil and team == nil {
+      continue
+    }
+
+    if !found.contains(row.issue_id) {
+      found[row.issue_id] = []
+    }
+
+    found[row.issue_id].append({
+      account,
+      team,
+      name: team == nil
+          ? account.name
+          : '${team.organization.name}/${team.slug}',
+    })
+  }
+
+  return found
+}
+
+# The pull requests that close issues, which the current user can see, by the ID
+# of the issue.
+def _linked_pulls(context, ids) {
+  var rows = []
+
+  _in_batches(ids, @(batch) {
+    rows.extend(
+      context.db.fetch_all(
+        'select issue_links.target_id as target_id, issues.id as id ' +
+            'from issue_links join issues on issues.id = issue_links.issue_id ' +
+            "where issue_links.kind = 'fixes' " +
+            'and issue_links.target_id in (${_marks(batch)})',
+        batch,
+      ),
+    )
+  })
+
+  var found = {}
+
+  if rows.is_empty() {
+    return found
+  }
+
+  var pulls = issues.with_ids(context, rows.map(@(row) => row.id).unique())
+  var shown = _visible_issues(context, pulls.values(), false)
+
+  for row in rows {
+    var pull = pulls.get(row.id, nil)
+
+    if pull != nil and shown.contains(pull.id) {
+      if !found.contains(row.target_id) {
+        found[row.target_id] = []
+      }
+
+      found[row.target_id].append(pull)
+    }
+  }
+
+  return found
+}
+
+# The IDs of the issues whose repository the current user can see.
+def _visible_issues(context, all, everything) {
+  if everything {
+    return all
+        .filter(@(issue) => issue.kind != 'discussion')
+        .map(@(issue) => issue.id)
+  }
+
+  var repositories = {}
+
+  for issue in all {
+    repositories[issue.repository_id] = issue.repository
+  }
+
+  var listed = repositories.values()
+  var levels = access.levels_of(context, listed)
+  var open = {}
+
+  for i, repository in listed {
+    open[repository.id] = levels[i] != nil and !repository.is_deleted()
+  }
+
+  return all
+      .filter(
+        @(issue) => open[issue.repository_id] and issue.kind != 'discussion',
+      )
+      .map(@(issue) => issue.id)
+}
+
+/**
+ * Adds the issues, the values and what the built in fields show to some items.
+ * Issues that the current user can't see are left out, and the items are marked as
+ * hidden.
+ *
+ * @param Context context
+ * @param list items
+ * @param ?bool everything: shows all issues, for the rules that Gitango applies
+ * @returns list: the same items
+ */
+def add_details(context, items: list, everything: ?bool) {
+  import .issue_links
+
+  _add_values(context, items)
+
+  var found = {}
+
+  _in_batches(
+    items.filter(@(item) => !item.is_draft()).map(@(item) => item.issue_id),
+    @(batch) {
+      found.extend(issues.with_ids(context, batch))
+    },
+  )
+
+  var shown = _visible_issues(context, found.values(), everything == true)
+  var visible = shown.map(@(id) => found[id])
+  var reviewers = _reviewers(
+    context,
+    visible.filter(@(issue) => issue.kind == 'pull').map(@(issue) => issue.id),
+  )
+  var linked = _linked_pulls(
+    context,
+    visible.filter(@(issue) => issue.kind == 'issue').map(@(issue) => issue.id),
+  )
+  var links = {}
+
+  _in_batches(shown, @(batch) {
+    links.extend(issue_links.summaries(context, batch.map(@(id) => found[id])))
+  })
+
+  var people = {}
+  var drafts = items.filter(@(item) => item.is_draft())
+  var wanted = []
+
+  for item in drafts {
+    wanted.extend(item.assignee_ids == nil ? [] : item.assignee_ids)
+  }
+
+  if !wanted.is_empty() {
+    for account in context.db.model(Account).where({
+      id: wanted.unique(),
+    }).all() {
+      people[account.id] = account
+    }
+  }
+
+  for item in items {
+    if item.is_draft() {
+      item.details = {
+        assignees: (item.assignee_ids == nil ? [] : item.assignee_ids)
+            .map(@(id) => people.get(id, nil))
+            .compact(),
+      }
+
+      continue
+    }
+
+    var issue = found.get(item.issue_id, nil)
+
+    if issue == nil or !shown.contains(issue.id) {
+      item.issue = nil
+      item.is_hidden = true
+      item.details = { kind: issue == nil ? 'issue' : issue.kind }
+
+      continue
+    }
+
+    var summary = links.get(issue.id, nil)
+
+    item.issue = issue
+    item.details = {
+      reviewers: reviewers.get(issue.id, []),
+      linked_pulls: linked.get(issue.id, []),
+      above: summary == nil ? nil : summary.above,
+      children: summary == nil ? nil : summary.children,
+    }
+  }
+
+  return items
+}
+
+def _all(context) {
+  return context.db.model(Item).include('creator')
+}
+
+/**
+ * The items of a project, in their order, with their details.
+ *
+ * @param Context context
+ * @param Project project: which the current user can see
+ * @param ?bool archived: `true` for the archived items only
+ * @returns list
+ */
+def of(context, project, archived: ?bool) {
+  var found = _all(context)
+      .where({ project_id: project.id })
+      .where(archived ? 'archived_at is not null' : 'archived_at is null')
+      .all()
+      .sort(_by_position)
+
+  return add_details(context, found)
+}
+
+def _by_position(a, b) {
+  var order = a.position.compare(b.position)
+
+  return order == 0 ? a.id - b.id : order
+}
+
+/**
+ * The number of items in a project that aren't archived.
+ *
+ * @param Context context
+ * @param Project project
+ * @returns number
+ */
+def count_of(context, project) {
+  return context.db
+      .model(Item)
+      .where({ project_id: project.id })
+      .where('archived_at is null')
+      .count()
+}
+
+/**
+ * Finds an item of a project.
+ *
+ * @param Context context
+ * @param Project project: which the current user can see
+ * @param number id
+ * @returns Item: with its details
+ * @throws NotFound
+ */
+def find(context, project, id: number) {
+  var item = _all(context).find_by({ id, project_id: project.id })
+
+  if item == nil {
+    raise NotFound('Item not found.')
+  }
+
+  return add_details(context, [item])[0]
+}
+
+/**
+ * The items of an issue in the projects that the current user can see.
+ *
+ * @param Context context
+ * @param Issue issue
+ * @returns list: each with `project`, with its role, and `fields`
+ */
+def of_issue(context, issue) {
+  var found = _all(context).where({ issue_id: issue.id }).all()
+
+  if found.is_empty() {
+    return []
+  }
+
+  var all = projects
+      .with_roles(
+        context,
+        context.db.model(projects.Project).include('owner').where({
+          id: found.map(@(item) => item.project_id),
+        }).all(),
+      )
+      .filter(@(project) => project.role != nil)
+  var by_id = {}
+
+  for project in all {
+    by_id[project.id] = project
+  }
+
+  var shown = found.filter(@(item) => by_id.contains(item.project_id))
+
+  _add_values(context, shown)
+
+  return shown
+      .map(@(item) {
+        var project = by_id[item.project_id]
+
+        item.issue = issue
+
+        return {
+          item,
+          project,
+          fields: project_fields
+              .of(context, project)
+              .filter(@(field) => field.is_custom()),
+        }
+      })
+      .sort(@(a, b) => a.project.title.lower().compare(b.project.title.lower()))
+}
+
+def _check_room(conn, project) {
+  if conn.count('project_items', { project_id: project.id }) >= MOST {
+    raise Conflict(
+      "A project can't have more than ${MOST} items. Delete some, also archived ones, first.",
+    )
+  }
+}
+
+# A key after all items of a project.
+def _last_position(conn, project) {
+  return positions.between(
+    conn.fetch_value(
+      'select max(position) from project_items where project_id = ?',
+      [project.id],
+    ),
+    nil,
+  )
+}
+
+/**
+ * Announces a change of an item to the webhooks of the organization.
+ *
+ * @param Context context
+ * @param Project project
+ * @param Item item
+ * @param string action: such as `created`
+ * @param ?dict details
+ * @param ?bool is_now
+ */
+def announce(
+  context,
+  project,
+  item,
+  action: string,
+  details: ?dict,
+  is_now: ?bool,
+) {
+  if !project.owner.is_organization() {
+    return
+  }
+
+  var about = details == nil ? {} : details.clone()
+
+  about['project'] = project.id
+  about['item'] = item.id
+  events.announce(
+    context,
+    'projects_v2_item',
+    action,
+    project.owner,
+    about,
+    is_now,
+  )
+}
+
+/**
+ * Adds an issue or a pull request to a project. If it's there already, it stays
+ * where it is, and comes back from the archive.
+ *
+ * @param Context context
+ * @param Project project
+ * @param Issue issue: with its repository
+ * @returns Item
+ * @throws Invalid if it's a discussion
+ * @throws NotFound if the current user can't see it
+ */
+def add_issue(context, project, issue) {
+  projects.check(context, project, 'write')
+
+  if issue.kind == 'discussion' {
+    raise Invalid([
+      {
+        field: 'issue',
+        message: 'Only issues and pull requests can be added to projects.',
+      },
+    ])
+  }
+
+  if issue.repository.is_deleted() or
+      !access.can(context, issue.repository, 'read') {
+    raise NotFound('Issue not found.')
+  }
+
+  return db.write(context.db, @(conn) {
+    var known = conn.model(Item).find_by({
+      project_id: project.id,
+      issue_id: issue.id,
+    })
+
+    if known != nil {
+      if known.is_archived() {
+        var archived_at = known.archived_at
+
+        db.change(conn, known, { archived_at: nil, updated_at: db.now_ms() })
+        announce(context, project, known, 'restored', { archived_at })
+      }
+
+      return find(context, project, known.id)
+    }
+
+    return find(context, project, add_issue_now(context, project, issue).id)
+  })
+}
+
+/**
+ * Adds an issue that isn't in a project yet, without checking the permissions.
+ * Call this in `db.write()`.
+ *
+ * @param Context context
+ * @param Project project
+ * @param Issue issue
+ * @returns Item
+ * @throws Conflict if the project is full
+ */
+def add_issue_now(context, project, issue) {
+  var conn = context.db
+
+  _check_room(conn, project)
+
+  var now = db.now_ms()
+  var item = conn.model(Item).create({
+    project_id: project.id,
+    issue_id: issue.id,
+    creator_id: context.actor == nil ? nil : context.actor.id,
+    position: _last_position(conn, project),
+    created_at: now,
+    updated_at: now,
+  })
+
+  timeline.add(context, issue.id, 'added_to_project_v2', {
+    project: project.id,
+  })
+  _added(context, project, item)
+
+  return item
+}
+
+# What happens after an item is added.
+def _added(context, project, item) {
+  import .project_rules
+
+  item.values = {}
+  project_rules.on_added(context, project, item)
+  projects.touch(context.db, project)
+  announce(context, project, item, 'created')
+}
+
+def _read_draft(context, project, given, is_new) {
+  var checks = Checks(given)
+  var values = {}
+
+  if is_new or given.contains('title') {
+    values['title'] = checks.line(
+      'title',
+      'The title',
+      255,
+      'Enter a title for the draft.',
+    )
+  }
+
+  if given.contains('body') {
+    values['body'] = texts.read(checks, 'body', 'The text')
+  }
+
+  if given.contains('assignees') {
+    var names = given.assignees
+
+    if !is_list(names) or names.some(@(name) => !is_string(name)) {
+      checks.add('assignees', 'Choose people by their usernames.')
+    } else {
+      var people = names.length() > 10
+          ? []
+          : context.db.model(Account).where({
+              lower_name: names.map(@(name) => name.lower()),
+            }).all()
+
+      if names.length() > 10 {
+        checks.add('assignees', "A draft can't have more than 10 assignees.")
+      }
+
+      for name in names {
+        var person = people.find(@(each) => each.name.lower() == name.lower())
+
+        if person == nil or person.is_organization() {
+          checks.add('assignees', 'There is no user named ${name}.')
+        } else if projects.role_for(context, project, person) == nil {
+          checks.add('assignees', "${person.name} can't see this project.")
+        }
+      }
+
+      values['assignee_ids'] = people.map(@(person) => person.id)
+    }
+  }
+
+  checks.done()
+
+  return values
+}
+
+/**
+ * Adds a draft, an item that only the project has.
+ *
+ * @param Context context
+ * @param Project project
+ * @param dict given: `title`, and `body` and `assignees`, a list of usernames
+ * @returns Item
+ * @throws Invalid
+ */
+def add_draft(context, project, given: dict) {
+  projects.check(context, project, 'write')
+
+  var values = _read_draft(context, project, given, true)
+  var now = db.now_ms()
+
+  values['project_id'] = project.id
+  values['creator_id'] = context.actor.id
+  values['created_at'] = now
+  values['updated_at'] = now
+
+  return db.write(context.db, @(conn) {
+    _check_room(conn, project)
+    values['position'] = _last_position(conn, project)
+
+    var item = conn.model(Item).create(values)
+
+    _added(context, project, item)
+
+    return find(context, project, item.id)
+  })
+}
+
+/**
+ * Changes the title, the text or the assignees of a draft.
+ *
+ * @param Context context
+ * @param Project project
+ * @param Item item
+ * @param dict given: as in `add_draft()`
+ * @returns Item
+ * @throws Invalid
+ */
+def edit_draft(context, project, item, given: dict) {
+  projects.check(context, project, 'write')
+
+  if !item.is_draft() {
+    raise Invalid([
+      {
+        field: 'title',
+        message: 'Change the title of an issue or pull request where it is.',
+      },
+    ])
+  }
+
+  var values = _read_draft(context, project, given, false)
+  var changes = {}
+
+  for name in ['title', 'body'] {
+    if values.contains(name) and values[name] != getprop(item, name) {
+      changes[name] = { from: getprop(item, name) }
+    }
+  }
+
+  values['updated_at'] = db.now_ms()
+
+  return db.write(context.db, @(conn) {
+    db.change(conn, item, values)
+    projects.touch(conn, project)
+    announce(context, project, item, 'edited', { changes })
+
+    return find(context, project, item.id)
+  })
+}
+
+/**
+ * Turns a draft into an issue in a repository. The item keeps its place and its
+ * values.
+ *
+ * @param Context context
+ * @param Project project
+ * @param Item item
+ * @param Repository repository
+ * @returns Item
+ * @throws Invalid if it isn't a draft
+ */
+def convert(context, project, item, repository) {
+  projects.check(context, project, 'write')
+
+  if !item.is_draft() {
+    raise Invalid([
+      { field: 'repository', message: 'This is already an issue.' },
+    ])
+  }
+
+  var people = item.details.get('assignees', [])
+
+  return db.write(context.db, @(conn) {
+    var issue = issues.create(context, repository, {
+      title: item.title,
+      body: item.body == nil ? '' : item.body,
+      assignees: people.map(@(person) => person.name),
+    })
+
+    db.change(conn, item, {
+      issue_id: issue.id,
+      title: nil,
+      body: nil,
+      assignee_ids: nil,
+      updated_at: db.now_ms(),
+    })
+    timeline.add(context, issue.id, 'added_to_project_v2', {
+      project: project.id,
+    })
+    projects.touch(conn, project)
+    announce(context, project, item, 'converted')
+
+    return find(context, project, item.id)
+  })
+}
+
+/**
+ * Sets the values of custom fields of an item. `nil` clears a value.
+ *
+ * @param Context context
+ * @param Project project
+ * @param Item item: with its values
+ * @param list changes: each with `field`, a `Field`, and `value`
+ * @returns Item
+ * @throws Invalid
+ */
+def set_values(context, project, item, changes: list) {
+  projects.check(context, project, 'write')
+
+  var read = changes.map(@(change) {
+    if change.field.project_id != project.id {
+      raise NotFound('Field not found.')
+    }
+
+    return {
+      field: change.field,
+      value: project_fields.read_value(change.field, change.value),
+    }
+  })
+
+  return db.write(context.db, @(conn) {
+    for change in read {
+      put_value(context, project, item, change.field, change.value)
+    }
+
+    projects.touch(conn, project)
+
+    return item
+  })
+}
+
+/**
+ * Stores the value of a field, records a new status in the timeline of the issue,
+ * and announces it. Call this in `db.write()` after checking the value.
+ *
+ * @param Context context
+ * @param Project project
+ * @param Item item: with its values
+ * @param Field field
+ * @param ?string value
+ * @returns bool: whether the value changed
+ */
+def put_value(context, project, item, field, value: ?string) {
+  var before = item.value(field.id)
+
+  if before == value {
+    return false
+  }
+
+  if value == nil {
+    context.db.delete('project_values', {
+      item_id: item.id,
+      field_id: field.id,
+    })
+    item.values.remove(field.id)
+  } else {
+    db.put(
+      context.db,
+      'project_values',
+      { item_id: item.id, field_id: field.id },
+      { value },
+    )
+    item.values[field.id] = value
+  }
+
+  context.db.update(
+    'project_items',
+    { updated_at: db.now_ms() },
+    { id: item.id },
+  )
+
+  if field.id == project.status_field_id and !item.is_draft() {
+    var from = field.option(before)
+    var to = field.option(value)
+
+    timeline.add(context, item.issue_id, 'project_v2_item_status_changed', {
+      project: project.id,
+      from: from == nil ? nil : from.name,
+      to: to == nil ? nil : to.name,
+    })
+  }
+
+  announce(context, project, item, 'edited', {
+    changes: { field: field.id, from: before, to: value },
+  })
+
+  return true
+}
+
+/**
+ * Moves an item after another one, or to the top.
+ *
+ * @param Context context
+ * @param Project project
+ * @param Item item
+ * @param ?number after: the ID of the item before it, or `nil` for the top
+ * @returns Item
+ * @throws NotFound if the other item isn't in the project
+ */
+def move(context, project, item, after: ?number) {
+  projects.check(context, project, 'write')
+
+  if after == item.id {
+    return item
+  }
+
+  return db.write(context.db, @(conn) {
+    var before = _id_before(conn, project, item)
+    var key = _key_after(conn, project, item, after)
+
+    if key == nil or key.length() > positions.LONGEST {
+      _spread(conn, project)
+      key = _key_after(conn, project, item, after)
+    }
+
+    db.change(conn, item, { position: key, updated_at: db.now_ms() })
+    projects.touch(conn, project)
+    announce(context, project, item, 'reordered', {
+      changes: {
+        after: { from: before, to: after },
+      },
+    })
+
+    return item
+  })
+}
+
+# The ID of the item right before one, or `nil` if it's at the top.
+def _id_before(conn, project, item) {
+  return conn.fetch_value(
+    'select id from project_items where project_id = ? and id <> ? and ' +
+        '(position < ? or (position = ? and id < ?)) ' +
+        'order by position desc, id desc limit 1',
+    [project.id, item.id, item.position, item.position, item.id],
+  )
+}
+
+# A key for an item after another one, or `nil` if there's no room.
+def _key_after(conn, project, item, after) {
+  var low = nil
+
+  if after != nil {
+    low = conn.fetch_value(
+      'select position from project_items where id = ? and project_id = ?',
+      [after, project.id],
+    )
+
+    if low == nil {
+      raise NotFound('Item not found.')
+    }
+  }
+
+  var rows = conn.fetch_all(
+    'select id, position from project_items where project_id = ? and id <> ? ' +
+        (low == nil ? '' : 'and position >= ? ') +
+        'order by position, id limit 3',
+    low == nil ? [project.id, item.id] : [project.id, item.id, low],
+  )
+  var high = nil
+
+  for row in rows {
+    if row.id != after and (low == nil or row.position.compare(low) > 0) {
+      high = row.position
+
+      break
+    }
+
+    if row.id != after and row.position == low {
+      # Two items have the same key.
+      return nil
+    }
+  }
+
+  if low != nil and high != nil and low.compare(high) >= 0 {
+    return nil
+  }
+
+  return positions.between(low, high)
+}
+
+# Gives all items of a project new keys in their order.
+def _spread(conn, project) {
+  var rows = conn.fetch_all(
+    'select id from project_items where project_id = ? order by position, id',
+    [project.id],
+  )
+  var keys = positions.spread(rows.length())
+
+  for i, row in rows {
+    conn.update('project_items', { position: keys[i] }, { id: row.id })
+  }
+}
+
+/**
+ * Archives an item. It keeps its values, and can come back.
+ *
+ * @param Context context
+ * @param Project project
+ * @param Item item
+ */
+def archive(context, project, item) {
+  projects.check(context, project, 'write')
+
+  if item.is_archived() {
+    return
+  }
+
+  db.write(context.db, @(conn) {
+    archive_now(context, project, item)
+  })
+}
+
+/**
+ * Archives an item without checking the permissions, for rules.
+ *
+ * @param Context context
+ * @param Project project
+ * @param Item item
+ */
+def archive_now(context, project, item) {
+  var now = db.now_ms()
+
+  db.change(context.db, item, { archived_at: now, updated_at: now })
+  projects.touch(context.db, project)
+  announce(context, project, item, 'archived')
+}
+
+/**
+ * Brings an archived item back.
+ *
+ * @param Context context
+ * @param Project project
+ * @param Item item
+ * @throws Conflict if the project is full
+ */
+def restore(context, project, item) {
+  projects.check(context, project, 'write')
+
+  if !item.is_archived() {
+    return
+  }
+
+  var archived_at = item.archived_at
+
+  db.write(context.db, @(conn) {
+    db.change(conn, item, { archived_at: nil, updated_at: db.now_ms() })
+    projects.touch(conn, project)
+    announce(context, project, item, 'restored', { archived_at })
+  })
+}
+
+/**
+ * Removes an item from a project. Drafts are gone then. Issues stay where they are.
+ *
+ * @param Context context
+ * @param Project project
+ * @param Item item
+ */
+def remove(context, project, item) {
+  projects.check(context, project, 'write')
+  db.write(context.db, @(conn) {
+    announce(context, project, item, 'deleted', nil, true)
+    conn.delete('project_items', { id: item.id })
+
+    if !item.is_draft() {
+      timeline.add(context, item.issue_id, 'removed_from_project_v2', {
+        project: project.id,
+      })
+    }
+
+    projects.touch(conn, project)
+  })
+}
+
+/**
+ * Removes an issue from all projects, because it becomes a discussion.
+ *
+ * @param Context context
+ * @param Issue issue
+ */
+def forget_issue(context, issue) {
+  var items = _all(context).where({ issue_id: issue.id }).all()
+
+  if items.is_empty() {
+    return
+  }
+
+  for project in context.db.model(projects.Project).include('owner').where({
+    id: items.map(@(item) => item.project_id),
+  }).all() {
+    var item = items.find(@(each) => each.project_id == project.id)
+
+    announce(context, project, item, 'deleted', nil, true)
+    projects.touch(context.db, project)
+  }
+
+  context.db.delete('project_items', { issue_id: issue.id })
+}
+
+/**
+ * Copies the drafts of a project, with their values, to a new one.
+ *
+ * @param Context context
+ * @param Project from
+ * @param Project to
+ * @param dict fields: the new fields by the ID of the old ones
+ */
+def copy_drafts(context, from, to, fields: dict) {
+  var drafts = context.db
+      .model(Item)
+      .where({ project_id: from.id })
+      .where('issue_id is null and archived_at is null')
+      .all()
+      .sort(_by_position)
+
+  _add_values(context, drafts)
+
+  var keys = positions.spread(drafts.length())
+  var now = db.now_ms()
+
+  for i, draft in drafts {
+    var copy = context.db.model(Item).create({
+      project_id: to.id,
+      title: draft.title,
+      body: draft.body,
+      assignee_ids: draft.assignee_ids,
+      creator_id: context.actor.id,
+      position: keys[i],
+      created_at: now,
+      updated_at: now,
+    })
+
+    for field_id, value in draft.values {
+      var field = fields.get(field_id, nil)
+
+      if field != nil {
+        context.db.insert_many('project_values', [
+          { item_id: copy.id, field_id: field.id, value },
+        ])
+      }
+    }
+  }
+}
