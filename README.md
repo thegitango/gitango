@@ -6,10 +6,10 @@ Gitango is in development. You can host repositories, push and clone over HTTPS
 and SSH, browse and edit code in the browser, compare changes and publish
 releases. Every repository has a wiki. Organizations and teams share
 repositories. Issues have labels, milestones, templates, child issues and
-notifications. Pull requests have reviews, rules, conflict resolution and a
-merge queue. Workflows test and deploy your code on your own runners, with
-actions written in Zuri. Other tools can connect with webhooks, the REST API and
-OAuth.
+notifications, and discussions have answers and votes. Pull requests have
+reviews, rules, conflict resolution and a merge queue. Workflows test and deploy
+your code on your own runners, with actions written in Zuri. Other tools can
+connect with webhooks, the REST API and OAuth.
 
 ## Getting started
 
@@ -62,6 +62,7 @@ For users:
 * [Releases](docs/guide/releases.md)
 * [Wikis](docs/guide/wikis.md)
 * [Issues](docs/guide/issues.md)
+* [Discussions](docs/guide/discussions.md)
 * [Pull requests](docs/guide/pull-requests.md)
 * [Reviews](docs/guide/reviews.md)
 * [Rules](docs/guide/rules.md)

@@ -1,0 +1,947 @@
+/**
+ * @module app.domain.discussions
+ *
+ * Discussions: their categories, votes and answers, and turning issues into
+ * discussions and back.
+ *
+ * A discussion is an `Issue` of the kind `discussion`. Its title, text, comments,
+ * labels and state are in `app.domain.issues` and `app.domain.comments`.
+ */
+
+import sql.model { Definition, Model }
+
+import ..db
+import ..errors { Conflict, Forbidden, Invalid, NotFound }
+import .access
+import .blocks
+import .checks { Checks }
+import .issues
+import .notices
+import .timeline
+
+/**
+ * A category of a repository.
+ */
+class Category < Model {
+  var id
+  var repository_id
+  var name
+
+  # The name in addresses, such as `show-and-tell`.
+  var slug
+  var emoji
+  var description
+
+  # One of `FORMATS`.
+  var format = 'open'
+  var position = 0
+  var created_at
+
+  static define(model: Definition) {
+    model.table('discussion_categories')
+  }
+
+  /**
+   * Whether a comment can be marked as the answer.
+   *
+   * @returns bool
+   */
+  has_answers() {
+    return self.format == 'question'
+  }
+
+  /**
+   * Whether only people with maintain access can start a discussion.
+   *
+   * @returns bool
+   */
+  is_for_announcements() {
+    return self.format == 'announcement'
+  }
+}
+
+/**
+ * What a discussion has in addition to an issue.
+ */
+class Discussion < Model {
+  var id
+  var issue_id
+  var category_id
+
+  # The comment that answers it, and who chose it.
+  var answer_id
+  var answered_by
+  var answered_at
+  var votes = 0
+
+  /**
+   * @type ?Category
+   */
+  var category
+
+  static define(model: Definition) {
+    model.table('discussions')
+    model.belongs_to('category', Category)
+  }
+
+  /**
+   * @returns bool
+   */
+  is_answered() {
+    return self.answer_id != nil
+  }
+
+  /**
+   * Whether it's a question without an answer.
+   *
+   * @returns bool
+   */
+  needs_answer() {
+    return !self.is_answered() and
+        self.category != nil and
+        self.category.has_answers()
+  }
+}
+
+/**
+ * What a category is for, with a title and a description.
+ *
+ * @type dict
+ */
+var FORMATS = {
+  open: {
+    title: 'Open discussion',
+    about: 'For conversations that have no right or wrong answer',
+  },
+  question: {
+    title: 'Question and answer',
+    about: 'For questions, where one comment can be marked as the answer',
+  },
+  announcement: {
+    title: 'Announcement',
+    about: 'Only people with maintain access can start a discussion, and everyone can comment',
+  },
+}
+
+# The categories of a repository that turns on discussions.
+var _DEFAULTS = [
+  {
+    name: 'Announcements',
+    slug: 'announcements',
+    emoji: '📣',
+    description: 'News from the maintainers',
+    format: 'announcement',
+  },
+  {
+    name: 'General',
+    slug: 'general',
+    emoji: '💬',
+    description: 'Anything that has no category of its own',
+    format: 'open',
+  },
+  {
+    name: 'Ideas',
+    slug: 'ideas',
+    emoji: '💡',
+    description: 'Suggestions for new features',
+    format: 'open',
+  },
+  {
+    name: 'Q&A',
+    slug: 'q-a',
+    emoji: '🙏',
+    description: 'Ask the community for help',
+    format: 'question',
+  },
+  {
+    name: 'Show and tell',
+    slug: 'show-and-tell',
+    emoji: '🙌',
+    description: "Show something you've made",
+    format: 'open',
+  },
+]
+
+/**
+ * How many categories a repository can have.
+ *
+ * @type number
+ */
+var MOST_CATEGORIES = 25
+
+# The longest name and description of a category.
+var _LONGEST_NAME = 50
+var _LONGEST_ABOUT = 200
+
+# One or more emoji.
+var _EMOJI = '/^(?:\\p{Extended_Pictographic}|\\p{Regional_Indicator})' +
+    '[\\p{Extended_Pictographic}\\p{Regional_Indicator}\\p{Emoji_Modifier}\\x{FE0F}\\x{200D}]*$/'
+var _LONGEST_EMOJI = 10
+
+var _NO_CATEGORY = 'Select a category.'
+
+# The reason that a closed issue keeps after it was converted.
+var _AS_DISCUSSION = {
+  completed: 'resolved',
+  not_planned: 'outdated',
+  duplicate: 'duplicate',
+  reopened: 'reopened',
+}
+var _AS_ISSUE = {
+  resolved: 'completed',
+  outdated: 'not_planned',
+  duplicate: 'duplicate',
+  reopened: 'reopened',
+}
+
+/**
+ * Lists the categories of a repository in their order.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns list
+ */
+def categories(context, repository) {
+  return context.db
+      .model(Category)
+      .where({ repository_id: repository.id })
+      .order(['position', 'id'])
+      .all()
+}
+
+/**
+ * Finds a category by its name in addresses.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string slug
+ * @returns Category
+ * @throws NotFound
+ */
+def category_named(context, repository, slug: string) {
+  var found = _category_with(context, repository, slug)
+
+  if found == nil {
+    raise NotFound('Category not found.')
+  }
+
+  return found
+}
+
+/**
+ * The category that a form or a request selects.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param ?string slug
+ * @returns Category
+ * @throws Invalid
+ */
+def chosen_category(context, repository, slug: ?string) {
+  var found = _category_with(context, repository, slug)
+
+  if found == nil {
+    raise Invalid(_NO_CATEGORY, 'category')
+  }
+
+  return found
+}
+
+def _category_with(context, repository, slug) {
+  return slug == nil
+      ? nil
+      : context.db.model(Category).find_by({
+          repository_id: repository.id,
+          slug: slug.lower(),
+        })
+}
+
+/**
+ * The number of discussions in each category.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param ?string state: `open` or `closed`, or `nil` to count all of them
+ * @returns dict: the number by the ID of the category, without empty ones
+ */
+def counts(context, repository, state: ?string) {
+  var found = {}
+
+  for row in context.db.fetch_all(
+    'select category_id, count(*) as number from discussions ' +
+        'join issues on issues.id = issue_id ' +
+        "where repository_id = ? and kind = 'discussion' " +
+        (state == nil ? '' : 'and state = ? ') +
+        'and category_id is not null group by category_id',
+    [repository.id] + (state == nil ? [] : [state]),
+  ) {
+    found[row.category_id] = row.number
+  }
+
+  return found
+}
+
+/**
+ * Whether the current user can start discussions in a category, or move them
+ * there.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param Category category
+ * @returns bool
+ */
+def can_start(context, repository, category) {
+  return !category.is_for_announcements() or
+      access.includes(access.level_of(context, repository), 'maintain')
+}
+
+def _check_start(context, repository, category) {
+  if !can_start(context, repository, category) {
+    raise Forbidden(
+      'Only people with maintain access can start discussions in ${category.name}.',
+    )
+  }
+}
+
+/**
+ * Raises an error unless the current user can change the categories.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @throws Forbidden
+ */
+def check_categories(context, repository) {
+  issues.check_enabled(repository, 'discussion')
+  access.check(context, repository, 'maintain')
+
+  if repository.is_archived() {
+    raise Conflict('This repository is archived and read only.')
+  }
+}
+
+# Reads the fields of a category that are in `given`.
+def _read_category(given, is_new) {
+  var checks = Checks(given)
+  var values = {}
+
+  if is_new or given.contains('name') {
+    values['name'] = checks.line(
+      'name',
+      'The name',
+      _LONGEST_NAME,
+      'Enter a name.',
+    )
+  }
+
+  if is_new or given.contains('emoji') {
+    var emoji = checks.line(
+      'emoji',
+      'The emoji',
+      _LONGEST_EMOJI,
+      'Select an emoji.',
+    )
+
+    if emoji != nil and !emoji.match(_EMOJI) {
+      checks.add('emoji', 'Select an emoji.')
+    }
+
+    values['emoji'] = emoji
+  }
+
+  if is_new or given.contains('description') {
+    values['description'] = checks.line(
+      'description',
+      'The description',
+      _LONGEST_ABOUT,
+    )
+  }
+
+  if is_new or given.contains('format') {
+    values['format'] = given.get('format', 'open')
+
+    if !FORMATS.contains(values.format) {
+      checks.add('format', 'Select a format.')
+    }
+  }
+
+  checks.done()
+
+  return values
+}
+
+# The name in addresses for a name, such as `q-a` for `Q&A`.
+def _slug_for(conn, repository_id, name, own_id) {
+  var base = name
+      .lower()
+      .replace('/[^\\p{L}\\p{N}]+/', '-')
+      .replace('/^-+|-+$/', '')
+  var number = 1
+
+  if base.is_empty() {
+    base = 'category'
+  }
+
+  var taken = conn
+      .model(Category)
+      .where({ repository_id })
+      .all()
+      .filter(@(each) => each.id != own_id)
+      .map(@(each) => each.slug)
+  var slug = base
+
+  while taken.contains(slug) {
+    number++
+    slug = '${base}-${number}'
+  }
+
+  return slug
+}
+
+# Two categories with the same name can't be told apart.
+def _check_name(context, repository, name, own_id) {
+  if categories(
+    context,
+    repository,
+  ).some(@(each) => each.id != own_id and each.name.lower() == name.lower()) {
+    raise Invalid('There is already a category with this name.', 'name')
+  }
+}
+
+/**
+ * Creates a category.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param dict given: `name`, `emoji`, `description` and `format`, one of `FORMATS`
+ * @returns Category
+ * @throws Invalid
+ */
+def create_category(context, repository, given: dict) {
+  check_categories(context, repository)
+
+  var values = _read_category(given, true)
+
+  _check_name(context, repository, values.name, nil)
+
+  return db.write(context.db, @(conn) {
+    var known = categories(context, repository)
+
+    if known.length() >= MOST_CATEGORIES {
+      raise Conflict("You can't have more than ${MOST_CATEGORIES} categories.")
+    }
+
+    values.extend({
+      repository_id: repository.id,
+      slug: _slug_for(conn, repository.id, values.name),
+      position: known.is_empty() ? 0 : known.last().position + 1,
+      created_at: db.now_ms(),
+    })
+
+    return conn.model(Category).create(values)
+  })
+}
+
+/**
+ * Changes a category. Missing fields stay unchanged.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param Category category
+ * @param dict given: as in `create_category()`
+ * @throws Invalid
+ */
+def edit_category(context, repository, category, given: dict) {
+  check_categories(context, repository)
+
+  var values = _read_category(given, false)
+
+  if values.contains('name') and values.name != category.name {
+    _check_name(context, repository, values.name, category.id)
+  }
+
+  if values.is_empty() {
+    return
+  }
+
+  db.write(context.db, @(conn) {
+    if values.contains('name') and values.name != category.name {
+      values['slug'] = _slug_for(conn, repository.id, values.name, category.id)
+    }
+
+    db.change(conn, category, values)
+  })
+}
+
+/**
+ * Moves a category one place up or down.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param Category category
+ * @param bool is_up
+ */
+def move_category(context, repository, category, is_up: bool) {
+  check_categories(context, repository)
+  db.write(context.db, @(conn) {
+    var all = categories(context, repository)
+    var ids = all.map(@(each) => each.id)
+    var from = ids.index_of(category.id)
+    var to = from + (is_up ? -1 : 1)
+
+    if from < 0 or to < 0 or to >= ids.length() {
+      return
+    }
+
+    ids[from] = ids[to]
+    ids[to] = category.id
+
+    for position, id in ids {
+      conn.update('discussion_categories', { position }, { id })
+    }
+  })
+}
+
+/**
+ * Deletes a category. Its discussions move to another one.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param Category category
+ * @param ?Category target: needed if the category has discussions
+ * @throws Invalid
+ * @throws Conflict if it's the only one
+ */
+def delete_category(context, repository, category, target) {
+  check_categories(context, repository)
+  db.write(context.db, @(conn) {
+    if categories(context, repository).length() < 2 {
+      raise Conflict('A repository needs at least one category.')
+    }
+
+    if conn.count('discussions', { category_id: category.id }) > 0 {
+      if target == nil or target.id == category.id {
+        raise Invalid(
+          'Select a category for the discussions of ${category.name}.',
+          'target',
+        )
+      }
+
+      conn.update(
+        'discussions',
+        { category_id: target.id },
+        { category_id: category.id },
+      )
+    }
+
+    category.delete(conn)
+  })
+}
+
+/**
+ * Adds the first categories of a repository, unless it already has some. Call
+ * this in `db.write()` when discussions are turned on.
+ *
+ * @param Context context
+ * @param Repository repository
+ */
+def add_first(context, repository) {
+  if context.db.count('discussion_categories', {
+        repository_id: repository.id,
+      }) >
+      0 {
+    return
+  }
+
+  var now = db.now_ms()
+  var rows = []
+
+  for position, category in _DEFAULTS {
+    var row = category.clone()
+
+    row.extend({ repository_id: repository.id, position, created_at: now })
+    rows.append(row)
+  }
+
+  context.db.insert_many('discussion_categories', rows)
+}
+
+/**
+ * Sets the details of several discussions.
+ *
+ * @param Context context
+ * @param list issues: issues of other kinds are skipped
+ */
+def attach(context, issues: list) {
+  var by_id = {}
+
+  for issue in issues {
+    if issue.kind == 'discussion' {
+      by_id[issue.id] = issue
+    }
+  }
+
+  if by_id.is_empty() {
+    return
+  }
+
+  for found in context.db.model(Discussion).include('category').where({
+    issue_id: by_id.keys(),
+  }).all() {
+    by_id[found.issue_id].discussion = found
+  }
+}
+
+/**
+ * Finds a discussion by its number.
+ *
+ * @param Context context
+ * @param Repository repository: which the current user can see
+ * @param number number
+ * @returns Issue: with its labels and its `discussion`
+ * @throws NotFound
+ */
+def numbered(context, repository, number: number) {
+  catch {
+    return issues.numbered(context, repository, number, 'discussion')
+  } as problem {
+    if instance_of(problem, NotFound) {
+      raise NotFound('Discussion not found.')
+    }
+
+    raise problem
+  }
+}
+
+/**
+ * Starts a discussion.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param dict given: `title`, `body`, `category`, its name in addresses, and
+ *    `labels`, a list of names, which is ignored without triage access
+ * @returns Issue
+ * @throws Invalid
+ */
+def create(context, repository, given: dict) {
+  issues.check(context, repository, nil, 'comment')
+  issues.check_enabled(repository, 'discussion')
+
+  var category = _category_with(context, repository, given.get('category', nil))
+
+  if category == nil {
+    catch {
+      issues.read(given, true)
+    } as problem
+
+    # All mistakes are shown at once.
+    raise Invalid(
+      (problem == nil ? [] : problem.errors) +
+          [
+            { field: 'category', message: _NO_CATEGORY },
+          ],
+    )
+  }
+
+  _check_start(context, repository, category)
+
+  return issues.insert(context, repository, 'discussion', {
+    title: given.get('title', nil),
+    body: given.get('body', nil),
+    labels: given.get('labels', []),
+  }, @(conn, issue) => _add_details(conn, issue, category))
+}
+
+def _add_details(conn, issue, category) {
+  issue.discussion = conn.model(Discussion).create({
+    issue_id: issue.id,
+    category_id: category.id,
+  })
+  issue.discussion.category = category
+}
+
+/**
+ * Moves a discussion to another category.
+ *
+ * @param Context context
+ * @param Issue issue
+ * @param Category category
+ * @throws Forbidden
+ */
+def set_category(context, issue, category) {
+  issues.check(context, issue.repository, issue, 'triage')
+  _check_start(context, issue.repository, category)
+
+  var discussion = issue.discussion
+  var before = discussion.category
+
+  if before != nil and before.id == category.id {
+    return
+  }
+
+  db.write(context.db, @(conn) {
+    discussion.category = category
+    db.change(conn, discussion, { category_id: category.id })
+    issues.touch(conn, issue)
+    timeline.add(context, issue.id, 'category_changed', {
+      before: before == nil ? nil : before.name,
+      after: category.name,
+    })
+  })
+}
+
+/**
+ * Marks a comment as the answer.
+ *
+ * @param Context context
+ * @param Issue issue
+ * @param Comment comment
+ * @throws Conflict if the category isn't for questions
+ */
+def mark_answer(context, issue, comment) {
+  issues.check(context, issue.repository, issue, 'close')
+
+  var discussion = issue.discussion
+
+  if comment.issue_id != issue.id or comment.deleted_at != nil {
+    raise NotFound('Comment not found.')
+  }
+
+  if discussion.category == nil or !discussion.category.has_answers() {
+    raise Conflict(
+      'Only discussions in a category for questions can have an answer.',
+    )
+  }
+
+  if discussion.answer_id == comment.id {
+    return
+  }
+
+  db.write(context.db, @(conn) {
+    db.change(conn, discussion, {
+      answer_id: comment.id,
+      answered_by: context.actor.id,
+      answered_at: db.now_ms(),
+    })
+    issues.touch(conn, issue)
+    timeline.add(context, issue.id, 'answered', { comment: comment.id })
+    notices.send_later(context, 'answered', issue, { comment: comment.id })
+  })
+}
+
+/**
+ * Removes the mark from the answer. The comment stays.
+ *
+ * @param Context context
+ * @param Issue issue
+ */
+def unmark_answer(context, issue) {
+  issues.check(context, issue.repository, issue, 'close')
+
+  if !issue.discussion.is_answered() {
+    return
+  }
+
+  db.write(context.db, @(conn) {
+    forget_answer(context, issue)
+    issues.touch(conn, issue)
+  })
+}
+
+/**
+ * Removes the answer without checking permissions, such as when the comment is
+ * deleted. Call this in `db.write()`.
+ *
+ * @param Context context
+ * @param Issue issue
+ */
+def forget_answer(context, issue) {
+  var comment = issue.discussion.answer_id
+
+  db.change(context.db, issue.discussion, {
+    answer_id: nil,
+    answered_by: nil,
+    answered_at: nil,
+  })
+  timeline.add(context, issue.id, 'unanswered', { comment })
+}
+
+/**
+ * Votes for a discussion or one of its comments, or removes the vote.
+ *
+ * @param Context context
+ * @param Issue issue
+ * @param ?Comment comment: `nil` to vote for the discussion
+ * @param bool is_on
+ * @returns number: the new number of votes
+ */
+def vote(context, issue, comment, is_on: bool) {
+  issues.check(context, issue.repository, issue, 'comment')
+
+  if issue.kind != 'discussion' or
+      (comment != nil and comment.deleted_at != nil) {
+    raise NotFound('Comment not found.')
+  }
+
+  var subject = comment == nil ? issue : comment
+
+  if blocks.has_blocked(context, [subject.author_id], context.actor.id) {
+    raise Forbidden("You can't do this because you've been blocked.")
+  }
+
+  var key = subject.own_key()
+
+  key['account_id'] = context.actor.id
+
+  return db.write(context.db, @(conn) {
+    var has_changed = false
+
+    if is_on {
+      var row = key.clone()
+
+      row['created_at'] = db.now_ms()
+      has_changed = db.add_if_missing(conn, 'discussion_votes', row)
+    } else {
+      has_changed = conn.delete('discussion_votes', key) > 0
+    }
+
+    if has_changed {
+      conn.exec(
+        comment == nil
+            ? 'update discussions set votes = votes + ? where issue_id = ?'
+            : 'update comments set votes = votes + ? where id = ?',
+        [is_on ? 1 : -1, subject.id],
+      )
+    }
+
+    return comment == nil
+        ? conn.fetch_value('select votes from discussions where issue_id = ?', [
+            issue.id,
+          ])
+        : conn.fetch_value('select votes from comments where id = ?', [
+            comment.id,
+          ])
+  })
+}
+
+/**
+ * The discussions and comments that the current user has voted for.
+ *
+ * @param Context context
+ * @param string kind: `issue_id` or `comment_id`
+ * @param list ids
+ * @returns list: the IDs
+ */
+def voted(context, kind: string, ids: list) {
+  return context.actor == nil or ids.is_empty()
+      ? []
+      : context.db.fetch_column(
+          'select ${kind} from discussion_votes where account_id = ? ' +
+              'and ${kind} in (${", ".join(["?"] * ids.length())})',
+          [context.actor.id] + ids,
+        )
+}
+
+/**
+ * Finds a category in another repository for a discussion that moves there. Call
+ * this in `db.write()`.
+ *
+ * @param Context context
+ * @param Issue issue
+ * @param Repository target
+ */
+def prepare_move(context, issue, target) {
+  var discussion = issue.discussion
+  var all = categories(context, target)
+  var name = discussion.category == nil ? '' : discussion.category.name.lower()
+  var same = all.filter(@(each) => each.name.lower() == name)
+  var usual = all.filter(@(each) => each.format == 'open')
+  var chosen = (same + usual + all)[0]
+
+  discussion.category = chosen
+  db.change(context.db, discussion, { category_id: chosen.id })
+}
+
+/**
+ * Turns an issue into a discussion. The number, the comments, the labels and the
+ * subscribers stay, and the old address redirects. The assignees, the milestone,
+ * the due date and the links to other issues are removed, because discussions have
+ * none.
+ *
+ * @param Context context
+ * @param Issue issue
+ * @param Category category
+ * @throws Conflict for a pull request
+ */
+def from_issue(context, issue, category) {
+  issues.check(context, issue.repository, issue, 'moderate')
+
+  if issue.kind != 'issue' {
+    raise Conflict('Only issues can be converted to a discussion.')
+  }
+
+  issues.check_enabled(issue.repository, 'discussion')
+  _check_start(context, issue.repository, category)
+
+  db.write(context.db, @(conn) {
+    issues.announce(context, issue, 'deleted', nil, true)
+    conn.delete('issue_assignees', { issue_id: issue.id })
+    conn.delete('issue_links', { issue_id: issue.id })
+    conn.delete('issue_links', { target_id: issue.id })
+    issue.milestone = nil
+    issue.assignees = []
+    db.change(conn, issue, {
+      kind: 'discussion',
+      milestone_id: nil,
+      due_on: nil,
+      pinned_at: nil,
+      reason: issue.reason == nil ? nil : _AS_DISCUSSION[issue.reason],
+      updated_at: db.now_ms(),
+    })
+    _add_details(conn, issue, category)
+    timeline.add(context, issue.id, 'converted_to_discussion')
+    issues.announce(context, issue, 'created')
+  })
+}
+
+/**
+ * Turns a discussion into an issue. The number, the comments, the labels and the
+ * subscribers stay, and the old address redirects. Replies become comments, and the
+ * votes and the mark of the answer are removed.
+ *
+ * @param Context context
+ * @param Issue issue
+ */
+def to_issue(context, issue) {
+  issues.check(context, issue.repository, issue, 'moderate')
+  issues.check_enabled(issue.repository, 'issue')
+
+  db.write(context.db, @(conn) {
+    issues.announce(context, issue, 'deleted', nil, true)
+    conn.exec(
+      'delete from discussion_votes where issue_id = ? or comment_id in (' +
+          'select id from comments where issue_id = ?)',
+      [issue.id, issue.id],
+    )
+    conn.delete('discussions', { issue_id: issue.id })
+    conn.update(
+      'comments',
+      { parent_id: nil, votes: 0 },
+      { issue_id: issue.id },
+    )
+
+    # These only kept the place of a comment above its replies.
+    conn.exec(
+      'delete from comments where issue_id = ? and deleted_at is not null',
+      [issue.id],
+    )
+    issue.discussion = nil
+    db.change(conn, issue, {
+      kind: 'issue',
+      pinned_at: nil,
+      reason: issue.reason == nil ? nil : _AS_ISSUE[issue.reason],
+      updated_at: db.now_ms(),
+    })
+    timeline.add(context, issue.id, 'converted_to_issue')
+    issues.announce(context, issue, 'opened')
+  })
+}

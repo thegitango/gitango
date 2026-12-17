@@ -1,6 +1,7 @@
 # Issues
 
-Use issues to report bugs, plan features and discuss ideas.
+Use issues to report bugs and plan features. For questions and ideas, use
+[discussions](discussions.md).
 
 ## Open an issue
 

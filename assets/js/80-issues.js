@@ -58,7 +58,7 @@
 
       target.scrollIntoView();
     } else if (
-      document.querySelector('.timeline-gap') &&
+      document.querySelector('.timeline-gap, .replies-gap') &&
       !new URLSearchParams(location.search).has(found[1])
     ) {
       location.replace(`?${found[1]}=${found[2]}${location.hash}`);
@@ -92,20 +92,8 @@
 
   const closeMenu = (element) => element.closest('[popover]')?.hidePopover();
 
-  // Shows the form to edit a text in its place.
-  const edit = async (link) => {
-    const comment = link.closest('[data-comment]');
-    const shown = [
-      comment.querySelector('[data-text]'),
-      comment.querySelector('[data-reactions]'),
-    ].filter(Boolean);
-
-    closeMenu(link);
-
-    if (comment.querySelector('[data-edit-form]')) {
-      return;
-    }
-
+  // Shows the form of the page behind a link in the place of some elements.
+  const openForm = async (link, selector, shown) => {
     let form;
 
     try {
@@ -113,7 +101,7 @@
 
       form = new DOMParser()
         .parseFromString(page, 'text/html')
-        .querySelector('[data-edit-form]');
+        .querySelector(selector);
     } catch {}
 
     // The page with the form can say what's wrong.
@@ -140,6 +128,25 @@
         each.hidden = false;
       }
     });
+  };
+
+  // Shows the form to edit a text in its place.
+  const edit = async (link) => {
+    const comment = link.closest('[data-comment]');
+
+    closeMenu(link);
+
+    if (!comment.querySelector('[data-edit-form]')) {
+      await openForm(
+        link,
+        '[data-edit-form]',
+        [
+          comment.querySelector('[data-text]'),
+          comment.querySelector('.comment-end') ??
+            comment.querySelector('[data-reactions]'),
+        ].filter(Boolean),
+      );
+    }
   };
 
   // Adds a quote to the new comment: the selected text, or all of it.
@@ -173,22 +180,27 @@
   }
 
   document.addEventListener('click', (event) => {
-    const link = event.target.closest('[data-edit]');
+    const link = event.target.closest('[data-edit], [data-reply-here]');
     const button = event.target.closest('[data-quote]');
 
     if (link && !event.ctrlKey && !event.metaKey) {
       event.preventDefault();
-      edit(link);
+
+      if (link.matches('[data-edit]')) {
+        edit(link);
+      } else {
+        openForm(link, '[data-reply-form]', [link]);
+      }
     } else if (button) {
       quote(button).catch((error) => site.say(error.message));
     }
   });
 
-  // Reactions are sent without loading the page again.
+  // Reactions and votes are sent without loading the page again.
   document.addEventListener('submit', async (event) => {
     const form = event.target;
 
-    if (!form.matches('[data-reactions]') || !event.submitter) {
+    if (!form.matches('[data-reactions], [data-vote]') || !event.submitter) {
       return;
     }
 
@@ -196,7 +208,7 @@
 
     try {
       const { html } = await site.send(form.action, {
-        name: event.submitter.value,
+        [event.submitter.name]: event.submitter.value,
       });
       const holder = document.createElement('template');
 

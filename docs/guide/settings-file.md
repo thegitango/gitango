@@ -107,6 +107,7 @@ A fork also has the file, but it isn't applied there. To use it in the fork, go 
 | `description` | Text, up to 350 characters |
 | `website` | URL |
 | `features.issues` | `true` or `false` |
+| `features.discussions` | `true` or `false` |
 | `features.wiki` | `true` or `false` |
 | `features.template` | `true` if others can create repositories from this one |
 
@@ -115,6 +116,7 @@ description: Freight tracking for small carriers
 website: https://freight.example.com
 features:
   issues: true
+  discussions: true
   wiki: false
   template: false
 ```

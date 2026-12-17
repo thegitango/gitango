@@ -1,13 +1,13 @@
 # Notifications
 
-Gitango notifies you about issues, pull requests and releases that matter to you,
-on the website and by email.
+Gitango notifies you about issues, pull requests, discussions and releases that matter
+to you, on the website and by email.
 
 ## What you get
 
-You get notifications about an issue or pull request when you:
+You get notifications about an issue, pull request or discussion when you:
 
-* opened it or commented on it
+* started it or commented on it
 * are assigned to it
 * are mentioned, or a team you belong to is
 * are asked to review it, or a team you belong to is
@@ -21,8 +21,8 @@ You also get one if a run that you started fails, if you can approve a
 [deployment](deployments.md#protect-an-environment) that is waiting, or if you can
 apply changes of a [settings file](settings-file.md#who-can-apply-changes).
 
-Select **Unsubscribe** to stop the ones about an issue or pull request. You get
-notifications again if someone mentions or assigns you, or when you comment.
+Select **Unsubscribe** in the sidebar to stop the ones about a single conversation. You
+get notifications again if someone mentions or assigns you, or when you comment.
 
 ## Watch a repository
 
@@ -31,7 +31,7 @@ Use the **Watch** menu at the top of a repository:
 | Option | Notifications |
 | --- | --- |
 | Participating and mentions | Only conversations you take part in or are mentioned in |
-| All activity | All issues, pull requests and releases |
+| All activity | All issues, pull requests, discussions and releases |
 | Ignore | None, not even mentions |
 | Custom | The events you select, and conversations you take part in |
 
@@ -53,8 +53,8 @@ Select the bell at the top of the page. It has a dot when something is unread.
 | Saved | What you saved for later |
 | Done | What you marked as done |
 
-Each issue and pull request has one notification. A new comment marks it as unread
-and moves it back to the inbox. Opening the issue marks it as read.
+Each issue, pull request and discussion has one notification. A new comment marks it
+as unread and moves it back to the inbox. Opening the page marks it as read.
 
 Notifications that are done are deleted after 150 days without new activity,
 unless you saved them.
@@ -66,19 +66,19 @@ email:
 
 | Option | Emails |
 | --- | --- |
-| Issues and pull requests you take part in | When you opened it, commented, or were assigned, mentioned or asked for a review |
-| Repositories you watch | New issues, pull requests, comments and releases, and changes of the wiki if you selected them |
+| Issues, pull requests and discussions you take part in | When you opened it, commented, or were assigned, mentioned or asked for a review |
+| Repositories you watch | New issues, pull requests, discussions, comments and releases, and changes of the wiki if you selected them |
 | Your own activity | A copy of what you write yourself |
 | Workflow runs and approvals | A workflow run that you started fails, a deployment is waiting for your review, or a [settings file](settings-file.md#who-can-apply-changes) is waiting for you to apply it |
 
-Emails about the same issue belong to one conversation, so email apps show them
+Emails about the same page belong to one conversation, so email apps show them
 together. Each email has a link to unsubscribe.
 
 ### Reply by email
 
 If your server supports it, you can reply to a notification to add a comment. If
-the email is about a single comment on a line of code, your reply continues that
-conversation. The footer of the email says whether you can reply. The quoted text and your signature are
+the email is about a comment on a line of code or in a discussion, your reply continues
+that conversation. The footer of the email says whether you can reply. The quoted text and your signature are
 left out, and attachments aren't added.
 
 Don't forward these emails. The reply address belongs to your account.

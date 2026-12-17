@@ -1,14 +1,14 @@
 /**
  * @module app.domain.comments
  *
- * Comments on issues and pull requests.
+ * Comments on issues, pull requests and discussions.
  */
 
 import sql { Raw }
 import sql.model { Definition, Model }
 
 import ..db
-import ..errors { Forbidden, Invalid, NotFound }
+import ..errors { Conflict, Forbidden, Invalid, NotFound }
 import .accounts { Account }
 import .checks { Checks }
 import .collaborators { Collaborator }
@@ -33,8 +33,17 @@ class Comment < Model {
 
   # Why it's collapsed, one of `HIDDEN`.
   var hidden_as
+
+  # The comment that this one replies to, in a discussion.
+  var parent_id
+
+  # The number of votes, in a discussion.
+  var votes = 0
   var created_at
   var edited_at
+
+  # When it was deleted. Only comments with replies stay, without their text.
+  var deleted_at
 
   /**
    * `nil` if the account was deleted.
@@ -145,13 +154,110 @@ def find(context, repository, id: number) {
 
   if issue == nil or
       issue.repository_id != repository.id or
-      (issue.kind == 'issue' and !repository.has_issues) {
+      comment.deleted_at != nil or
+      !issues.is_enabled(repository, issue.kind) {
     raise NotFound('Comment not found.')
   }
 
   issue.repository = repository
 
   return { comment, issue }
+}
+
+/**
+ * Lists the comments of a discussion that aren't replies.
+ *
+ * @param Context context
+ * @param Issue issue
+ * @param string order: `newest`, or `top` for the ones with the most votes
+ * @param number page
+ * @param number size
+ * @returns dict: `records`, `page`, `pages` and `total`
+ */
+def first_ones(context, issue, order: string, page: number, size: number) {
+  return context.db
+      .model(Comment)
+      .include('author')
+      .where({ issue_id: issue.id, parent_id: nil })
+      .order(
+        order == 'top'
+            ? ['votes desc', 'created_at', 'id']
+            : ['created_at desc', 'id desc'],
+      )
+      .page(page, size)
+}
+
+/**
+ * Finds the replies to some comments.
+ *
+ * @param Context context
+ * @param list ids: the IDs of the comments
+ * @returns dict: a list for each ID, with the oldest reply first
+ */
+def replies_to(context, ids: list) {
+  var found = {}
+
+  for id in ids {
+    found[id] = []
+  }
+
+  if !ids.is_empty() {
+    for reply in context.db
+        .model(Comment)
+        .include('author')
+        .where({ parent_id: ids })
+        .order(['created_at', 'id'])
+        .all() {
+      found[reply.parent_id].append(reply)
+    }
+  }
+
+  return found
+}
+
+/**
+ * The number of replies to some comments.
+ *
+ * @param Context context
+ * @param list ids
+ * @returns dict: the number by the ID of the comment, without zeros
+ */
+def count_replies(context, ids: list) {
+  var found = {}
+
+  if !ids.is_empty() {
+    for row in context.db.fetch_all(
+      'select parent_id, count(*) as number from comments ' +
+          'where parent_id in (${", ".join(["?"] * ids.length())}) ' +
+          'group by parent_id',
+      ids,
+    ) {
+      found[row.parent_id] = row.number
+    }
+  }
+
+  return found
+}
+
+# The comment that a reply belongs to. Replies to a reply are added below it.
+def _above(context, issue, id) {
+  var found = issue.kind != 'discussion'
+      ? nil
+      : context.db.model(Comment).find_by({ id, issue_id: issue.id })
+
+  if found != nil and found.parent_id != nil {
+    found = context.db.model(Comment).find_by({ id: found.parent_id })
+  }
+
+  if found == nil {
+    raise NotFound('Comment not found.')
+  }
+
+  if found.deleted_at != nil {
+    raise Conflict("You can't reply to a deleted comment.")
+  }
+
+  return found
 }
 
 def _body_in(given) {
@@ -177,8 +283,9 @@ def _count(conn, issue, change) {
  *
  * @param Context context
  * @param Issue issue
- * @param dict given: `body`, `via`, by default `web`, and `then`, which is `close`
- *    or `reopen`, with the `reason`
+ * @param dict given: `body`, `via`, by default `web`, `reply_to`, the ID of the
+ *    comment it replies to in a discussion, and `then`, which is `close` or
+ *    `reopen`, with the `reason`
  * @returns Comment
  * @throws Invalid
  */
@@ -188,6 +295,9 @@ def add(context, issue, given: dict) {
   var body = _body_in(given)
   var next = given.get('then', nil)
   var reason = given.get('reason', nil)
+  var above = given.get('reply_to', nil) == nil
+      ? nil
+      : _above(context, issue, given.reply_to)
 
   if next != nil {
     issues.check(context, issue.repository, issue, 'close')
@@ -197,10 +307,7 @@ def add(context, issue, given: dict) {
     issues.check_reopen(context, issue)
   }
 
-  if reason != nil and !issues.REASONS.contains(reason) {
-    raise Invalid('Select a reason.', 'reason')
-  }
-
+  issues.check_reason(issue, reason)
   issues.take_from_limit(context)
 
   return db.write(context.db, @(conn) {
@@ -209,6 +316,7 @@ def add(context, issue, given: dict) {
       author_id: context.actor.id,
       body,
       via: given.get('via', 'web'),
+      parent_id: above == nil ? nil : above.id,
       created_at: db.now_ms(),
     })
 
@@ -246,7 +354,7 @@ def _announce(context, action, issue, comment, before) {
 
   events.announce(
     context,
-    'issue_comment',
+    issue.kind == 'discussion' ? 'discussion_comment' : 'issue_comment',
     action,
     issue.repository,
     details,
@@ -266,6 +374,11 @@ def rights_for(context, rights: dict, comment) {
   var is_own = context.actor != nil and
       comment.author_id == context.actor.id and
       !rights.is_blocked
+
+  # Reviews and their comments have the same rights, but are deleted completely.
+  if instance_of(comment, Comment) and comment.deleted_at != nil {
+    return { edit: false, delete: false, hide: false }
+  }
 
   # `close` is only set for people with triage access and for authors, and
   # `comment` for everyone who can take part.
@@ -380,6 +493,51 @@ def hide(context, issue, comment, reason: ?string) {
   db.change(context.db, comment, { hidden_as: reason })
 }
 
+# Removes a comment from a discussion. With replies, it stays as an empty one, so
+# the replies of other people aren't lost.
+def _remove_from(context, conn, issue, comment) {
+  import .discussions
+
+  if issue.discussion == nil {
+    discussions.attach(context, [issue])
+  }
+
+  if issue.discussion.answer_id == comment.id {
+    discussions.forget_answer(context, issue)
+  }
+
+  if conn.count('comments', { parent_id: comment.id }) > 0 {
+    for table in ['text_versions', 'reactions', 'discussion_votes'] {
+      conn.delete(table, { comment_id: comment.id })
+    }
+
+    conn.update(
+      'comments',
+      {
+        author_id: nil,
+        body: '',
+        votes: 0,
+        hidden_as: nil,
+        edited_at: nil,
+        deleted_at: db.now_ms(),
+      },
+      { id: comment.id },
+    )
+
+    return
+  }
+
+  comment.delete(conn)
+
+  # The last reply to a deleted comment was all that kept it.
+  if comment.parent_id != nil and
+      conn.count('comments', { parent_id: comment.parent_id }) == 0 {
+    conn.exec('delete from comments where id = ? and deleted_at is not null', [
+      comment.parent_id,
+    ])
+  }
+}
+
 /**
  * Deletes a comment.
  *
@@ -391,16 +549,21 @@ def delete(context, issue, comment) {
   check(context, issue, comment, 'delete')
   db.write(context.db, @(conn) {
     var is_own = comment.author_id == context.actor.id
+    var author = comment.author == nil ? nil : comment.author.name
 
     _announce(context, 'deleted', issue, comment)
-    comment.delete(conn)
+
+    if issue.kind == 'discussion' {
+      _remove_from(context, conn, issue, comment)
+    } else {
+      comment.delete(conn)
+    }
+
     _count(conn, issue, -1)
 
     # People can remove their own comments without a trace.
     if !is_own {
-      timeline.add(context, issue.id, 'comment_deleted', {
-        author: comment.author == nil ? nil : comment.author.name,
-      })
+      timeline.add(context, issue.id, 'comment_deleted', { author })
     }
   })
 }

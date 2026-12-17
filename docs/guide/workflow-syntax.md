@@ -66,6 +66,8 @@ commits) and `reopened` if you don't set `types`. Other events start for all typ
 | `repository_dispatch` | Another program sends an event through the API | `types` |
 | `issues` | An issue is opened or changed | `types` |
 | `issue_comment` | Someone comments on an issue or a pull request | `types` |
+| `discussion` | A [discussion](discussions.md) is started or changed | `types` |
+| `discussion_comment` | Someone comments on a discussion | `types` |
 | `label`, `milestone` | A label or milestone is created or changed | `types` |
 | `check_run`, `check_suite` | Checks of other programs are created or completed | `types` |
 | `status` | The status of a commit changes | |

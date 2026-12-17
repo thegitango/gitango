@@ -1,0 +1,856 @@
+/**
+ * @module app.api.discussions
+ *
+ * Endpoints for discussions, their comments and their categories.
+ */
+
+import ..db
+import ..domain.comments
+import ..domain.discussions
+import ..domain.issue_search
+import ..domain.issues
+import ..domain.repositories
+import ..domain.triage
+import ..domain.watches
+import ..errors { Invalid, NotFound }
+import ..words { either }
+import .discussion_records { of_comments, of_discussions }
+import .discussion_shapes { CATEGORY, DISCUSSION, DISCUSSION_COMMENT }
+import .endpoint { Endpoint }
+import .issue_comments { text_at }
+import .issue_shapes { ISSUE, SUBSCRIPTION }
+import .issues { SUBSCRIBE, give_issue, give_subscription, issue_in, lock_with }
+import .repositories { repository_in }
+
+var _HERE = '/repos/:owner/:repo/discussions'
+
+var _STATES = ['open', 'closed', 'all']
+var _SORTS = ['created', 'updated', 'comments', 'votes']
+var _DIRECTIONS = ['asc', 'desc']
+var _REASONS = issues.DISCUSSION_REASONS.keys()
+
+# The repository in the path, if discussions are turned on.
+def _home_in(call) {
+  var repository = repository_in(call)
+
+  issues.check_enabled(repository, 'discussion')
+
+  return repository
+}
+
+# The discussion in the path. The old number of a moved one works too.
+def _discussion_in(call) {
+  var context = call.context()
+  var repository = repository_in(call)
+  var number = call.id('number')
+  var issue = nil
+
+  catch {
+    issue = discussions.numbered(context, repository, number)
+  } as problem {
+    if !instance_of(problem, NotFound) {
+      raise problem
+    }
+
+    issue = issues.moved(context, repository, number)
+
+    if issue == nil or issue.kind != 'discussion' {
+      raise problem
+    }
+
+    issues.add_details(context, [issue])
+  }
+
+  issues.check_enabled(issue.repository, 'discussion')
+
+  return issue
+}
+
+# The comment in the path, with its discussion.
+def _comment_in(call) {
+  var context = call.context()
+  var found = comments.find(context, repository_in(call), call.id('id'))
+
+  if found.issue.kind != 'discussion' {
+    raise NotFound('Comment not found.')
+  }
+
+  issues.add_details(context, [found.issue])
+
+  return found
+}
+
+# Responds with a discussion in its current state.
+def _give(call, issue, status) {
+  var current = issues.with_ids(call.context(), [issue.id])[issue.id]
+
+  call.give(of_discussions(call, [current])[0], status)
+}
+
+def _give_comment(call, issue, comment, status) {
+  var context = call.context()
+  var current = context.db.model(comments.Comment).include('author').find_by({
+    id: comment.id,
+  })
+
+  call.give(of_comments(call, issue, [current])[0], status)
+}
+
+def _list(call) {
+  var repository = _home_in(call)
+  var state = call.choice('state', _STATES, 'open')
+  var answered = call.choice('answered', ['true', 'false'], '')
+  var terms = [
+    [
+      'sort',
+      '${call.choice("sort", _SORTS, "created")}-' +
+          call.choice('direction', _DIRECTIONS, 'desc'),
+    ],
+  ]
+
+  if state != 'all' {
+    terms.append(['state', state])
+  }
+
+  if !answered.is_empty() {
+    terms.append(['is', answered == 'true' ? 'answered' : 'unanswered'])
+  }
+
+  for name, term in { category: 'category', creator: 'author' } {
+    if !call.query(name).is_empty() {
+      terms.append([term, call.query(name)])
+    }
+  }
+
+  # A discussion needs all of them.
+  for name in call.query('labels').split(',') {
+    if !name.trim().is_empty() {
+      terms.append(['label', name.trim()])
+    }
+  }
+
+  var search = issue_search.parse(call.query('q'))
+
+  search.terms.extend(
+    terms.map(@(term) {
+      return { name: term[0], value: term[1], is_not: false }
+    }),
+  )
+
+  var list = issue_search.find(
+    call.context(),
+    repository,
+    search,
+    call.page(),
+    call.page_size(),
+    { is_for_discussions: true, since: call.moment('since') },
+  )
+
+  list['records'] = of_discussions(call, list.records)
+  call.give_page(list)
+}
+
+def _create(call) {
+  var given = {}
+
+  for name, value in call.given {
+    if value != nil {
+      given[name] = value
+    }
+  }
+
+  _give(call, discussions.create(call.context(), _home_in(call), given), 201)
+}
+
+def _check_state(given) {
+  var state = given.get('state', nil)
+  var reason = given.get('state_reason', nil)
+
+  if state != nil and !['open', 'closed'].contains(state) {
+    raise Invalid('state must be open or closed.', 'state')
+  }
+
+  if reason != nil and !_REASONS.contains(reason) {
+    raise Invalid('state_reason must be ${either(_REASONS)}.', 'state_reason')
+  }
+
+  if reason != nil and state == 'open' {
+    raise Invalid(
+      'state_reason can only be set to close a discussion.',
+      'state_reason',
+    )
+  }
+}
+
+# All changes are made together or not at all.
+def _edit(call) {
+  var context = call.context()
+  var issue = _discussion_in(call)
+  var given = call.given
+  var state = given.get('state', nil)
+  var reason = given.get('state_reason', nil)
+  var details = {}
+
+  _check_state(given)
+
+  if given.get('title', nil) != nil {
+    details['title'] = given.title
+  }
+
+  if given.contains('body') {
+    details['body'] = given.body
+  }
+
+  db.write(context.db, @(_conn) {
+    if !details.is_empty() {
+      issues.edit(context, issue, details)
+    }
+
+    if given.get('category', nil) != nil {
+      discussions.set_category(
+        context,
+        issue,
+        discussions.chosen_category(context, issue.repository, given.category),
+      )
+    }
+
+    if given.get('labels', nil) != nil {
+      triage.set_labels(context, issue, given.labels)
+    }
+
+    if state == 'open' {
+      issues.reopen(context, issue)
+    } else if state == 'closed' or (reason != nil and !issue.is_open()) {
+      issues.close(context, issue, reason)
+    }
+  })
+
+  _give(call, issue)
+}
+
+def _transfer(call) {
+  var context = call.context()
+  var issue = _discussion_in(call)
+  var parts = call.given.repository.split('/')
+
+  if parts.length() == 1 {
+    parts = [issue.repository.owner.name, parts[0]]
+  }
+
+  issues.transfer(
+    context,
+    issue,
+    repositories.named(context, parts[0], parts.last()),
+  )
+  _give(call, issue)
+}
+
+def _from_issue(call) {
+  var context = call.context()
+  var issue = issue_in(call)
+
+  issues.check_enabled(issue.repository, 'discussion')
+  discussions.from_issue(
+    context,
+    issue,
+    discussions.chosen_category(context, issue.repository, call.given.category),
+  )
+  _give(call, issue, 201)
+}
+
+def _to_issue(call) {
+  var issue = _discussion_in(call)
+
+  discussions.to_issue(call.context(), issue)
+  give_issue(call, issue, 201)
+}
+
+# Comments.
+
+def _list_comments(call) {
+  var issue = _discussion_in(call)
+  var list = comments.of(
+    call.context(),
+    issue,
+    call.page(),
+    call.page_size(),
+    call.moment('since'),
+  )
+
+  list['records'] = of_comments(call, issue, list.records)
+  call.give_page(list)
+}
+
+def _add_comment(call) {
+  var issue = _discussion_in(call)
+
+  _give_comment(
+    call,
+    issue,
+    comments.add(call.context(), issue, {
+      body: call.given.body,
+      reply_to: call.given.get('parent_id', nil),
+      via: 'api',
+    }),
+    201,
+  )
+}
+
+def _edit_comment(call) {
+  var context = call.context()
+  var given = call.given
+  var found = _comment_in(call)
+
+  if given.get('body', nil) == nil and !given.contains('reason') {
+    raise Invalid('body is required.', 'body')
+  }
+
+  db.write(context.db, @(_conn) {
+    if given.get('body', nil) != nil {
+      comments.edit(context, found.issue, found.comment, given)
+    }
+
+    if given.contains('reason') {
+      comments.hide(context, found.issue, found.comment, given.reason)
+    }
+  })
+
+  _give_comment(call, found.issue, found.comment)
+}
+
+def _mark_answer(call) {
+  var context = call.context()
+  var issue = _discussion_in(call)
+  var found = comments.find(context, issue.repository, call.given.comment_id)
+
+  discussions.mark_answer(context, issue, found.comment)
+  _give(call, issue)
+}
+
+# Categories.
+
+def _category_in(call, repository) {
+  return discussions.category_named(
+    call.context(),
+    repository,
+    call.param('slug'),
+  )
+}
+
+def _list_categories(call) {
+  var repository = _home_in(call)
+
+  call.give_part_of(
+    discussions
+        .categories(call.context(), repository)
+        .map(@(category) => { repository, category }),
+  )
+}
+
+def _create_category(call) {
+  var repository = _home_in(call)
+
+  call.give({
+    repository,
+    category: discussions.create_category(
+      call.context(),
+      repository,
+      call.given,
+    ),
+  })
+}
+
+def _edit_category(call) {
+  var repository = _home_in(call)
+  var category = _category_in(call, repository)
+
+  discussions.edit_category(call.context(), repository, category, call.given)
+  call.give({ repository, category })
+}
+
+def _delete_category(call) {
+  var context = call.context()
+  var repository = _home_in(call)
+  var other = call.given.get('move_to', nil)
+
+  discussions.delete_category(
+    context,
+    repository,
+    _category_in(call, repository),
+    other == nil
+        ? nil
+        : discussions.chosen_category(context, repository, other),
+  )
+  call.give_nothing()
+}
+
+# Notifications.
+
+def _give_subscription(call, issue) {
+  give_subscription(
+    call,
+    issue,
+    call.url(
+      '/repos/${issue.repository.path()}/discussions/${issue.number}/subscription',
+    ),
+  )
+}
+
+# Runs an action for the discussion or the comment in the path, and responds with
+# nothing.
+def _change(run) {
+  return @(call) {
+    run(call)
+    call.give_nothing()
+  }
+}
+
+def _vote(is_on) {
+  return _change(
+    @(call) => discussions.vote(
+      call.context(),
+      _discussion_in(call),
+      nil,
+      is_on,
+    ),
+  )
+}
+
+def _vote_for_comment(is_on) {
+  return _change(@(call) {
+    var found = _comment_in(call)
+
+    discussions.vote(call.context(), found.issue, found.comment, is_on)
+  })
+}
+
+def _text_of_discussion(call) {
+  var issue = _discussion_in(call)
+
+  return {
+    repository: issue.repository,
+    issue,
+    subject: issue,
+    kind: 'description',
+  }
+}
+
+def _text_of_comment(call) {
+  var found = _comment_in(call)
+
+  return {
+    repository: found.issue.repository,
+    issue: found.issue,
+    subject: found.comment,
+    kind: 'comment',
+  }
+}
+
+var _BODY = { type: 'string', about: 'Description in Markdown' }
+var _NEW_CATEGORY = {
+  name: { type: 'string', about: 'Name', needed: true },
+  emoji: { type: 'string', about: 'Emoji, such as 💬', needed: true },
+  description: { type: 'string', about: 'Description' },
+  format: {
+    type: 'string',
+    about: '${either(discussions.FORMATS.keys())}. Defaults to open. In question, a comment can be marked as the answer. In announcement, only people with maintain access can start a discussion.',
+  },
+}
+var _OTHER_CATEGORY = {
+  name: { type: 'string', about: 'Name. The slug changes with it.' },
+  emoji: { type: 'string', about: 'Emoji, such as 💬' },
+  description: { type: 'string', about: 'Description, or null to remove it' },
+  format: { type: 'string', about: either(discussions.FORMATS.keys()) },
+}
+
+/**
+ * @type list
+ */
+var ENDPOINTS = [
+      Endpoint('GET', _HERE, {
+        about: 'List the discussions of a repository',
+        is_open: true,
+        query: {
+          q: 'Search, such as category:ideas dark theme. It has the same filters as the website.',
+          state: 'open, closed or all. Defaults to open.',
+          category: 'Slug or name of a category',
+          answered: 'true for discussions with an answer, false for questions without one',
+          creator: 'Username of the author',
+          labels: 'Names separated by commas. A discussion needs all of them.',
+          sort: '${either(_SORTS)}. Defaults to created.',
+          direction: 'asc or desc. Defaults to desc.',
+          since: 'Only discussions that were changed after this date and time',
+        },
+        gives: DISCUSSION,
+        is_list: true,
+        is_paged: true,
+        run: _list,
+      }),
+
+      Endpoint('POST', _HERE, {
+        about: 'Start a discussion. Labels are ignored without triage access.',
+        scope: 'repo:write',
+        takes: {
+          title: { type: 'string', about: 'Title', needed: true },
+          body: _BODY,
+          category: {
+            type: 'string',
+            about: 'Slug of a category, such as general. In a category for announcements, the token also needs the repo:admin permission.',
+            needed: true,
+          },
+          labels: { type: 'string[]', about: 'Names of labels' },
+        },
+        gives: DISCUSSION,
+        status: 201,
+        run: _create,
+      }),
+
+      Endpoint('GET', '${_HERE}/:number', {
+        about: 'Get a discussion',
+        is_open: true,
+        gives: DISCUSSION,
+        run: @(call) => _give(call, _discussion_in(call)),
+      }),
+
+      Endpoint('PATCH', '${_HERE}/:number', {
+        about: 'Update, close or reopen a discussion',
+        scope: 'repo:write',
+        takes: {
+          title: { type: 'string', about: 'Title' },
+          body: _BODY,
+          category: { type: 'string', about: 'Slug of another category' },
+          labels: {
+            type: 'string[]',
+            about: 'Names of all labels of the discussion. Others are removed.',
+          },
+          state: { type: 'string', about: 'open or closed' },
+          state_reason: {
+            type: 'string',
+            about: '${either(_REASONS)} to close it. Defaults to resolved.',
+          },
+        },
+        gives: DISCUSSION,
+        run: _edit,
+      }),
+
+      Endpoint('DELETE', '${_HERE}/:number', {
+        about: 'Delete a discussion with its comments',
+        scope: 'repo:admin',
+        status: 204,
+        run: _change(
+          @(call) => issues.delete(call.context(), _discussion_in(call)),
+        ),
+      }),
+
+      Endpoint('POST', '${_HERE}/:number/transfer', {
+        about: 'Move a discussion to another repository of the same owner',
+        scope: 'repo:write',
+        takes: {
+          repository: {
+            type: 'string',
+            about: 'New repository, such as ada/engine',
+            needed: true,
+          },
+        },
+        gives: DISCUSSION,
+        run: _transfer,
+      }),
+
+      Endpoint('POST', '${_HERE}/:number/convert', {
+        about: 'Convert a discussion to an issue. It keeps its number and its comments. Votes and the mark of the answer are removed.',
+        scope: 'repo:write',
+        gives: ISSUE,
+        status: 201,
+        run: _to_issue,
+      }),
+
+      Endpoint('POST', '/repos/:owner/:repo/issues/:number/convert', {
+        about: 'Convert an issue to a discussion. It keeps its number and its comments. Assignees, the milestone, the due date and links to other issues are removed.',
+        scope: 'repo:write',
+        takes: {
+          category: {
+            type: 'string',
+            about: 'Slug of a category, such as ideas',
+            needed: true,
+          },
+        },
+        gives: DISCUSSION,
+        status: 201,
+        run: _from_issue,
+      }),
+
+      Endpoint('PUT', '${_HERE}/:number/lock', {
+        about: 'Lock a discussion. Only people with write access can comment then.',
+        scope: 'repo:write',
+        takes: {
+          lock_reason: {
+            type: 'string',
+            about: 'off-topic, too heated, resolved or spam',
+          },
+        },
+        status: 204,
+        run: @(call) => lock_with(call, _discussion_in(call)),
+      }),
+
+      Endpoint('DELETE', '${_HERE}/:number/lock', {
+        about: 'Unlock a discussion',
+        scope: 'repo:write',
+        status: 204,
+        run: _change(
+          @(call) => issues.unlock(call.context(), _discussion_in(call)),
+        ),
+      }),
+
+      Endpoint('PUT', '${_HERE}/:number/pin', {
+        about: 'Pin a discussion above the list of discussions',
+        scope: 'repo:write',
+        status: 204,
+        run: _change(
+          @(call) => issues.pin(call.context(), _discussion_in(call)),
+        ),
+      }),
+
+      Endpoint('DELETE', '${_HERE}/:number/pin', {
+        about: 'Unpin a discussion',
+        scope: 'repo:write',
+        status: 204,
+        run: _change(
+          @(call) => issues.unpin(call.context(), _discussion_in(call)),
+        ),
+      }),
+
+      Endpoint('PUT', '${_HERE}/:number/vote', {
+        about: 'Vote for a discussion',
+        scope: 'repo:write',
+        status: 204,
+        run: _vote(true),
+      }),
+
+      Endpoint('DELETE', '${_HERE}/:number/vote', {
+        about: 'Remove your vote for a discussion',
+        scope: 'repo:write',
+        status: 204,
+        run: _vote(false),
+      }),
+
+      Endpoint('PUT', '${_HERE}/:number/answer', {
+        about: 'Mark a comment as the answer to a question',
+        scope: 'repo:write',
+        takes: {
+          comment_id: {
+            type: 'integer',
+            about: 'ID of a comment or reply',
+            needed: true,
+          },
+        },
+        gives: DISCUSSION,
+        run: _mark_answer,
+      }),
+
+      Endpoint('DELETE', '${_HERE}/:number/answer', {
+        about: 'Remove the mark from the answer. The comment stays.',
+        scope: 'repo:write',
+        status: 204,
+        run: _change(
+          @(call) => discussions.unmark_answer(
+            call.context(),
+            _discussion_in(call),
+          ),
+        ),
+      }),
+
+      Endpoint('GET', '${_HERE}/:number/subscription', {
+        about: 'Check if you get notifications about a discussion',
+        scope: 'repo:read',
+        gives: SUBSCRIPTION,
+        run: @(call) => _give_subscription(call, _discussion_in(call)),
+      }),
+
+      Endpoint('PUT', '${_HERE}/:number/subscription', {
+        about: 'Turn notifications about a discussion on or off',
+        scope: 'repo:read',
+        takes: SUBSCRIBE,
+        gives: SUBSCRIPTION,
+        run: @(call) {
+          var issue = _discussion_in(call)
+
+          watches.set_subscription(
+            call.context(),
+            issue,
+            call.given.get('ignored', false) != true,
+          )
+          _give_subscription(call, issue)
+        },
+      }),
+
+      Endpoint('DELETE', '${_HERE}/:number/subscription', {
+        about: 'Turn notifications about a discussion off until you take part or are mentioned again',
+        scope: 'repo:read',
+        status: 204,
+        run: _change(
+          @(call) => watches.set_subscription(
+            call.context(),
+            _discussion_in(call),
+            false,
+          ),
+        ),
+      }),
+
+      Endpoint('GET', '${_HERE}/:number/comments', {
+        about: 'List the comments on a discussion and the replies to them, with the oldest first',
+        is_open: true,
+        query: {
+          since: 'Only comments that were added or changed after this date and time',
+        },
+        gives: DISCUSSION_COMMENT,
+        is_list: true,
+        is_paged: true,
+        run: _list_comments,
+      }),
+
+      Endpoint('POST', '${_HERE}/:number/comments', {
+        about: 'Comment on a discussion, or reply to a comment',
+        scope: 'repo:write',
+        takes: {
+          body: { type: 'string', about: 'Text in Markdown', needed: true },
+          parent_id: {
+            type: 'integer',
+            about: 'ID of the comment to reply to. With the ID of a reply, the new one is added below it.',
+          },
+        },
+        gives: DISCUSSION_COMMENT,
+        status: 201,
+        run: _add_comment,
+      }),
+
+      Endpoint('GET', '${_HERE}/comments/:id', {
+        about: 'Get a comment on a discussion',
+        is_open: true,
+        gives: DISCUSSION_COMMENT,
+        run: @(call) {
+          var found = _comment_in(call)
+
+          _give_comment(call, found.issue, found.comment)
+        },
+      }),
+
+      Endpoint('PATCH', '${_HERE}/comments/:id', {
+        about: 'Edit or hide a comment on a discussion',
+        scope: 'repo:write',
+        takes: {
+          body: { type: 'string', about: 'Text in Markdown' },
+          hidden_reason: {
+            type: 'string',
+            about: '${either(comments.HIDDEN.keys())} to hide the comment, or null to show it again',
+            known_as: 'reason',
+          },
+        },
+        gives: DISCUSSION_COMMENT,
+        run: _edit_comment,
+      }),
+
+      Endpoint('DELETE', '${_HERE}/comments/:id', {
+        about: 'Delete a comment on a discussion. Replies to it stay.',
+        scope: 'repo:write',
+        status: 204,
+        run: _change(@(call) {
+          var found = _comment_in(call)
+
+          comments.delete(call.context(), found.issue, found.comment)
+        }),
+      }),
+
+      Endpoint('PUT', '${_HERE}/comments/:id/vote', {
+        about: 'Vote for a comment on a discussion',
+        scope: 'repo:write',
+        status: 204,
+        run: _vote_for_comment(true),
+      }),
+
+      Endpoint('DELETE', '${_HERE}/comments/:id/vote', {
+        about: 'Remove your vote for a comment on a discussion',
+        scope: 'repo:write',
+        status: 204,
+        run: _vote_for_comment(false),
+      }),
+
+      Endpoint('GET', '${_HERE}/categories', {
+        about: 'List the categories for discussions',
+        is_open: true,
+        gives: CATEGORY,
+        is_list: true,
+        is_paged: true,
+        run: _list_categories,
+      }),
+
+      Endpoint('POST', '${_HERE}/categories', {
+        about: 'Create a category',
+        scope: 'repo:admin',
+        takes: _NEW_CATEGORY,
+        gives: CATEGORY,
+        status: 201,
+        run: _create_category,
+      }),
+
+      Endpoint('GET', '${_HERE}/categories/:slug', {
+        about: 'Get a category',
+        is_open: true,
+        gives: CATEGORY,
+        run: @(call) {
+          var repository = _home_in(call)
+
+          call.give({ repository, category: _category_in(call, repository) })
+        },
+      }),
+
+      Endpoint('PATCH', '${_HERE}/categories/:slug', {
+        about: 'Change a category',
+        scope: 'repo:admin',
+        takes: _OTHER_CATEGORY,
+        gives: CATEGORY,
+        run: _edit_category,
+      }),
+
+      Endpoint('DELETE', '${_HERE}/categories/:slug', {
+        about: 'Delete a category',
+        scope: 'repo:admin',
+        takes: {
+          move_to: {
+            type: 'string',
+            about: 'Slug of the category that its discussions move to. Required if it has any.',
+          },
+        },
+        status: 204,
+        run: _delete_category,
+      }),
+
+      Endpoint('POST', '${_HERE}/categories/:slug/move', {
+        about: 'Move a category up or down in the list',
+        scope: 'repo:admin',
+        takes: {
+          direction: { type: 'string', about: 'up or down', needed: true },
+        },
+        status: 204,
+        run: _change(@(call) {
+          var repository = _home_in(call)
+          var category = _category_in(call, repository)
+
+          if !['up', 'down'].contains(call.given.direction) {
+            raise Invalid('direction must be up or down.', 'direction')
+          }
+
+          discussions.move_category(
+            call.context(),
+            repository,
+            category,
+            call.given.direction == 'up',
+          )
+        }),
+      }),
+    ] +
+    text_at('${_HERE}/:number', 'a discussion', _text_of_discussion) +
+    text_at(
+      '${_HERE}/comments/:id',
+      'a comment on a discussion',
+      _text_of_comment,
+    )

@@ -1,0 +1,907 @@
+import compress.zip { ZipArchive }
+import json
+import test { * }
+
+import ..app.domain.blocks
+import ..app.domain.collaborators
+import ..app.domain.comments
+import ..app.domain.discussions
+import ..app.domain.exports
+import ..app.domain.issue_links
+import ..app.domain.issue_search
+import ..app.domain.issues
+import ..app.domain.milestones
+import ..app.domain.reactions
+import ..app.domain.references
+import ..app.domain.repositories
+import ..app.domain.suggestions
+import ..app.domain.timeline
+import ..app.domain.triage
+import ..app.domain.watches
+import ..app.storage
+import ..app.errors { Conflict, Forbidden, Invalid, NotFound, SignInNeeded }
+import ._support.databases { TestDatabase, empty, label, servers }
+import ._support.people { make, problems_of, sent_mail, visitor, with_mail }
+import ._support.work { finish_jobs }
+
+for each in servers() {
+  var server = each
+
+  describe('Discussions on ${label(server)}', @{
+    var database = nil
+    var conn = nil
+    var settings = nil
+
+    # A context for each user, by username, and one without a user.
+    var by = nil
+    var as_visitor = nil
+    var engine = nil
+
+    before_all(@{
+      database = TestDatabase(server)
+      conn = database.open()
+      settings = with_mail(database, {
+        url: 'https://git.example.com',
+        'mail.reply_address': 'reply@example.com',
+        'mail.inbox_url': 'imap://reply:secret@127.0.0.1:1/INBOX',
+      })
+    })
+
+    after_all(@{
+      if conn != nil {
+        conn.close()
+      }
+
+      database.remove()
+    })
+
+    # Ada owns the repository, Max can maintain, Ben can write, Cy can triage, and
+    # Dee can only read.
+    before_each(@{
+      empty(conn, ['mails', 'jobs', 'rate_limits', 'held_names', 'accounts'])
+
+      as_visitor = visitor(conn, settings)
+      by = {}
+
+      for name in ['ada', 'max', 'ben', 'cy', 'dee'] {
+        by[name] = as_visitor.acting(make(as_visitor, name))
+      }
+
+      engine = repositories.create(by.ada, {
+        name: 'engine',
+        visibility: 'public',
+      })
+      repositories.edit(by.ada, engine, { has_discussions: true })
+      collaborators.put(by.ada, engine, by.max.actor, 'maintain', by.ada.actor)
+      collaborators.put(by.ada, engine, by.ben.actor, 'write', by.ada.actor)
+      collaborators.put(by.ada, engine, by.cy.actor, 'triage', by.ada.actor)
+      conn.delete('watches')
+      forget()
+    })
+
+    # Deletes the queued jobs and emails.
+    def forget() {
+      conn.delete('jobs')
+      conn.delete('mails')
+    }
+
+    def start(name, title, more) {
+      var given = { title, category: 'general' }
+
+      if more != nil {
+        given.extend(more)
+      }
+
+      return discussions.create(by[name], engine, given)
+    }
+
+    def again(issue) {
+      return issues.numbered(as_visitor, engine, issue.number)
+    }
+
+    def say(name, issue, body, reply_to) {
+      return comments.add(by[name], issue, {
+        body,
+        reply_to: reply_to == nil ? nil : reply_to.id,
+      })
+    }
+
+    # The kinds of the events in a timeline.
+    def events(issue) {
+      return timeline
+          .read(by.ada, issue.id, 0, 100)
+          .filter(@(entry) => instance_of(entry, timeline.Event))
+          .map(@(event) => event.kind)
+    }
+
+    # Sends everything and returns the recipients of the emails, by name.
+    def told() {
+      finish_jobs(conn, settings)
+
+      var found = sent_mail(conn)
+          .map(@(message) => message.recipient.split('@')[0])
+
+      conn.delete('mails')
+
+      return found.sort()
+    }
+
+    def find(text) {
+      return issue_search
+          .find(by.ada, engine, issue_search.parse(text), 1, 30)
+          .records
+          .map(@(issue) => issue.title)
+    }
+
+    def names() {
+      return discussions
+          .categories(by.ada, engine)
+          .map(@(category) => category.name)
+    }
+
+    def named(slug) {
+      return discussions.category_named(by.ada, engine, slug)
+    }
+
+    # A file of the latest export of Ada's data.
+    def exported(name) {
+      var archive = ZipArchive(
+        storage
+            .open(settings)
+            .path_of(exports.download(by.ada, by.ada.actor).storage_key),
+      )
+          .read()
+
+      return json.decode(
+        archive.files
+            .find(@(each) => name.ends_with(each.name))
+            .data
+            .to_string(),
+      )
+    }
+
+    describe('turned on for a repository', @{
+      it('start with five categories', @{
+        expect(
+          names(),
+        ).to_be(['Announcements', 'General', 'Ideas', 'Q&A', 'Show and tell'])
+        expect(named('q-a').has_answers()).to_be_true()
+        expect(named('announcements').is_for_announcements()).to_be_true()
+      })
+
+      it('keep their categories when they were turned off', @{
+        discussions.delete_category(by.ada, engine, named('ideas'))
+        repositories.edit(by.ada, engine, { has_discussions: false })
+
+        expect(@{
+          start('ada', 'Hi')
+        }).to_raise_instance_of(NotFound)
+
+        repositories.edit(by.ada, engine, { has_discussions: true })
+
+        expect(names()).to_have_length(4)
+      })
+
+      it('are turned off in new repositories', @{
+        var other = repositories.create(by.ada, { name: 'other' })
+
+        expect(other.has_discussions).to_be_false()
+        expect(@{
+          discussions.create(by.ada, other, {
+            title: 'Hi',
+            category: 'general',
+          })
+        }).to_raise_instance_of(NotFound)
+      })
+
+      it('can only be turned on by administrators', @{
+        expect(@{
+          repositories.edit(by.max, engine, { has_discussions: false })
+        }).to_raise_instance_of(Forbidden)
+      })
+    })
+
+    describe('when someone starts one', @{
+      it('shares the numbers with issues', @{
+        var issue = issues.create(by.ada, engine, { title: 'Crash' })
+        var found = start('dee', ' Which version? ', { body: 'I use 1.2.' })
+
+        expect([issue.number, found.number]).to_be([1, 2])
+        expect(found.title).to_be('Which version?')
+        expect(found.kind).to_be('discussion')
+        expect(found.path()).to_be('/ada/engine/discussions/2')
+
+        var shown = again(found)
+
+        expect(shown.discussion.category.name).to_be('General')
+        expect(shown.discussion.votes).to_be(0)
+        expect(shown.discussion.is_answered()).to_be_false()
+      })
+
+      it('needs a title and a category', @{
+        expect(
+          problems_of(@{
+            discussions.create(by.dee, engine, { title: ' ' })
+          }),
+        ).to_be({ title: 'Enter a title.', category: 'Select a category.' })
+        expect(
+          problems_of(@{
+            start('dee', 'Hi', { category: 'missing' })
+          }),
+        ).to_be({ category: 'Select a category.' })
+      })
+
+      it('needs an account', @{
+        expect(@{
+          discussions.create(as_visitor, engine, {
+            title: 'Hi',
+            category: 'general',
+          })
+        }).to_raise_instance_of(SignInNeeded)
+      })
+
+      it('needs maintain access for an announcement', @{
+        for name in ['dee', 'ben'] {
+          expect(@{
+            start(name, 'Version 2 is out', { category: 'announcements' })
+          }).to_raise_instance_of(Forbidden)
+        }
+
+        var found = start('max', 'Version 2 is out', {
+          category: 'announcements',
+        })
+
+        # Everyone can answer it.
+        say('dee', found, 'Great!')
+
+        expect(again(found).comments).to_be(1)
+      })
+
+      it('ignores labels chosen without triage access', @{
+        var labels = {
+          labels: ['bug'],
+        }
+
+        expect(again(start('dee', 'One', labels)).labels).to_be_empty()
+        expect(again(start('cy', 'Two', labels)).labels).to_have_length(1)
+      })
+    })
+
+    describe('with comments', @{
+      it('has one level of replies', @{
+        var talk = start('dee', 'Which version?')
+        var first = say('ben', talk, 'The latest one')
+        var second = say('cy', talk, 'Any')
+        var reply = say('dee', talk, 'Thanks', first)
+        var deeper = say('ben', talk, "You're welcome", reply)
+
+        expect(again(talk).comments).to_be(4)
+        expect([reply.parent_id, deeper.parent_id]).to_be([first.id, first.id])
+
+        var found = timeline.read(by.ada, talk.id, 0, 100)
+
+        expect(found.map(@(comment) => comment.body))
+            .to_be(['The latest one', 'Any'])
+        expect(timeline.count(by.ada, talk.id)).to_be(2)
+
+        var replies = comments.replies_to(by.ada, [first.id, second.id])
+
+        expect(replies[first.id].map(@(comment) => comment.body))
+            .to_be(['Thanks', "You're welcome"])
+        expect(replies[second.id]).to_be_empty()
+      })
+
+      it('only has replies in discussions', @{
+        var issue = issues.create(by.ada, engine, { title: 'Crash' })
+        var talk = start('dee', 'Which version?')
+        var comment = say('ada', issue, 'Hm')
+
+        for place in [issue, talk] {
+          expect(@{
+            say('ada', place, 'Reply', comment)
+          }).to_raise_instance_of(NotFound)
+        }
+      })
+
+      it('keeps the replies to a deleted comment', @{
+        var talk = start('dee', 'Which version?')
+        var first = say('ben', talk, 'My password is 1234')
+        var reply = say('cy', talk, 'Remove that', first)
+
+        reactions.add(by.cy, engine, talk, first, 'eyes')
+        discussions.vote(by.cy, talk, first, true)
+        comments.edit(by.ben, talk, first, { body: 'My password is 12345' })
+        comments.delete(by.ben, talk, first)
+
+        var kept = conn.model(comments.Comment).find_by({ id: first.id })
+
+        expect([kept.body, kept.author_id, kept.votes]).to_be(['', nil, 0])
+        expect(kept.deleted_at).not.to_be_nil()
+        expect(conn.count('text_versions')).to_be(0)
+        expect(conn.count('reactions')).to_be(0)
+        expect(conn.count('discussion_votes')).to_be(0)
+        expect(again(talk).comments).to_be(1)
+        expect(@{
+          say('dee', talk, 'Hm', first)
+        }).to_raise_instance_of(Conflict)
+        expect(@{
+          comments.find(by.ada, engine, first.id)
+        }).to_raise_instance_of(NotFound)
+
+        # Without its last reply, nothing is left to show.
+        comments.delete(by.cy, talk, reply)
+
+        expect(conn.count('comments')).to_be(0)
+        expect(again(talk).comments).to_be(0)
+      })
+
+      it('sorts them by votes and by time', @{
+        var talk = start('dee', 'Which version?')
+        var first = say('ben', talk, 'one')
+        var second = say('ben', talk, 'two')
+        var third = say('ben', talk, 'three')
+        var order = @(name) => comments
+            .first_ones(by.ada, talk, name, 1, 10)
+            .records
+            .map(@(comment) => comment.body)
+
+        discussions.vote(by.cy, talk, third, true)
+        discussions.vote(by.dee, talk, third, true)
+        discussions.vote(by.dee, talk, second, true)
+        say('ben', talk, 'below', first)
+
+        expect(order('top')).to_be(['three', 'two', 'one'])
+        expect(order('newest')).to_be(['three', 'two', 'one'])
+        expect(comments.first_ones(by.ada, talk, 'top', 2, 2).records[0].body)
+            .to_be('one')
+      })
+    })
+
+    describe('with votes', @{
+      it('counts everyone once', @{
+        var talk = start('dee', 'A dark theme')
+
+        expect(discussions.vote(by.cy, talk, nil, true)).to_be(1)
+        expect(discussions.vote(by.cy, talk, nil, true)).to_be(1)
+        expect(discussions.vote(by.ben, talk, nil, true)).to_be(2)
+        expect(discussions.voted(by.cy, 'issue_id', [talk.id])).to_be([talk.id])
+        expect(discussions.voted(by.ada, 'issue_id', [talk.id])).to_be_empty()
+        expect(discussions.voted(as_visitor, 'issue_id', [talk.id]))
+            .to_be_empty()
+        expect(discussions.vote(by.cy, talk, nil, false)).to_be(1)
+        expect(discussions.vote(by.cy, talk, nil, false)).to_be(1)
+        expect(again(talk).discussion.votes).to_be(1)
+      })
+
+      it('is only for people who can comment', @{
+        var talk = start('dee', 'A dark theme')
+
+        expect(@{
+          discussions.vote(as_visitor, talk, nil, true)
+        }).to_raise_instance_of(SignInNeeded)
+
+        issues.lock(by.ada, talk)
+
+        expect(@{
+          discussions.vote(by.cy, talk, nil, true)
+        }).to_raise_instance_of(Forbidden)
+
+        issues.unlock(by.ada, talk)
+        blocks.add(by.dee, by.dee.actor, by.cy.actor)
+
+        # Someone with more than read access can't be kept out of a repository.
+        discussions.vote(by.ben, talk, nil, true)
+
+        expect(@{
+          discussions.vote(by.cy, talk, nil, true)
+        }).to_raise_instance_of(Forbidden)
+      })
+
+      it("doesn't count votes for issues", @{
+        var issue = issues.create(by.ada, engine, { title: 'Crash' })
+
+        expect(@{
+          discussions.vote(by.ada, issue, nil, true)
+        }).to_raise_instance_of(NotFound)
+      })
+    })
+
+    describe('with a question', @{
+      it('has one answer', @{
+        var talk = start('dee', 'Which version?', { category: 'q-a' })
+        var first = say('ben', talk, 'Any')
+        var second = say('cy', talk, 'The latest', first)
+
+        expect(again(talk).discussion.needs_answer()).to_be_true()
+        discussions.mark_answer(by.dee, talk, first)
+        discussions.mark_answer(by.cy, talk, second)
+
+        var found = again(talk).discussion
+
+        expect(found.answer_id).to_be(second.id)
+        expect(found.answered_by).to_be(by.cy.actor.id)
+        expect(found.needs_answer()).to_be_false()
+
+        discussions.unmark_answer(by.dee, again(talk))
+
+        expect(again(talk).discussion.is_answered()).to_be_false()
+        expect(events(talk)).to_be(['answered', 'answered', 'unanswered'])
+      })
+
+      it('lets the author and people with triage access choose it', @{
+        var talk = start('ben', 'Which version?', { category: 'q-a' })
+        var comment = say('dee', talk, 'Mine')
+
+        expect(@{
+          discussions.mark_answer(by.dee, talk, comment)
+        }).to_raise_instance_of(Forbidden)
+
+        discussions.mark_answer(by.ben, talk, comment)
+
+        expect(again(talk).discussion.answer_id).to_be(comment.id)
+      })
+
+      it('needs a category for questions and a comment of its own', @{
+        var talk = start('dee', 'Hello')
+        var question = start('dee', 'Which version?', { category: 'q-a' })
+        var comment = say('ben', talk, 'Hi')
+
+        expect(@{
+          discussions.mark_answer(by.dee, talk, comment)
+        }).to_raise_instance_of(Conflict)
+        expect(@{
+          discussions.mark_answer(by.dee, question, comment)
+        }).to_raise_instance_of(NotFound)
+      })
+
+      it('has no answer after the comment is deleted', @{
+        var talk = start('dee', 'Which version?', { category: 'q-a' })
+        var comment = say('ben', talk, 'Any')
+
+        discussions.mark_answer(by.dee, talk, comment)
+        comments.delete(
+          by.ben,
+          comments.find(by.ben, engine, comment.id).issue,
+          comment,
+        )
+
+        var found = again(talk).discussion
+
+        expect([found.answer_id, found.answered_by, found.answered_at])
+            .to_be([nil, nil, nil])
+        expect(events(talk)).to_be(['answered', 'unanswered'])
+      })
+    })
+
+    describe('with categories', @{
+      it('can be moved to another one', @{
+        var talk = start('dee', 'Which version?')
+
+        expect(@{
+          discussions.set_category(by.dee, talk, named('ideas'))
+        }).to_raise_instance_of(Forbidden)
+        expect(@{
+          discussions.set_category(by.cy, talk, named('announcements'))
+        }).to_raise_instance_of(Forbidden)
+
+        discussions.set_category(by.cy, talk, named('ideas'))
+        discussions.set_category(by.cy, talk, named('ideas'))
+
+        expect(again(talk).discussion.category.name).to_be('Ideas')
+        expect(events(talk)).to_be(['category_changed'])
+      })
+
+      it('are changed by people with maintain access', @{
+        expect(@{
+          discussions.create_category(by.ben, engine, {
+            name: 'Jobs',
+            emoji: '💼',
+          })
+        }).to_raise_instance_of(Forbidden)
+
+        var made = discussions.create_category(by.max, engine, {
+          name: 'Jobs & gigs',
+          emoji: '💼',
+          description: 'Paid work',
+          format: 'announcement',
+        })
+
+        expect([made.slug, made.position]).to_be(['jobs-gigs', 5])
+
+        discussions.edit_category(by.max, engine, made, {
+          name: 'Jobs',
+          format: 'open',
+        })
+
+        var found = named('jobs')
+
+        expect([found.name, found.emoji, found.description, found.format])
+            .to_be(['Jobs', '💼', 'Paid work', 'open'])
+      })
+
+      it('need a name, an emoji and a format', @{
+        var make = @(given) => problems_of(@{
+          discussions.create_category(by.ada, engine, given)
+        })
+
+        expect(make({ name: '', emoji: 'x', format: 'poll' })).to_be({
+          name: 'Enter a name.',
+          emoji: 'Select an emoji.',
+          format: 'Select a format.',
+        })
+        expect(make({ name: 'general', emoji: '💬' }))
+            .to_be({ name: 'There is already a category with this name.' })
+      })
+
+      it('have different names in addresses', @{
+        var slugs = ['Q A', 'Q-A', '???', '日本語'].map(
+          @(name) => discussions.create_category(by.ada, engine, {
+            name,
+            emoji: '💬',
+          }).slug,
+        )
+
+        expect(slugs).to_be(['q-a-2', 'q-a-3', 'category', '日本語'])
+      })
+
+      it('can be put in another order', @{
+        discussions.move_category(by.max, engine, named('ideas'), true)
+        discussions.move_category(by.max, engine, named('announcements'), false)
+        discussions.move_category(by.max, engine, named('show-and-tell'), false)
+
+        expect(
+          names(),
+        ).to_be(['Ideas', 'Announcements', 'General', 'Q&A', 'Show and tell'])
+      })
+
+      it('pass on their discussions when they are deleted', @{
+        var talk = start('dee', 'Which version?')
+
+        expect(
+          problems_of(@{
+            discussions.delete_category(by.max, engine, named('general'))
+          }),
+        ).to_be({ target: 'Select a category for the discussions of General.' })
+
+        discussions.delete_category(
+          by.max,
+          engine,
+          named('general'),
+          named('ideas'),
+        )
+
+        expect(again(talk).discussion.category.name).to_be('Ideas')
+
+        for slug in ['announcements', 'q-a', 'show-and-tell'] {
+          discussions.delete_category(by.max, engine, named(slug))
+        }
+
+        expect(@{
+          discussions.delete_category(by.max, engine, named('ideas'))
+        }).to_raise_instance_of(Conflict)
+      })
+
+      it('count their open discussions', @{
+        start('dee', 'One')
+        start('dee', 'Two', { category: 'q-a' })
+        issues.close(by.ada, start('dee', 'Three'))
+
+        var counts = discussions.counts(by.ada, engine, 'open')
+
+        expect(counts[named('general').id]).to_be(1)
+        expect(counts[named('q-a').id]).to_be(1)
+        expect(counts.length()).to_be(2)
+      })
+    })
+
+    describe('like an issue', @{
+      it('can be closed for a reason and opened again', @{
+        var talk = start('dee', 'Which version?')
+
+        expect(@{
+          issues.close(by.dee, talk, 'completed')
+        }).to_raise_instance_of(Invalid)
+
+        issues.close(by.dee, talk)
+
+        expect([talk.state, talk.reason]).to_be(['closed', 'resolved'])
+
+        issues.close(by.dee, talk, 'outdated')
+
+        expect(talk.reason).to_be('outdated')
+
+        issues.reopen(by.dee, talk)
+
+        expect([talk.state, talk.reason]).to_be(['open', 'reopened'])
+      })
+
+      it('has its own pins', @{
+        for number in 1..4 {
+          issues.pin(
+            by.cy,
+            issues.create(by.ada, engine, { title: 'Issue ${number}' }),
+          )
+          issues.pin(by.cy, start('dee', 'Talk ${number}'))
+        }
+
+        expect(
+          issues
+              .pinned(by.ada, engine, 'discussion')
+              .map(@(issue) => issue.title),
+        )
+            .to_be(['Talk 1', 'Talk 2', 'Talk 3'])
+
+        catch {
+          issues.pin(by.cy, start('dee', 'Talk 4'))
+        } as problem
+
+        expect(problem.message)
+            .to_be('You can pin up to 3 discussions. Unpin another one first.')
+      })
+
+      it("doesn't count as an open issue", @{
+        start('dee', 'One')
+        issues.create(by.ada, engine, { title: 'Two' })
+
+        expect(issues.open_counts(by.ada, [engine])).to_be([1])
+        expect(issues.count_open(by.ada, engine, 'issue')).to_be(1)
+        expect(issues.count_open(by.ada, engine, 'discussion')).to_be(1)
+      })
+
+      it('can be deleted', @{
+        var talk = start('dee', 'One', { category: 'q-a' })
+        var comment = say('ben', talk, 'Two')
+
+        say('cy', talk, 'Three', comment)
+        discussions.mark_answer(by.ada, talk, comment)
+        issues.delete(by.ada, talk)
+
+        for table in ['issues', 'comments', 'discussions'] {
+          expect(conn.count(table)).to_be(0)
+        }
+      })
+
+      it('moves to another repository of the owner', @{
+        var other = repositories.create(by.ada, {
+          name: 'other',
+          visibility: 'public',
+        })
+        var talk = start('dee', 'One', { category: 'ideas' })
+
+        # The other one has no discussions yet.
+        expect(issues.possible_homes(by.ada, talk)).to_be_empty()
+
+        repositories.edit(by.ada, other, { has_discussions: true })
+        issues.transfer(by.ada, again(talk), other)
+
+        var moved = issues.moved(by.ada, engine, talk.number)
+
+        issues.add_details(by.ada, [moved])
+
+        expect(moved.path()).to_be('/ada/other/discussions/1')
+        expect(moved.discussion.category.name).to_be('Ideas')
+        expect(moved.discussion.category.repository_id).to_be(other.id)
+      })
+    })
+
+    describe('made from an issue', @{
+      it('keeps the number, the comments and the labels', @{
+        var later = milestones.create(by.ada, engine, { title: 'Later' })
+        var issue = issues.create(by.ada, engine, {
+          title: 'A dark theme',
+          labels: ['enhancement'],
+          assignees: ['ben'],
+          milestone: later.number,
+          due_on: '2027-01-31',
+        })
+        var other = issues.create(by.ada, engine, { title: 'Other' })
+
+        issue_links.add_child(by.ada, issue, other)
+        comments.add(by.dee, issue, { body: 'Please' })
+        issues.close(by.ada, issue, 'not_planned')
+        issue = again(issue)
+
+        expect(@{
+          discussions.from_issue(by.cy, issue, named('ideas'))
+        }).to_raise_instance_of(Forbidden)
+
+        discussions.from_issue(by.ben, issue, named('ideas'))
+
+        var talk = again(issue)
+
+        expect(talk.path()).to_be('/ada/engine/discussions/1')
+        expect([talk.state, talk.reason]).to_be(['closed', 'outdated'])
+        expect(talk.comments).to_be(1)
+        expect(talk.labels.map(@(label) => label.name)).to_be(['enhancement'])
+        expect(talk.assignees).to_be_empty()
+        expect([talk.milestone_id, talk.due_on]).to_be([nil, nil])
+        expect(talk.discussion.category.name).to_be('Ideas')
+        expect(conn.count('issue_links')).to_be(0)
+        expect(events(talk).last()).to_be('converted_to_discussion')
+      })
+
+      it('can become an issue again', @{
+        var talk = start('dee', 'A dark theme', { category: 'q-a' })
+        var first = say('ben', talk, 'Yes')
+        var second = say('cy', talk, 'No')
+
+        say('dee', talk, 'Why?', first)
+        say('dee', talk, 'Why not?', second)
+        discussions.vote(by.cy, talk, nil, true)
+        discussions.vote(by.cy, talk, first, true)
+        discussions.mark_answer(by.dee, talk, first)
+        comments.delete(by.cy, talk, second)
+        issues.close(by.dee, talk)
+        discussions.to_issue(by.ben, again(talk))
+
+        var issue = again(talk)
+
+        expect(issue.path()).to_be('/ada/engine/issues/1')
+        expect([issue.state, issue.reason]).to_be(['closed', 'completed'])
+        expect(issue.discussion).to_be_nil()
+        expect(
+          timeline
+              .read(by.ada, issue.id, 0, 100)
+              .filter(@(entry) => instance_of(entry, comments.Comment))
+              .map(@(comment) => comment.body),
+        )
+            .to_be(['Yes', 'Why?', 'Why not?'])
+        expect(issue.comments).to_be(3)
+
+        for table in ['discussions', 'discussion_votes'] {
+          expect(conn.count(table)).to_be(0)
+        }
+
+        # A comment above others isn't special anymore.
+        comments.delete(by.ben, issue, first)
+
+        expect(again(issue).comments).to_be(2)
+      })
+
+      it('needs both to be turned on', @{
+        var issue = issues.create(by.ada, engine, { title: 'One' })
+        var talk = start('dee', 'Two')
+
+        repositories.edit(by.ada, engine, { has_issues: false })
+
+        expect(@{
+          discussions.to_issue(by.ada, again(talk))
+        }).to_raise_instance_of(NotFound)
+
+        repositories.edit(by.ada, engine, {
+          has_issues: true,
+          has_discussions: false,
+        })
+
+        expect(@{
+          discussions.from_issue(by.ada, again(issue), named('ideas'))
+        }).to_raise_instance_of(NotFound)
+      })
+    })
+
+    describe('in a search', @{
+      it('are only found when asked for', @{
+        issues.create(by.ada, engine, { title: 'An issue' })
+        start('dee', 'A talk')
+
+        expect(find('')).to_be(['An issue'])
+        expect(find('-is:issue')).to_be_empty()
+        expect(find('is:discussion')).to_be(['A talk'])
+        expect(find('is:discussion talk')).to_be(['A talk'])
+        expect(find('is:discussion issue')).to_be_empty()
+      })
+
+      it('are found by category, answer and votes', @{
+        var first = start('dee', 'One', { category: 'q-a' })
+        var second = start('dee', 'Two', { category: 'q-a' })
+        var third = start('cy', 'Three', { category: 'show-and-tell' })
+
+        discussions.mark_answer(by.dee, first, say('ben', first, 'Yes'))
+        discussions.vote(by.ben, third, nil, true)
+        discussions.vote(by.cy, third, nil, true)
+        discussions.vote(by.ben, second, nil, true)
+
+        expect(find('is:answered')).to_be(['One'])
+        expect(find('is:unanswered')).to_be(['Two'])
+        expect(find('is:discussion category:"Show and tell"')).to_be(['Three'])
+        expect(find('is:discussion -category:q-a')).to_be(['Three'])
+        expect(find('is:discussion sort:votes')).to_be(['Three', 'Two', 'One'])
+        expect(find('is:discussion sort:votes-asc'))
+            .to_be(['One', 'Two', 'Three'])
+        expect(find('is:discussion author:cy')).to_be(['Three'])
+      })
+
+      it('are found in all repositories that have them', @{
+        start('dee', 'One')
+
+        var everywhere = @{
+          return issue_search
+              .find(by.cy, nil, issue_search.parse('is:discussion'), 1, 30)
+              .total
+        }
+
+        expect(everywhere()).to_be(1)
+
+        repositories.edit(by.ada, engine, { has_discussions: false })
+
+        expect(everywhere()).to_be(0)
+      })
+    })
+
+    it('are linked and suggested like issues', @{
+      var talk = start('dee', 'Which version?')
+      var links = references.links_in(by.ada, engine, [
+        'See #1 and https://git.example.com/ada/engine/discussions/1',
+      ])
+
+      expect(links.marked('See #1', @(link) => link))
+          .to_contain('href="/ada/engine/discussions/1"')
+      expect(
+        links.address(
+          'https://git.example.com/ada/engine/discussions/1#comment-3',
+        ),
+      )
+          .to_contain('href="/ada/engine/discussions/1#comment-3"')
+      expect(
+        suggestions
+            .issues_like(by.ada, engine, 'version')
+            .map(@(issue) => issue.number),
+      )
+          .to_be([talk.number])
+
+      repositories.edit(by.ada, engine, { has_discussions: false })
+
+      expect(suggestions.issues_like(by.ada, engine, 'version')).to_be_empty()
+    })
+
+    it('tell the people who want to know', @{
+      watches.set(by.max, engine, 'all')
+      watches.set(by.ben, engine, 'custom', ['discussions'])
+      watches.set(by.ada, engine, 'custom', ['issues'])
+
+      var talk = start('dee', 'Which version?', {
+        body: '@cy knows',
+        category: 'q-a',
+      })
+
+      expect(told()).to_be(['ben', 'cy', 'max'])
+
+      watches.set(by.max, engine, 'participating')
+      watches.set(by.ben, engine, 'participating')
+
+      var comment = say('cy', talk, 'The latest')
+
+      expect(told()).to_be(['dee'])
+
+      discussions.mark_answer(by.dee, talk, comment)
+      finish_jobs(conn, settings)
+
+      var mails = sent_mail(conn)
+
+      expect(mails.map(@(mail) => mail.recipient)).to_be(['cy@example.com'])
+      expect(mails[0].body_text)
+          .to_contain('marked the comment by cy as the answer to #1.')
+      expect(mails[0].body_text).to_contain('The latest')
+    })
+
+    it('are part of an export', @{
+      var talk = start('dee', 'Which version?', { category: 'q-a' })
+      var comment = say('ben', talk, 'Any')
+
+      say('dee', talk, 'Thanks', comment)
+      discussions.mark_answer(by.dee, talk, comment)
+      discussions.vote(by.cy, talk, nil, true)
+
+      exports.request(by.ada, by.ada.actor)
+      finish_jobs(conn, settings)
+
+      var found = exported('issues/engine.json').discussions[0]
+      var shown = found.comments[0]
+
+      expect([found.title, found.category, found.votes])
+          .to_be(['Which version?', 'Q&A', 1])
+      expect([shown.body, shown.is_answer]).to_be(['Any', true])
+      expect(shown.replies.map(@(reply) => reply.body)).to_be(['Thanks'])
+    })
+  })
+}

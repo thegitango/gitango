@@ -131,6 +131,8 @@ payload if the order matters.
 | `pull_request_review_thread` | `resolved`, `unresolved` |
 | `issues` | `opened`, `closed`, `reopened`, `edited`, `deleted`, `transferred`, `labeled`, `unlabeled`, `assigned`, `unassigned`, `milestoned`, `demilestoned`, `locked`, `unlocked`, `pinned`, `unpinned` |
 | `issue_comment` | `created`, `edited`, `deleted`. Also sent for comments on pull requests. |
+| `discussion` | `created`, `closed`, `reopened`, `edited`, `deleted`, `transferred`, `category_changed`, `answered`, `unanswered`, `labeled`, `unlabeled`, `locked`, `unlocked`, `pinned`, `unpinned` |
+| `discussion_comment` | `created`, `edited`, `deleted` |
 | `sub_issues` | `sub_issue_added`, `sub_issue_removed`, `parent_issue_added`, `parent_issue_removed` |
 | `issue_dependencies` | `blocked_by_added`, `blocked_by_removed`, `blocking_added`, `blocking_removed` |
 | `commit_comment` | `created` |
