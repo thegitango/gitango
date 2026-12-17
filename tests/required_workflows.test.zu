@@ -1,0 +1,544 @@
+import test { * }
+
+import ..app.domain.auto_merge
+import ..app.domain.collaborators
+import ..app.domain.merge_queue
+import ..app.domain.merging
+import ..app.domain.organizations
+import ..app.domain.pulls
+import ..app.domain.pushes
+import ..app.domain.repositories
+import ..app.domain.required_workflows
+import ..app.domain.rulesets
+import ..app.domain.run_contexts
+import ..app.domain.run_controls
+import ..app.domain.workflow_runs
+import ..app.domain.workflow_triggers
+import ..app.domain.workflows
+import ..app.errors { Conflict, Forbidden }
+import ..app.git.store
+import ._support.actions { JOB, Workbench }
+import ._support.databases { label, servers }
+import ._support.people { problems_of }
+
+# A workflow with one job.
+def on(events, name) {
+  return 'name: ${name == nil ? "Security" : name}\non: ${events}\njobs:\n  scan:\n${JOB}'
+}
+
+for each in servers() {
+  var server = each
+
+  describe('Required workflows on ${label(server)}', @{
+    var bench = nil
+    var by = nil
+    var acme = nil
+    var home = nil
+
+    before_all(@{
+      bench = Workbench(server)
+    })
+
+    after_all(@{
+      bench.close()
+    })
+
+    # Ada owns the organization, and Ben can write in its repository `engine`.
+    before_each(@{
+      bench.reset()
+      by = bench.by
+      acme = organizations.create(by.ada, by.ada.actor, { name: 'acme' })
+      home = create('.tango', 'private')
+      bench.engine = create('engine', 'public')
+      collaborators.put(
+        by.ada,
+        bench.engine,
+        by.ben.actor,
+        'write',
+        by.ada.actor,
+      )
+      bench.work()
+    })
+
+    def create(name, visibility) {
+      var made = repositories.create(by.ada, {
+        owner: acme,
+        name,
+        visibility,
+        readme: true,
+      })
+
+      bench.work()
+
+      return repositories.by_id(by.ada, made.id)
+    }
+
+    # Saves a workflow of the organization.
+    def share(content, path) {
+      var files = {}
+
+      files[path == nil ? '.tango/workflows/security.yml' : path] = content
+
+      return bench.commit('ada', 'main', files, { 'in': home })
+    }
+
+    def demand(files, more) {
+      var given = {
+        name: 'Security',
+        include: [rulesets.DEFAULT],
+
+        # Otherwise, changes to the workflows need a pull request as well.
+        repositories: {
+          include: [rulesets.ALL],
+          exclude: ['.tango'],
+        },
+        rules: {
+          workflows: { files },
+        },
+      }
+
+      if more != nil {
+        given.extend(more)
+      }
+
+      return rulesets.create(by.ada, acme, given)
+    }
+
+    def propose(branch, message) {
+      bench.commit('ben', branch, {
+        '${branch}.txt': 'one\n',
+      }, message == nil ? nil : { message })
+
+      return bench.open('ben', branch)
+    }
+
+    # What a pull request still needs.
+    def missing(pull) {
+      return merging
+          .state_of(by.ben, bench.pull(pull.issue.number))
+          .problems
+          .map(@(problem) => problem.text)
+    }
+
+    def started() {
+      return bench.runs().map(@(run) => '${run.event} ${run.name}')
+    }
+
+    it('run for pull requests and must be successful', @{
+      var commit = share(on('pull_request'))
+
+      demand(['security.yml'])
+
+      var pull = propose('fix')
+      var run = bench.run()
+
+      expect([run.event, run.name, run.file, run.head_commit]).to_equal([
+        'pull_request',
+        'Security',
+        'acme/.tango/.tango/workflows/security.yml',
+        pull.head_commit,
+      ])
+
+      # The jobs check out the repository of the pull request.
+      expect([run.ref, run.commit_id])
+          .to_equal(['refs/pull/1/merge', pull.test_commit])
+      expect(missing(pull))
+          .to_equal(["The required workflow Security isn't finished."])
+      expect(@() => merging.merge(by.ben, bench.pull(1), {}))
+          .to_raise_instance_of(Conflict)
+
+      bench.finish('scan', 'failure')
+      expect(missing(pull)).to_equal(['The required workflow Security failed.'])
+
+      run_controls.repeat(by.ben, bench.engine, bench.run(), {})
+      bench.work()
+      bench.finish('scan')
+      expect(missing(pull)).to_equal([])
+      merging.merge(by.ben, bench.pull(1), {})
+
+      var about = run_contexts.about_run(by.ada, bench.engine, run, {})
+
+      expect([about.repository, about.workflow_ref, about.workflow_sha])
+          .to_equal([
+            'acme/engine',
+            'acme/.tango/.tango/workflows/security.yml@refs/heads/main',
+            commit,
+          ])
+    })
+
+    it("can't be changed, skipped or turned off in the repository", @{
+      share(on("{pull_request: {types: [labeled], paths: ['docs/**']}}"))
+      demand(['security.yml'])
+
+      # A file with the same name is another workflow.
+      bench.commit('ben', 'fix', {
+        '.tango/workflows/security.yml': on('pull_request', 'Mine'),
+        'a.txt': 'one\n',
+      })
+
+      var pull = bench.open('ben', 'fix')
+
+      expect(started().sort())
+          .to_equal(['pull_request Mine', 'pull_request Security'])
+
+      bench.commit(
+        'ben',
+        'fix',
+        { 'b.txt': 'one\n' },
+        { message: 'Skip it [skip ci]' },
+      )
+
+      var runs = bench.runs()
+
+      expect(runs.length()).to_be(3)
+      expect(runs[2].name).to_be('Security')
+      expect(runs[2].workflow.is_required()).to_be_true()
+      expect(
+        @() => workflows.set_active(
+          by.ada,
+          bench.engine,
+          runs[2].workflow,
+          false,
+        ),
+      )
+          .to_raise_instance_of(Conflict)
+
+      # The workflow in the repository doesn't count, whatever its name is.
+      expect(missing(pull))
+          .to_equal(["The required workflow Security isn't finished."])
+      expect(workflows.find(by.ada, bench.engine, runs[2].workflow.key()).name)
+          .to_be('Security')
+      expect(workflows.of(by.ada, bench.engine).map(@(each) => each.name))
+          .to_equal(['Mine', 'Security'])
+
+      # Nothing is left to prove that it was successful.
+      bench.finish('scan', 'success', runs[2])
+      expect(missing(pull)).to_equal([])
+      run_controls.remove(by.ben, bench.engine, bench.run(runs[2]))
+      expect(missing(pull))
+          .to_equal(["The required workflow Security hasn't run yet."])
+    })
+
+    it('use the version in the default branch', @{
+      share(on('pull_request'))
+      demand(['security.yml'])
+      bench.commit(
+        'ada',
+        'next',
+        { '.tango/workflows/security.yml': on('pull_request', 'Next') },
+        { 'in': home },
+      )
+      propose('one')
+      expect(started()).to_equal(['pull_request Security'])
+
+      share(on('pull_request', 'Audit'))
+      propose('two')
+      expect(started())
+          .to_equal(['pull_request Security', 'pull_request Audit'])
+
+      # It's still the same workflow.
+      expect(bench.runs().map(@(run) => run.workflow_id).unique().length())
+          .to_be(1)
+    })
+
+    it('are only read from the own folder', @{
+      share(on('pull_request'), '.github/workflows/security.yml')
+      expect(required_workflows.files_of(by.ada, acme)).to_equal({})
+      expect(problems_of(@() => demand(['security.yml']))).to_equal({
+        rules: "security.yml isn't in .tango/workflows of acme/.tango.",
+      })
+
+      var other = create('.github', 'public')
+
+      bench.commit(
+        'ada',
+        'main',
+        { '.tango/workflows/security.yml': on('pull_request') },
+        { 'in': other },
+      )
+      expect(required_workflows.files_of(by.ada, acme)).to_equal({})
+    })
+
+    it('are checked when a rule is saved', @{
+      share(on('push'))
+      share('on: pull_request\njobs: none\n', '.tango/workflows/broken.yml')
+      expect(problems_of(@() => demand(['security.yml']))).to_equal({
+        rules: "security.yml doesn't run for pull requests. Add pull_request to its events.",
+      })
+      expect(problems_of(@() => demand(['broken.yml'])))
+          .to_equal({ rules: 'broken.yml has mistakes. Fix the file first.' })
+      expect(problems_of(@() => demand([])))
+          .to_equal({ rules: 'Select at least one workflow.' })
+
+      # Only organizations can have the rule.
+      expect(
+        problems_of(
+          @() => rulesets.create(by.ada, bench.engine, {
+            name: 'Own',
+            include: [rulesets.DEFAULT],
+            rules: {
+              workflows: {
+                files: ['security.yml'],
+              },
+            },
+          }),
+        ),
+      ).to_equal({ rules: 'There is no rule named workflows for this ruleset.' })
+    })
+
+    it('block merges if the file is gone', @{
+      share(on('pull_request'))
+      demand(['security.yml'])
+
+      var pull = propose('fix')
+
+      bench.finish('scan')
+      expect(missing(pull)).to_equal([])
+      bench.commit(
+        'ada',
+        'main',
+        { '.tango/workflows/security.yml': nil },
+        { 'in': home },
+      )
+      expect(missing(pull)).to_equal([
+        "The required workflow security.yml isn't in .tango/workflows of acme/.tango.",
+      ])
+      share('on: pull_request\njobs: none\n')
+      expect(missing(pull)).to_equal([
+        'The required workflow security.yml in acme/.tango has mistakes.',
+      ])
+    })
+
+    it('only run where the rules apply', @{
+      var other = create('website', 'public')
+
+      share(on('pull_request'))
+      demand(
+        ['security.yml'],
+        {
+          include: ['main', 'release/*'],
+          repositories: {
+            include: ['eng*'],
+          },
+        },
+      )
+      bench.commit('ben', 'release/1', {}, {
+        changes: [
+          { path: 'a.txt', content: 'one\n'.to_bytes() },
+        ],
+        new_branch: 'other',
+      })
+      bench.commit('ben', 'fix', { 'b.txt': 'one\n' })
+
+      var pull = bench.open('ben', 'fix', { base: 'other' })
+
+      expect(started()).to_equal([])
+      expect(missing(pull)).to_equal([])
+
+      # It runs when the pull request moves to a branch with the rule.
+      pulls.set_base(by.ben, pull, 'main')
+      bench.work()
+      expect(bench.runs().map(@(run) => [run.event, run.base_branch]))
+          .to_equal([
+            ['pull_request', 'main'],
+          ])
+
+      bench.commit('ada', 'fix', { 'b.txt': 'one\n' }, { 'in': other })
+      pulls.create(by.ada, other, { title: 'Fix it', head: 'fix' })
+      bench.work()
+      expect(bench.conn.count('workflow_runs')).to_be(1)
+    })
+
+    it('run without being required in report mode', @{
+      share(on('pull_request'))
+
+      var rules = demand(['security.yml'], { mode: 'report' })
+      var pull = propose('fix')
+
+      expect(started()).to_equal(['pull_request Security'])
+      expect(missing(pull)).to_equal([])
+      merging.merge(by.ben, bench.pull(1), {})
+      expect(
+        rulesets
+            .results(by.ada, acme, nil, 1, 10)
+            .records
+            .map(@(result) => [result.outcome, result.problems]),
+      )
+          .to_equal([
+            [
+              'reported',
+              ["The required workflow Security isn't finished."],
+            ],
+          ])
+
+      rulesets.edit(by.ada, acme, rules, { mode: 'off' })
+      propose('two')
+      expect(started()).to_equal(['pull_request Security'])
+    })
+
+    it('can be started for older pull requests', @{
+      share(on('[pull_request, pull_request_target]'))
+
+      var pull = propose('fix')
+
+      expect(started()).to_equal([])
+      demand(['security.yml'])
+      expect(missing(pull))
+          .to_equal(["The required workflow Security hasn't run yet."])
+      expect(@() => workflow_triggers.start_required(by.dee, pull))
+          .to_raise_instance_of(Forbidden)
+
+      for _ in 0..2 {
+        workflow_triggers.start_required(by.ben, bench.pull(1))
+        bench.work()
+      }
+
+      # Both events count, and each runs only once.
+      var runs = bench.runs()
+
+      expect(started().sort())
+          .to_equal(['pull_request Security', 'pull_request_target Security'])
+      bench.finish('scan', 'success', runs[0])
+      expect(missing(pull))
+          .to_equal(["The required workflow Security isn't finished."])
+      bench.finish('scan', 'success', runs[1])
+      expect(missing(pull)).to_equal([])
+    })
+
+    it('can use other workflows beside them', @{
+      share(
+        'name: Security\non: pull_request\njobs:\n  scan:\n    uses: ./.tango/workflows/scan.yml\n',
+      )
+      share(on('workflow_call', 'Scan'), '.tango/workflows/scan.yml')
+      demand(['security.yml'])
+      propose('fix')
+      expect(bench.states())
+          .to_equal({ scan: 'in_progress', 'scan / scan': 'queued' })
+
+      var files = workflow_runs.files_of(by.ada, bench.run())
+
+      expect(files.map(@(file) => [file.repository, file.path, file.ref]))
+          .to_equal([
+            ['acme/.tango', '.tango/workflows/security.yml', 'refs/heads/main'],
+            ['acme/.tango', '.tango/workflows/scan.yml', 'refs/heads/main'],
+          ])
+    })
+
+    it('wait for an approval of forks', @{
+      share(on('pull_request'))
+      demand(['security.yml'])
+
+      var fork = repositories.fork(by.dee, bench.engine, {})
+
+      bench.work()
+      fork = repositories.by_id(by.dee, fork.id)
+      bench.commit('dee', 'fix', { 'a.txt': 'one\n' }, { 'in': fork })
+
+      var pull = bench.open('dee', 'dee:fix')
+      var run = bench.run()
+
+      expect([run.needs_approval, run.state]).to_equal([true, 'waiting'])
+      expect(missing(pull))
+          .to_equal(["The required workflow Security isn't finished."])
+      run_controls.approve(by.ben, bench.engine, run)
+      bench.work()
+      bench.finish('scan')
+      expect(missing(pull)).to_equal([])
+    })
+
+    it('stop pushes that go around them', @{
+      share(on('pull_request'))
+      demand(
+        ['security.yml'],
+        {
+          include: ['main', 'release/*'],
+        },
+      )
+
+      var refused = @(branch, files) {
+        catch {
+          bench.commit('ben', branch, files)
+        } as problem
+
+        return problem == nil
+            ? nil
+            : [
+                instance_of(problem, pushes.Rejected),
+                problem.message.contains(
+                  "The required workflow Security hasn't run yet.",
+                ),
+              ]
+      }
+
+      expect(refused('main', { 'a.txt': 'one\n' })).to_equal([true, true])
+      expect(refused('release/1', { 'a.txt': 'one\n' })).to_equal([true, true])
+
+      # A new branch can start with commits that were checked before.
+      pushes.apply(
+        by.ben,
+        bench.engine,
+        [
+          {
+            ref: 'refs/heads/release/2',
+            before: store.NOTHING,
+            after: bench.tip('main'),
+          },
+        ],
+        nil,
+        {},
+      )
+      expect(bench.tip('release/2')).to_be(bench.tip('main'))
+    })
+
+    it('let pull requests merge themselves', @{
+      share(on('pull_request'))
+      demand(['security.yml'])
+      repositories.edit(by.ada, bench.engine, { allows_auto_merge: true })
+      bench.engine = repositories.by_id(by.ada, bench.engine.id)
+
+      var pull = propose('fix')
+
+      auto_merge.start(by.ben, pull, { method: 'merge' })
+      bench.work()
+      expect(bench.pull(1).is_merged()).to_be_false()
+      bench.finish('scan')
+      expect(bench.pull(1).is_merged()).to_be_true()
+    })
+
+    it('run again in the merge queue if they want to', @{
+      var rules = {
+        workflows: {
+          files: ['security.yml'],
+        },
+        merge_queue: { method: 'merge', most: 3 },
+      }
+
+      share(on('[pull_request, merge_group]'))
+      demand(nil, { rules })
+
+      var pull = propose('fix')
+
+      bench.finish('scan')
+      merge_queue.add(by.ben, bench.pull(1), false)
+      bench.work()
+
+      var runs = bench.runs()
+
+      expect(runs.map(@(run) => run.event))
+          .to_equal(['pull_request', 'merge_group'])
+      expect(bench.pull(1).is_merged()).to_be_false()
+      bench.finish('scan', 'success', runs[1])
+      expect(bench.pull(1).is_merged()).to_be_true()
+      expect(bench.runs().length()).to_be(2)
+
+      # The result of the pull request is enough for the others.
+      share(on('pull_request'))
+      propose('two')
+      bench.finish('scan', 'success', bench.runs()[2])
+      merge_queue.add(by.ben, bench.pull(2), false)
+      bench.work()
+      expect(bench.runs().length()).to_be(3)
+      expect(bench.pull(2).is_merged()).to_be_true()
+    })
+  })
+}

@@ -128,6 +128,9 @@ repositories at once. Go to **Settings > Rules** of the organization and create 
 ruleset. Repositories can add stricter rules, but they can't turn these off. See
 [Rules](rules.md).
 
+They can also [require workflows](rules.md#required-workflows), which then run for every pull
+request.
+
 ## Webhooks
 
 In **Settings > Webhooks** of the organization, owners can send the events of all

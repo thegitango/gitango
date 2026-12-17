@@ -57,6 +57,7 @@ the rules, or that bypassed them.
 | Require signed commits | New commits must have a verified signature | No |
 | Require a pull request before merging | Commits can't be pushed directly | No |
 | Require status checks to pass | Commits can only be added after these checks were successful | No |
+| Require workflows to pass | Workflows of your organization run for all pull requests and must be successful. Only for organizations. | No |
 | Require merge queue | Pull requests are tested together and merged in order | No |
 | Restrict names | New branches or tags must match a pattern | Yes |
 | Restrict commit messages | The messages of new commits must match a pattern | No |
@@ -95,6 +96,56 @@ curl https://git.example.com/api/v1/repos/ada/engine/statuses/a1b2c3d4e5f6071829
 ```
 
 The state is `pending`, `success`, `failure` or `error`.
+
+### Required workflows
+
+An organization can require [workflows](actions.md) in all or some of its repositories,
+for example to scan every change for vulnerabilities. People can't change, skip or turn
+them off in a repository.
+
+1. Create a repository named `.tango` in the organization.
+2. Add the workflow to the folder `.tango/workflows`, and commit it to the default
+   branch. It needs the event `pull_request` or `pull_request_target`:
+
+   ```yaml
+   name: Security
+   on: [pull_request, merge_group]
+   jobs:
+     scan:
+       runs-on: ubuntu-latest
+       steps:
+         - uses: actions/checkout@v4
+         - run: ./scan.sh
+   ```
+
+3. Go to **Settings > Rules** of the organization and create a ruleset for branches.
+4. Choose the repositories and branches.
+5. Select **Require workflows to pass** and the workflow.
+
+To try it first, set the enforcement to **Report only**. The workflow then runs, but
+doesn't stop merges.
+
+The workflow runs when a pull request is opened or gets new commits, and when it moves to
+another branch. It checks out the repository of the pull request and uses its
+[secrets and variables](actions-secrets.md). Filters such as `paths` and `branches` are
+ignored, and so is `[skip ci]`.
+
+| Situation | What happens |
+| --- | --- |
+| The pull request is older than the rule | Select **Run workflows** in the pull request, or push a commit |
+| The [merge queue](pull-requests.md#merge-queue) tests a pull request | The workflow runs again if it has the event `merge_group` |
+| Someone pushes directly to the branch | The push is rejected |
+| The file is deleted or has mistakes | Nothing can be merged until it's fixed, or the rule is changed |
+| Actions are turned off in a repository | Nothing can be merged until they're turned on |
+
+Keep these in mind:
+
+* Everyone who can change the repository `.tango` can change what runs in the others.
+  Protect its default branch too.
+* Everyone who can see a repository can see the logs of its workflows, even if `.tango` is
+  private.
+* A repository that uses actions from a private `.tango` needs
+  [access to them](actions.md#settings).
 
 ### Merge queue
 

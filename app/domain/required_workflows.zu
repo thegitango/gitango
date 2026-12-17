@@ -1,0 +1,298 @@
+/**
+ * @module app.domain.required_workflows
+ *
+ * The workflows that the rules of an organization require in its repositories.
+ *
+ * Their files are in `.tango/workflows` of the organization's repository `.tango`,
+ * and only the ones in its default branch count. A pull request can't change or skip
+ * them.
+ */
+
+import ..git.refs
+import ..git.store
+import .check_results
+import .repositories
+import .rulesets
+import .workflow_runs { WorkflowRun }
+import .workflows
+import .workflows { Workflow }
+
+/**
+ * The repository with the workflows, and their folder.
+ *
+ * @type string
+ */
+var HOME = '.tango'
+var FOLDER = '.tango/workflows'
+
+/**
+ * The events that start them.
+ *
+ * @type list
+ */
+var EVENTS = ['pull_request', 'pull_request_target', 'merge_group']
+
+var _FOR_PULLS = ['pull_request', 'pull_request_target']
+var _FOR_QUEUE = ['merge_group']
+
+# What these events have to be about. The types and filters in the file don't count,
+# because a pull request that they exclude could never be merged.
+var _ACTIONS = ['opened', 'synchronize', 'reopened', 'checks_requested']
+
+/**
+ * The repository of an organization with its workflows.
+ *
+ * @param Context context
+ * @param Account owner
+ * @returns ?Repository: `nil` if it doesn't exist
+ */
+def home_of(context, owner) {
+  var found = repositories.with_name(context, owner, HOME)
+
+  return found == nil or found.state != 'ready' or found.is_deleted()
+      ? nil
+      : found
+}
+
+/**
+ * The workflow files of an organization.
+ *
+ * @param Context context
+ * @param Account owner
+ * @returns dict: `{ name, path, content, file, home, ref, commit }` by the name of the
+ *    file, where `home` is the repository
+ */
+def files_of(context, owner) {
+  var home = home_of(context, owner)
+  var found = {}
+
+  if home == nil {
+    return found
+  }
+
+  var branch = refs.branch(
+    store.path_of(context.config, home.id),
+    home.default_branch,
+  )
+
+  if branch == nil {
+    return found
+  }
+
+  for each in workflows.files_at(context.config, home.id, branch.commit) {
+    # The folder of GitHub doesn't count.
+    if each.path.starts_with('${FOLDER}/') {
+      var name = each.path.split('/').last()
+
+      found[name] = {
+        name,
+        path: each.path,
+        content: each.content,
+        file: each.file,
+        home,
+        ref: branch.full(),
+        commit: branch.commit,
+      }
+    }
+  }
+
+  return found
+}
+
+/**
+ * Whether a workflow file can be required. It has to run for pull requests.
+ *
+ * @param WorkflowFile file
+ * @returns bool
+ */
+def is_usable(file) {
+  return file.is_valid() and
+      _FOR_PULLS.some(@(event) => file.events.contains(event))
+}
+
+/**
+ * The workflows that an event of a pull request or of the merge queue starts.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param dict event: from `events.announce_at()`
+ * @param string name: the event for the workflow, which can be `pull_request_target`
+ *    for a `pull_request`
+ * @param dict place: with the `base_branch` and the `head_commit`
+ * @returns list: entries of `files_of()`
+ */
+def started_by(context, repository, event: dict, name: string, place: dict) {
+  if !EVENTS.contains(name) or
+      (!_ACTIONS.contains(event.action) and
+          event.details.get('what', nil) != 'base_ref_changed') {
+    return []
+  }
+
+  var wanted = []
+
+  for ruleset in rulesets.in_use(context, repository) {
+    if ruleset.rules.contains('workflows') and
+        ruleset.applies_to(repository, 'branch', place.base_branch) {
+      wanted.extend(ruleset.rules.workflows.files)
+    }
+  }
+
+  if wanted.is_empty() {
+    return []
+  }
+
+  var files = files_of(context, repository.owner)
+  var found = wanted.unique().filter(
+    @(each) => files.contains(each) and
+        files[each].file.is_valid() and
+        files[each].file.events.contains(name),
+  )
+
+  if event.get('is_missing', false) {
+    var missing = results(
+      context,
+      repository,
+      place.head_commit,
+      { branch: place.base_branch, files: found },
+    ).filter(@(each) => each.state == 'missing')
+
+    found = missing.map(@(each) => each.file)
+  }
+
+  return found.map(@(each) => files[each])
+}
+
+# The latest runs of some workflows for a commit, by the ID of the workflow and the
+# event.
+def _runs_for(context, ids, commit, branch) {
+  var found = {}
+
+  if ids.is_empty() {
+    return found
+  }
+
+  for run in context.db
+      .model(WorkflowRun)
+      .where({ workflow_id: ids, head_commit: commit, base_branch: branch })
+      .order('id')
+      .all() {
+    found['${run.workflow_id}:${run.event}'] = run
+  }
+
+  return found
+}
+
+# What a workflow still needs, in words.
+var _TEXTS = {
+  missing: "hasn't run yet",
+  pending: "isn't finished",
+  failure: 'failed',
+}
+
+/**
+ * The results of required workflows for a commit.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string commit: the latest one of a pull request, or the one that the merge
+ *    queue tests
+ * @param dict given: `branch`, the one to merge into, `files`, the names of the
+ *    workflow files, and `is_queue`, if the merge queue tests the commit. Workflows
+ *    without the event `merge_group` don't run again there.
+ * @returns list: `{ file, name, workflow_id, state, text }` for each. The `state` is
+ *    `success`, `pending`, `failure`, `missing` or `broken`, if the file is missing or
+ *    has mistakes. `text` says what's wrong.
+ */
+def results(context, repository, commit: string, given: dict) {
+  if given.files.is_empty() {
+    return []
+  }
+
+  var files = files_of(context, repository.owner)
+  var place = '${repository.owner.name}/${HOME}'
+  var events = given.get('is_queue', false) ? _FOR_QUEUE : _FOR_PULLS
+  var rows = {}
+
+  for workflow in context.db.model(Workflow).where({
+    repository_id: repository.id,
+    file_name: given.files
+        .filter(@(each) => files.contains(each))
+        .map(@(each) => workflows.required_name(files[each].home.id, each)),
+  }).all() {
+    rows[workflow.file_name] = workflow.id
+  }
+
+  var runs = _runs_for(context, rows.values(), commit, given.branch)
+  var found = []
+
+  for each in given.files {
+    var about = files.get(each, nil)
+
+    if about == nil or !is_usable(about.file) {
+      found.append({
+        file: each,
+        name: each,
+        workflow_id: nil,
+        state: 'broken',
+        text: about == nil
+            ? "The required workflow ${each} isn't in ${FOLDER} of ${place}."
+            : about.file.is_valid()
+            ? "The required workflow ${each} in ${place} doesn't run for pull requests."
+            : 'The required workflow ${each} in ${place} has mistakes.',
+      })
+      continue
+    }
+
+    var id = rows.get(workflows.required_name(about.home.id, each), nil)
+    var states = events
+        .filter(@(event) => about.file.events.contains(event))
+        .map(@(event) {
+          var run = runs.get('${id}:${event}', nil)
+
+          return run == nil
+              ? 'missing'
+              : run.is_done()
+              ? check_results.outcome_of(run.conclusion)
+              : 'pending'
+        })
+    var state = [
+      'failure',
+      'missing',
+      'pending',
+    ].find(@(one) => states.contains(one))
+
+    found.append({
+      file: each,
+      name: about.file.name,
+      workflow_id: id,
+      state: state == nil ? 'success' : state,
+      text: state == nil
+          ? nil
+          : 'The required workflow ${about.file.name} ${_TEXTS[state]}.',
+    })
+  }
+
+  return found
+}
+
+/**
+ * The required workflows that a commit still needs.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string commit
+ * @param dict given: as in `results()`
+ * @returns list: as in `rule_checks.missing_checks()`
+ */
+def missing(context, repository, commit: string, given: dict) {
+  return results(context, repository, commit, given)
+      .filter(@(each) => each.state != 'success')
+      .map(
+        @(each) => {
+          kind: 'checks',
+          name: each.name,
+          state: each.state == 'broken' ? 'failure' : each.state,
+          text: each.text,
+        },
+      )
+}

@@ -93,6 +93,7 @@ We recommend this once you work on Gitango. These features only work with its ow
 | [Require approvals for some files](rules.md#approvals) | `tango-approvals` |
 | [Label pull requests by their files](rules.md#labels) | `tango-label` |
 | [Write the messages of merges](pull-requests.md#commit-messages) | `.tango/merge-message.md`, `.tango/squash-message.md` |
+| [Require workflows in all repositories of an organization](rules.md#required-workflows) | `.tango/workflows` in the repository `.tango` |
 | [Limit the size of files](rules.md#sizes) | `tango-max-size` |
 
 ```sh
