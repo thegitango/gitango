@@ -1,0 +1,246 @@
+/**
+ * @module app.domain.settings_checks
+ *
+ * The check on pull requests that change the settings file. It shows mistakes and what
+ * would change.
+ */
+
+import ..db
+import ..git.store
+import ..jobs.queue
+import .access
+import .accounts
+import .check_runs
+import .pulls
+import .settings_files
+import .settings_format
+
+/**
+ * The name of the check.
+ *
+ * @type string
+ */
+var NAME = 'Settings file'
+
+# The most mistakes that are shown in the file, and the most characters of a list of
+# changes.
+var _MOST = 50
+var _LONGEST = 60000
+
+# The version of the file that a pull request has, and the one it started from.
+def _versions(context, pull) {
+  var folder = store.path_of(context.config, pull.issue.repository_id)
+  var id_at = @(commit) {
+    var entry = settings_files.entry_in(folder, commit)
+
+    return entry == nil ? nil : entry.id
+  }
+
+  return [id_at(pull.start_commit), id_at(pull.head_commit)]
+}
+
+/**
+ * Queues the check if a pull request changes the settings file. Call this in the
+ * `db.write()` that adds the commits.
+ *
+ * @param Context context
+ * @param Pull pull
+ */
+def start(context, pull) {
+  var versions = _versions(context, pull)
+
+  if versions[0] != versions[1] {
+    queue.enqueue(
+      context.db,
+      'settings.check',
+      { pull: pull.issue.id },
+      { priority: 2 },
+    )
+  }
+}
+
+/**
+ * Runs the check again for the open pull requests with a commit.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string commit_id
+ */
+def start_again(context, repository, commit_id: string) {
+  for id in context.db.fetch_column(
+    'select issue_id from pulls join issues on issues.id = issue_id ' +
+        "where repository_id = ? and head_commit = ? and state = 'open'",
+    [repository.id, commit_id],
+  ) {
+    queue.enqueue(context.db, 'settings.check', { pull: id }, { priority: 2 })
+  }
+}
+
+# Markdown shows this text as it is.
+def _plain(text) {
+  return text.replace('/([\\\\`*_{}\\[\\]()#+!|<>~&@-])/', '\\$1')
+}
+
+var _TITLES = {
+  labels: 'Label',
+  rulesets: 'Ruleset',
+  environments: 'Environment',
+}
+
+var _ACTIONS = { create: 'created', change: 'changed', 'delete': 'deleted' }
+
+# Describes a change as an entry of a list.
+def _line_for(change) {
+  var about = change.section == 'repository'
+      ? '**Repository** changed'
+      : '**${_TITLES[change.section]} ${_plain(change.name)}** ${_ACTIONS[change.action]}'
+
+  return '* ${about}${change.note == nil ? "" : ". " + change.note}' +
+      ''.join(
+        change.fields.map(@(field) {
+          var before = field.before == nil ? nil : _plain(field.before)
+          var after = field.after == nil ? 'nothing' : _plain(field.after)
+
+          return '\n  * `${field.name}`: ' +
+              (before == nil ? after : '${before} → ${after}')
+        }),
+      )
+}
+
+# The changes as a list. The rest of a very long one is left out.
+def _list_of(changes) {
+  var text = ''
+
+  for position, change in changes {
+    var line = _line_for(change)
+
+    if text.length() + line.length() > _LONGEST {
+      return '${text}* And ${changes.length() - position} more'
+    }
+
+    text += '${line}\n'
+  }
+
+  return text
+}
+
+# The result of the check for a file without mistakes.
+def _result_for(changes) {
+  var count = changes.length()
+
+  return {
+    state: 'completed',
+    conclusion: 'success',
+    output: {
+      title: count == 0
+          ? 'No settings change'
+          : count == 1
+          ? '1 change of the settings'
+          : '${count} changes of the settings',
+      summary: count == 0
+          ? 'The settings of this repository are already the same as in the file.'
+          : 'The changes are applied after the merge if the person who merges has admin access. Otherwise, an administrator has to apply them in the settings.',
+      details: count == 0 ? nil : _list_of(changes),
+    },
+  }
+}
+
+def _failure_for(problems) {
+  return {
+    state: 'completed',
+    conclusion: 'failure',
+    output: {
+      title: problems.length() == 1
+          ? '1 error in the settings file'
+          : '${problems.length()} errors in the settings file',
+      summary: 'The file can only be applied without errors.',
+      notes: problems
+          .take(_MOST)
+          .map(
+            @(problem) => {
+              path: settings_format.PATH,
+              start_line: problem.line,
+              end_line: problem.line,
+              level: 'failure',
+              message: problem.message,
+            },
+          ),
+    },
+  }
+}
+
+/**
+ * The job that checks the settings file of a pull request.
+ *
+ * @param JobContext context
+ * @param dict payload: `pull`, the ID of its issue
+ */
+def run(context, payload: dict) {
+  var pull = pulls.by_issue(context, payload.pull)
+
+  if pull == nil or !pull.is_open() {
+    return
+  }
+
+  var repository = pull.issue.repository
+  var versions = _versions(context, pull)
+
+  if versions[0] == versions[1] {
+    return
+  }
+
+  check_runs.report(
+    context,
+    repository,
+    pull.head_commit,
+    _checked(context, repository, pull),
+  )
+}
+
+def _checked(context, repository, pull) {
+  var folder = store.path_of(context.config, repository.id)
+  var entry = settings_files.entry_in(folder, pull.head_commit)
+  var found = nil
+
+  if entry == nil {
+    found = {
+      state: 'completed',
+      conclusion: 'success',
+      output: {
+        title: 'The settings file is deleted',
+        summary: 'All settings stay as they are.',
+      },
+    }
+  } else {
+    var author = pull.pushed_by == nil
+        ? nil
+        : accounts.find(context, pull.pushed_by)
+
+    # Answers about people, teams and settings are only for those who can write.
+    if author != nil and
+        access.can(context.acting(author), repository, 'write') {
+      var plan = settings_files.plan_for(context, repository, entry)
+
+      found = plan.problems.is_empty()
+          ? _result_for(plan.changes)
+          : _failure_for(plan.problems)
+    } else {
+      var problems = settings_files.format_problems(folder, entry)
+
+      found = problems.is_empty()
+          ? {
+              state: 'completed',
+              conclusion: 'success',
+              output: {
+                title: 'No errors in the format',
+                summary: "The author of this pull request doesn't have write access, so the check doesn't compare the file with the current settings.",
+              },
+            }
+          : _failure_for(problems)
+    }
+  }
+
+  found['name'] = NAME
+
+  return found
+}

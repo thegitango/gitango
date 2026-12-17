@@ -1,0 +1,715 @@
+/**
+ * @module app.domain.settings_plan
+ *
+ * Compares the settings of a repository with the ones that its settings file wants,
+ * and makes the changes.
+ *
+ * Labels, rulesets and environments that aren't in the file stay as they are, unless
+ * an earlier version of the file had them.
+ */
+
+import ..words { counted }
+import .checks { Checks }
+import .environments
+import .labels
+import .repositories
+import .rulesets
+import .settings_format
+
+/**
+ * A difference between the file and the repository.
+ */
+class Change {
+
+  /**
+   * `repository`, `labels`, `rulesets` or `environments`.
+   * @type string
+   */
+  var section
+
+  /**
+   * `create`, `change` or `delete`.
+   * @type string
+   */
+  var action
+
+  /**
+   * The name of the label, ruleset or environment, or `nil` for the repository.
+   * @type ?string
+   */
+  var name
+
+  /**
+   * What changes, as a list of `{ name, before, after }` with the keys and values
+   * of the file as texts. `before` and `after` can be `nil`.
+   * @type list
+   */
+  var fields = []
+
+  /**
+   * What else is lost, such as the secrets of an environment.
+   * @type ?string
+   */
+  var note
+
+  # The function that makes the change, and the entry in the file.
+  var _run
+  var _entry
+
+  @new(values: dict, entry, run) {
+    self.fields = []
+
+    for name, value in values {
+      setprop(self, name, value)
+    }
+
+    self._entry = entry
+    self._run = run
+  }
+
+  /**
+   * Makes the change.
+   *
+   * @param Context context
+   * @returns any: a list with the section, the key in the file and the ID if
+   *    something was created
+   */
+  run(context) {
+    var run = self._run
+    var made = run(context)
+
+    return self.action == 'create'
+        ? [self.section, self._entry.key, made.id]
+        : nil
+  }
+}
+
+/**
+ * All differences.
+ */
+class Plan {
+
+  /**
+   * A list of `Change`, in the order in which they're made.
+   * @type list
+   */
+  var changes = []
+
+  /**
+   * The mistakes in the file, as a list of `{ line, message }`.
+   * @type list
+   */
+  var problems = []
+
+  /**
+   * What the file sets: `fields`, and for `labels`, `rulesets` and `environments`
+   * the IDs by their keys in the file.
+   * @type dict
+   */
+  var managed = {}
+
+  @new() {
+    self.changes = []
+    self.problems = []
+    self.managed = {}
+  }
+
+  /**
+   * Makes all changes.
+   *
+   * @param Context context: for an administrator of the repository
+   * @throws Invalid
+   */
+  run(context) {
+    for change in self.changes {
+      var made = change.run(context)
+
+      if made != nil {
+        self.managed[made[0]][made[1]] = made[2]
+      }
+    }
+  }
+}
+
+/**
+ * The names of users and teams.
+ *
+ * @param Context context
+ * @param list rows: dictionaries with `account_id` and `team_id`
+ * @returns dict: the name by `user:` or `team:` and the ID
+ */
+def people_in(context, rows: list) {
+  var found = {}
+  var ids = @(name) => rows
+      .map(@(row) => row[name])
+      .filter(@(id) => id != nil)
+      .unique()
+  var users = ids('account_id')
+  var teams = ids('team_id')
+
+  if !users.is_empty() {
+    for row in context.db.fetch_all(
+      'select id, name from accounts ' +
+          'where id in (${", ".join(["?"] * users.length())})',
+      users,
+    ) {
+      found['user:${row.id}'] = row.name
+    }
+  }
+
+  if !teams.is_empty() {
+    for row in context.db.fetch_all(
+      'select teams.id, teams.slug, accounts.name from teams ' +
+          'join accounts on accounts.id = teams.org_id ' +
+          'where teams.id in (${", ".join(["?"] * teams.length())})',
+      teams,
+    ) {
+      found['team:${row.id}'] = '${row.name}/${row.slug}'
+    }
+  }
+
+  return found
+}
+
+def _fields_of(repository) {
+  var values = {}
+
+  for column in settings_format.COLUMNS {
+    values[column] = getprop(repository, column)
+  }
+
+  return values
+}
+
+# The labels, rulesets and environments of a repository. Each has its `id`, its `key`
+# in the file, the `record` and the `form` it would have in the file.
+def _labels_of(context, repository) {
+  return labels
+      .of(context, repository)
+      .map(
+        @(label) => {
+          id: label.id,
+          key: label.lower_name,
+          record: label,
+          form: settings_format.of_label(label),
+        },
+      )
+}
+
+def _rulesets_of(context, repository) {
+  var all = rulesets
+      .of(context, repository)
+      .filter(@(ruleset) => ruleset.repository_id != nil)
+  var rows = all.map(
+    @(ruleset) => ruleset.bypasses.map(
+      @(bypass) => {
+        account_id: bypass.account_id,
+        team_id: bypass.team_id,
+        level: bypass.level,
+        is_for_pulls: bypass.is_for_pulls,
+      },
+    ),
+  )
+  var people = people_in(
+    context,
+    rows.reduce(@(found, each) => found + each, []),
+  )
+
+  return all.map(
+    @(ruleset, position) => {
+      id: ruleset.id,
+      key: ruleset.name,
+      record: ruleset,
+      form: settings_format.of_ruleset({
+        name: ruleset.name,
+        target: ruleset.target,
+        mode: ruleset.mode,
+        include: ruleset.conditions.include,
+        exclude: ruleset.conditions.exclude,
+        rules: ruleset.rules,
+        bypasses: rows[position],
+      }, people),
+    },
+  )
+}
+
+def _environments_of(context, repository) {
+  var all = environments.of(context, repository)
+  var found = environments.reviewers(context, all)
+  var rows = all.map(
+    @(environment) => found[environment.id].map(
+      @(each) => { account_id: each.account_id, team_id: each.team_id },
+    ),
+  )
+  var people = people_in(
+    context,
+    rows.reduce(@(found, each) => found + each, []),
+  )
+
+  return all.map(
+    @(environment, position) => {
+      id: environment.id,
+      key: environment.lower_name,
+      record: environment,
+      form: settings_format.of_environment({
+        name: environment.name,
+        wait_minutes: environment.wait_minutes,
+        prevents_self_review: environment.prevents_self_review,
+        allows_bypass: environment.allows_bypass,
+        refs: environment.refs,
+        patterns: environment.refs == 'selected'
+            ? environments.patterns(context, environment)
+            : [],
+        reviewers: rows[position],
+      }, people),
+    },
+  )
+}
+
+/**
+ * Writes the current settings of a repository as a settings file.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string note: a comment for its first line
+ * @returns string
+ */
+def export(context, repository, note: string) {
+  var values = settings_format.of_fields(_fields_of(repository))
+  var form = @(each) => each.form
+
+  values['labels'] = _labels_of(context, repository).map(form)
+  values['rulesets'] = _rulesets_of(context, repository).map(form)
+  values['environments'] = _environments_of(context, repository).map(form)
+
+  return settings_format.write(values, note)
+}
+
+# A value of the file in a few words, or `nil` if it's empty.
+def _text_of(value) {
+  if value == nil or value == '' {
+    return nil
+  }
+
+  if is_list(value) {
+    return value.is_empty() ? nil : ', '.join(value.map(_text_of))
+  }
+
+  if is_dict(value) {
+    var only = value.get('only', nil)
+    var rest = value.keys().filter(@(key) => key != 'only')
+
+    return ', '.join(rest.map(@(key) => '${key} ${value[key]}')) +
+        (only == nil ? '' : ' (only ${only.replace("_", " ", false)})')
+  }
+
+  return '${value}'
+}
+
+# The values of a part of the file by their path, such as `rules.pull_request.methods`.
+def _flat(value, start, found) {
+  for name, each in value {
+    # A rule with only its usual settings is on.
+    if each == {} and start == 'rules.' {
+      found['${start}${name}'] = true
+    } else if is_dict(each) {
+      _flat(each, '${start}${name}.', found)
+    } else {
+      found['${start}${name}'] = each
+    }
+  }
+
+  return found
+}
+
+# The order of a list has no effect.
+def _is_same(one, other) {
+  if !is_list(one) or !is_list(other) {
+    return one == other
+  }
+
+  var sorted = @(list) => list
+      .map(@(each) => '${_text_of(each)}')
+      .sort(@(a, b) => a.compare(b))
+
+  return sorted(one) == sorted(other)
+}
+
+# What's different between two forms, as for `Change.fields`.
+def _differences(before, after) {
+  var old = _flat(before, '', {})
+  var new_ones = _flat(after, '', {})
+  var found = []
+
+  for name in (old.keys() + new_ones.keys()).unique() {
+    var was = old.get(name, nil)
+    var now = new_ones.get(name, nil)
+
+    if !_is_same(was, now) {
+      found.append({ name, before: _text_of(was), after: _text_of(now) })
+    }
+  }
+
+  return found
+}
+
+# Checks who can bypass rules.
+def _check_bypasses(context, repository, wanted, entry) {
+  var rows = []
+
+  for each in entry.given.bypasses {
+    var found = wanted.checked(each.path, { bypasses: [] }, @{
+      var checks = Checks({})
+      var rows = rulesets.bypasses_in(context, checks, repository, [each])
+
+      checks.done()
+
+      return rows
+    })
+
+    if found != nil {
+      rows.extend(found)
+    }
+  }
+
+  return rows
+}
+
+# Adds the `form` to each entry of the file. This finds the remaining mistakes.
+def _complete(context, repository, wanted) {
+  for entry in wanted.labels == nil ? [] : wanted.labels {
+    entry['form'] = settings_format.of_label(entry.given)
+  }
+
+  for entry in wanted.rulesets == nil ? [] : wanted.rulesets {
+    var rows = _check_bypasses(context, repository, wanted, entry)
+    var values = entry.given.clone()
+
+    values['bypasses'] = rows
+    entry['form'] = settings_format.of_ruleset(values, people_in(context, rows))
+  }
+
+  for entry in wanted.environments == nil ? [] : wanted.environments {
+    var found = wanted.checked(entry.path, {}, @{
+      return environments.read(context, repository, {
+        reviewers: entry.given.reviewers,
+      })
+    })
+    var rows = (found == nil ? [] : found.reviewers).map(
+      @(row) => {
+        account_id: row.get('account_id', nil),
+        team_id: row.get('team_id', nil),
+      },
+    )
+    var values = entry.given.clone()
+
+    values['name'] = entry.name
+    values['reviewers'] = rows
+    entry['form'] = settings_format.of_environment(
+      values,
+      people_in(context, rows),
+    )
+  }
+}
+
+# Compares the fields of the repository.
+def _compare_fields(context, repository, wanted, plan) {
+  var places = {
+    merge_method: ['merging', 'methods'],
+  }
+
+  for column in settings_format.COLUMNS {
+    if wanted.fields.contains(column) {
+      places[column] = settings_format.place_of(column)
+    }
+  }
+
+  var changes = wanted.checked([], places, @{
+    return repositories.changes_in(context, repository, wanted.fields)
+  })
+
+  plan.managed['fields'] = wanted.fields.keys()
+
+  if changes == nil or changes.is_empty() {
+    return
+  }
+
+  var before = _fields_of(repository)
+  var after = before.clone()
+
+  after.extend(changes)
+  plan.changes.append(
+    Change(
+      {
+        section: 'repository',
+        action: 'change',
+        name: nil,
+        fields: _differences(
+          settings_format.of_fields(before),
+          settings_format.of_fields(after),
+        ),
+      },
+      nil,
+      @(context) {
+        repositories.edit(context, repository, wanted.fields)
+      },
+    ),
+  )
+}
+
+# Finds the label, ruleset or environment that belongs to each entry of the file: the
+# one with its name, the one that an earlier version of the file created for it, or
+# the one that the entry renames.
+def _matches(entries, all, known) {
+  var found = entries.map(@(_entry) => nil)
+  var used = []
+  var take = @(fits) {
+    for position, entry in entries {
+      if found[position] != nil {
+        continue
+      }
+
+      var each = all.find(
+        @(each) => !used.contains(each.id) and
+            # What rules apply to can't be changed.
+            each.form.get('target', nil) == entry.form.get('target', nil) and
+            fits(each, entry),
+      )
+
+      if each != nil {
+        found[position] = each
+        used.append(each.id)
+      }
+    }
+  }
+
+  # Rulesets can have the same name.
+  take(
+    @(each, entry) => each.key == entry.key and
+        known.get(entry.key, nil) == each.id,
+  )
+  take(@(each, entry) => each.key == entry.key)
+  take(@(each, entry) => known.get(entry.key, nil) == each.id)
+  take(
+    @(each, entry) => entry.get('renamed_from', nil) != nil and
+        each.key == entry.renamed_from,
+  )
+
+  return found
+}
+
+# Compares the labels, rulesets or environments. `actions` has the functions
+# `create(context, entry)`, `change(context, record, entry)`, `remove(context, record)`
+# and `note_for(record)`.
+def _compare(plan, section, entries, all, managed, actions) {
+  if entries == nil {
+    return
+  }
+
+  var known = managed.get(section, {})
+  var found = _matches(entries, all, known)
+  var kept = found.filter(@(each) => each != nil).map(@(each) => each.id)
+  var ids = {}
+  var create = actions.create
+  var change = actions.change
+  var remove = actions.remove
+  var note_for = actions.note_for
+
+  known.values().each(@(id) {
+    var each = all.find(@(each) => each.id == id)
+
+    if each == nil or kept.contains(id) {
+      return
+    }
+
+    plan.changes.append(
+      Change(
+        {
+          section,
+          action: 'delete',
+          name: each.record.name,
+          note: note_for(each.record),
+        },
+        nil,
+        @(context) => remove(context, each.record),
+      ),
+    )
+  })
+
+  entries.each(@(entry, position) {
+    var each = found[position]
+
+    if each == nil {
+      return
+    }
+
+    ids[entry.key] = each.id
+
+    # An environment keeps its name, but can have capital letters in the file.
+    if section == 'environments' {
+      entry.form['name'] = each.form.name
+    }
+
+    var fields = _differences(each.form, entry.form)
+
+    if !fields.is_empty() {
+      plan.changes.append(
+        Change(
+          { section, action: 'change', name: each.record.name, fields },
+          entry,
+          @(context) => change(context, each.record, entry),
+        ),
+      )
+    }
+  })
+
+  entries.each(@(entry, position) {
+    if found[position] == nil {
+      var form = settings_format.short(section, entry.form)
+
+      form.remove('name')
+      plan.changes.append(
+        Change(
+          {
+            section,
+            action: 'create',
+            name: entry.name,
+            fields: _differences({}, form),
+          },
+          entry,
+          @(context) => create(context, entry),
+        ),
+      )
+    }
+  })
+
+  plan.managed[section] = ids
+}
+
+def _label_note(context, label) {
+  var count = context.db.count('issue_labels', { label_id: label.id })
+
+  return count == 0
+      ? nil
+      : 'It will be removed from ${counted(count, "issue or pull request", "issues and pull requests")}.'
+}
+
+def _environment_note(context, environment) {
+  var key = { environment_id: environment.id }
+  var secrets = context.db.count('action_secrets', key)
+  var variables = context.db.count('action_variables', key)
+  var lost = []
+
+  if secrets > 0 {
+    lost.append(counted(secrets, 'secret'))
+  }
+
+  if variables > 0 {
+    lost.append(counted(variables, 'variable'))
+  }
+
+  return lost.is_empty() ? nil : '${" and ".join(lost)} will be deleted too.'
+}
+
+/**
+ * Compares a settings file with the settings of a repository.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param Wanted wanted: from `settings_format.read()`
+ * @param dict managed: what the version that was applied last sets, as in
+ *    `Plan.managed`
+ * @returns Plan
+ */
+def compare(context, repository, wanted, managed: dict) {
+  var plan = Plan()
+
+  _complete(context, repository, wanted)
+  _compare_fields(context, repository, wanted, plan)
+  plan.problems = wanted.problems()
+
+  if !plan.problems.is_empty() {
+    plan.changes = []
+
+    return plan
+  }
+
+  _compare(
+    plan,
+    'labels',
+    wanted.labels,
+    wanted.labels == nil ? [] : _labels_of(context, repository),
+    managed,
+    {
+      create: @(context, entry) => labels.create(
+        context,
+        repository,
+        entry.given,
+      ),
+      change: @(context, label, entry) => labels.edit(
+        context,
+        repository,
+        label,
+        entry.given,
+      ),
+      remove: @(context, label) => labels.delete(context, repository, label),
+      note_for: @(label) => _label_note(context, label),
+    },
+  )
+  _compare(
+    plan,
+    'rulesets',
+    wanted.rulesets,
+    wanted.rulesets == nil ? [] : _rulesets_of(context, repository),
+    managed,
+    {
+      create: @(context, entry) => rulesets.create(
+        context,
+        repository,
+        entry.given,
+      ),
+      change: @(context, ruleset, entry) => rulesets.edit(
+        context,
+        repository,
+        ruleset,
+        entry.given,
+      ),
+      remove: @(context, ruleset) => rulesets.delete(
+        context,
+        repository,
+        ruleset,
+      ),
+      note_for: @(_ruleset) => nil,
+    },
+  )
+  _compare(
+    plan,
+    'environments',
+    wanted.environments,
+    wanted.environments == nil ? [] : _environments_of(context, repository),
+    managed,
+    {
+      create: @(context, entry) {
+        var made = environments.create(context, repository, entry.name)
+
+        environments.edit(context, repository, made, entry.given)
+
+        return made
+      },
+      change: @(context, environment, entry) => environments.edit(
+        context,
+        repository,
+        environment,
+        entry.given,
+      ),
+      remove: @(context, environment) => environments.remove(
+        context,
+        repository,
+        environment,
+      ),
+      note_for: @(environment) => _environment_note(context, environment),
+    },
+  )
+
+  return plan
+}

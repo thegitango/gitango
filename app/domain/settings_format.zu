@@ -1,0 +1,1115 @@
+/**
+ * @module app.domain.settings_format
+ *
+ * The format of `.tango/settings.yml`, the file with the settings of a repository.
+ *
+ * Reading collects all mistakes with their lines. Whether people and teams exist is
+ * checked later, by `app.domain.settings_plan`.
+ */
+
+import yaml
+
+import ..actions.sheet { Sheet }
+import ..errors { Invalid }
+import .checks { Checks }
+import .environments
+import .labels
+import .repositories
+import .rulesets
+
+/**
+ * Where the file is. The folder `.github` doesn't have one.
+ *
+ * @type string
+ */
+var PATH = '.tango/settings.yml'
+
+/**
+ * The largest file that's read, in bytes.
+ *
+ * @type number
+ */
+var LARGEST = 1048576
+
+# The most entries of a list in the file.
+var _MOST = 1000
+
+var _METHODS = rulesets.METHODS
+
+var _FEATURES = { issues: 'has_issues', template: 'is_template' }
+
+# The choices about pull requests. The ones with a list have fixed values.
+var _MERGING = {
+  default_method: { column: 'merge_method', choices: _METHODS },
+  auto_merge: { column: 'allows_auto_merge' },
+  suggest_updates: { column: 'allows_update' },
+  delete_branches: { column: 'deletes_merged' },
+  merge_title: {
+    column: 'merge_title',
+    choices: repositories.MESSAGES.merge_title,
+  },
+  merge_description: {
+    column: 'merge_text',
+    choices: repositories.MESSAGES.merge_text,
+  },
+  squash_title: {
+    column: 'squash_title',
+    choices: repositories.MESSAGES.squash_title,
+  },
+  squash_description: {
+    column: 'squash_text',
+    choices: repositories.MESSAGES.squash_text,
+  },
+}
+
+var _TARGETS = { branches: 'branch', tags: 'tag', pushes: 'push' }
+
+var _ENFORCEMENT = { active: 'active', report_only: 'report', disabled: 'off' }
+
+var _COMPARISON = {
+  operator: ['operator', 'text'],
+  pattern: ['pattern', 'text'],
+  negate: ['negate', 'flag'],
+}
+
+# The name of each rule in the file, and its settings with the type they have and the
+# usual value. The one of a flag is `false`. A rule with `only` has a single setting,
+# which is the value in the file. The other rules are either on or off.
+var _RULES = {
+  creation: { name: 'restrict_creation' },
+  update: { name: 'restrict_updates' },
+  deletion: { name: 'restrict_deletion' },
+  force_push: { name: 'block_force_pushes' },
+  linear_history: { name: 'linear_history' },
+  signatures: { name: 'signed_commits' },
+  pull_request: {
+    name: 'pull_request',
+    keys: {
+      approvals: ['approvals', 'number'],
+      code_owners: ['needs_owners', 'flag'],
+      dismiss_stale_approvals: ['dismisses_stale', 'flag'],
+      approve_last_push: ['needs_other', 'flag'],
+      resolve_conversations: ['needs_resolved', 'flag'],
+      methods: ['methods', 'list', _METHODS],
+    },
+  },
+  checks: {
+    name: 'status_checks',
+    keys: {
+      names: ['names', 'list'],
+      up_to_date: ['is_strict', 'flag'],
+    },
+  },
+  merge_queue: {
+    name: 'merge_queue',
+    keys: {
+      method: ['method', 'text'],
+      test_at_once: ['most', 'number'],
+      merge_together: ['least', 'number'],
+      wait_minutes: ['wait', 'number'],
+      timeout_minutes: ['timeout', 'number'],
+      every_pull_request: ['needs_all', 'flag', true],
+    },
+  },
+  name: { name: 'names', keys: _COMPARISON },
+  message: { name: 'commit_messages', keys: _COMPARISON },
+  author_email: { name: 'author_emails', keys: _COMPARISON },
+  committer_email: { name: 'committer_emails', keys: _COMPARISON },
+  paths: {
+    name: 'file_paths',
+    only: ['patterns', 'list'],
+  },
+  extensions: {
+    name: 'file_extensions',
+    only: ['names', 'list'],
+  },
+  file_size: {
+    name: 'file_size_mb',
+    only: ['most', 'number'],
+  },
+  path_length: {
+    name: 'path_length',
+    only: ['most', 'number'],
+  },
+}
+
+/**
+ * The keys of the file that `Wanted` has a list for.
+ *
+ * @type list
+ */
+var LISTS = ['labels', 'rulesets', 'environments']
+
+var _KEYS = ['description', 'website', 'features', 'merging'] + LISTS
+
+/**
+ * What a file sets.
+ */
+class Wanted {
+
+  /**
+   * The columns of the repository that are in the file.
+   * @type dict
+   */
+  var fields = {}
+
+  /**
+   * A list of `{ key, name, given, renamed_from, path }`, or `nil` if the file
+   * doesn't have labels. `key` identifies the entry and `path` is its place in the
+   * file.
+   * @type ?list
+   */
+  var labels
+
+  /**
+   * The same for rulesets. `bypasses` in `given` aren't checked yet.
+   * @type ?list
+   */
+  var rulesets
+
+  /**
+   * The same for environments. The reviewers in `given` aren't checked yet.
+   * @type ?list
+   */
+  var environments
+
+  /**
+   * Collects the mistakes.
+   * @type Sheet
+   */
+  var sheet
+
+  @new(sheet) {
+    self.fields = {}
+    self.sheet = sheet
+  }
+
+  /**
+   * The mistakes in the order of their lines.
+   *
+   * @returns list: a list of `{ line, message }`
+   */
+  problems() {
+    return self.sheet.problems.sort(@(one, other) => one.line - other.line)
+  }
+
+  /**
+   * Adds the mistakes that another function finds in a part of the file.
+   *
+   * @param list path: the place of the part
+   * @param dict keys: the place of a field in the part if it has another name
+   * @param function(0) body
+   * @returns any: the value from `body`, or `nil` if there were mistakes
+   */
+  checked(path: list, keys: dict, body) {
+    var found = nil
+
+    catch {
+      found = body()
+    } as problem
+
+    if problem == nil {
+      return found
+    }
+
+    if !instance_of(problem, Invalid) {
+      raise problem
+    }
+
+    for error in problem.errors {
+      self.sheet.add(
+        path + keys.get(error.field, error.field == nil ? [] : [error.field]),
+        error.message,
+      )
+    }
+
+    return nil
+  }
+}
+
+/**
+ * Reads a file.
+ *
+ * @param string text
+ * @returns Wanted
+ */
+def read(text: string) {
+  var file = nil
+
+  catch {
+    file = yaml.parse_with_lines(text)
+  } as problem
+
+  if problem != nil {
+    var wanted = Wanted(Sheet(yaml.parse_with_lines('')))
+
+    wanted.sheet.add_at(
+      (instance_of(problem, yaml.YamlError) ? problem.line : 1).max(1),
+      'Invalid YAML: ${problem.message}',
+    )
+
+    return wanted
+  }
+
+  var value = file.value
+  var sheet = Sheet(file)
+  var wanted = Wanted(sheet)
+
+  if value == nil {
+    return wanted
+  }
+
+  if !is_dict(value) {
+    sheet.add([], 'A settings file needs keys such as labels or rulesets.')
+
+    return wanted
+  }
+
+  sheet.check_repeated()
+  sheet.check_keys(value, [], _KEYS)
+  _read_fields(wanted, value)
+  wanted.labels = _entries(wanted, value, 'labels', [
+    'name',
+    'color',
+    'description',
+    'renamed_from',
+  ], _label)
+  wanted.rulesets = _entries(wanted, value, 'rulesets', [
+    'name',
+    'target',
+    'enforcement',
+    'include',
+    'exclude',
+    'rules',
+    'bypass',
+  ], _ruleset)
+  wanted.environments = _entries(wanted, value, 'environments', [
+    'name',
+    'reviewers',
+    'prevent_self_review',
+    'allow_bypass',
+    'wait_minutes',
+    'deploy_from',
+  ], _environment)
+
+  return wanted
+}
+
+# YAML reads 1.10 as the number 1.1 and 000000 as 0, so text has to look like text.
+def _text(sheet, value, path, about) {
+  if value == nil or is_string(value) {
+    return value
+  }
+
+  sheet.add(
+    path,
+    is_list(value) or is_dict(value)
+        ? '${about} must be text.'
+        : '${about} must be text. Put it in quotes.',
+  )
+
+  return nil
+}
+
+def _texts(sheet, value, path, about) {
+  if value == nil {
+    return []
+  }
+
+  if !is_list(value) {
+    sheet.add(path, '${about} must be a list.')
+
+    return []
+  }
+
+  var found = []
+
+  for position, each in value {
+    var text = _text(sheet, each, path + [position], 'Each entry of ${about}')
+
+    if text != nil {
+      found.append(text)
+    } else if each == nil {
+      sheet.add(path + [position], '${about} has an empty entry.')
+    }
+  }
+
+  return found
+}
+
+def _flag(sheet, value, path, about) {
+  if value != nil and !is_bool(value) {
+    sheet.add(path, '${about} must be true or false.')
+
+    return nil
+  }
+
+  return value
+}
+
+def _number(sheet, value, path, about) {
+  if value != nil and !is_number(value) {
+    sheet.add(path, '${about} must be a number.')
+
+    return nil
+  }
+
+  return value
+}
+
+def _choice(sheet, value, path, about, choices) {
+  var text = _text(sheet, value, path, about)
+
+  if text != nil and !choices.contains(text) {
+    sheet.add(path, '${about} must be one of these: ${", ".join(choices)}.')
+
+    return nil
+  }
+
+  return text
+}
+
+# Reads a value with one of the types in `_RULES`.
+def _typed(sheet, value, path, about, type) {
+  using type {
+    when 'flag' return _flag(sheet, value, path, about)
+    when 'number' return _number(sheet, value, path, about)
+    when 'list' {
+      return value == nil ? nil : _texts(sheet, value, path, about)
+    }
+    default return _text(sheet, value, path, about)
+  }
+}
+
+def _read_fields(wanted, value) {
+  var sheet = wanted.sheet
+
+  for name in ['description', 'website'] {
+    var text = _text(sheet, value.get(name, nil), [name], name)
+
+    if text != nil {
+      wanted.fields[name] = text
+    }
+  }
+
+  var features = value.get('features', nil)
+
+  if sheet.is_object(features, ['features'], 'features') {
+    sheet.check_keys(features, ['features'], _FEATURES.keys())
+
+    for name, column in _FEATURES {
+      var flag = _flag(sheet, features.get(name, nil), ['features', name], name)
+
+      if flag != nil {
+        wanted.fields[column] = flag
+      }
+    }
+  }
+
+  var merging = value.get('merging', nil)
+
+  if !sheet.is_object(merging, ['merging'], 'merging') {
+    return
+  }
+
+  sheet.check_keys(merging, ['merging'], ['methods'] + _MERGING.keys())
+
+  if merging.get('methods', nil) != nil {
+    var path = ['merging', 'methods']
+    var methods = _texts(sheet, merging.methods, path, 'methods')
+
+    for method in methods {
+      if !_METHODS.contains(method) {
+        sheet.add(
+          path,
+          "${method} isn't a way to merge. Use ${', '.join(_METHODS)}.",
+        )
+      }
+    }
+
+    for method in _METHODS {
+      wanted.fields['allows_${method}'] = methods.contains(method)
+    }
+  }
+
+  for name, about in _MERGING {
+    var path = ['merging', name]
+    var given = merging.get(name, nil)
+    var found = about.contains('choices')
+        ? _choice(sheet, given, path, name, about.choices)
+        : _flag(sheet, given, path, name)
+
+    if found != nil {
+      wanted.fields[about.column] = found
+    }
+  }
+}
+
+# Reads a list of things with a name. `read_one` gets the mistakes, the entry, its
+# name and its place, and returns what's `given` and the `key`.
+def _entries(wanted, value, section, keys, read_one) {
+  var all = value.get(section, nil)
+  var sheet = wanted.sheet
+
+  if all == nil {
+    return nil
+  }
+
+  if !is_list(all) {
+    sheet.add([section], '${section} must be a list.')
+
+    return nil
+  }
+
+  if all.length() > _MOST {
+    sheet.add([section], '${section} can have up to ${_MOST} entries.')
+
+    return nil
+  }
+
+  var found = []
+  var known = []
+
+  for position, each in all {
+    var path = [section, position]
+
+    if !is_dict(each) {
+      sheet.add(path, 'Each entry of ${section} needs a name.')
+      continue
+    }
+
+    sheet.check_keys(each, path, keys)
+
+    var name = _text(sheet, each.get('name', nil), path + ['name'], 'name')
+
+    if name == nil or name.trim().is_empty() {
+      if each.get('name', nil) == nil or name != nil {
+        sheet.add(path, 'Each entry of ${section} needs a name.')
+      }
+
+      continue
+    }
+
+    var entry = read_one(wanted, each, name.trim(), path)
+
+    if known.contains(entry.key) {
+      sheet.add(path, '${name.trim()} is in the list twice.')
+      continue
+    }
+
+    known.append(entry.key)
+    entry['name'] = name.trim()
+    entry['path'] = path
+    found.append(entry)
+  }
+
+  return found
+}
+
+def _label(wanted, each, name, path) {
+  var sheet = wanted.sheet
+  var given = {
+    name,
+    color: each.get('color', nil),
+    description: _text(
+      sheet,
+      each.get('description', nil),
+      path + ['description'],
+      'description',
+    ),
+  }
+  var old = _text(
+    sheet,
+    each.get('renamed_from', nil),
+    path + ['renamed_from'],
+    'renamed_from',
+  )
+
+  if given.color != nil and !is_string(given.color) {
+    sheet.add(path + ['color'], "Put the color in quotes, such as '000000'.")
+  } else {
+    var values = wanted.checked(path, {}, @{
+      return labels.read(given, true)
+    })
+
+    if values != nil {
+      given = {
+        name: values.name,
+        color: values.color,
+        description: values.description,
+      }
+    }
+  }
+
+  return {
+    key: name.lower(),
+    given,
+    renamed_from: old == nil ? nil : old.trim().lower(),
+  }
+}
+
+# The kind of the rule with a name in the file.
+def _kind_of(name) {
+  return _RULES.keys().find(@(kind) => _RULES[kind].name == name)
+}
+
+# Reads the settings of a rule. Returns `nil` if the rule is off.
+def _rule(wanted, kind, value, path) {
+  var sheet = wanted.sheet
+  var about = _RULES[kind]
+  var given = {}
+
+  if value == nil or value == false {
+    return nil
+  }
+
+  if about.contains('only') {
+    given[about.only[0]] = _typed(sheet, value, path, about.name, about.only[1])
+  } else if is_dict(value) and about.contains('keys') {
+    sheet.check_keys(value, path, about.keys.keys())
+
+    for name, setting in about.keys {
+      var found = _typed(
+        sheet,
+        value.get(name, nil),
+        path + [name],
+        name,
+        setting[1],
+      )
+
+      if found != nil {
+        given[setting[0]] = found
+      }
+    }
+  } else if value != true {
+    sheet.add(
+      path,
+      about.contains('keys')
+          ? '${about.name} must be true, false or an object with its settings.'
+          : '${about.name} must be true or false.',
+    )
+
+    return nil
+  }
+
+  return wanted.checked(path, { rules: [] }, @{
+    var checks = Checks(given)
+    var found = rulesets.settings_in(nil, checks, nil, kind, given)
+
+    checks.done()
+
+    return found
+  })
+}
+
+def _ruleset(wanted, each, name, path) {
+  var sheet = wanted.sheet
+  var target = _choice(
+    sheet,
+    each.get('target', nil),
+    path + ['target'],
+    'target',
+    _TARGETS.keys(),
+  )
+  var mode = _choice(
+    sheet,
+    each.get('enforcement', nil),
+    path + ['enforcement'],
+    'enforcement',
+    _ENFORCEMENT.keys(),
+  )
+  var given = {
+    name,
+    target: target == nil ? 'branch' : _TARGETS[target],
+    mode: mode == nil ? 'active' : _ENFORCEMENT[mode],
+    include: [],
+    exclude: [],
+    rules: {},
+    bypasses: [],
+  }
+
+  wanted.checked(path, {}, @{
+    var checks = Checks({ name })
+
+    checks.line('name', 'The name', 100)
+
+    for field in ['include', 'exclude'] {
+      if given.target == 'push' {
+        if each.get(field, nil) != nil {
+          checks.add(field, 'Rules for pushes apply to all branches and tags.')
+        }
+
+        continue
+      }
+
+      given[field] = rulesets.patterns_in(
+        checks,
+        _texts(sheet, each.get(field, nil), path + [field], field),
+        field,
+      )
+    }
+
+    checks.done()
+  })
+
+  if given.target != 'push' and each.get('include', nil) == nil {
+    sheet.add(
+      path,
+      'include is missing. It lists the ${given.target == "tag" ? "tags" : "branches"} that the rules apply to.',
+    )
+  }
+
+  var rules = each.get('rules', nil)
+
+  if sheet.is_object(rules, path + ['rules'], 'rules') {
+    for key, value in rules {
+      var place = path + ['rules', key]
+      var kind = _kind_of(key)
+
+      if kind == nil {
+        sheet.add(place, 'Unknown rule: ${key}')
+      } else if !rulesets.KINDS[kind].targets.contains(given.target) {
+        var all = _TARGETS.keys().filter(
+          @(one) => rulesets.KINDS[kind].targets.contains(_TARGETS[one]),
+        )
+
+        sheet.add(place, '${key} only works for ${" and ".join(all)}.')
+      } else {
+        var settings = _rule(wanted, kind, value, place)
+
+        if settings != nil {
+          given.rules[kind] = settings
+        }
+      }
+    }
+  }
+
+  var bypass = each.get('bypass', nil)
+
+  if bypass != nil and !is_list(bypass) {
+    sheet.add(path + ['bypass'], 'bypass must be a list.')
+  } else if bypass != nil {
+    for position, one in bypass {
+      var found = _bypass(sheet, one, path + ['bypass', position])
+
+      if found != nil {
+        given.bypasses.append(found)
+      }
+    }
+  }
+
+  return { key: name, given }
+}
+
+# Reads who can bypass rules. `path` is its place, for mistakes that are found later.
+def _bypass(sheet, one, path) {
+  var ways = ['role', 'user', 'team']
+
+  if !is_dict(one) or
+      ways.filter(@(way) => one.get(way, nil) != nil).length() != 1 {
+    sheet.add(path, 'Each entry of bypass needs a role, a user or a team.')
+
+    return nil
+  }
+
+  sheet.check_keys(one, path, ways + ['only'])
+
+  var found = {
+    path,
+    is_for_pulls:
+        _choice(sheet, one.get('only', nil), path + ['only'], 'only', [
+          'pull_requests',
+        ]) !=
+        nil,
+  }
+
+  if one.get('role', nil) != nil {
+    var role = _choice(
+      sheet,
+      one.role,
+      path + ['role'],
+      'role',
+      rulesets.BYPASS_LEVELS.keys(),
+    )
+
+    if role == nil {
+      return nil
+    }
+
+    found['level'] = role
+
+    return found
+  }
+
+  var way = one.get('user', nil) == nil ? 'team' : 'user'
+  var name = _text(sheet, one[way], path + [way], way)
+
+  if name == nil {
+    return nil
+  }
+
+  if name.contains('/') != (way == 'team') {
+    sheet.add(
+      path + [way],
+      way == 'team'
+          ? 'Enter a team with its organization, such as northlight/release.'
+          : 'Enter a username. Use team for a team.',
+    )
+
+    return nil
+  }
+
+  found['name'] = name
+
+  return found
+}
+
+def _environment(wanted, each, name, path) {
+  var sheet = wanted.sheet
+  var flag = @(key, otherwise) {
+    var found = _flag(sheet, each.get(key, nil), path + [key], key)
+
+    return found == nil ? otherwise : found
+  }
+  var minutes = _number(
+    sheet,
+    each.get('wait_minutes', nil),
+    path + ['wait_minutes'],
+    'wait_minutes',
+  )
+  var given = {
+    wait_minutes: minutes == nil ? 0 : minutes,
+    prevents_self_review: flag('prevent_self_review', false),
+    allows_bypass: flag('allow_bypass', true),
+    refs: 'all',
+    patterns: [],
+    reviewers: _texts(
+      sheet,
+      each.get('reviewers', nil),
+      path + ['reviewers'],
+      'reviewers',
+    ).map(@(each) => { name: each }),
+  }
+  var place = path + ['deploy_from']
+  var from = each.get('deploy_from', nil)
+
+  if is_dict(from) {
+    sheet.check_keys(from, place, ['branches', 'tags'])
+    given.refs = 'selected'
+
+    for key, kind in { branches: 'branch', tags: 'tag' } {
+      for pattern in _texts(sheet, from.get(key, nil), place + [key], key) {
+        given.patterns.append({ kind, pattern: pattern.trim() })
+      }
+    }
+  } else if from != nil {
+    if from == 'all' or from == 'protected' {
+      given.refs = from
+    } else {
+      sheet.add(
+        place,
+        'deploy_from must be all, protected, or an object with branches and tags.',
+      )
+    }
+  }
+
+  wanted.checked(
+    path,
+    {
+      pattern: ['deploy_from'],
+    },
+    @{
+      environments.check_name(name)
+      environments.read(nil, nil, {
+        wait_minutes: given.wait_minutes,
+        patterns: given.patterns,
+      })
+    },
+  )
+
+  return { key: name.lower(), given }
+}
+
+/**
+ * The columns of a repository that a file can set.
+ *
+ * @type list
+ */
+var COLUMNS = ['description', 'website'] +
+    _FEATURES.values() +
+    _METHODS.map(@(method) => 'allows_${method}') +
+    _MERGING.values().map(@(about) => about.column)
+
+/**
+ * All keys of the file that aren't the same for each list, for the test of the guide.
+ *
+ * @returns list
+ */
+def known_keys() {
+  var rules = _RULES.values()
+
+  return _KEYS +
+      _FEATURES.keys() +
+      ['methods'] +
+      _MERGING.keys() +
+      rules.map(@(rule) => rule.name) +
+      rules
+          .filter(@(rule) => rule.contains('keys'))
+          .map(@(rule) => rule['keys'].keys())
+          .reduce(@(found, each) => found + each, [])
+}
+
+/**
+ * Where a column is in the file.
+ *
+ * @param string column: one of `COLUMNS`
+ * @returns list: the keys
+ */
+def place_of(column: string) {
+  for name, each in _FEATURES {
+    if each == column {
+      return ['features', name]
+    }
+  }
+
+  for name, about in _MERGING {
+    if about.column == column {
+      return ['merging', name]
+    }
+  }
+
+  return column.starts_with('allows_') ? ['merging', 'methods'] : [column]
+}
+
+/**
+ * Writes the columns of a repository as they are in the file.
+ *
+ * @param dict values: all of `COLUMNS`
+ * @returns dict
+ */
+def of_fields(values: dict) {
+  var features = {}
+  var merging = {
+    methods: _METHODS.filter(@(method) => values['allows_${method}']),
+  }
+
+  for name, column in _FEATURES {
+    features[name] = values[column]
+  }
+
+  for name, about in _MERGING {
+    merging[name] = values[about.column]
+  }
+
+  return {
+    description: values.description == nil ? '' : values.description,
+    website: values.website == nil ? '' : values.website,
+    features,
+    merging,
+  }
+}
+
+/**
+ * Writes a label as it is in the file.
+ *
+ * @param any label: a `Label`, or a dictionary with the same values
+ * @returns dict
+ */
+def of_label(label) {
+  return {
+    name: label.name,
+    color: label.color,
+    description: label.description == nil ? '' : label.description,
+  }
+}
+
+# The key with a value.
+def _key_for(choices, value) {
+  return choices.keys().find(@(key) => choices[key] == value)
+}
+
+# Who a row is about: a username, or a team with its organization.
+def _name_in(people, row) {
+  return row.account_id != nil
+      ? { user: people['user:${row.account_id}'] }
+      : { team: people['team:${row.team_id}'] }
+}
+
+/**
+ * Writes a ruleset as it is in the file.
+ *
+ * @param dict values: `name`, `target`, `mode`, `include`, `exclude`, `rules` and
+ *    `bypasses`, a list of rows or records
+ * @param dict people: the names of users and teams, by `user:` or `team:` and
+ *    their ID
+ * @returns dict
+ */
+def of_ruleset(values: dict, people: dict) {
+  var found = {
+    name: values.name,
+    target: _key_for(_TARGETS, values.target),
+    enforcement: _key_for(_ENFORCEMENT, values.mode),
+  }
+  var rules = {}
+
+  if values.target != 'push' {
+    found['include'] = values.include
+    found['exclude'] = values.exclude
+  }
+
+  for kind, about in _RULES {
+    if !values.rules.contains(kind) {
+      continue
+    }
+
+    var settings = values.rules[kind]
+
+    if about.contains('only') {
+      rules[about.name] = settings[about.only[0]]
+    } else if about.contains('keys') {
+      rules[about.name] = {}
+
+      for name, setting in about.keys {
+        rules[about.name][name] = settings[setting[0]]
+      }
+    } else {
+      rules[about.name] = true
+    }
+  }
+
+  found['rules'] = rules
+  found['bypass'] = values.bypasses.map(@(row) {
+    var one = row.level != nil ? { role: row.level } : _name_in(people, row)
+
+    if row.is_for_pulls {
+      one['only'] = 'pull_requests'
+    }
+
+    return one
+  })
+
+  return found
+}
+
+/**
+ * Writes an environment as it is in the file.
+ *
+ * @param dict values: `name`, `wait_minutes`, `prevents_self_review`,
+ *    `allows_bypass`, `refs`, `patterns` and `reviewers`, both lists of rows or
+ *    records
+ * @param dict people: as in `of_ruleset()`
+ * @returns dict
+ */
+def of_environment(values: dict, people: dict) {
+  var patterns = @(kind) => values.patterns
+      .filter(@(each) => each.kind == kind)
+      .map(@(each) => each.pattern)
+
+  return {
+    name: values.name,
+    reviewers: values.reviewers.map(
+      @(row) => _name_in(people, row).values()[0],
+    ),
+    prevent_self_review: values.prevents_self_review,
+    allow_bypass: values.allows_bypass,
+    wait_minutes: values.wait_minutes,
+    deploy_from: values.refs == 'selected'
+        ? { branches: patterns('branch'), tags: patterns('tag') }
+        : values.refs,
+  }
+}
+
+# The values that a file can leave out, because they're the same without them.
+var _USUAL = {
+  labels: { description: '' },
+  rulesets: { exclude: [], bypass: [], rules: {} },
+  environments: {
+    reviewers: [],
+    prevent_self_review: false,
+    allow_bypass: true,
+    wait_minutes: 0,
+    deploy_from: 'all',
+  },
+}
+
+def _without(value, usual) {
+  return value.filter(
+    @(each, key) => !usual.contains(key) or each != usual[key],
+  )
+}
+
+# Leaves out the usual settings of rules.
+def _short_rules(rules) {
+  var found = {}
+
+  for name, rule in rules {
+    if is_dict(rule) {
+      var settings = _RULES.values().find(@(each) => each.name == name).keys
+
+      found[name] = rule.filter(@(value, key) {
+        var setting = settings[key]
+        var usual = setting.length() > 2
+            ? setting[2]
+            : setting[1] == 'flag'
+            ? false
+            : nil
+
+        return value != usual
+      })
+    } else {
+      found[name] = rule
+    }
+  }
+
+  return found
+}
+
+/**
+ * Leaves out the values that have no effect.
+ *
+ * @param string section: one of `LISTS`
+ * @param dict value: from `of_label()`, `of_ruleset()` or `of_environment()`
+ * @returns dict
+ */
+def short(section: string, value: dict) {
+  var found = _without(value, _USUAL[section])
+
+  if found.contains('rules') {
+    found['rules'] = _short_rules(found.rules)
+  }
+
+  return found
+}
+
+/**
+ * Writes a whole file.
+ *
+ * @param dict values: the fields from `of_fields()`, and lists of `labels`,
+ *    `rulesets` and `environments`
+ * @param string note: a comment for its first line
+ * @returns string
+ */
+def write(values: dict, note: string) {
+  var found = _without(values, { description: '', website: '' })
+
+  for section in LISTS {
+    found[section] = values[section].map(@(each) => short(section, each))
+
+    if found[section].is_empty() {
+      found.remove(section)
+    }
+  }
+
+  return '# ${note}\n\n' +
+      '\n'.join(found.keys().map(@(key) => _part(key, found[key])))
+}
+
+# How wide the lines of a section can be, so that each label has a single line.
+var _WIDTHS = { labels: 250 }
+
+# Writes a key of the file with its value.
+def _part(key, value) {
+  return is_dict(value) or is_list(value)
+      ? yaml.dump(({ '${key}': value }), 2, _WIDTHS.get(key, 80)).trim() + '\n'
+      : '${key}: ${yaml.dump(value).trim()}\n'
+}

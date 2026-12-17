@@ -17,8 +17,9 @@ You get notifications about an issue or pull request when you:
 For pull requests, this includes reviews, merges and new commits. If you only
 watch the repository, you aren't notified about new commits.
 
-You also get one if a run that you started fails, or if you can approve a
-[deployment](deployments.md#protect-an-environment) that is waiting.
+You also get one if a run that you started fails, if you can approve a
+[deployment](deployments.md#protect-an-environment) that is waiting, or if you can
+apply changes of a [settings file](settings-file.md#who-can-apply-changes).
 
 Select **Unsubscribe** to stop the ones about an issue or pull request. You get
 notifications again if someone mentions or assigns you, or when you comment.
@@ -65,7 +66,7 @@ email:
 | Issues and pull requests you take part in | When you opened it, commented, or were assigned, mentioned or asked for a review |
 | Repositories you watch | New issues, pull requests, comments and releases |
 | Your own activity | A copy of what you write yourself |
-| Workflow runs | A workflow run that you started fails, or a deployment is waiting for your review |
+| Workflow runs and approvals | A workflow run that you started fails, a deployment is waiting for your review, or a [settings file](settings-file.md#who-can-apply-changes) is waiting for you to apply it |
 
 Emails about the same issue belong to one conversation, so email apps show them
 together. Each email has a link to unsubscribe.

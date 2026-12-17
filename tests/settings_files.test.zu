@@ -1,0 +1,801 @@
+import test { * }
+
+import ..app.domain.access_tokens
+import ..app.domain.action_values
+import ..app.domain.auto_merge
+import ..app.domain.check_runs
+import ..app.domain.collaborators
+import ..app.domain.edits
+import ..app.domain.environments
+import ..app.domain.issues
+import ..app.domain.labels
+import ..app.domain.members
+import ..app.domain.merge_queue
+import ..app.domain.merging
+import ..app.domain.organizations
+import ..app.domain.pushes
+import ..app.domain.repositories
+import ..app.domain.rulesets
+import ..app.domain.settings_files
+import ..app.domain.statuses
+import ..app.domain.teams
+import ..app.errors { Conflict, Forbidden, Invalid }
+import ._support.actions { Workbench }
+import ._support.databases { label, servers }
+
+var PATH = '.tango/settings.yml'
+
+for each in servers() {
+  var server = each
+
+  describe('The settings file on ${label(server)}', @{
+    var bench = nil
+    var by = nil
+
+    before_all(@{
+      bench = Workbench(server)
+    })
+
+    after_all(@{
+      bench.close()
+    })
+
+    before_each(@{
+      bench.reset()
+      by = bench.by
+    })
+
+    # Saves the file in a branch, `main` by default.
+    def save(name, text, branch) {
+      var files = {}
+
+      files[PATH] = text
+
+      return bench.commit(name, branch == nil ? 'main' : branch, files)
+    }
+
+    def engine() {
+      return repositories.by_id(by.ada, bench.engine.id)
+    }
+
+    def look() {
+      return settings_files.look(by.ada, engine())
+    }
+
+    # The differences as short texts.
+    def changes() {
+      return look().changes.map(
+        @(
+          change,
+        ) => '${change.action} ${change.section}${change.name == nil ? "" : " " + change.name}: ${", ".join(change.fields.map(@(field) => "${field.name} ${field.before} > ${field.after}"))}${change.note == nil ? "" : ". " + change.note}',
+      )
+    }
+
+    def named(name) {
+      return labels.of(by.ada, engine()).find(@(each) => each.name == name)
+    }
+
+    # Who was asked to apply the file.
+    def asked() {
+      return bench.conn.fetch_column(
+        'select name from notifications join accounts on accounts.id = account_id ' +
+            "where reason = 'settings' order by name",
+      )
+    }
+
+    it('applies what an administrator pushes', @{
+      save(
+        'ada',
+        'description: Tracks freight\n' +
+            'website: freight.example.com\n' +
+            'features: { issues: false }\n' +
+            'merging:\n' +
+            '  methods: [squash]\n' +
+            '  delete_branches: true\n' +
+            'labels:\n' +
+            '  - { name: urgent, color: ff0000, description: Do this first }\n' +
+            "  - { name: Bug, color: '000000' }\n" +
+            'rulesets:\n' +
+            '  - name: Main\n' +
+            '    include: [~DEFAULT_BRANCH]\n' +
+            '    rules:\n' +
+            '      restrict_deletion: true\n' +
+            '      status_checks: { names: [test], up_to_date: true }\n' +
+            '    bypass:\n' +
+            '      - role: maintain\n' +
+            '      - user: ben\n' +
+            '        only: pull_requests\n' +
+            'environments:\n' +
+            '  - name: production\n' +
+            '    reviewers: [ben]\n' +
+            '    prevent_self_review: true\n' +
+            '    allow_bypass: false\n' +
+            '    wait_minutes: 5\n' +
+            "    deploy_from: { branches: [main], tags: ['v*'] }\n",
+      )
+
+      var repository = engine()
+
+      expect(repository.description).to_be('Tracks freight')
+      expect(repository.website).to_be('https://freight.example.com')
+      expect(repository.has_issues).to_be(false)
+      expect(repository.allows_squash).to_be(true)
+      expect(repository.allows_merge).to_be(false)
+      expect(repository.merge_method).to_be('squash')
+      expect(repository.deletes_merged).to_be(true)
+
+      # Nothing else has changed.
+      expect(repository.allows_update).to_be(true)
+      expect(named('urgent').description).to_be('Do this first')
+      expect(named('Bug').color).to_be('000000')
+      expect(named('duplicate')).not.to_be_nil()
+
+      var ruleset = rulesets.of(by.ada, repository)[0]
+
+      expect(ruleset.name).to_be('Main')
+      expect(ruleset.rules.keys().sort()).to_equal(['checks', 'deletion'])
+      expect(ruleset.bypasses.map(@(each) => [each.level, each.is_for_pulls]))
+          .to_equal([
+            ['maintain', false],
+            [nil, true],
+          ])
+
+      var production = environments.named(by.ada, repository, 'production')
+
+      expect(production.wait_minutes).to_be(5)
+      expect(production.prevents_self_review).to_be(true)
+      expect(production.allows_bypass).to_be(false)
+      expect(
+        environments
+            .patterns(by.ada, production)
+            .map(@(each) => '${each.kind} ${each.pattern}'),
+      )
+          .to_equal(['branch main', 'tag v*'])
+
+      var state = look()
+
+      expect(state.state).to_be('applied')
+      expect(state.changes).to_equal([])
+      expect(state.applied.account.name).to_be('ada')
+      expect(asked()).to_equal([])
+    })
+
+    it('waits for an administrator if someone else pushes', @{
+      var commit = save(
+        'ben',
+        'merging: { auto_merge: true }\n' +
+            'labels:\n' +
+            '  - { name: urgent, color: ff0000 }\n',
+      )
+
+      expect(engine().allows_auto_merge).to_be(false)
+      expect(named('urgent')).to_be_nil()
+      expect(look().state).to_be('waiting')
+      expect(look().applied).to_be_nil()
+      expect(changes()).to_equal([
+        'change repository: merging.auto_merge false > true',
+        'create labels urgent: color nil > ff0000',
+      ])
+      expect(asked()).to_equal(['ada'])
+      expect(
+        bench.conn.count('jobs', { kind: 'mail.send' }) +
+            bench.conn.count('mails'),
+      )
+          .to_be_greater_than(0)
+
+      expect(@{
+        settings_files.apply(by.ben, engine(), look().blob)
+      }).to_raise_instance_of(Forbidden)
+      expect(@{
+        settings_files.look(by.ben, engine())
+      }).to_raise_instance_of(Forbidden)
+
+      settings_files.apply(by.ada, engine(), look().blob)
+
+      expect(bench.last_entry())
+          .to_equal([
+            'repository.settings_file',
+            { repository: 'ada/engine', commit: commit[0, 7] },
+          ])
+      expect(engine().allows_auto_merge).to_be(true)
+      expect(named('urgent').color).to_be('ff0000')
+      expect(look().state).to_be('applied')
+    })
+
+    it('asks everyone with admin access once', @{
+      var acme = organizations.create(by.ada, by.ada.actor, { name: 'acme' })
+
+      bench.engine = repositories.create(by.ada, {
+        owner: acme,
+        name: 'engine',
+        visibility: 'private',
+        readme: true,
+      })
+      bench.work()
+      bench.engine = engine()
+
+      var team = teams.create(by.ada, acme, { name: 'Release' })
+
+      members.put(by.ada, acme, by.dee.actor, 'member')
+      teams.add_member(by.ada, team, by.dee.actor, 'member')
+      teams.set_repository(by.ada, team, bench.engine, 'admin')
+      collaborators.put(
+        by.ada,
+        bench.engine,
+        by.ben.actor,
+        'write',
+        by.ada.actor,
+      )
+      save('ben', 'features: { issues: false }\n')
+      bench.commit('ben', 'main', { 'a.txt': 'a' })
+      expect(asked()).to_equal(['ada', 'dee'])
+      expect(bench.conn.count('deliveries', { once: nil })).to_be(0)
+    })
+
+    it('does not apply changes of others with a push of an administrator', @{
+      save('ada', 'features: { issues: false }\n')
+      expect(engine().has_issues).to_be(false)
+      save('ben', 'features: { issues: true }\nmerging: { auto_merge: true }\n')
+      bench.commit('ada', 'main', { 'a.txt': 'a' })
+      expect(engine().has_issues).to_be(false)
+
+      save(
+        'ada',
+        'features: { issues: true }\n' +
+            'merging: { auto_merge: true, delete_branches: true }\n',
+      )
+      expect(engine().has_issues).to_be(false)
+      expect(look().state).to_be('waiting')
+
+      settings_files.apply(by.ada, engine())
+      expect(engine().has_issues).to_be(true)
+      expect(engine().deletes_merged).to_be(true)
+
+      # The next change of an administrator is applied again.
+      save('ada', 'features: { issues: false }\n')
+      expect(engine().has_issues).to_be(false)
+    })
+
+    it('does not need an administrator if nothing changes', @{
+      save('ben', 'features: { issues: true }\n')
+      expect(look().state).to_be('applied')
+      expect(asked()).to_equal([])
+    })
+
+    it('applies the file of a merged pull request', @{
+      save('ben', 'features: { issues: false }\n', 'settings')
+
+      var pull = bench.open('ben', 'settings')
+
+      merging.merge(by.ada, pull, { method: 'merge' })
+      bench.work()
+      expect(engine().has_issues).to_be(false)
+
+      save('ada', 'features: { issues: true }\n', 'again')
+      pull = bench.open('ada', 'again')
+      merging.merge(by.ben, pull, { method: 'merge' })
+      bench.work()
+      expect(engine().has_issues).to_be(false)
+      expect(look().state).to_be('waiting')
+    })
+
+    it('waits after an automatic merge', @{
+      save('ada', 'merging: { auto_merge: true }\n')
+      bench.engine = engine()
+      save('ben', 'merging: { auto_merge: true }\n\n', 'settings')
+
+      rulesets.create(by.ada, engine(), {
+        name: 'Tests',
+        include: ['main'],
+        rules: {
+          checks: {
+            names: ['test'],
+          },
+        },
+        bypasses: [
+          { level: 'admin' },
+        ],
+      })
+
+      var pull = bench.open('ben', 'settings')
+
+      # Ben changes the file after Ada has turned it on.
+      auto_merge.start(by.ada, pull, { method: 'merge' })
+      save(
+        'ben',
+        'merging: { auto_merge: true }\nfeatures: { issues: false }\n',
+        'settings',
+      )
+      expect(bench.pull(pull.issue.number).merged_at).to_be_nil()
+      statuses.add(
+        by.ben,
+        engine(),
+        bench.pull(pull.issue.number).head_commit,
+        { context: 'test', state: 'success' },
+      )
+      bench.work()
+      expect(bench.pull(pull.issue.number).merged_at).not.to_be_nil()
+      expect(engine().has_issues).to_be(true)
+      expect(look().state).to_be('waiting')
+      expect(asked()).to_equal(['ada'])
+    })
+
+    it('waits after a merge queue', @{
+      save('ada', 'features: { issues: true }\n')
+      rulesets.create(by.ada, engine(), {
+        name: 'Queue',
+        include: ['main'],
+        rules: { merge_queue: {} },
+        bypasses: [
+          { level: 'admin' },
+        ],
+      })
+      save('ben', 'features: { issues: false }\n', 'settings')
+      bench.commit('ada', 'other', { 'a.txt': 'a' })
+
+      var first = bench.open('ben', 'settings')
+      var second = bench.open('ada', 'other')
+
+      merge_queue.add(by.ben, first, false)
+      merge_queue.add(by.ada, second, false)
+      bench.work()
+      expect(bench.pull(second.issue.number).merged_at).not.to_be_nil()
+      expect(engine().has_issues).to_be(true)
+      expect(look().state).to_be('waiting')
+    })
+
+    it('respects the permissions of an access token', @{
+      var made = access_tokens.make(by.ada, by.ada.actor, {
+        name: 'laptop',
+        scopes: ['repo:write'],
+      })
+      var limited = by.ada.acting(by.ada.actor)
+
+      limited.token = access_tokens.find(by.ada, made.token).token
+      by['script'] = limited
+      save('script', 'features: { issues: false }\n')
+      expect(engine().has_issues).to_be(true)
+      expect(look().state).to_be('waiting')
+    })
+
+    it('deletes what is removed from the file', @{
+      save(
+        'ada',
+        'labels:\n' +
+            '  - { name: urgent, color: ff0000 }\n' +
+            '  - { name: later, color: 00ff00 }\n' +
+            'rulesets:\n' +
+            '  - { name: Main, include: [main], rules: { restrict_deletion: true } }\n' +
+            'environments:\n' +
+            '  - name: production\n',
+      )
+      labels.create(by.ada, engine(), { name: 'by hand', color: '0000ff' })
+
+      var production = environments.named(by.ada, engine(), 'production')
+
+      action_values.put(by.ada, 'secret', production, {
+        name: 'KEY',
+        value: 'x',
+      }, engine())
+      issues.create(by.ada, engine(), {
+        title: 'Slow',
+        labels: ['later'],
+      })
+      save(
+        'ben',
+        'labels:\n' +
+            '  - { name: urgent, color: ff0000 }\n' +
+            'environments: []\n',
+      )
+
+      # Rulesets aren't in the file any more, so they stay.
+      expect(changes()).to_equal([
+        'delete labels later: . It will be removed from 1 issue or pull request.',
+        'delete environments production: . 1 secret will be deleted too.',
+      ])
+      settings_files.apply(by.ada, engine())
+      expect(named('later')).to_be_nil()
+      expect(named('urgent')).not.to_be_nil()
+      expect(named('by hand')).not.to_be_nil()
+      expect(environments.of(by.ada, engine())).to_equal([])
+      expect(rulesets.of(by.ada, engine()).length()).to_be(1)
+
+      # They were left to the users, so an empty list doesn't delete them.
+      save('ada', 'rulesets: []\n')
+      expect(rulesets.of(by.ada, engine()).length()).to_be(1)
+    })
+
+    it('renames labels and keeps their issues', @{
+      var bug = named('bug')
+
+      save(
+        'ada',
+        'labels:\n' +
+            '  - { name: defect, color: ff0000, renamed_from: bug }\n',
+      )
+      expect(named('bug')).to_be_nil()
+      expect(named('defect').id).to_be(bug.id)
+
+      # A label that was renamed on the website gets its name back.
+      labels.edit(by.ada, engine(), named('defect'), { name: 'fault' })
+      expect(look().state).to_be('changed')
+      expect(changes()).to_equal(['change labels fault: name fault > defect'])
+      settings_files.apply(by.ada, engine())
+      expect(named('defect').id).to_be(bug.id)
+    })
+
+    it('shows what was changed on the website', @{
+      save(
+        'ada',
+        'features: { issues: false }\n' +
+            'rulesets:\n' +
+            '  - name: Main\n' +
+            '    include: [main, beta]\n' +
+            '    rules: { pull_request: { methods: [squash, merge] } }\n' +
+            '    bypass: [{ user: ben }, { role: admin }]\n',
+      )
+      expect(look().state).to_be('applied')
+
+      var ruleset = rulesets.of(by.ada, engine())[0]
+
+      repositories.edit(by.ada, engine(), { has_issues: true })
+      rulesets.edit(by.ada, engine(), ruleset, {
+        mode: 'off',
+        rules: {
+          pull_request: {
+            methods: ['squash'],
+            approvals: 1,
+          },
+          deletion: {},
+        },
+        bypasses: [
+          { name: 'ben', is_for_pulls: true },
+        ],
+      })
+      expect(look().state).to_be('changed')
+      expect(changes()).to_equal([
+        'change repository: features.issues true > false',
+        'change rulesets Main: enforcement disabled > active, ' +
+            'rules.restrict_deletion true > nil, ' +
+            'rules.pull_request.methods squash > merge, squash, ' +
+            'bypass user ben (only pull requests) > user ben, role admin',
+      ])
+      settings_files.apply(by.ada, engine())
+      expect(look().state).to_be('applied')
+      expect(rulesets.of(by.ada, engine())[0].id).to_be(ruleset.id)
+    })
+
+    it('replaces a ruleset that applies to something else', @{
+      save(
+        'ada',
+        'rulesets:\n' +
+            '  - { name: Names, include: [main], rules: { restrict_deletion: true } }\n',
+      )
+      save(
+        'ada',
+        'rulesets:\n' +
+            '  - { name: Names, target: tags, include: [~ALL], rules: { restrict_deletion: true } }\n',
+      )
+
+      var all = rulesets.of(by.ada, engine())
+
+      expect(all.map(@(each) => each.target)).to_equal(['tag'])
+    })
+
+    it('applies nothing if the file has mistakes', @{
+      save(
+        'ada',
+        'features: { issues: false }\n' +
+            'rulesets:\n' +
+            '  - name: Main\n' +
+            '    include: [main]\n' +
+            '    bypass:\n' +
+            '      - role: admin\n' +
+            '      - user: nobody\n' +
+            'environments:\n' +
+            '  - name: production\n' +
+            '    reviewers: [zoe, nobody]\n' +
+            'merging:\n' +
+            '  methods: [merge]\n' +
+            '  default_method: squash\n',
+      )
+
+      var found = look()
+
+      expect(found.state).to_be('invalid')
+      expect(found.problems).to_equal([
+        {
+          line: 7,
+          message: "nobody doesn't exist. Enter a username or a team such as organization/team.",
+        },
+        {
+          line: 10,
+          message: "nobody doesn't exist. Enter a username or a team such as organization/team.",
+        },
+        { line: 13, message: 'Select one of the allowed ways to merge.' },
+      ])
+      expect(engine().has_issues).to_be(true)
+      expect(@{
+        settings_files.apply(by.ada, engine())
+      }).to_raise_instance_of(Invalid)
+    })
+
+    it('applies only the version that the administrator has seen', @{
+      save('ben', 'features: { issues: false }\n')
+
+      var seen = look().blob
+
+      save('ben', 'merging: { auto_merge: true }\n')
+      expect(@{
+        settings_files.apply(by.ada, engine(), seen)
+      }).to_raise_instance_of(Conflict)
+      expect(engine().allows_auto_merge).to_be(false)
+    })
+
+    it('makes all changes or none', @{
+      save(
+        'ben',
+        'features: { issues: false }\n' +
+            'labels:\n' +
+            '  - { name: docs, color: ff0000, renamed_from: question }\n' +
+            '  - { name: question, color: ff0000, renamed_from: docs }\n' +
+            '  - { name: bug, color: 000001, renamed_from: wontfix }\n',
+      )
+      expect(look().state).to_be('invalid')
+      save(
+        'ben',
+        'features: { issues: false }\n' +
+            'labels:\n' +
+            '  - { name: one, color: ff0000, renamed_from: question }\n',
+      )
+      labels.create(by.ada, engine(), { name: 'one', color: '0000ff' })
+      settings_files.apply(by.ada, engine())
+
+      # The label with the name counts.
+      expect(named('one').color).to_be('ff0000')
+      expect(named('question')).not.to_be_nil()
+    })
+
+    it('ignores the file in other folders and branches', @{
+      bench.commit('ada', 'main', {
+        '.github/settings.yml': 'features: { issues: false }\n',
+        'settings.yml': 'features: { issues: false }\n',
+        '.tango/settings.yaml': 'features: { issues: false }\n',
+      })
+      save('ada', 'features: { issues: false }\n', 'other')
+      expect(look().state).to_be('none')
+      expect(engine().has_issues).to_be(true)
+    })
+
+    it('keeps the settings when the file is deleted', @{
+      save(
+        'ada',
+        'features: { issues: false }\n' +
+            'labels:\n' +
+            '  - { name: urgent, color: ff0000 }\n',
+      )
+      save('ada', nil)
+      expect(look().state).to_be('none')
+      expect(look().applied).to_be_nil()
+      expect(engine().has_issues).to_be(false)
+      expect(named('urgent')).not.to_be_nil()
+    })
+
+    it('follows the default branch', @{
+      save('ada', 'features: { issues: false }\n')
+      edits.create_branch(by.ada, engine(), { name: 'next' })
+      save('ben', 'merging: { auto_merge: true }\n', 'next')
+      repositories.edit(by.ada, engine(), { default_branch: 'next' })
+      bench.work()
+      expect(engine().allows_auto_merge).to_be(false)
+      expect(look().state).to_be('waiting')
+      expect(asked()).to_equal(['ada'])
+      save('ben', nil, 'next')
+      expect(look().state).to_be('none')
+      expect(settings_files.managed(by.ada, engine()).fields).to_equal([])
+
+      # Back to a branch with the file.
+      repositories.edit(by.ada, engine(), { default_branch: 'main' })
+      bench.work()
+      expect(look().state).to_be('applied')
+    })
+
+    it('keeps its state when the default branch is renamed', @{
+      save('ada', 'features: { issues: false }\n')
+      repositories.edit(by.ada, engine(), { has_issues: true })
+      edits.rename_branch(by.ada, engine(), 'main', { name: 'trunk' })
+      bench.work()
+      expect(look().state).to_be('changed')
+      expect(asked()).to_equal([])
+    })
+
+    it('does not ask if a change is taken back', @{
+      save('ada', 'features: { issues: false }\n')
+      save('ben', 'features: { issues: true }\n')
+      repositories.edit(by.ada, engine(), { has_issues: true })
+      save('ben', 'features: { issues: false }\n')
+      expect(look().state).to_be('changed')
+      expect(engine().has_issues).to_be(true)
+    })
+
+    it('does not change forks', @{
+      var copy = repositories.fork(by.ben, engine(), { name: 'engine' })
+
+      bench.work()
+      bench.engine = repositories.by_id(by.ben, copy.id)
+      save('ben', 'features: { issues: false }\n')
+      expect(engine().has_issues).to_be(false)
+      expect(settings_files.look(by.ben, engine()).state).to_be('waiting')
+      expect(asked()).to_equal([])
+      settings_files.apply(by.ben, engine())
+
+      # From now on, the fork uses the file.
+      save('ben', 'features: { issues: true }\n')
+      expect(engine().has_issues).to_be(true)
+    })
+
+    it('exports the current settings', @{
+      repositories.edit(by.ada, engine(), { description: 'Tracks: freight' })
+      labels.create(by.ada, engine(), { name: '1.10', color: '000000' })
+      rulesets.create(by.ada, engine(), {
+        name: 'Main',
+        include: ['~DEFAULT_BRANCH'],
+        rules: {
+          pull_request: { approvals: 2 },
+          message: { operator: 'regex', pattern: '^[A-Z]+-\\d+: ' },
+          merge_queue: {},
+        },
+        bypasses: [
+          { level: 'deploy_key' },
+          { name: 'ben' },
+        ],
+      })
+
+      var made = environments.create(by.ada, engine(), 'production')
+
+      environments.edit(by.ada, engine(), made, {
+        reviewers: [
+          { name: 'ben' },
+        ],
+        refs: 'protected',
+      })
+
+      var text = settings_files.export(by.ada, engine())
+
+      expect(text).to_start_with(
+        '# The settings of this repository. See https://git.example.com/help/guide/settings-file\n\n' +
+            "description: 'Tracks: freight'\n" +
+            '\nfeatures: {issues: true, template: false}\n',
+      )
+      expect(@{
+        settings_files.export(by.ben, engine())
+      }).to_raise_instance_of(Forbidden)
+
+      # The same file has no changes.
+      save('ben', text)
+
+      var found = look()
+
+      expect(found.problems).to_equal([])
+      expect(changes()).to_equal([])
+      expect(found.state).to_be('applied')
+    })
+
+    it('tells what the file sets', @{
+      expect(settings_files.managed(by.ada, engine()))
+          .to_equal({ fields: [], labels: [], rulesets: [], environments: [] })
+      save(
+        'ada',
+        'features: { issues: false }\n' +
+            'labels:\n' +
+            '  - { name: urgent, color: ff0000 }\n',
+      )
+      expect(settings_files.managed(by.ada, engine()))
+          .to_equal({
+            fields: ['has_issues'],
+            labels: [named('urgent').id],
+            rulesets: [],
+            environments: [],
+          })
+    })
+
+    describe('The check on pull requests', @{
+      def check_of(pull) {
+        var found = check_runs.listed(by.ada, engine(), {
+          commit: bench.pull(pull.issue.number).head_commit,
+          page: 1,
+          size: 10,
+        }).records
+
+        return found.is_empty() ? nil : found[0]
+      }
+
+      it('shows what would change', @{
+        save(
+          'ben',
+          'description: Faster *than* before\n' +
+              'labels:\n' +
+              '  - { name: urgent, color: ff0000 }\n',
+          'settings',
+        )
+
+        var check = check_of(bench.open('ben', 'settings'))
+
+        expect(check.name).to_be('Settings file')
+        expect(check.conclusion).to_be('success')
+        expect(check.title).to_be('2 changes of the settings')
+        expect(check.details).to_be(
+          '* **Repository** changed\n' +
+              '  * `description`: Faster \\*than\\* before\n' +
+              '* **Label urgent** created\n' +
+              '  * `color`: ff0000\n',
+        )
+        expect(check.suite.creator_id).not.to_be_nil()
+      })
+
+      it('shows mistakes in their lines', @{
+        save('ben', 'features:\n  issues: maybe\n', 'settings')
+
+        var pull = bench.open('ben', 'settings')
+        var check = check_of(pull)
+
+        expect(check.conclusion).to_be('failure')
+        expect(check.title).to_be('1 error in the settings file')
+
+        var note = check_runs.notes(by.ada, [check.id], 1, 10).records[0]
+
+        expect([note.path, note.start_line, note.message])
+            .to_equal([PATH, 2, 'issues must be true or false.'])
+
+        # New commits are checked too.
+        save('ben', 'features:\n  issues: true\n', 'settings')
+        check = check_of(pull)
+        expect(check.title).to_be('No settings change')
+        expect(check.conclusion).to_be('success')
+      })
+
+      it('runs again when someone asks for it', @{
+        save('ben', 'features: { issues: false }\n', 'settings')
+
+        var pull = bench.open('ben', 'settings')
+        var check = check_of(pull)
+
+        expect(check.title).to_be('1 change of the settings')
+        repositories.edit(by.ada, engine(), { has_issues: false })
+        check_runs.ask(
+          by.ben,
+          engine(),
+          check_runs.find(by.ada, engine(), check.id),
+        )
+        bench.work()
+        expect(check_of(pull).title).to_be('No settings change')
+      })
+
+      it('only runs if the file changes', @{
+        save('ada', 'features: { issues: true }\n')
+        bench.commit('ben', 'other', { 'a.txt': 'a' })
+        expect(check_of(bench.open('ben', 'other'))).to_be_nil()
+        bench.commit('ben', 'gone', { '.tango/settings.yml': nil })
+        expect(check_of(bench.open('ben', 'gone')).title)
+            .to_be('The settings file is deleted')
+      })
+
+      it('tells outsiders nothing about people and settings', @{
+        var copy = repositories.fork(by.dee, engine(), { name: 'engine' })
+
+        bench.work()
+
+        var files = {}
+
+        files[PATH] = 'environments:\n  - { name: x, reviewers: [nobody] }\n'
+        bench.commit('dee', 'fix', files, {
+          'in': repositories.by_id(by.dee, copy.id),
+        })
+
+        var pull = bench.open('dee', 'dee:fix')
+
+        expect(check_of(pull).title).to_be('No errors in the format')
+      })
+    })
+  })
+}

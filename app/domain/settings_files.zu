@@ -1,0 +1,488 @@
+/**
+ * @module app.domain.settings_files
+ *
+ * Settings of a repository that are kept in `.tango/settings.yml`.
+ *
+ * The file in the default branch counts. A change that an administrator pushes or
+ * merges is applied right away. Changes by others, and automatic merges, wait until an
+ * administrator applies them, because write access isn't enough to change settings.
+ */
+
+import sql.model { Definition, Model }
+
+import ..db
+import ..errors { Conflict, GitangoError, Invalid }
+import ..git.refs
+import ..git.store
+import ..git.trees
+import ..jobs.queue
+import .access
+import .accounts { Account }
+import .audit
+import .settings_format
+import .settings_plan { Plan }
+
+/**
+ * The version of the file that was applied last.
+ */
+class SettingsFile < Model {
+  var id
+  var repository_id
+  var commit_id
+  var blob_id
+
+  # Who applied it.
+  var account_id
+
+  # As in `Plan.managed`.
+  var managed
+  var applied_at
+
+  /**
+   * @type ?Account
+   */
+  var account
+
+  static define(model: Definition) {
+    model.table('settings_files')
+    model.cast('managed', 'json')
+    model.belongs_to('account', Account)
+  }
+}
+
+/**
+ * What a settings file can be: there's `none`, it has mistakes and is `invalid`, its
+ * changes wait to be applied (`waiting`), it was `applied`, or it was applied and
+ * someone has `changed` the settings since.
+ *
+ * @type list
+ */
+var STATES = ['none', 'invalid', 'waiting', 'changed', 'applied']
+
+var _TOO_LARGE = { line: 1, message: 'This file is too large.' }
+
+/**
+ * The version that was applied last.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns ?SettingsFile
+ */
+def applied(context, repository) {
+  return context.db.model(SettingsFile).include('account').find_by({
+    repository_id: repository.id,
+  })
+}
+
+/**
+ * The file in a commit.
+ *
+ * @param string folder: the repository
+ * @param string commit
+ * @returns ?Entry
+ */
+def entry_in(folder: string, commit: string) {
+  var entry = trees.find(folder, commit, settings_format.PATH)
+
+  return entry == nil or entry.kind != 'file' ? nil : entry
+}
+
+# The file in the default branch, as `{ entry, commit }`, or `nil`.
+def _current(context, repository) {
+  if repository.state != 'ready' {
+    return nil
+  }
+
+  var folder = store.path_of(context.config, repository.id)
+  var branch = refs.branch(folder, repository.default_branch)
+
+  if branch == nil {
+    return nil
+  }
+
+  var entry = entry_in(folder, branch.commit)
+
+  return entry == nil ? nil : { entry, commit: branch.commit }
+}
+
+/**
+ * Compares a file with the settings of a repository.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param Entry entry: from `entry_in()`
+ * @returns Plan
+ */
+def plan_for(context, repository, entry) {
+  import .settings_plan
+
+  if entry.size > settings_format.LARGEST {
+    var plan = Plan()
+
+    plan.problems.append(_TOO_LARGE)
+
+    return plan
+  }
+
+  var known = applied(context, repository)
+
+  return settings_plan.compare(
+    context,
+    repository,
+    settings_format.read(
+      trees
+          .content(store.path_of(context.config, repository.id), entry.id)
+          .to_string(),
+    ),
+    known == nil ? {} : known.managed,
+  )
+}
+
+/**
+ * Finds the mistakes in the format of a file. People and teams aren't looked up.
+ *
+ * @param string folder: the repository
+ * @param Entry entry
+ * @returns list: a list of `{ line, message }`
+ */
+def format_problems(folder: string, entry) {
+  return entry.size > settings_format.LARGEST
+      ? [_TOO_LARGE]
+      : settings_format
+            .read(trees.content(folder, entry.id).to_string())
+            .problems()
+}
+
+/**
+ * The state of the settings file for administrators.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns dict: `state`, one of `STATES`, `applied`, a `SettingsFile` or `nil`,
+ *    `commit` and `blob`, the IDs of the file in the default branch, and `problems`
+ *    and `changes`, as in `Plan`
+ */
+def look(context, repository) {
+  access.check(context, repository, 'admin')
+
+  var known = applied(context, repository)
+  var found = _current(context, repository)
+
+  if found == nil {
+    return {
+      state: 'none',
+      applied: known,
+      commit: nil,
+      blob: nil,
+      problems: [],
+      changes: [],
+    }
+  }
+
+  var plan = plan_for(context, repository, found.entry)
+  var is_applied = known != nil and known.blob_id == found.entry.id
+
+  return {
+    state: !plan.problems.is_empty()
+        ? 'invalid'
+        : !is_applied
+        ? 'waiting'
+        : plan.changes.is_empty()
+        ? 'applied'
+        : 'changed',
+    applied: known,
+    commit: found.commit,
+    blob: found.entry.id,
+    problems: plan.problems,
+    changes: plan.changes,
+  }
+}
+
+# Makes the changes and remembers the version.
+def _run(context, repository, plan, commit, blob) {
+  db.write(context.db, @(conn) {
+    plan.run(context)
+    db.put(
+      conn,
+      'settings_files',
+      { repository_id: repository.id },
+      {
+        commit_id: commit,
+        blob_id: blob,
+        account_id: context.actor == nil ? nil : context.actor.id,
+        managed: plan.managed,
+        applied_at: db.now_ms(),
+      },
+    )
+    audit.record(context, 'repository.settings_file', repository.owner, {
+      repository: repository.path(),
+      commit: commit[0, 7],
+    })
+  })
+}
+
+/**
+ * Applies the file in the default branch.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param ?string blob: the ID of the version that the user has seen
+ * @throws Invalid if the file has mistakes
+ * @throws Conflict if there's no file, or another version of it
+ */
+def apply(context, repository, blob: ?string) {
+  access.check(context, repository, 'admin')
+
+  if repository.is_archived() {
+    raise Conflict('This repository is archived and read only.')
+  }
+
+  var found = _current(context, repository)
+
+  if found == nil {
+    raise Conflict(
+      "${repository.default_branch} doesn't have the file ${settings_format.PATH}.",
+    )
+  }
+
+  if blob != nil and blob != found.entry.id {
+    raise Conflict('The settings file has changed. Check the changes again.')
+  }
+
+  var plan = plan_for(context, repository, found.entry)
+
+  if !plan.problems.is_empty() {
+    raise Invalid(
+      plan.problems.map(
+        @(problem) => {
+          field: 'file',
+          message: 'Line ${problem.line}: ${problem.message}',
+        },
+      ),
+    )
+  }
+
+  _run(context, repository, plan, found.commit, found.entry.id)
+}
+
+/**
+ * Applies the file after a push to the default branch, or asks administrators to do
+ * it.
+ *
+ * @param Context context: with who pushed
+ * @param Repository repository
+ * @param dict change: `before` and `after`, the commits, and `is_by_admin`, whether
+ *    the push was allowed to change settings
+ */
+def after_push(context, repository, change: dict) {
+  var folder = store.path_of(context.config, repository.id)
+  var known = applied(context, repository)
+  var blob_at = @(commit) {
+    var entry = commit == store.NOTHING ? nil : entry_in(folder, commit)
+
+    return entry == nil ? nil : entry.id
+  }
+  var before = blob_at(change.before)
+  var after = blob_at(change.after)
+
+  if before == after {
+    return
+  }
+
+  # A fork gets the file of the original with each update, which shouldn't change the
+  # settings of the fork.
+  if known == nil and repository.origin_id != nil {
+    return
+  }
+
+  if after == nil {
+    context.db.delete('settings_files', { repository_id: repository.id })
+
+    return
+  }
+
+  # Someone took back the changes that nobody has applied.
+  if known != nil and known.blob_id == after {
+    return
+  }
+
+  # The push may add to changes by others that nobody has approved.
+  if change.is_by_admin and
+      before == (known == nil ? nil : known.blob_id) and
+      _was_applied(context, repository, folder, change.after) {
+    return
+  }
+
+  var found = _current(context, repository)
+
+  # Another push may have changed it again.
+  if found != nil and found.entry.id == after {
+    _ask(context, repository, found)
+  }
+}
+
+# Asks administrators to apply a new version of the file if it changes something.
+def _ask(context, repository, found) {
+  var plan = plan_for(context, repository, found.entry)
+
+  if !plan.problems.is_empty() {
+    return
+  }
+
+  if plan.changes.is_empty() {
+    _run(context, repository, plan, found.commit, found.entry.id)
+  } else {
+    queue.enqueue(
+      context.db,
+      'settings.ask',
+      { repository: repository.id, blob: found.entry.id },
+      { priority: 4 },
+    )
+  }
+}
+
+/**
+ * The job that looks at the file after another branch became the default branch.
+ *
+ * @param JobContext context
+ * @param dict payload: `repository`, its ID
+ */
+def compare(context, payload: dict) {
+  import .repositories
+
+  var repository = repositories.by_id(context, payload.repository)
+
+  if repository == nil {
+    return
+  }
+
+  var known = applied(context, repository)
+  var found = _current(context, repository)
+
+  if found == nil {
+    context.db.delete('settings_files', { repository_id: repository.id })
+  } else if known == nil
+      ? repository.origin_id == nil
+      : known.blob_id != found.entry.id {
+    _ask(context, repository, found)
+  }
+}
+
+# Applies the file of a commit. Returns `false` if it can't be applied.
+def _was_applied(context, repository, folder, commit) {
+  var entry = entry_in(folder, commit)
+  var plan = plan_for(context, repository, entry)
+
+  if !plan.problems.is_empty() {
+    return false
+  }
+
+  catch {
+    _run(context, repository, plan, commit, entry.id)
+  } as problem
+
+  # The page of the settings file says what's wrong.
+  if problem != nil and !instance_of(problem, GitangoError) {
+    raise problem
+  }
+
+  return problem == nil
+}
+
+/**
+ * Whether a version of the file still waits to be applied.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string blob
+ * @returns bool
+ */
+def is_waiting(context, repository, blob: string) {
+  var found = _current(context, repository)
+  var known = applied(context, repository)
+
+  return found != nil and
+      found.entry.id == blob and
+      (known == nil or known.blob_id != blob)
+}
+
+/**
+ * Everyone who can apply the file.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns list: the IDs of accounts
+ */
+def administrators(context, repository) {
+  var ids = context.db.fetch_column(
+    'select account_id from collaborators ' +
+        "where repository_id = ? and level = 'admin' " +
+        'union select account_id from org_members ' +
+        "where org_id = ? and role = 'owner' " +
+        'union select account_id from team_members ' +
+        'join team_ancestors on team_ancestors.team_id = team_members.team_id ' +
+        'join team_repositories on team_repositories.team_id = ancestor_id ' +
+        "where repository_id = ? and level = 'admin'",
+    [repository.id, repository.owner_id, repository.id],
+  )
+
+  if !repository.owner.is_organization() {
+    ids.append(repository.owner_id)
+  }
+
+  return ids.is_empty()
+      ? []
+      : context.db
+            .model(Account)
+            .where({ id: ids, kind: 'person', suspended_at: nil })
+            .order('id')
+            .all()
+            .filter(
+              @(account) => access.can(
+                context.acting(account),
+                repository,
+                'admin',
+              ),
+            )
+            .map(@(account) => account.id)
+}
+
+/**
+ * Writes the current settings as a file.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns string
+ */
+def export(context, repository) {
+  import .settings_plan
+
+  access.check(context, repository, 'admin')
+
+  return settings_plan.export(
+    context,
+    repository,
+    'The settings of this repository. See ${context.config.url("/help/guide/settings-file")}',
+  )
+}
+
+/**
+ * What the file sets, for pages with settings.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns dict: `fields`, the columns of the repository, and the IDs of its
+ *    `labels`, `rulesets` and `environments`
+ */
+def managed(context, repository) {
+  var known = applied(context, repository)
+  var found = known == nil ? {} : known.managed
+  var ids = @(section) => found.get(section, {}).values()
+
+  return {
+    fields: found.get('fields', []),
+    labels: ids('labels'),
+    rulesets: ids('rulesets'),
+    environments: ids('environments'),
+  }
+}
