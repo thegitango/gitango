@@ -70,6 +70,7 @@ commits) and `reopened` if you don't set `types`. Other events start for all typ
 | `check_run`, `check_suite` | Checks of other programs are created or completed | `types` |
 | `status` | The status of a commit changes | |
 | `deployment`, `deployment_status` | A deployment is created or its state changes | |
+| `gollum` | Pages of the [wiki](wikis.md) are created, edited or deleted | |
 | `fork` | Someone forks the repository | |
 | `public` | The repository becomes public | |
 

@@ -1,0 +1,619 @@
+/**
+ * @module app.domain.wiki_pages
+ *
+ * The pages of a wiki.
+ *
+ * A page is a text file. `guides/Setup-guide.md` is the page "Setup guide" in the
+ * folder `guides`, and its address ends with `guides/Setup-guide`.
+ */
+
+import ..errors { Conflict, Invalid, NotFound }
+import ..git.commits
+import ..git.diffs
+import ..git.merges
+import ..git.refs
+import ..git.store
+import ..git.trees
+import ..git.writer
+import ..search.texts
+import ..secrets
+import .checks { Checks }
+import .edits
+import .pushes
+import .wikis
+
+/**
+ * The first page of a wiki.
+ *
+ * @type string
+ */
+var HOME = 'Home'
+
+/**
+ * The pages that are shown next to and below all others.
+ *
+ * @type dict
+ */
+var AROUND = { sidebar: '_Sidebar', footer: '_Footer' }
+
+/**
+ * The largest page, in characters.
+ *
+ * @type number
+ */
+var LARGEST = 1000000
+
+# The endings of pages, with the one of new pages first.
+var _ENDING = '/\\.(md|markdown|mdown|mkdn?|txt|rst|adoc|asciidoc|org|textile|creole|mediawiki|pod|rdoc)$/i'
+var _NEW = '.md'
+
+# How many pages with the words in their text are found, and how much of the text is
+# shown.
+var _MOST_FOUND = 100
+var _EXCERPT = 160
+
+# How often a change is tried again if someone else saves at the same moment.
+var _TRIES = 3
+
+/**
+ * A page.
+ */
+class Page {
+
+  /**
+   * The path of the file.
+   * @type string
+   */
+  var path
+
+  /**
+   * The hash of the content.
+   * @type string
+   */
+  var id
+
+  /**
+   * The size in bytes.
+   * @type number
+   */
+  var size
+
+  /**
+   * The path without the ending, as in the address of the page.
+   * @type string
+   */
+  var name
+
+  @new(path: string, id: string, size: number) {
+    self.path = path
+    self.id = id
+    self.size = size
+    self.name = path.replace(_ENDING, '')
+  }
+
+  /**
+   * @returns string: such as `Setup guide`
+   */
+  title() {
+    return title_of(self.name)
+  }
+
+  /**
+   * The folder of the page, or an empty text.
+   *
+   * @returns string
+   */
+  folder() {
+    var slash = self.path.last_index_of('/')
+
+    return slash < 0 ? '' : self.path[0, slash]
+  }
+
+  /**
+   * Whether it's the sidebar or the footer.
+   *
+   * @returns bool
+   */
+  is_around() {
+    return AROUND.values().contains(self.name)
+  }
+}
+
+/**
+ * The page in a file.
+ *
+ * @param string path
+ * @returns ?Page: without the hash and the size of its content, or `nil` if the file
+ *    isn't a page
+ */
+def page_at(path: string) {
+  return path.match(_ENDING) == false ? nil : Page(path, '', 0)
+}
+
+/**
+ * The title of a page.
+ *
+ * @param string name
+ * @returns string
+ */
+def title_of(name: string) {
+  return AROUND.values().contains(name)
+      ? name[1,]
+      : name.split('/').last().replace('-', ' ', false)
+}
+
+# Names are compared without case, and spaces are the same as hyphens.
+def _key(text) {
+  return text.trim().replace(_ENDING, '').replace('/\\s+/', '-').lower()
+}
+
+/**
+ * The latest commit of a wiki.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns ?string: `nil` if it has no pages yet
+ */
+def head(context, repository) {
+  if !wikis.is_started(context, repository) {
+    return nil
+  }
+
+  var branch = refs.branch(
+    wikis.folder_of(context, repository),
+    repository.wiki_branch,
+  )
+
+  return branch == nil ? nil : branch.commit
+}
+
+/**
+ * All pages of a wiki.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param ?string commit: from `head()`
+ * @returns list: `Page`s in the order of their names
+ */
+def all(context, repository, commit: ?string) {
+  if commit == nil {
+    return []
+  }
+
+  return trees
+      .files(wikis.folder_of(context, repository), commit)
+      .filter(
+        @(entry) => entry.kind == 'file' and entry.path.match(_ENDING) != false,
+      )
+      .map(@(entry) => Page(entry.path, entry.id, entry.size))
+      .sort(@(one, other) => one.name.lower().compare(other.name.lower()))
+}
+
+/**
+ * Finds a page by its name. Without a folder in the name, a page in any folder is
+ * found, because links in wikis from GitHub don't have the folder.
+ *
+ * @param list pages: from `all()`
+ * @param string name
+ * @returns ?Page
+ */
+def find(pages: list, name: string) {
+  var key = _key(name)
+  var found = pages.find(@(page) => _key(page.name) == key)
+
+  return found != nil or key.contains('/')
+      ? found
+      : pages.find(@(page) => _key(page.name.split('/').last()) == key)
+}
+
+# The first line of a text with one of the words.
+def _line_with(text, words) {
+  for line in text.split('\n') {
+    var small = line.lower()
+    var word = words.find(@(each) => small.contains(each))
+
+    if word != nil {
+      line = line.trim()
+
+      var at = line.lower().index_of(word).min(line.length())
+      var start = at > _EXCERPT // 2 ? at - _EXCERPT // 4 : 0
+      var end = (start + _EXCERPT).min(line.length())
+
+      return (start > 0 ? '…' : '') +
+          line[start, end].trim() +
+          (end < line.length() ? '…' : '')
+    }
+  }
+
+  return nil
+}
+
+/**
+ * Finds the pages with all words of a search in their name or text.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param list pages: from `all()`
+ * @param string text
+ * @returns list: `{ page, line }` for each page, where `line` is the first line with
+ *    one of the words or `nil`. The ones with the words in their name are first.
+ */
+def search(context, repository, pages: list, text: string) {
+  var words = text.lower().split('/\\s+/').filter(@(word) => !word.is_empty())
+
+  if words.is_empty() {
+    return pages.map(@(page) => ({ page, line: nil }))
+  }
+
+  var lines = {}
+
+  for copy in texts.find(
+    context.db,
+    'wiki',
+    repository.id,
+    words,
+    _MOST_FOUND,
+  ) {
+    lines[copy.target] = _line_with(copy.body, words)
+  }
+
+  var is_named = @(page) {
+    var name = page.name.replace('-', ' ', false).lower()
+
+    return words.every(@(word) => name.contains(word.replace('-', ' ', false)))
+  }
+  var named = pages.filter(is_named)
+  var others = pages.filter(
+    @(page) => lines.contains(page.path) and !is_named(page),
+  )
+
+  return (named + others).map(
+    @(page) => ({ page, line: lines.get(page.path, nil) }),
+  )
+}
+
+/**
+ * The path of a page that was deleted or renamed, from the last change to it.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string commit: from `head()`
+ * @param string name: the exact name
+ * @returns ?string
+ */
+def last_path_of(context, repository, commit: string, name: string) {
+  var folder = wikis.folder_of(context, repository)
+  var path = name + _NEW
+
+  return commits.log(folder, [commit], { path, limit: 1 }).commits.is_empty()
+      ? nil
+      : path
+}
+
+/**
+ * The content of a page.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param Page page
+ * @returns string
+ */
+def content(context, repository, page) {
+  return trees
+      .content(wikis.folder_of(context, repository), page.id)
+      .to_string()
+}
+
+# Reads the name of a page from a form. Spaces become hyphens.
+def _name_in(checks) {
+  var name = checks.line('title', 'The title', 250, 'Enter a title.')
+
+  if name == nil {
+    return nil
+  }
+
+  name = '/'.join(
+    name.split('/').map(@(part) => part.trim().replace('/\\s+/', '-')),
+  )
+
+  if name.split('/').some(@(part) => part.starts_with('_')) and
+      !AROUND.values().contains(name) {
+    checks.add('title', "Titles can't start with an underscore.")
+  } else if name.match('/[?#%\\[\\]|]/') {
+    checks.add('title', "Titles can't contain any of these: ? # % [ ] |")
+  } else {
+    var problem = edits.problem_with(name + _NEW)
+
+    if problem != nil {
+      checks.add('title', problem)
+    }
+  }
+
+  return name
+}
+
+/**
+ * Creates or changes a page.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param dict given: `title`, with a folder before it if there's one, `content` and
+ *    `message`. To change a page, `name` is its name and `was` the hash of the
+ *    content the user has seen.
+ * @returns string: the name of the page
+ * @throws Invalid
+ * @throws Conflict if someone else changed the page
+ */
+def save(context, repository, given: dict) {
+  wikis.check(context, repository, 'write')
+
+  var checks = Checks(given)
+  var name = _name_in(checks)
+  var message = checks.line('message', 'The message', 250)
+  var content = given.get('content', '').replace('\r\n', '\n')
+  var old_name = given.get('name', nil)
+
+  if content.length() > LARGEST {
+    checks.add('content', "Pages can't be longer than ${LARGEST} characters.")
+  }
+
+  checks.done()
+
+  if !content.is_empty() and !content.ends_with('\n') {
+    content += '\n'
+  }
+
+  _change(context, repository, @(pages, _commit) {
+    var old = old_name == nil ? nil : _unchanged(pages, old_name, given)
+    var path = old == nil
+        ? name + _NEW
+        : old.name == name
+        ? old.path
+        : name + old.path[old.name.length(),]
+    var other = pages.find(@(page) => _key(page.name) == _key(name))
+
+    if other != nil and (old == nil or other.path != old.path) {
+      raise Invalid('There is already a page named ${other.title()}.', 'title')
+    }
+
+    return {
+      removed: old == nil or old.path == path ? nil : old.path,
+      path,
+      content: content.to_bytes(),
+      message: message != nil
+          ? message
+          : old == nil
+          ? 'Create ${title_of(name)}'
+          : old.path == path
+          ? 'Update ${title_of(name)}'
+          : 'Rename ${old.title()} to ${title_of(name)}',
+    }
+  })
+
+  return name
+}
+
+/**
+ * Deletes a page. Its history stays, so it can be restored.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string name
+ * @param dict given: `was`, the hash of the content the user has seen, if it
+ *    matters, and `message`
+ */
+def remove(context, repository, name: string, given: dict) {
+  wikis.check(context, repository, 'write')
+
+  var checks = Checks(given)
+  var message = checks.line('message', 'The message', 250)
+
+  checks.done()
+  _change(context, repository, @(pages, _commit) {
+    var old = _unchanged(pages, name, given)
+
+    return {
+      removed: old.path,
+      path: nil,
+      message: message == nil ? 'Delete ${old.title()}' : message,
+    }
+  })
+}
+
+/**
+ * Brings back an older version of a page, also if the page was deleted.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string name
+ * @param string commit: a commit that has the page
+ * @returns string: the name of the page
+ * @throws NotFound if the commit doesn't have the page
+ */
+def restore(context, repository, name: string, commit: string) {
+  wikis.check(context, repository, 'write')
+
+  var folder = wikis.folder_of(context, repository)
+  var old = find(
+    all(context, repository, commit_of(context, repository, commit)),
+    name,
+  )
+
+  if old == nil {
+    raise NotFound('This version of the page no longer exists.')
+  }
+
+  var data = trees.content(folder, old.id)
+
+  _change(context, repository, @(pages, _commit) {
+    var page = find(pages, old.name)
+
+    return {
+      removed: page == nil or page.path == old.path ? nil : page.path,
+      path: old.path,
+      content: data,
+      message: 'Restore ${old.title()} from ${commit[0, 7]}',
+    }
+  })
+
+  return old.name
+}
+
+/**
+ * Checks that a commit is part of the history of a wiki.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string id: the hash, which can be shortened
+ * @returns string: the full hash
+ * @throws NotFound
+ */
+def commit_of(context, repository, id: string) {
+  var tip = head(context, repository)
+  var folder = wikis.folder_of(context, repository)
+  var found = tip == nil or !id.match('/^[0-9a-f]{7,40}$/i')
+      ? nil
+      : refs.full_ids(folder, [id])[0]
+
+  if found == nil or !merges.is_ancestor(folder, found, tip) {
+    raise NotFound('This version of the wiki no longer exists.')
+  }
+
+  return found
+}
+
+/**
+ * What happened to the pages between two commits.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string from: the earlier commit, or `store.NOTHING`
+ * @param string to
+ * @returns list: `{ action, page }` for each page, where `action` is `created`,
+ *    `edited` or `deleted`. A renamed page is `edited`.
+ */
+def changed(context, repository, from: string, to: string) {
+  var folder = wikis.folder_of(context, repository)
+  var is_first = from == store.NOTHING
+  var found = []
+
+  # After a push that replaced the history, the earlier commit can be gone.
+  if !is_first and refs.full_ids(folder, [from])[0] == nil {
+    return found
+  }
+
+  for change in diffs.changes(folder, is_first ? nil : from, to) {
+    var was_page = change.old_path.match(_ENDING) != false
+    var is_page = change.path.match(_ENDING) != false
+    var is_gone = change.status == 'deleted' or
+        (change.status == 'renamed' and was_page and !is_page)
+
+    if is_gone ? !was_page : !is_page {
+      continue
+    }
+
+    found.append({
+      action: is_gone
+          ? 'deleted'
+          : change.status == 'added' or
+                change.status == 'copied' or
+                (change.status == 'renamed' and !was_page)
+          ? 'created'
+          : 'edited',
+      page: Page(
+        is_gone ? change.old_path : change.path,
+        change.id == nil ? '' : change.id,
+        0,
+      ),
+    })
+  }
+
+  return found
+}
+
+# The page the user has opened, if nobody has changed it since.
+def _unchanged(pages, name, given) {
+  var found = find(pages, name)
+  var was = given.get('was', nil)
+
+  if found == nil or (was != nil and was != found.id) {
+    raise Conflict(
+      '${title_of(name)} was changed while you were editing it. Open it again to see the latest version.',
+    )
+  }
+
+  return found
+}
+
+# Adds a commit with the change that `plan` describes: the path that's `removed`, the
+# `path` and `content` of a new or changed page, and the `message`.
+def _change(context, repository, plan) {
+  wikis.prepare(context, repository)
+
+  for attempt in 1..(_TRIES + 1) {
+    if _try(context, repository, plan) {
+      return
+    }
+  }
+
+  raise Conflict('Someone else is changing this wiki. Try again in a moment.')
+}
+
+def _try(context, repository, plan) {
+  var folder = wikis.folder_of(context, repository)
+  var parent_id = head(context, repository)
+  var change = plan(all(context, repository, parent_id), parent_id)
+
+  return writer.build(
+    folder,
+    context.config.path('tmp', 'commit-${secrets.token()}'),
+    @(builder) {
+      var entries = []
+
+      if change.removed != nil {
+        entries.append({ path: change.removed })
+      }
+
+      if change.path != nil {
+        entries.append({
+          path: change.path,
+          id: builder.add(change.content),
+          mode: writer.FILE,
+        })
+      }
+
+      var tree = builder.write_tree(parent_id, entries)
+
+      if parent_id != nil and tree == trees.id_of(folder, parent_id) {
+        raise Invalid('There are no changes to save.')
+      }
+
+      var changes = [
+        {
+          ref: 'refs/heads/${repository.wiki_branch}',
+          before: parent_id == nil ? '0' * 40 : parent_id,
+          after: edits.add_commit(
+            context,
+            builder,
+            tree,
+            parent_id == nil ? [] : [parent_id],
+            change.message,
+            nil,
+          ),
+        },
+      ]
+
+      wikis.accept(context, repository, changes, builder.fresh, builder.known)
+      pushes.check_format(builder)
+      builder.keep()
+
+      if !writer.move(folder, changes) {
+        return false
+      }
+
+      wikis.record(context, repository, changes)
+
+      return true
+    },
+  )
+}

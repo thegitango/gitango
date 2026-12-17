@@ -31,9 +31,12 @@ Use the **Watch** menu at the top of a repository:
 | Option | Notifications |
 | --- | --- |
 | Participating and mentions | Only conversations you take part in or are mentioned in |
-| All activity | Everything in this repository |
+| All activity | All issues, pull requests and releases |
 | Ignore | None, not even mentions |
 | Custom | The events you select, and conversations you take part in |
+
+Gitango only notifies you about changes of the [wiki](wikis.md) if you select
+**Custom**, then **Wiki**.
 
 You automatically watch repositories that you create and the ones that someone
 adds you to with write access. To change this, go to **Settings >
@@ -64,7 +67,7 @@ email:
 | Option | Emails |
 | --- | --- |
 | Issues and pull requests you take part in | When you opened it, commented, or were assigned, mentioned or asked for a review |
-| Repositories you watch | New issues, pull requests, comments and releases |
+| Repositories you watch | New issues, pull requests, comments and releases, and changes of the wiki if you selected them |
 | Your own activity | A copy of what you write yourself |
 | Workflow runs and approvals | A workflow run that you started fails, a deployment is waiting for your review, or a [settings file](settings-file.md#who-can-apply-changes) is waiting for you to apply it |
 

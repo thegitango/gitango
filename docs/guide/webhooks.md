@@ -145,6 +145,7 @@ payload if the order matters.
 | `deployment_status` | `created` |
 | `merge_group` | `checks_requested`, `destroyed` |
 | `release` | `created`, `edited`, `published`, `released`, `prereleased`, `deleted` |
+| `gollum` | None. Sent when pages of the wiki change. `pages` lists them, each with the `action` `created`, `edited` or `deleted`. |
 | `fork` | None |
 | `label` | `created`, `edited`, `deleted` |
 | `milestone` | `created`, `edited`, `closed`, `opened`, `deleted` |

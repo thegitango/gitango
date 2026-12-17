@@ -1,0 +1,306 @@
+/**
+ * @module app.domain.wikis
+ *
+ * The wiki of a repository.
+ *
+ * Its pages are files in a Git repository of their own, which is created with the
+ * first page or the first push. Everyone who can read the repository can read its
+ * wiki, and write access is needed to change it. The rules for branches and the
+ * settings file only apply to the code.
+ */
+
+import ..db
+import ..errors { Forbidden, NotFound }
+import ..git
+import ..git.store
+import ..jobs.queue
+import ..search.texts
+import .access
+import .events
+import .notices
+import .pushes
+
+var _BRANCHES = 'refs/heads/'
+
+# How long to wait before a wiki is packed, in seconds.
+var _CLEAN_AFTER = 300
+
+# How many pages are copied to the search at once, and the size of the largest one in
+# bytes. Of larger pages, only the title can be found.
+var _BATCH = 10
+var _LARGEST = 4000000
+
+/**
+ * The folder of a wiki.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns string
+ */
+def folder_of(context, repository) {
+  return store.path_of(context.config, repository.id, 'wiki')
+}
+
+/**
+ * Whether the Git repository of a wiki exists.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns bool
+ */
+def is_started(context, repository) {
+  return store.exists(context.config, repository.id, 'wiki')
+}
+
+/**
+ * Checks that the current user can read or change a wiki.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string least: `read` or `write`
+ * @throws NotFound if the wiki is turned off
+ * @throws Forbidden
+ */
+def check(context, repository, least: string) {
+  access.check(context, repository, least)
+
+  if !repository.has_wiki {
+    raise NotFound('The wiki of ${repository.path()} is turned off.')
+  }
+
+  if least != 'read' and repository.is_archived() {
+    raise Forbidden(
+      '${repository.path()} is archived and read only. Unarchive it to change its wiki.',
+    )
+  }
+}
+
+/**
+ * Creates the Git repository of a wiki if it doesn't exist yet. People without
+ * write access can't start a wiki.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @throws NotFound if there's no wiki yet and the current user can't start it
+ */
+def prepare(context, repository) {
+  if is_started(context, repository) {
+    return
+  }
+
+  if repository.is_archived() or !access.can(context, repository, 'write') {
+    raise NotFound('The wiki of ${repository.path()} has no pages yet.')
+  }
+
+  store.create_if_missing(
+    context.config,
+    repository.id,
+    repository.wiki_branch,
+    'wiki',
+  )
+}
+
+/**
+ * Checks a push to a wiki.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param list refs: from `pushes.read()`
+ * @param ?string fresh: the folder with the new objects
+ * @param ?string known: the folder with the others
+ * @throws Rejected
+ */
+def accept(context, repository, refs: list, fresh: ?string, known: ?string) {
+  check(context, repository, 'write')
+
+  if refs.some(
+    @(change) => change.ref == _BRANCHES + repository.wiki_branch and
+        change.after == store.NOTHING,
+  ) {
+    raise pushes.Rejected([
+      "${repository.wiki_branch} has the pages of the wiki and can't be deleted.",
+    ])
+  }
+
+  pushes.check_names(refs)
+
+  if fresh != nil {
+    pushes.check_files(
+      context,
+      folder_of(context, repository),
+      refs.filter(@(change) => change.after != store.NOTHING),
+      { GIT_OBJECT_DIRECTORY: fresh },
+      { GIT_OBJECT_DIRECTORY: fresh, GIT_ALTERNATE_OBJECT_DIRECTORIES: known },
+    )
+  }
+}
+
+# The branch with the pages, if the first push has another one. Wikis from GitHub
+# use `master`.
+def _new_home(context, repository, refs) {
+  var pushed = refs
+      .filter(
+        @(change) => change.ref.starts_with(_BRANCHES) and
+            change.after != store.NOTHING,
+      )
+      .map(@(change) => change.ref[_BRANCHES.length(),])
+
+  if pushed.is_empty() or
+      pushed.contains(repository.wiki_branch) or
+      store.has_branch(
+        context.config,
+        repository.id,
+        repository.wiki_branch,
+        'wiki',
+      ) {
+    return nil
+  }
+
+  return pushed.contains('master') ? 'master' : pushed[0]
+}
+
+/**
+ * Records a change after Git has updated the branches, and queues the work that
+ * follows.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param list refs: from `pushes.read()`
+ */
+def record(context, repository, refs: list) {
+  var home = _new_home(context, repository, refs)
+  var branch = home == nil ? repository.wiki_branch : home
+
+  if home != nil {
+    store.set_head(context.config, repository.id, home, 'wiki')
+  }
+
+  var change = refs.find(@(each) => each.ref == _BRANCHES + branch)
+
+  db.write(context.db, @(conn) {
+    if change != nil {
+      db.change(conn, repository, {
+        wiki_branch: branch,
+        wiki_pushed_at: db.now_ms(),
+      })
+      events.announce(context, 'gollum', nil, repository, {
+        before: change.before,
+        after: change.after,
+      })
+      notices.wiki_later(context, repository, change)
+    }
+
+    queue.enqueue(
+      conn,
+      'wikis.process',
+      { id: repository.id },
+      { key: 'wikis.process:${repository.id}', priority: 3 },
+    )
+  })
+}
+
+/**
+ * The job that follows a change of a wiki.
+ *
+ * @param JobContext context
+ * @param dict payload: the `id` of the repository
+ */
+def process(context, payload: dict) {
+  if !store.exists(context.config, payload.id, 'wiki') {
+    return
+  }
+
+  _copy_texts(context, payload.id)
+  store.index_history(context.config, payload.id, 'wiki')
+  _measure(context, payload.id)
+  queue.enqueue(
+    context.db,
+    'wikis.clean',
+    { id: payload.id },
+    { key: 'wikis.clean:${payload.id}', delay: _CLEAN_AFTER, priority: 9 },
+  )
+}
+
+# Updates the texts for the search.
+def _copy_texts(context, id) {
+  import .repositories
+  import .wiki_pages
+
+  var repository = repositories.by_id(context, id)
+
+  if repository == nil {
+    return
+  }
+
+  var folder = folder_of(context, repository)
+  var known = texts.versions(context.db, 'wiki', id)
+  var pages = wiki_pages
+      .all(context, repository, wiki_pages.head(context, repository))
+      .filter(@(page) => page.path.length() <= texts.LONGEST_TARGET)
+  var paths = {}
+
+  for page in pages {
+    paths[page.path] = true
+  }
+
+  texts.remove(
+    context.db,
+    'wiki',
+    id,
+    known.keys().filter(@(path) => !paths.contains(path)),
+  )
+
+  var changed = pages.filter(@(page) => known.get(page.path, nil) != page.id)
+
+  while !changed.is_empty() {
+    var batch = changed.take(_BATCH)
+    var small = batch.filter(@(page) => page.size <= _LARGEST)
+    var contents = {}
+
+    for object in git.objects(folder, small.map(@(page) => page.id)) {
+      if object != nil {
+        contents[object.id] = object.data.to_string()
+      }
+    }
+
+    var copies = batch.map(@(page) {
+      return {
+        target: page.path,
+        title: page.title(),
+        body: contents.get(page.id, ''),
+        version: page.id,
+      }
+    })
+
+    db.write(context.db, @(conn) {
+      texts.put(conn, 'wiki', id, copies)
+    })
+    changed = changed[batch.length(),]
+    context.renew()
+  }
+}
+
+def _measure(context, id) {
+  context.db.update(
+    'repositories',
+    { wiki_size: store.size(context.config, id, 'wiki') },
+    { id },
+  )
+}
+
+/**
+ * The job that packs a wiki.
+ *
+ * @param JobContext context
+ * @param dict payload: the `id` of the repository
+ */
+def clean(context, payload: dict) {
+  if !store.exists(context.config, payload.id, 'wiki') {
+    return
+  }
+
+  store.clean(context.config, payload.id, @{
+    context.renew()
+  }, 'wiki')
+  _measure(context, payload.id)
+}

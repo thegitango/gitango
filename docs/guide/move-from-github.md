@@ -83,6 +83,16 @@ git lfs fetch --all
 git lfs push --all https://git.example.com/ada/engine.git
 ```
 
+### Push the wiki
+
+The wiki has its own address. Its pages, links, sidebar and history keep working:
+
+```sh
+git clone --bare https://github.com/ada/engine.wiki.git
+cd engine.wiki.git
+git push --mirror https://git.example.com/ada/engine.wiki.git
+```
+
 ## Switch to Gitango's names
 
 We recommend this once you work on Gitango. These features only work with its own names:

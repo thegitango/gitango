@@ -1,0 +1,704 @@
+/**
+ * @module app.web.pages.repository.wiki
+ *
+ * The wiki of a repository. Words that start with an underscore in an address are
+ * for Gitango, such as `wiki/Setup/_history`, and everything else is a page.
+ */
+
+import highlight
+import wire
+
+import .. .. ..domain.access
+import .. .. ..domain.code
+import .. .. ..domain.notifications
+import .. .. ..domain.references
+import .. .. ..domain.wiki_pages
+import .. .. ..domain.wikis
+import .. .. ..errors { NotFound }
+import .. .. ..git.commits
+import .. .. ..git.refs
+import .. .. ..git.trees
+import .. .. ..render.documents
+import .. .. ..render.preview
+import .. .. ..render.sanitizer
+import .. ..client
+import .. ..downloads
+import .. ..images
+import .. ..visit { MISSING, Redirect }
+import .changes
+import .common
+import .home
+
+# How many changes a page of the history lists.
+var _PER_PAGE = 30
+
+# How many of the changed pages it names for each change, and how many files of a
+# change are looked at.
+var _MOST_NAMED = 3
+var _MOST_FILES = 1000
+
+# How many pages the column at the side lists.
+var _MOST_LISTED = 100
+
+var _HASH = '/^[0-9a-f]{7,40}$/'
+
+/**
+ * @param HttpServer server
+ * @param Site site
+ */
+def register(server, site) {
+  server.transfer(
+    'GET',
+    '/:owner/:repo/wiki/_files/*rest',
+    site.transfer(send_file),
+  )
+  server.get('/:owner/:repo/wiki', site.page(show))
+  server.get('/:owner/:repo/wiki/*rest', site.page(show))
+  server.post('/:owner/:repo/wiki/*rest', site.page(change))
+}
+
+/**
+ * What all pages of a wiki need.
+ */
+class Wiki {
+  var repository
+
+  /**
+   * The address of the wiki.
+   * @type string
+   */
+  var home
+
+  /**
+   * The latest commit, or `nil` if there are no pages yet.
+   * @type ?string
+   */
+  var commit
+
+  /**
+   * @type list
+   */
+  var pages
+
+  /**
+   * Whether the current user can change pages.
+   * @type bool
+   */
+  var can_write
+
+  @new(visit, repository) {
+    var context = visit.context()
+
+    self.repository = repository
+    self.home = '/${repository.path()}/wiki'
+    self.commit = wiki_pages.head(context, repository)
+    self.pages = wiki_pages.all(context, repository, self.commit)
+    self.can_write = !repository.is_archived() and
+        access.can(context, repository, 'write')
+  }
+
+  /**
+   * The address of a page.
+   *
+   * @param string name
+   * @returns string
+   */
+  url_of(name: string) {
+    return '${self.home}/${client.encoded_path(name)}'
+  }
+}
+
+def _open(visit) {
+  var repository = common.repository_of(visit, common.rest_of(visit))
+
+  if !repository.has_wiki {
+    raise NotFound(MISSING)
+  }
+
+  if repository.state != 'ready' {
+    raise Redirect('/${repository.path()}')
+  }
+
+  return Wiki(visit, repository)
+}
+
+# The wiki, if the user can change it.
+def _for_writing(visit) {
+  visit.person()
+
+  var wiki = _open(visit)
+
+  if !wiki.can_write {
+    raise NotFound(MISSING)
+  }
+
+  return wiki
+}
+
+# The HTML of a link such as `[[Setup guide]]`. People with write access can create
+# the pages that are missing.
+def _link_to(wiki, name, label) {
+  var parts = name.split('#')
+  var page = wiki_pages.find(wiki.pages, parts[0])
+  var text = highlight.escape(label)
+
+  if page != nil {
+    var part = parts.length() == 1
+        ? ''
+        : '#${sanitizer.PREFIX}${client.encoded(parts[1])}'
+
+    return '<a href="${wiki.url_of(page.name)}${part}">${text}</a>'
+  }
+
+  return wiki.can_write
+      ? '<a class="missing" href="${wiki.home}/_new?title=${client.encoded(parts[0])}" title="Create this page">${text}</a>'
+      : '<span class="missing" title="This page doesn\'t exist">${text}</span>'
+}
+
+# Renders the text of a page.
+def _rendered(visit, wiki, path, text) {
+  var slash = path.last_index_of('/')
+
+  return wire.safe(
+    preview.document(text, path, {
+      files: wiki.home,
+      raw: wiki.home + '/_files',
+      folder: slash < 0 ? '' : path[0, slash],
+      pages: @(name, label) => _link_to(wiki, name, label),
+      references: references.links_in(visit.context(), wiki.repository, [text]),
+      proxy: @(address) => images.address_for(visit.site.config, address),
+    }),
+  )
+}
+
+# The sidebar or the footer, or `nil`.
+def _around(visit, wiki, name) {
+  var page = wiki.pages.find(@(each) => each.name == name)
+
+  return page == nil
+      ? nil
+      : {
+          page,
+          html: _rendered(
+            visit,
+            wiki,
+            page.path,
+            wiki_pages.content(visit.context(), wiki.repository, page),
+          ),
+        }
+}
+
+# The headings of a page, for the column at the side.
+def _headings(page, text) {
+  if preview.kind_of(page.path) != 'markdown' {
+    return []
+  }
+
+  var found = documents
+      .parse(text)
+      .find_all('heading')
+      .map(@(node) {
+        return {
+          level: node.level,
+          title: node.text_content(),
+          id: node.attributes.get('id', ''),
+        }
+      })
+      .filter(@(each) => !each.id.is_empty() and !each.title.is_empty())
+
+  # A single heading is usually the title.
+  return found.length() > 1 ? found : []
+}
+
+def _show(visit, wiki, template, values) {
+  var shown = { at: 'wiki', wiki, can_write: wiki.can_write }
+
+  shown.extend(values)
+  common.show(visit, wiki.repository, template, shown)
+}
+
+/**
+ * Shows what's at an address in the wiki.
+ */
+def show(visit) {
+  var wiki = _open(visit)
+  var rest = visit.param('rest')
+
+  notifications.mark_seen(visit.context(), 'wiki:${wiki.repository.id}')
+
+  if rest == nil or rest.is_empty() {
+    _show_first(visit, wiki)
+
+    return
+  }
+
+  using rest {
+    when '_new' {
+      _show_form(visit, _for_writing(visit), nil, {
+        title: visit.query('title'),
+      }, {})
+    }
+
+    when '_pages' {
+      _show_list(visit, wiki)
+    }
+
+    when '_history' {
+      _show_history(visit, wiki, nil)
+    }
+
+    default {
+      _show_part(visit, wiki, rest)
+    }
+  }
+}
+
+def _show_first(visit, wiki) {
+  var first = wiki_pages.find(wiki.pages, wiki_pages.HOME)
+
+  if first != nil {
+    _show_page(visit, wiki, first, nil)
+  } else if wiki.pages.is_empty() {
+    _show(visit, wiki, 'wiki-empty.html', {
+      address: home.addresses_for(visit, wiki.repository, true),
+    })
+  } else {
+    _show_list(visit, wiki)
+  }
+}
+
+# A page, or one of the views of a page.
+def _show_part(visit, wiki, rest) {
+  var parts = rest.split('/')
+  var last = parts.last()
+  var name = '/'.join(parts.take(parts.length() - 1))
+
+  if !name.is_empty() {
+    using last {
+      when '_edit' {
+        _show_form(
+          visit,
+          _for_writing(visit),
+          _page_of(wiki.pages, name),
+          {},
+          {},
+        )
+
+        return
+      }
+
+      when '_history' {
+        _show_history(visit, wiki, name)
+
+        return
+      }
+
+      when '_compare' {
+        _show_changes(visit, wiki, name)
+
+        return
+      }
+    }
+
+    if last.match('/^[0-9a-f]{40}$/') {
+      _show_version(visit, wiki, name, last)
+
+      return
+    }
+  }
+
+  var page = wiki_pages.find(wiki.pages, rest)
+
+  if page == nil {
+    if wiki.can_write and !last.starts_with('_') {
+      raise Redirect('${wiki.home}/_new?title=${client.encoded(rest)}')
+    }
+
+    raise NotFound(MISSING)
+  }
+
+  if page.name != rest {
+    raise Redirect(wiki.url_of(page.name))
+  }
+
+  _show_page(visit, wiki, page, nil)
+}
+
+def _page_of(pages, name) {
+  var found = wiki_pages.find(pages, name)
+
+  if found == nil {
+    raise NotFound(MISSING)
+  }
+
+  return found
+}
+
+# Runs `body`, which can refer to a version that doesn't exist.
+def _with_version(body) {
+  catch {
+    return body()
+  } as problem {
+    raise instance_of(problem, NotFound) ? NotFound(MISSING) : problem
+  }
+}
+
+def _show_version(visit, wiki, name, commit) {
+  var context = visit.context()
+  var id = _with_version(
+    @() => wiki_pages.commit_of(context, wiki.repository, commit),
+  )
+
+  _show_page(
+    visit,
+    wiki,
+    _page_of(wiki_pages.all(context, wiki.repository, id), name),
+    id,
+  )
+}
+
+# Shows a page, at a commit if it's an older version.
+def _show_page(visit, wiki, page, version) {
+  var context = visit.context()
+  var folder = wikis.folder_of(context, wiki.repository)
+  var text = wiki_pages.content(context, wiki.repository, page)
+  var changes = commits
+      .log(
+        folder,
+        [version == nil ? wiki.commit : version],
+        { path: page.path, limit: 1 },
+      )
+      .commits
+  var current = version == nil ? page : wiki_pages.find(wiki.pages, page.name)
+
+  var values = {
+    page,
+
+    # The commit of an older version. `version` is the one of Gitango.
+    at_commit: version,
+
+    # Whether the older version can be restored.
+    is_old: version != nil and (current == nil or current.id != page.id),
+    html: _rendered(visit, wiki, page.path, text),
+    headings: _headings(page, text),
+    latest: changes.is_empty() ? nil : code.described(context, changes)[0],
+    listed: wiki.pages.filter(@(each) => !each.is_around()).take(_MOST_LISTED),
+    page_count: wiki.pages.filter(@(each) => !each.is_around()).length(),
+    sidebar: page.is_around()
+        ? nil
+        : _around(visit, wiki, wiki_pages.AROUND.sidebar),
+    footer: page.is_around()
+        ? nil
+        : _around(visit, wiki, wiki_pages.AROUND.footer),
+  }
+
+  if page.name != wiki_pages.HOME {
+    values['under'] = page.title()
+  }
+
+  _show(visit, wiki, 'wiki.html', values)
+}
+
+def _show_list(visit, wiki) {
+  var words = visit.query('q').trim()
+
+  _show(visit, wiki, 'wiki-pages.html', {
+    address: home.addresses_for(visit, wiki.repository, true),
+    under: 'Pages',
+    words,
+    listed: wiki_pages.search(
+      visit.context(),
+      wiki.repository,
+      wiki.pages.filter(@(page) => !page.is_around()) +
+          wiki.pages.filter(@(page) => page.is_around()),
+      words,
+    ),
+  })
+}
+
+# The pages among the changed files of a commit.
+def _pages_in(paths) {
+  return (paths.added + paths.modified + paths.removed)
+      .map(@(path) => wiki_pages.page_at(path))
+      .compact()
+      .take(_MOST_NAMED)
+}
+
+# The path of a page, or the last one if the page was deleted or renamed.
+def _path_of(visit, wiki, name) {
+  var page = wiki_pages.find(wiki.pages, name)
+  var path = page != nil
+      ? page.path
+      : wiki.commit == nil
+      ? nil
+      : wiki_pages.last_path_of(
+          visit.context(),
+          wiki.repository,
+          wiki.commit,
+          name,
+        )
+
+  if path == nil {
+    raise NotFound(MISSING)
+  }
+
+  return path
+}
+
+# The changes of a page, or of the whole wiki.
+def _show_history(visit, wiki, name) {
+  var context = visit.context()
+  var number = visit.page()
+
+  if wiki.commit == nil {
+    raise Redirect(wiki.home)
+  }
+
+  var options = { skip: (number - 1) * _PER_PAGE, limit: _PER_PAGE }
+
+  if name != nil {
+    options['path'] = _path_of(visit, wiki, name)
+    options['follow'] = true
+  }
+
+  var folder = wikis.folder_of(context, wiki.repository)
+  var found = commits.log(folder, [wiki.commit], options)
+  var changed = commits.paths_of(
+    folder,
+    found.commits.map(@(commit) => commit.id),
+    _MOST_FILES,
+  )
+
+  _show(visit, wiki, 'wiki-history.html', {
+    under: 'History',
+    page: name == nil ? nil : wiki_pages.find(wiki.pages, name),
+    title: name == nil ? nil : wiki_pages.title_of(name),
+    address: name == nil ? wiki.home : wiki.url_of(name),
+    rows: code.described(context, found.commits).map(@(each) {
+      var paths = changed[each.commit.id]
+      var old = found.paths.get(each.commit.id, nil)
+
+      # The page as it was after the change, unless it was deleted.
+      each['page'] = old == nil or paths.removed.contains(old)
+          ? nil
+          : wiki_pages.page_at(old)
+
+      # The history of the whole wiki names the changed pages.
+      each['pages'] = name == nil ? _pages_in(paths) : []
+
+      return each
+    }),
+    page_number: number,
+    has_more: found.has_more,
+  })
+}
+
+# Finds out which of the changes between two commits are about a page. It can have
+# another name in each of them.
+def _is_about(visit, wiki, name, start, to) {
+  var path = _path_of(visit, wiki, name)
+  var paths = commits
+      .log(
+        wikis.folder_of(visit.context(), wiki.repository),
+        [wiki.commit],
+        { path, follow: true, limit: _MOST_FILES },
+      )
+      .paths
+  var new = paths.get(to, path)
+  var old = start == nil ? nil : paths.get(start, nil)
+
+  return @(change) => change.path == new or change.old_path == old
+}
+
+# Compares two versions of a page, or of the whole wiki if the name is `_all`. Without
+# `from`, it's what a single change did.
+def _show_changes(visit, wiki, name) {
+  var context = visit.context()
+  var folder = wikis.folder_of(context, wiki.repository)
+  var given = { from: visit.query('from'), to: visit.query('to') }
+
+  if !given.to.match(_HASH) or
+      (!given['from'].is_empty() and !given['from'].match(_HASH)) {
+    raise NotFound(MISSING)
+  }
+
+  var version_of = @(id) => _with_version(
+    @() => wiki_pages.commit_of(context, wiki.repository, id),
+  )
+  var to = commits.one(folder, version_of(given.to))
+  var start = given['from'].is_empty()
+      ? to.parents.is_empty() ? nil : to.parents[0]
+      : version_of(given['from'])
+  var options = { is_plain: true }
+
+  if name != '_all' {
+    options['only'] = _is_about(visit, wiki, name, start, to.id)
+  }
+
+  var values = changes.values_for(visit, folder, start, to.id, options)
+
+  values.extend({
+    under: 'Changes',
+    title: name == '_all' ? nil : wiki_pages.title_of(name),
+    address: name == '_all' ? wiki.home : wiki.url_of(name),
+    each: given['from'].is_empty() ? code.described(context, [to])[0] : nil,
+    old: start == nil ? nil : start[0, 7],
+    'new': to.id[0, 7],
+    keep: given['from'].is_empty()
+        ? 'to=${given.to}'
+        : 'from=${given['from']}&to=${given.to}',
+  })
+  _show(visit, wiki, 'wiki-changes.html', values)
+}
+
+def _show_form(visit, wiki, page, given, wrong) {
+  var shown = page == nil
+      ? { title: '', content: '', message: '', was: '' }
+      : {
+          title: page.name.replace('-', ' ', false),
+          content: wiki_pages.content(visit.context(), wiki.repository, page),
+          message: '',
+          was: page.id,
+        }
+
+  shown.extend(given)
+  _show(visit, wiki, 'wiki-edit.html', {
+    under: page == nil ? 'New page' : 'Edit ${page.title()}',
+    page,
+    given: shown,
+    wrong,
+    longest: wiki_pages.LARGEST,
+  })
+}
+
+/**
+ * Saves, deletes or restores a page, or renders the preview of one.
+ */
+def change(visit) {
+  var wiki = _for_writing(visit)
+  var rest = visit.param('rest')
+
+  if rest == '_preview' {
+    var sent = visit.sent({ text: 'text' })
+
+    visit.json({
+      html: _rendered(
+        visit,
+        wiki,
+        'page.md',
+        sent.text == nil ? '' : sent.text,
+      ).to_string(),
+    })
+
+    return
+  }
+
+  if rest == '_new' {
+    _save(visit, wiki, nil)
+
+    return
+  }
+
+  var parts = rest.split('/')
+  var name = '/'.join(parts.take(parts.length() - 1))
+
+  using parts.last() {
+    when '_edit' {
+      _save(visit, wiki, _page_of(wiki.pages, name))
+    }
+
+    when '_delete' {
+      var page = _page_of(wiki.pages, name)
+
+      wiki_pages.remove(visit.context(), wiki.repository, page.name, {
+        was: visit.form().get('was', nil),
+      })
+      visit.go(wiki.home, '${page.title()} deleted.')
+    }
+
+    when '_restore' {
+      var restored = _with_version(
+        @() => wiki_pages.restore(
+          visit.context(),
+          wiki.repository,
+          name,
+          visit.form().get('version', ''),
+        ),
+      )
+
+      visit.go(wiki.url_of(restored), 'Version restored.')
+    }
+
+    default {
+      raise NotFound(MISSING)
+    }
+  }
+}
+
+def _save(visit, wiki, page) {
+  var form = visit.form()
+  var given = {
+    title: form.get('title', ''),
+    content: form.get('content', ''),
+    message: form.get('message', ''),
+    was: form.get('was', ''),
+  }
+
+  visit.attempt(
+    @{
+      var values = given.clone()
+
+      if page == nil {
+        values.remove('was')
+      } else {
+        values['name'] = page.name
+      }
+
+      visit.go(
+        wiki.url_of(wiki_pages.save(visit.context(), wiki.repository, values)),
+        page == nil ? 'Page created.' : 'Changes saved.',
+      )
+    },
+    @(wrong) {
+      _show_form(visit, wiki, page, given, wrong)
+    },
+  )
+}
+
+/**
+ * Sends a file of the wiki as it is, such as an image in a page.
+ */
+def send_file(transfer) {
+  var found = transfer.visited(@(visit) {
+    var wiki = _open(visit)
+    var folder = wikis.folder_of(visit.context(), wiki.repository)
+    var path = visit.param('rest')
+
+    if wiki.commit == nil {
+      raise NotFound(MISSING)
+    }
+
+    var entry = trees.find(folder, wiki.commit, path)
+
+    if entry == nil or entry.kind != 'file' {
+      raise NotFound(MISSING)
+    }
+
+    return {
+      place: code.Place(
+        folder,
+        refs.branch(folder, wiki.repository.wiki_branch),
+        path,
+      ),
+      entry,
+      object: nil,
+    }
+  })
+
+  transfer.response.headers.set('Cache-Control', 'private, no-cache')
+  downloads.send_file(
+    transfer,
+    found,
+    transfer.request.query_param('download', nil) != nil,
+  )
+}
