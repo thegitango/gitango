@@ -250,6 +250,8 @@ curl "https://git.example.com/api/v1/repos/ada/engine/releases/12/assets?name=en
 | `repo:read` | View and clone your private repositories and internal ones, read issues, watch repositories and manage your notifications |
 | `repo:write` | Push to repositories, change files, branches, issues and releases, open, review and merge pull requests, report status checks, write comments, and create new repositories |
 | `repo:admin` | Full access, including settings, rules, webhooks, collaborators, deploy keys and deletion |
+| `snippet:read` | List your hidden snippets and stars, and manage your notifications about snippets |
+| `snippet:write` | Create, change, star, fork and delete snippets, comment on them, and push to them with Git |
 | `server:admin` | Manage the server, including users, settings, webhooks and OAuth apps. Only administrators can use it. |
 
 A token never has more access than you do. All tokens can read public

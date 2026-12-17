@@ -1,0 +1,346 @@
+/**
+ * @module app.domain.snippet_comments
+ *
+ * Comments on snippets, and who gets notifications about them.
+ */
+
+import sql.model { Definition, Model }
+
+import ..db
+import ..errors { Forbidden, NotFound }
+import .accounts { Account }
+import .blocks
+import .checks { Checks }
+import .limits
+import .notices
+import .snippets
+
+/**
+ * A comment on a snippet.
+ */
+class SnippetComment < Model {
+  var id
+  var snippet_id
+  var account_id
+  var body
+  var via
+  var created_at
+  var edited_at
+
+  /**
+   * The author. `nil` if the account was deleted.
+   * @type ?Account
+   */
+  var account
+
+  static define(model: Definition) {
+    model.table('snippet_comments')
+    model.belongs_to('account', Account)
+  }
+}
+
+# The maximum length of a comment.
+var _LONGEST = 65000
+
+# How many comments a user can add per hour.
+var _PER_HOUR = 300
+
+/**
+ * The comments on a snippet, with the oldest first.
+ *
+ * @param Context context
+ * @param Snippet snippet
+ * @param number page
+ * @param number size
+ * @returns dict: `records`, `page`, `pages` and `total`
+ */
+def listed(context, snippet, page: number, size: number) {
+  return context.db
+      .model(SnippetComment)
+      .include('account')
+      .where({ snippet_id: snippet.id })
+      .order('id')
+      .page(page, size)
+}
+
+/**
+ * The latest comments on a snippet, with the oldest of them first.
+ *
+ * @param Context context
+ * @param Snippet snippet
+ * @param number most
+ * @returns list
+ */
+def latest(context, snippet, most: number) {
+  return context.db
+      .model(SnippetComment)
+      .include('account')
+      .where({ snippet_id: snippet.id })
+      .order('id desc')
+      .limit(most)
+      .all()
+      .reverse()
+}
+
+/**
+ * Finds a comment.
+ *
+ * @param Context context
+ * @param Snippet snippet
+ * @param number id
+ * @returns SnippetComment
+ * @throws NotFound
+ */
+def find(context, snippet, id: number) {
+  var comment = context.db.model(SnippetComment).include('account').where({
+    id,
+    snippet_id: snippet.id,
+  }).first()
+
+  if comment == nil {
+    raise NotFound('Comment not found.')
+  }
+
+  return comment
+}
+
+/**
+ * Whether the current user can comment on a snippet.
+ *
+ * @param Context context
+ * @param Snippet snippet
+ * @returns bool
+ */
+def can_add(context, snippet) {
+  return context.actor != nil and
+      context.actor.is_person() and
+      !blocks.has_blocked(context, [snippet.owner_id], context.actor.id)
+}
+
+# Raises an error unless the current user can take part.
+def _check(context, snippet) {
+  snippets.check_signed_in(context, 'snippet:write')
+
+  if !can_add(context, snippet) {
+    raise Forbidden("You can't do this because you've been blocked.")
+  }
+}
+
+def _body_in(given) {
+  var checks = Checks(given)
+  var body = checks.text('body', 'The comment', _LONGEST, 'Enter a comment.')
+
+  checks.done()
+
+  return body
+}
+
+/**
+ * Adds a comment, and tells the owner and everyone who takes part.
+ *
+ * @param Context context
+ * @param Snippet snippet
+ * @param dict given: `body`, and `via`, `web` by default, `api` or `mail`
+ * @returns SnippetComment
+ * @throws Invalid
+ */
+def add(context, snippet, given: dict) {
+  _check(context, snippet)
+
+  var body = _body_in(given)
+
+  limits.take(
+    context,
+    'snippet comments by ${context.limit_name()}',
+    _PER_HOUR,
+    3600,
+  )
+
+  return db.write(context.db, @(conn) {
+    var comment = conn.model(SnippetComment).create({
+      snippet_id: snippet.id,
+      account_id: context.actor.id,
+      body,
+      via: given.get('via', 'web'),
+      created_at: db.now_ms(),
+      edited_at: nil,
+    })
+
+    comment.account = context.actor
+    conn.exec('update snippets set comments = comments + 1 where id = ?', [
+      snippet.id,
+    ])
+
+    if snippet.owner_id != context.actor.id {
+      subscribe(conn, snippet.id, context.actor.id, 'comment')
+    }
+
+    notices.snippet_later(context, snippet, comment, nil)
+
+    return comment
+  })
+}
+
+/**
+ * Whether the current user can change the text of a comment, which only its author
+ * can.
+ *
+ * @param Context context
+ * @param SnippetComment comment
+ * @returns bool
+ */
+def can_edit(context, comment) {
+  return context.actor != nil and comment.account_id == context.actor.id
+}
+
+/**
+ * Whether the current user can delete a comment: its author, the owner of the snippet
+ * and administrators of the server.
+ *
+ * @param Context context
+ * @param Snippet snippet
+ * @param SnippetComment comment
+ * @returns bool
+ */
+def can_delete(context, snippet, comment) {
+  return can_edit(context, comment) or snippets.can_delete(context, snippet)
+}
+
+/**
+ * Changes the text of a comment.
+ *
+ * @param Context context
+ * @param Snippet snippet
+ * @param number id
+ * @param dict given: `body`
+ * @returns SnippetComment
+ */
+def edit(context, snippet, id: number, given: dict) {
+  var comment = find(context, snippet, id)
+
+  _check(context, snippet)
+
+  if !can_edit(context, comment) {
+    raise Forbidden('You can only change your own comments.')
+  }
+
+  var before = comment.body
+  var body = _body_in(given)
+
+  if body != before {
+    db.write(context.db, @(conn) {
+      db.change(conn, comment, { body, edited_at: db.now_ms() })
+      notices.snippet_later(context, snippet, comment, before)
+    })
+  }
+
+  return comment
+}
+
+/**
+ * Deletes a comment.
+ *
+ * @param Context context
+ * @param Snippet snippet
+ * @param number id
+ */
+def delete(context, snippet, id: number) {
+  var comment = find(context, snippet, id)
+
+  snippets.check_signed_in(context, 'snippet:write')
+
+  if !can_delete(context, snippet, comment) {
+    raise Forbidden('You can only delete your own comments.')
+  }
+
+  db.write(context.db, @(conn) {
+    comment.delete(conn)
+    conn.exec(
+      'update snippets set comments = comments - 1 where id = ? and comments > 0',
+      [snippet.id],
+    )
+  })
+}
+
+# Notifications.
+
+/**
+ * Turns notifications on for someone who takes part, also if they had turned them
+ * off.
+ *
+ * @param Connection conn
+ * @param number snippet_id
+ * @param number account_id
+ * @param string reason: `comment`, `mention`, `team_mention` or `manual`
+ */
+def subscribe(conn, snippet_id: number, account_id: number, reason: string) {
+  if !db.add_if_missing(conn, 'snippet_subscriptions', {
+    snippet_id,
+    account_id,
+    is_on: true,
+    reason,
+    created_at: db.now_ms(),
+  }) {
+    conn.update(
+      'snippet_subscriptions',
+      { is_on: true, reason },
+      { snippet_id, account_id, is_on: false },
+    )
+  }
+}
+
+/**
+ * Turns the notifications of someone off, until they take part or are mentioned
+ * again.
+ *
+ * @param Connection conn
+ * @param number snippet_id
+ * @param number account_id
+ */
+def unsubscribe(conn, snippet_id: number, account_id: number) {
+  db.put(
+    conn,
+    'snippet_subscriptions',
+    { snippet_id, account_id },
+    { is_on: false, reason: 'manual', created_at: db.now_ms() },
+  )
+}
+
+/**
+ * Whether the current user gets notifications about the comments on a snippet. The
+ * owner does, unless they turned them off.
+ *
+ * @param Context context
+ * @param Snippet snippet
+ * @returns bool
+ */
+def is_subscribed(context, snippet) {
+  if context.actor == nil {
+    return false
+  }
+
+  var row = context.db.fetch_one(
+    'select case when is_on = true then 1 else 0 end as is_on ' +
+        'from snippet_subscriptions where snippet_id = ? and account_id = ?',
+    [snippet.id, context.actor.id],
+  )
+
+  return row == nil ? snippet.owner_id == context.actor.id : row.is_on == 1
+}
+
+/**
+ * Turns notifications about a snippet on or off.
+ *
+ * @param Context context
+ * @param Snippet snippet
+ * @param bool is_on
+ */
+def set_subscription(context, snippet, is_on: bool) {
+  snippets.check_signed_in(context, 'snippet:read')
+
+  if is_on {
+    subscribe(context.db, snippet.id, context.actor.id, 'manual')
+  } else {
+    unsubscribe(context.db, snippet.id, context.actor.id)
+  }
+}

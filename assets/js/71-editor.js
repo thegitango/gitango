@@ -1,42 +1,49 @@
 // The file editor. It's a normal text area, so spelling, undo and the search of
-// the browser work. The highlighted lines are drawn on top of it.
+// the browser work. The highlighted lines are drawn on top of it. A page can have
+// several, such as the form of a snippet.
 (() => {
-  const editor = document.querySelector('[data-editor]');
-
-  if (!editor) {
-    return;
-  }
-
   // Text beyond this length isn't highlighted while someone types.
   const LONGEST = 300000;
   const LINE = 20;
-  const body = editor.querySelector('[data-editor-body]');
-  const text = body.querySelector('textarea');
-  const path = text.form.elements.path;
-  const indent = editor.querySelector('[data-indent]');
-  const wrap = editor.querySelector('[data-wrap]');
-  const shown = document.createElement('div');
-  const page = document.createElement('div');
-  const startPath = path.value;
-  let highlighter;
-  let grammar = editor.dataset.grammar || undefined;
-  let lines = [];
-  let drawn = [];
-  let waiting = false;
+  const rules = {};
 
-  shown.className = 'editor-shown';
-  shown.setAttribute('aria-hidden', 'true');
-  shown.append(page);
-  body.append(shown);
-  editor.classList.add('is-ready');
+  // The rules for highlighting are loaded once for all editors.
+  const rulesFrom = (address) => {
+    rules[address] ??= site.json(address);
 
-  const rowOf = (html, index) => {
-    const row = document.createElement('div');
+    return rules[address];
+  };
 
-    row.dataset.n = index + 1;
-    row.innerHTML = html;
+  const prepare = (editor) => {
+    const body = editor.querySelector('[data-editor-body]');
+    const text = body.querySelector('textarea');
+    const path =
+      editor.querySelector('[data-editor-path]') ?? text.form.elements.path;
+    const message = text.form.elements.message;
+    const indent = editor.querySelector('[data-indent]');
+    const wrap = editor.querySelector('[data-wrap]');
+    const shown = document.createElement('div');
+    const page = document.createElement('div');
+    const startPath = path.value;
+    let highlighter;
+    let grammar = editor.dataset.grammar || undefined;
+    let lines = [];
+    let drawn = [];
+    let waiting = false;
 
-    return row;
+    shown.className = 'editor-shown';
+    shown.setAttribute('aria-hidden', 'true');
+    shown.append(page);
+    body.append(shown);
+    editor.classList.add('is-ready');
+
+    const rowOf = (html, index) => {
+      const row = document.createElement('div');
+
+      row.dataset.n = index + 1;
+      row.innerHTML = html;
+
+      return row;
   };
 
   // Without wrapping, every line is equally high, so only the visible ones are
@@ -211,7 +218,10 @@
     } else if (event.key === 's' && (event.metaKey || event.ctrlKey)) {
       // The browser would save the page.
       event.preventDefault();
-      text.form.elements.message.focus();
+      (
+        message ??
+        text.form.querySelector('[type="submit"]:not([formnovalidate])')
+      )?.focus();
     }
 
     leaves = false;
@@ -286,8 +296,8 @@
     const name = path.value.split('/').pop();
 
     // The same message as the server uses if the field stays empty.
-    if (editor.dataset.new) {
-      text.form.elements.message.placeholder = `Create ${name || 'new file'}`;
+    if (editor.dataset.new && message) {
+      message.placeholder = `Create ${name || 'new file'}`;
     }
 
     showTabs();
@@ -299,11 +309,18 @@
   });
 
   read();
-  site.json(editor.dataset.grammars).then((rules) => {
-    highlighter = site.highlighter(rules);
+  rulesFrom(editor.dataset.grammars).then((found) => {
+    highlighter = site.highlighter(found);
     grammar ??= highlighter.grammarFor(path.value);
     update();
   }, () => {});
 
   editor.querySelector('[data-editor-options]').hidden = false;
+  };
+
+  for (const editor of document.querySelectorAll('[data-editor]')) {
+    prepare(editor);
+  }
+
+  site.prepareEditor = prepare;
 })();

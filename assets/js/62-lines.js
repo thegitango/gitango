@@ -1,28 +1,36 @@
 // Links to lines of a file. Clicking a line number selects the line, and
-// clicking another one while holding Shift selects everything in between.
+// clicking another one while holding Shift selects everything in between. On a
+// page with several files, the ids of the lines start with `data-prefix`.
 (() => {
-  const view = document.querySelector('[data-lines]');
+  const views = [...document.querySelectorAll('[data-lines]')];
 
-  if (!view) {
+  if (!views.length) {
     return;
   }
 
   let chosen = [];
   let first;
 
-  const rangeIn = (hash) => {
-    const found = hash.match(/^#L(\d+)(?:-L?(\d+))?$/);
+  const prefixOf = (view) => view.dataset.prefix ?? '';
 
-    if (!found) {
-      return undefined;
+  const rangeIn = (hash) => {
+    for (const view of views) {
+      const start = `#${prefixOf(view)}`;
+      const found = hash.startsWith(start)
+        ? hash.slice(start.length).match(/^L(\d+)(?:-L?(\d+))?$/)
+        : null;
+
+      if (found) {
+        const ends = [Number(found[1]), Number(found[2] ?? found[1])];
+
+        return { view, range: [Math.min(...ends), Math.max(...ends)] };
+      }
     }
 
-    const ends = [Number(found[1]), Number(found[2] ?? found[1])];
-
-    return [Math.min(...ends), Math.max(...ends)];
+    return undefined;
   };
 
-  const choose = (range) => {
+  const choose = (view, range) => {
     for (const row of chosen) {
       row.classList.remove('is-chosen');
     }
@@ -30,7 +38,7 @@
     chosen = [];
 
     for (let number = range?.[0]; number <= range?.[1]; number++) {
-      const row = document.getElementById(`L${number}`);
+      const row = document.getElementById(`${prefixOf(view)}L${number}`);
 
       if (!row) {
         break;
@@ -42,50 +50,58 @@
   };
 
   const follow = () => {
-    const range = rangeIn(location.hash);
+    const found = rangeIn(location.hash);
 
-    choose(range);
-    first = range?.[0];
+    choose(found?.view, found?.range);
+    first = found && { view: found.view, number: found.range[0] };
 
     // Browsers only scroll to a single line by themselves.
-    if (range && range[0] !== range[1]) {
+    if (found && found.range[0] !== found.range[1]) {
       chosen[0]?.scrollIntoView({ block: 'center' });
     }
   };
 
-  view.addEventListener('click', (event) => {
-    const cell = event.target.closest('td[data-n]');
+  for (const view of views) {
+    view.addEventListener('click', (event) => {
+      const cell = event.target.closest('td[data-n]');
 
-    if (!cell) {
-      return;
-    }
+      if (!cell) {
+        return;
+      }
 
-    const number = Number(cell.dataset.n);
-    const ends =
-      event.shiftKey && first ? [first, number].sort((a, b) => a - b) : [number];
+      const number = Number(cell.dataset.n);
+      const ends =
+        event.shiftKey && first?.view === view
+          ? [first.number, number].sort((a, b) => a - b)
+          : [number];
 
-    if (ends.length === 1) {
-      first = number;
-    }
+      if (ends.length === 1) {
+        first = { view, number };
+      }
 
-    history.replaceState(null, '', `#${ends.map((each) => `L${each}`).join('-')}`);
-    choose([ends[0], ends[ends.length - 1]]);
-    getSelection().removeAllRanges();
-    dispatchEvent(new CustomEvent('lines'));
-  });
+      history.replaceState(
+        null,
+        '',
+        `#${prefixOf(view)}${ends.map((each) => `L${each}`).join('-')}`,
+      );
+      choose(view, [ends[0], ends[ends.length - 1]]);
+      getSelection().removeAllRanges();
+      dispatchEvent(new CustomEvent('lines'));
+    });
 
-  // Holding Shift would also select text.
-  view.addEventListener('mousedown', (event) => {
-    if (event.shiftKey && event.target.closest('td[data-n]')) {
-      event.preventDefault();
-    }
-  });
+    // Holding Shift would also select text.
+    view.addEventListener('mousedown', (event) => {
+      if (event.shiftKey && event.target.closest('td[data-n]')) {
+        event.preventDefault();
+      }
+    });
+  }
 
   site.shortcut('y', 'Go to file permalink', () => {
     history.replaceState(
       null,
       '',
-      view.dataset.lines + location.search + location.hash,
+      views[0].dataset.lines + location.search + location.hash,
     );
   });
 

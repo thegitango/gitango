@@ -1,0 +1,705 @@
+import os
+import test { * }
+
+import ..app.db
+import ..app.domain.access_tokens
+import ..app.domain.blocks
+import ..app.domain.mail_tokens
+import ..app.domain.notifications
+import ..app.domain.people
+import ..app.domain.snippet_comments
+import ..app.domain.snippets
+import ..app.errors { Conflict, Forbidden, NotFound, SignInNeeded }
+import ._support.databases { TestDatabase, label, servers }
+import ._support.people { make, problems_of, sent_mail, visitor, with_mail }
+import ._support.work { finish_jobs }
+
+# What a job needs to run.
+class Job {
+  var config
+  var db
+
+  @new(config, conn) {
+    self.config = config
+    self.db = conn
+  }
+
+  renew() {}
+}
+
+for each in servers() {
+  var server = each
+
+  describe('Snippets on ${label(server)}', @{
+    var database = nil
+    var conn = nil
+    var settings = nil
+    var by = nil
+
+    before_all(@{
+      database = TestDatabase(server)
+      conn = database.open()
+      settings = with_mail(database)
+
+      var context = visitor(conn, settings)
+
+      by = {
+        ada: context.acting(make(context, 'ada')),
+        ben: context.acting(make(context, 'ben')),
+        cleo: context.acting(make(context, 'cleo')),
+        visitor: context,
+      }
+      conn.update('accounts', { is_admin: false }, { name: 'ada' })
+      by.ada.actor.is_admin = false
+
+      conn.exec('update emails set confirmed_address = address')
+    })
+
+    after_all(@{
+      conn.close()
+      database.remove()
+    })
+
+    before_each(@{
+      finish_jobs(conn, settings)
+      conn.delete('snippets')
+      conn.delete('search_docs')
+      conn.delete('mails')
+      conn.delete('notifications')
+      conn.delete('rate_limits')
+    })
+
+    def new(files, more, who) {
+      var given = {
+        title: 'Setup',
+        files: files.keys().map(@(name) => ({ name, content: files[name] })),
+      }
+
+      if more != nil {
+        given.extend(more)
+      }
+
+      return snippets.create(who == nil ? by.ada : who, given)
+    }
+
+    def read(snippet) {
+      var all = snippets.entries(by.ada, snippet, snippet.version)
+      var found = {}
+
+      for name, data in snippets.contents(by.ada, snippet, all) {
+        found[name] = data.to_string()
+      }
+
+      return found
+    }
+
+    def subjects(snippet) {
+      return snippets
+          .history(by.ada, snippet, 1, 20)
+          .commits
+          .map(@(commit) => commit.subject)
+    }
+
+    def titles(given, who) {
+      return snippets
+          .listed(who == nil ? by.ada : who, given)
+          .records
+          .map(@(snippet) => snippet.title)
+    }
+
+    it('have files with a name and a language', @{
+      var snippet = new({
+        'run.zu': 'echo "hi"\r\necho "there"',
+        'notes.md': '# Notes\n',
+      })
+
+      expect(snippet.token).to_match('/^[0-9a-f]{32}$/')
+      expect(snippet.path()).to_be('/snippets/${snippet.token}')
+      expect(read(snippet)).to_equal({
+        'notes.md': '# Notes\n',
+        'run.zu': 'echo "hi"\necho "there"\n',
+      })
+      expect(
+        snippet.files,
+      ).to_equal([
+        { name: 'notes.md', size: 8, language: 'Markdown', is_excerpt: true },
+        { name: 'run.zu', size: 23, language: 'Zuri' },
+      ])
+      expect(snippet.excerpt).to_be('# Notes\n')
+      expect(subjects(snippet)).to_equal(['Create 2 files'])
+
+      var found = snippets.named(by.visitor, snippet.token)
+
+      expect([found.title, found.owner.name, found.is_public])
+          .to_equal(['Setup', 'ada', true])
+      expect(@{
+        snippets.named(by.ada, 'f' * 32)
+      }).to_raise_instance_of(NotFound)
+      expect(@{
+        snippets.named(by.ada, '../x')
+      }).to_raise_instance_of(NotFound)
+    })
+
+    it('name files without a name', @{
+      var snippet = snippets.create(by.ada, {
+        files: [
+          { name: '', content: 'one' },
+          { name: 'file1.txt', content: 'two' },
+          { content: 'three' },
+        ],
+      })
+
+      expect(read(snippet).keys())
+          .to_equal(['file1.txt', 'file2.txt', 'file3.txt'])
+      expect(snippet.title).to_be_nil()
+      expect(snippet.name()).to_be('file1.txt')
+    })
+
+    it('explain what is wrong', @{
+      var wrong = @(files) => problems_of(@{
+        snippets.create(by.ada, { files })
+      })
+
+      expect(wrong([])).to_equal({ files: 'Add at least one file.' })
+      expect(
+        wrong([
+          { name: 'a.txt', content: ' \n' },
+          { name: 'b/c.txt', content: 'x' },
+          { name: 'd.txt', content: 'x' },
+          { name: 'd.txt', content: 'y' },
+          { name: '.git', content: 'y' },
+        ]).keys(),
+      ).to_equal(['files.0', 'files.1', 'files.3', 'files.4'])
+      expect(
+        wrong([
+          { name: 'a', content: 'x' * 1000001 },
+        ])['files.0'],
+      ).to_contain("can't be longer than")
+      expect(
+        wrong([
+          { name: 'a' },
+        ])['files.0'],
+      ).to_be('Enter the content of a.')
+      expect(
+        wrong(
+          (0..101).to_list().map(@(i) => ({ name: 'f${i}', content: 'x' })),
+        ),
+      )
+          .to_equal({ files: "A snippet can't have more than 100 files." })
+      expect(conn.count('snippets')).to_be(0)
+      expect(@{
+        snippets.create(by.visitor, {
+          files: [
+            { name: 'a', content: 'x' },
+          ],
+        })
+      }).to_raise_instance_of(SignInNeeded)
+    })
+
+    it('can be changed by their owner', @{
+      var snippet = new({ 'a.txt': 'one', 'b.txt': 'two', 'c.txt': 'three' })
+
+      snippets.edit(by.ada, snippet, {
+        title: 'New title',
+        is_public: false,
+        version: snippet.version,
+        files: [
+          { name: 'a.txt', was: 'a.txt', content: 'one\n' },
+          { name: 'z.txt', was: 'b.txt' },
+          { name: 'd.txt', content: 'four' },
+        ],
+      })
+      expect(read(snippet))
+          .to_equal({ 'a.txt': 'one\n', 'd.txt': 'four\n', 'z.txt': 'two\n' })
+
+      var found = snippets.named(by.ada, snippet.token)
+
+      expect([found.title, found.is_public]).to_equal(['New title', false])
+      expect(found.files.map(@(file) => file.name))
+          .to_equal(['a.txt', 'd.txt', 'z.txt'])
+      snippets.edit(by.ada, snippet, {
+        files: [
+          { name: 'a.txt', content: 'changed' },
+          { name: 'd.txt' },
+          { name: 'z.txt' },
+        ],
+      })
+      snippets.edit(by.ada, snippet, {
+        files: [
+          { name: 'a.txt' },
+          { name: 'e.txt', was: 'd.txt' },
+          { name: 'z.txt' },
+        ],
+      })
+      snippets.edit(by.ada, snippet, {
+        files: [
+          { name: 'a.txt' },
+          { name: 'z.txt' },
+        ],
+      })
+      expect(subjects(snippet)).to_equal([
+        'Delete e.txt',
+        'Rename d.txt to e.txt',
+        'Update a.txt',
+        'Update 3 files',
+        'Create 3 files',
+      ])
+
+      # Without changes, there's no new version.
+      var version = snippet.version
+
+      snippets.edit(by.ada, snippet, {
+        title: '',
+        files: [
+          { name: 'a.txt', content: 'changed' },
+          { name: 'z.txt' },
+        ],
+      })
+      expect(snippet.version).to_be(version)
+      expect(snippet.title).to_be_nil()
+      expect(snippet.is_public).to_be_false()
+
+      expect(@{
+        snippets.edit(by.ben, snippet, { title: 'Mine' })
+      }).to_raise_instance_of(Forbidden)
+    })
+
+    it('swap the names of two files', @{
+      var snippet = new({ a: 'one', b: 'two' })
+
+      snippets.edit(by.ada, snippet, {
+        files: [
+          { name: 'b', was: 'a' },
+          { name: 'a', was: 'b' },
+        ],
+      })
+      expect(read(snippet)).to_equal({ a: 'two\n', b: 'one\n' })
+    })
+
+    it('keep the changes of others', @{
+      var snippet = new({ a: 'one' })
+      var seen = snippet.version
+
+      snippets.edit(by.ada, snippet, {
+        files: [
+          { name: 'a', content: 'two' },
+        ],
+      })
+      expect(@{
+        snippets.edit(by.ada, snippet, {
+          version: seen,
+          files: [
+            { name: 'a', content: 'three' },
+          ],
+        })
+      }).to_raise_instance_of(Conflict)
+      expect(read(snippet)).to_equal({ a: 'two\n' })
+    })
+
+    it('have older versions', @{
+      var snippet = new({ a: 'one' })
+      var first = snippet.version
+
+      snippets.edit(by.ada, snippet, {
+        files: [
+          { name: 'a', content: 'two' },
+        ],
+      })
+      expect(snippets.version_of(by.ada, snippet, first[0, 10])).to_be(first)
+      expect(snippets.version_of(by.ada, snippet, snippet.version))
+          .to_be(snippet.version)
+
+      for id in ['main', 'f' * 40, 'abc'] {
+        expect(@{
+          snippets.version_of(by.ada, snippet, id)
+        }).to_raise_instance_of(NotFound)
+      }
+    })
+
+    it('are listed if they are public', @{
+      new({ a: 'x' }, { title: 'One' })
+      new({ a: 'x' }, { title: 'Two', is_public: false })
+      new({ a: 'x' }, { title: 'Three' }, by.ben)
+
+      var ada = by.ada.actor
+
+      expect(titles({})).to_equal(['Three', 'One'])
+      expect(titles({ owner: ada })).to_equal(['Two', 'One'])
+      expect(titles({ owner: ada, visibility: 'hidden' })).to_equal(['Two'])
+      expect(titles({ owner: ada, visibility: 'public' })).to_equal(['One'])
+      expect(titles({ owner: ada }, by.ben)).to_equal(['One'])
+      expect(titles({ owner: ada }, by.visitor)).to_equal(['One'])
+      expect(titles({ owner: ada, visibility: 'hidden' }, by.ben)).to_be_empty()
+      expect(titles({ size: 1 })).to_equal(['Three'])
+      expect(snippets.count_of(by.ada, ada)).to_be(2)
+      expect(snippets.count_of(by.ben, ada)).to_be(1)
+
+      # A token needs the permission to see the hidden ones.
+      var limited = by.visitor.acting(ada)
+
+      limited.token = access_tokens.AccessToken({
+        scopes: ['repo:read'],
+      })
+      expect(titles({ owner: ada }, limited)).to_equal(['One'])
+      limited.token.scopes = ['snippet:read']
+      expect(titles({ owner: ada }, limited)).to_equal(['Two', 'One'])
+      expect(@{
+        snippets.create(limited, {
+          files: [
+            { name: 'a', content: 'x' },
+          ],
+        })
+      }).to_raise_instance_of(Forbidden)
+    })
+
+    it('are found by their title, files and text', @{
+      new({ 'deploy.sh': 'kubectl apply -f 100%.yaml' }, { title: 'Release' })
+      new({ 'notes.md': 'Nothing here' }, { title: 'Meeting notes' })
+      new(
+        { 'secret.txt': 'kubectl too' },
+        { title: 'Private one', is_public: false },
+      )
+      finish_jobs(conn, settings)
+
+      expect(titles({ words: 'release' })).to_equal(['Release'])
+      expect(titles({ words: 'DEPLOY.sh' })).to_equal(['Release'])
+      expect(titles({ words: 'kubectl apply' })).to_equal(['Release'])
+      expect(titles({ words: '100%' })).to_equal(['Release'])
+      expect(titles({ words: 'kubectl missing' })).to_be_empty()
+      expect(titles({ words: 'notes' })).to_equal(['Meeting notes'])
+      expect(titles({ words: 'kubectl', owner: by.ada.actor }))
+          .to_equal(['Private one', 'Release'])
+
+      var snippet = snippets.listed(by.ada, { words: 'release' }).records[0]
+
+      expect(snippet.size).to_be_greater_than(0)
+      snippets.edit(by.ada, snippet, {
+        files: [
+          { name: 'deploy.sh', content: 'make' },
+        ],
+      })
+      finish_jobs(conn, settings)
+      expect(titles({ words: 'kubectl' })).to_be_empty()
+      snippets.delete(by.ada, snippet)
+      expect(conn.count('search_docs', { kind: 'snippet' })).to_be(2)
+    })
+
+    it('can have stars', @{
+      var snippet = new({ a: 'x' })
+      var hidden = new({ a: 'x' }, { title: 'Hidden', is_public: false })
+
+      expect(snippets.star(by.ben, snippet, true)).to_be(1)
+      expect(snippets.star(by.ben, snippet, true)).to_be(1)
+      expect(snippets.star(by.cleo, snippet, true)).to_be(2)
+      snippets.star(by.ben, hidden, true)
+      expect(snippets.starred(by.ben, [snippet.id, hidden.id]).length())
+          .to_be(2)
+      expect(snippets.starred(by.ada, [snippet.id])).to_be_empty()
+      expect(titles({ starred: true }, by.ben)).to_equal(['Hidden', 'Setup'])
+      expect(titles({ sort: 'stars' }, by.ben)).to_equal(['Setup'])
+
+      var fans = snippets.stargazers(by.ada, snippet, 1)
+
+      expect(fans.records.map(@(account) => account.name))
+          .to_equal(['cleo', 'ben'])
+      expect(snippets.star(by.ben, snippet, false)).to_be(1)
+      expect(snippets.star(by.ben, snippet, false)).to_be(1)
+      expect(@{
+        snippets.star(by.visitor, snippet, true)
+      }).to_raise_instance_of(SignInNeeded)
+      blocks.add(by.ada, by.ada.actor, by.cleo.actor)
+      expect(@{
+        snippets.star(by.cleo, snippet, true)
+      }).to_raise_instance_of(Forbidden)
+      blocks.remove(by.ada, by.ada.actor, by.cleo.actor)
+    })
+
+    it('can be forked once', @{
+      var snippet = new({ a: 'x', b: 'y' })
+
+      snippets.edit(by.ada, snippet, {
+        files: [
+          { name: 'a', content: 'z' },
+        ],
+      })
+
+      var fork = snippets.fork(by.ben, snippet)
+
+      expect(read(fork)).to_equal({ a: 'z\n' })
+      expect(subjects(fork).length()).to_be(2)
+      expect([fork.origin_id, fork.owner_id, fork.title])
+          .to_equal([snippet.id, by.ben.actor.id, 'Setup'])
+      expect(snippets.fork(by.ben, snippet).id).to_be(fork.id)
+      expect(snippets.named(by.ada, snippet.token).forks).to_be(1)
+      expect(@{
+        snippets.fork(by.ada, snippet)
+      }).to_raise_instance_of(Conflict)
+
+      snippets.edit(by.ben, fork, {
+        files: [
+          { name: 'a', content: 'mine' },
+        ],
+      })
+      expect(read(snippet)).to_equal({ a: 'z\n' })
+
+      var forks = @(who) => snippets
+          .forks_of(who, snippet, 1)
+          .records
+          .map(@(each) => each.id)
+
+      expect(forks(by.ada)).to_equal([fork.id])
+      snippets.edit(by.ben, fork, { is_public: false })
+      expect(forks(by.ada)).to_be_empty()
+      expect(forks(by.ben)).to_equal([fork.id])
+      snippets.delete(by.ada, snippet)
+      finish_jobs(conn, settings)
+
+      var kept = snippets.named(by.ben, fork.token)
+
+      expect(kept.origin_id).to_be_nil()
+      expect(read(kept)).to_equal({ a: 'mine\n' })
+    })
+
+    it('are deleted with their files', @{
+      var snippet = new({ a: 'x' })
+      var fork = snippets.fork(by.ben, snippet)
+      var folder = snippets.folder_of(by.ada, snippet)
+
+      expect(@{
+        snippets.delete(by.ben, snippet)
+      }).to_raise_instance_of(Forbidden)
+      snippets.delete(by.ben, fork)
+      expect(snippets.named(by.ada, snippet.token).forks).to_be(0)
+      expect(os.dir_exists(folder)).to_be_true()
+
+      # Administrators can delete the ones of others, which is recorded.
+      var admin = by.visitor.acting(by.cleo.actor)
+
+      admin.actor.is_admin = true
+      snippets.delete(admin, snippet)
+      admin.actor.is_admin = false
+      finish_jobs(conn, settings)
+      expect(os.dir_exists(folder)).to_be_false()
+      expect(conn.count('snippets')).to_be(0)
+      expect(
+        conn.fetch_value(
+          "select account_name from audit_log where action = 'snippet.delete'",
+        ),
+      )
+          .to_be('ada')
+    })
+
+    it('are packed after a while', @{
+      var snippet = new({ a: 'x' })
+      var job = Job(settings, conn)
+
+      snippets.clean(job, { id: snippet.id })
+      snippets.clean(job, { id: 999999 })
+      expect(read(snippet)).to_equal({ a: 'x\n' })
+      expect(
+        conn.fetch_value('select size from snippets where id = ?', [
+          snippet.id,
+        ]),
+      )
+          .to_be_greater_than(0)
+    })
+
+    it('are deleted with their owner', @{
+      var dora = by.visitor.acting(make(by.visitor, 'dora'))
+      var snippet = new({ a: 'x' }, nil, dora)
+      var other = new({ a: 'x' })
+      var folder = snippets.folder_of(by.ada, snippet)
+
+      snippets.star(dora, other, true)
+      snippet_comments.add(dora, other, { body: 'Nice' })
+      people.delete(dora, dora.actor)
+      finish_jobs(conn, settings)
+      expect(os.dir_exists(folder)).to_be_false()
+
+      var left = snippets.named(by.ada, other.token)
+
+      expect([left.stars, left.comments]).to_equal([0, 1])
+
+      var comment = snippet_comments.listed(by.ada, other, 1, 10).records[0]
+
+      expect([comment.body, comment.account]).to_equal(['Nice', nil])
+    })
+
+    # The notifications of someone, as `[reason, title, path]`.
+    def inbox(who) {
+      return notifications
+          .listed(who, {})
+          .records
+          .map(@(each) => [each.reason, each.title(), each.path()])
+    }
+
+    it('have comments', @{
+      var snippet = new({ a: 'x' })
+      var first = snippet_comments.add(by.ben, snippet, { body: 'Nice' })
+      var list = @() => snippet_comments
+          .listed(by.ada, snippet, 1, 10)
+          .records
+          .map(@(each) => [each.account.name, each.body])
+
+      snippet_comments.add(by.ada, snippet, { body: 'Thanks' })
+      expect(list())
+          .to_equal([
+            ['ben', 'Nice'],
+            ['ada', 'Thanks'],
+          ])
+      expect(snippets.named(by.ada, snippet.token).comments).to_be(2)
+      snippet_comments.edit(by.ben, snippet, first.id, { body: 'Very nice' })
+      expect(list()[0]).to_equal(['ben', 'Very nice'])
+
+      # The owner can delete the comments of others, but not change them.
+      expect(@{
+        snippet_comments.edit(by.ada, snippet, first.id, { body: 'No' })
+      }).to_raise_instance_of(Forbidden)
+      expect(@{
+        snippet_comments.delete(by.cleo, snippet, first.id)
+      }).to_raise_instance_of(Forbidden)
+      snippet_comments.delete(by.ada, snippet, first.id)
+      expect(list())
+          .to_equal([
+            ['ada', 'Thanks'],
+          ])
+      expect(snippets.named(by.ada, snippet.token).comments).to_be(1)
+      expect(
+        problems_of(@{
+          snippet_comments.add(by.ben, snippet, { body: ' ' })
+        }),
+      ).to_equal({ body: 'Enter a comment.' })
+      expect(@{
+        snippet_comments.add(by.visitor, snippet, { body: 'Hi' })
+      }).to_raise_instance_of(SignInNeeded)
+      blocks.add(by.ada, by.ada.actor, by.ben.actor)
+      expect(@{
+        snippet_comments.add(by.ben, snippet, { body: 'Hi' })
+      }).to_raise_instance_of(Forbidden)
+      blocks.remove(by.ada, by.ada.actor, by.ben.actor)
+    })
+
+    it('tell people about comments', @{
+      var snippet = new({ a: 'x' }, { is_public: false })
+      var first = snippet_comments.add(by.ben, snippet, { body: 'Look, @cleo' })
+
+      finish_jobs(conn, settings)
+
+      var page = '${snippet.path()}#comment-${first.id}'
+
+      expect(inbox(by.ada))
+          .to_equal([
+            ['author', 'Setup', page],
+          ])
+      expect(inbox(by.cleo))
+          .to_equal([
+            ['mention', 'Setup', page],
+          ])
+      expect(inbox(by.ben)).to_be_empty()
+      expect(notifications.count_unread(by.ada)).to_be(1)
+
+      var found = sent_mail(conn)
+          .filter(@(message) => message.recipient == 'ada@example.com')
+
+      expect(found.length()).to_be(1)
+      expect(found[0].subject).to_be('Re: [Snippet] Setup')
+      expect(found[0].body_text).to_contain("because it's your snippet.")
+      expect(found[0].body_text).to_contain('Look, @cleo')
+
+      # Everyone who takes part hears about the next one.
+      notifications.mark_seen(by.ada, 'snippet:${snippet.id}')
+      expect(notifications.count_unread(by.ada)).to_be(0)
+
+      var second = snippet_comments.add(by.ada, snippet, { body: 'Fixed' })
+
+      finish_jobs(conn, settings)
+      page = '${snippet.path()}#comment-${second.id}'
+      expect(inbox(by.ben))
+          .to_equal([
+            ['comment', 'Setup', page],
+          ])
+      expect(inbox(by.cleo))
+          .to_equal([
+            ['mention', 'Setup', page],
+          ])
+      expect(notifications.count_unread(by.ada)).to_be(0)
+    })
+
+    it('only tell new people about an edit', @{
+      var snippet = new({ a: 'x' })
+      var comment = snippet_comments.add(by.ada, snippet, { body: 'Hello' })
+
+      finish_jobs(conn, settings)
+      snippet_comments.edit(by.ada, snippet, comment.id, { body: 'Hello @ben' })
+      finish_jobs(conn, settings)
+      expect(inbox(by.ben).length()).to_be(1)
+      conn.delete('notifications')
+      snippet_comments.edit(by.ada, snippet, comment.id, {
+        body: 'Hello, @ben',
+      })
+      finish_jobs(conn, settings)
+      expect(inbox(by.ben)).to_be_empty()
+    })
+
+    it('can be unsubscribed from', @{
+      var snippet = new({ a: 'x' })
+
+      expect(snippet_comments.is_subscribed(by.ada, snippet)).to_be_true()
+      expect(snippet_comments.is_subscribed(by.ben, snippet)).to_be_false()
+      expect(snippet_comments.is_subscribed(by.visitor, snippet)).to_be_false()
+      snippet_comments.set_subscription(by.cleo, snippet, true)
+      snippet_comments.add(by.ben, snippet, { body: 'One' })
+      finish_jobs(conn, settings)
+      expect(inbox(by.cleo)[0][0]).to_be('manual')
+      expect(snippet_comments.is_subscribed(by.ben, snippet)).to_be_true()
+
+      var id = notifications.listed(by.ada, {}).records[0].id
+
+      notifications.change(by.ada, [id], 'unsubscribe')
+      expect(snippet_comments.is_subscribed(by.ada, snippet)).to_be_false()
+
+      # The link in an email works without signing in.
+      var about = notifications.unsubscribe_with(
+        by.visitor,
+        mail_tokens.create(
+          by.visitor,
+          'unsubscribe',
+          by.cleo.actor.id,
+          'snippet',
+          snippet.id,
+        ),
+        true,
+      )
+
+      expect(about.snippet.id).to_be(snippet.id)
+      conn.delete('notifications')
+      snippet_comments.add(by.ben, snippet, { body: 'Two' })
+      finish_jobs(conn, settings)
+      expect(inbox(by.ada)).to_be_empty()
+      expect(inbox(by.cleo)).to_be_empty()
+
+      # A mention still arrives.
+      snippet_comments.add(by.ben, snippet, { body: 'Three @ada' })
+      finish_jobs(conn, settings)
+      expect(inbox(by.ada)[0][0]).to_be('mention')
+    })
+
+    it('have notifications that a token needs a permission for', @{
+      var snippet = new({ a: 'x' })
+
+      snippet_comments.add(by.ben, snippet, { body: 'One' })
+      finish_jobs(conn, settings)
+
+      var limited = by.visitor.acting(by.ada.actor)
+
+      limited.token = access_tokens.AccessToken({
+        scopes: ['repo:read'],
+      })
+      expect(inbox(limited)).to_be_empty()
+      limited.token.scopes = ['repo:read', 'snippet:read']
+      expect(inbox(limited).length()).to_be(1)
+      snippets.delete(by.ada, snippet)
+      expect(inbox(by.ada)).to_be_empty()
+    })
+  })
+}

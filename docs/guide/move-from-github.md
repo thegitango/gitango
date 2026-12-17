@@ -93,6 +93,22 @@ cd engine.wiki.git
 git push --mirror https://git.example.com/ada/engine.wiki.git
 ```
 
+### Move a gist
+
+Gists are [snippets](snippets.md) on Gitango. A snippet needs a file to start with,
+so create one with any file and copy its address from **Code**. Then replace that
+file with the gist and its history:
+
+```sh
+git clone https://gist.github.com/ada/4b1f9d0c.git gist
+cd gist
+git push --force https://git.example.com/snippets/2d6c1f0e9b8a4c3d8e7f6a5b4c3d2e1f.git HEAD:main
+```
+
+Tools that use the API for gists keep working: `/api/v3/gists` and the other
+addresses of gists lead to the [API for snippets](api.md). Tokens with the permission
+`gist` get `snippet:write`.
+
 ## Switch to Gitango's names
 
 We recommend this once you work on Gitango. These features only work with its own names:

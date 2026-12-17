@@ -161,6 +161,38 @@ def wiki_later(context, repository, change: dict) {
   )
 }
 
+/**
+ * Queues the messages about a comment on a snippet. Call this in the same
+ * `db.write()`.
+ *
+ * @param Context context
+ * @param Snippet snippet
+ * @param SnippetComment comment
+ * @param ?string before: the old text after an edit. Only people who weren't
+ *    mentioned before are told then.
+ */
+def snippet_later(context, snippet, comment, before: ?string) {
+  var payload = {
+    once: uuid.v4(),
+    snippet: snippet.id,
+    comment: comment.id,
+    actor: context.actor == nil ? nil : context.actor.id,
+  }
+
+  if before != nil {
+    var fresh = _new_mentions(context, before, comment.body)
+
+    if fresh == nil {
+      return
+    }
+
+    payload['is_edit'] = true
+    payload.extend(fresh)
+  }
+
+  queue.enqueue(context.db, 'notices.snippet', payload, { priority: 3 })
+}
+
 # The names that are in a text but weren't before, or `nil`.
 def _new_mentions(context, before, after) {
   var old = references.read(context, before)
@@ -283,7 +315,7 @@ def _watchers(context, repository, event) {
 }
 
 # Removes people who can't or don't want to get a message, and returns the
-# accounts of the others.
+# accounts of the others. Without a repository, everyone can read it.
 def _allowed(context, repository, actor, ids) {
   if ids.is_empty() {
     return []
@@ -298,7 +330,8 @@ def _allowed(context, repository, actor, ids) {
       .all()
       .filter(
         @(account) => !blocking.contains(account.id) and
-            (repository.visibility != 'private' or
+            (repository == nil or
+                repository.visibility != 'private' or
                 access.can(context.acting(account), repository, 'read')),
       )
 }
@@ -538,6 +571,78 @@ def send_wiki(context, payload: dict) {
       token: ['repository', repository.id],
     },
   )
+}
+
+/**
+ * The job that tells people about a comment on a snippet: its owner, the people who
+ * commented before, and the ones who are mentioned.
+ *
+ * @param JobContext context
+ * @param dict payload: from `snippet_later()`
+ */
+def send_snippet(context, payload: dict) {
+  import .snippets
+  import .snippet_comments
+  import .snippet_comments { SnippetComment }
+
+  var snippet = snippets.by_id(context, payload.snippet)
+  var comment = context.db.model(SnippetComment).include('account').find_by({
+    id: payload.comment,
+  })
+
+  if snippet == nil or comment == nil {
+    return
+  }
+
+  var actor = payload.actor == nil ? nil : accounts.find(context, payload.actor)
+  var is_edit = payload.get('is_edit', false)
+  var named = is_edit
+      ? { people: payload.mentions, teams: payload.teams }
+      : references.read(context, comment.body)
+  var mentioned = _mentioned(context.acting(actor), named.people, named.teams)
+  var found = mentioned.clone()
+
+  if !is_edit {
+    var is_off = false
+
+    for row in context.db.fetch_all(
+      'select account_id, reason, case when is_on = true then 1 else 0 end as is_on ' +
+          'from snippet_subscriptions where snippet_id = ?',
+      [snippet.id],
+    ) {
+      if row.is_on == 1 {
+        _put(found, [row.account_id], row.reason)
+      } else if row.account_id == snippet.owner_id {
+        is_off = true
+      }
+    }
+
+    if !is_off {
+      _put(found, [snippet.owner_id], 'author')
+    }
+  }
+
+  _deliver(context, payload.once, _allowed(context, nil, actor, found.keys()), {
+    actor,
+    repository: nil,
+    subject: 'snippet:${snippet.id}',
+    reasons: found,
+    columns: { snippet_id: snippet.id, anchor: 'comment-${comment.id}' },
+    subscribe: @(conn, account) {
+      if mentioned.contains(account.id) and account.id != snippet.owner_id {
+        snippet_comments.subscribe(
+          conn,
+          snippet.id,
+          account.id,
+          mentioned[account.id],
+        )
+      }
+    },
+    write: @{
+      return _snippet_mail(context, snippet, comment, actor)
+    },
+    token: ['snippet', snippet.id],
+  })
 }
 
 /**
@@ -793,10 +898,11 @@ def _deliver(context, once, people, given) {
 
 def _notify(conn, account, given) {
   var values = {
-    repository_id: given.repository.id,
+    repository_id: given.repository == nil ? nil : given.repository.id,
     issue_id: nil,
     release_id: nil,
     run_id: nil,
+    snippet_id: nil,
     comment_id: nil,
     anchor: nil,
     reason: given.reasons[account.id],
@@ -836,9 +942,21 @@ def _has_newer_link(conn, account, subject, values) {
     return false
   }
 
-  return values.comment_id == nil
-      ? values.anchor == nil
-      : known.comment_id != nil and known.comment_id > values.comment_id
+  var fresh = _comment_in(values)
+  var last = _comment_in(known)
+
+  return fresh == nil ? values.anchor == nil : last != nil and last > fresh
+}
+
+# The comment that a link leads to. The ones of snippets are only in the anchor.
+def _comment_in(values) {
+  if values.comment_id != nil or values.anchor == nil {
+    return values.comment_id
+  }
+
+  var found = values.anchor.match('/^comment-(\\d+)$/')
+
+  return found ? found[1].to_number() : nil
 }
 
 # The confirmed primary addresses by account.
@@ -1200,6 +1318,23 @@ def _wiki_mail(context, repository, payload, changed, actor) {
     id: '<wiki-${payload.once}@${context.config.host()}>',
     thread: nil,
     can_reply: false,
+  })
+}
+
+def _snippet_mail(context, snippet, comment, actor) {
+  var host = context.config.host()
+
+  return messages.conversation(context.config, {
+    snippet,
+    title: snippet.name(),
+    path: '${snippet.path()}#comment-${comment.id}',
+    text: comment.body,
+    html: _rendered(context, nil, comment.body),
+    line: nil,
+    sender: actor,
+    id: '<snippet-comment-${comment.id}@${host}>',
+    thread: '<snippet-${snippet.id}@${host}>',
+    can_reply: true,
   })
 }
 

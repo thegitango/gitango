@@ -1,0 +1,1353 @@
+/**
+ * @module app.domain.snippets
+ *
+ * Snippets: one or more files that a user shares.
+ *
+ * Every snippet is a Git repository with a single branch and no folders. Public
+ * snippets are listed for everyone who can use this server. Hidden ones aren't listed,
+ * but everyone who knows the address can open them. Only the owner can change a
+ * snippet.
+ */
+
+import sql.model { Definition, Model }
+import uuid
+
+import ..db
+import ..errors { Conflict, Forbidden, Invalid, NotFound, SignInNeeded }
+import ..git
+import ..git.commits
+import ..git.merges
+import ..git.refs
+import ..git.store
+import ..git.trees
+import ..git.writer
+import ..jobs.queue
+import ..search.texts
+import ..secrets
+import ..words { counted }
+import .accounts { Account }
+import .audit
+import .blocks
+import .checks { Checks }
+import .code
+import .edits
+import .languages
+import .limits
+import .pushes
+
+/**
+ * A snippet.
+ */
+class Snippet < Model {
+  var id
+
+  # The random part of the address.
+  var token
+  var owner_id
+  var title
+  var is_public = true
+
+  # The latest commit. `nil` until the first one is saved.
+  var version
+
+  # The `name`, `size` and `language` of each file, with `is_binary` if it isn't text,
+  # and the first lines of one of them, for lists.
+  var files
+  var excerpt
+
+  # The snippet it was forked from.
+  var origin_id
+  var stars = 0
+  var forks = 0
+  var comments = 0
+  var size = 0
+  var created_at
+  var updated_at
+
+  /**
+   * @type Account
+   */
+  var owner
+
+  /**
+   * @type ?Snippet
+   */
+  var origin
+
+  static define(model: Definition) {
+    model.table('snippets')
+    model.cast('is_public', 'bool')
+    model.cast('files', 'json')
+    model.belongs_to('owner', Account)
+    model.belongs_to('origin', Snippet)
+  }
+
+  /**
+   * @returns string
+   */
+  path() {
+    return '/snippets/${self.token}'
+  }
+
+  /**
+   * What lists call it: the title, or the name of the first file.
+   *
+   * @returns string
+   */
+  name() {
+    return self.title != nil
+        ? self.title
+        : self.files == nil or self.files.is_empty()
+        ? 'Untitled'
+        : self.files[0].name
+  }
+}
+
+/**
+ * A star that someone gave a snippet.
+ */
+class Star < Model {
+  var id
+  var snippet_id
+  var account_id
+  var created_at
+
+  /**
+   * @type Account
+   */
+  var account
+
+  static define(model: Definition) {
+    model.table('snippet_stars')
+    model.belongs_to('account', Account)
+  }
+}
+
+/**
+ * The branch with the files. There are no others.
+ *
+ * @type string
+ */
+var BRANCH = 'main'
+
+/**
+ * How many files a snippet can have.
+ *
+ * @type number
+ */
+var MOST_FILES = 100
+
+/**
+ * The largest file that can be written in a form, in characters.
+ *
+ * @type number
+ */
+var LARGEST = 1000000
+
+/**
+ * How a list can be sorted, with the column and a title.
+ *
+ * @type dict
+ */
+var SORTS = {
+  updated: { column: 'updated_at', title: 'Recently updated' },
+  created: { column: 'created_at', title: 'Newest' },
+  stars: { column: 'stars', title: 'Most stars' },
+}
+
+var _REF = 'refs/heads/main'
+
+# How many lines of a file lists show, and how long they can be together.
+var _LINES = 10
+var _EXCERPT = 2000
+
+# Larger files are shown without an excerpt and aren't searched, in bytes.
+var _LARGEST_TEXT = 1000000
+
+# How many characters of all files together can be found with the search.
+var _SEARCHED = 1000000
+
+# How many snippets and forks a user can create per hour.
+var _PER_HOUR = 100
+
+# How often a change is tried again if someone else saves at the same moment.
+var _TRIES = 3
+
+# How long to wait before the repository is packed, in seconds.
+var _CLEAN_AFTER = 300
+
+/**
+ * The folder of the Git repository.
+ *
+ * @param Context context
+ * @param Snippet snippet
+ * @returns string
+ */
+def folder_of(context, snippet) {
+  return store.path_of(context.config, snippet.id, 'snippet')
+}
+
+def _all(context) {
+  return context.db.model(Snippet).include(['owner', 'origin.owner'])
+}
+
+/**
+ * Finds a snippet by the random part of its address. Everyone who knows it can open
+ * the snippet.
+ *
+ * @param Context context
+ * @param string token
+ * @returns Snippet
+ * @throws NotFound
+ */
+def named(context, token: string) {
+  var found = token.match('/^[0-9a-f]{32}$/')
+      ? _all(context).find_by({ token })
+      : nil
+
+  if found == nil or found.version == nil {
+    raise NotFound('Snippet not found.')
+  }
+
+  return found
+}
+
+/**
+ * Finds a snippet by its ID.
+ *
+ * @param Context context
+ * @param number id
+ * @returns ?Snippet
+ */
+def by_id(context, id: number) {
+  return _all(context).find_by({ id })
+}
+
+/**
+ * Whether the current user can change a snippet.
+ *
+ * @param Context context
+ * @param Snippet snippet
+ * @returns bool
+ */
+def can_change(context, snippet) {
+  return context.actor != nil and
+      context.actor.id == snippet.owner_id and
+      _allows(context, 'snippet:write')
+}
+
+# Whether the access token of the request allows something, if it has one.
+def _allows(context, scope) {
+  return context.token == nil or context.token.allows(scope)
+}
+
+/**
+ * Raises an error unless the current user can change a snippet.
+ *
+ * @param Context context
+ * @param Snippet snippet
+ * @throws SignInNeeded
+ * @throws Forbidden
+ */
+def check_change(context, snippet) {
+  check_signed_in(context, 'snippet:write')
+
+  if context.actor.id != snippet.owner_id {
+    raise Forbidden('Only ${snippet.owner.name} can change this snippet.')
+  }
+}
+
+/**
+ * Raises an error unless a user is signed in whose access token allows `scope`.
+ *
+ * @param Context context
+ * @param string scope
+ * @throws SignInNeeded
+ * @throws Forbidden
+ */
+def check_signed_in(context, scope: string) {
+  if context.actor == nil {
+    raise SignInNeeded()
+  }
+
+  if !context.actor.is_person() {
+    raise Forbidden('Only users can have snippets.')
+  }
+
+  if !_allows(context, scope) {
+    raise Forbidden('This access token needs the permission ${scope}.')
+  }
+}
+
+/**
+ * Lists snippets.
+ *
+ * Without an owner, it's all public ones. The hidden ones are only listed for their
+ * owner, and for people who starred them.
+ *
+ * @param Context context
+ * @param dict given: `owner`, `starred`, for the ones that the current user starred,
+ *    `visibility`, `public` or `hidden`, `words` to search for, `sort`, one of
+ *    `SORTS`, `since`, in milliseconds, `page` and `size`
+ * @returns dict: `records`, `page`, `pages` and `total`
+ */
+def listed(context, given: dict) {
+  var owner = given.get('owner', nil)
+  var visibility = given.get('visibility', nil)
+  var found = _all(context).where('version is not null')
+  var mine = context.actor != nil and
+      owner != nil and
+      owner.id == context.actor.id and
+      _allows(context, 'snippet:read')
+
+  if owner != nil {
+    found = found.where({ owner_id: owner.id })
+  }
+
+  if given.get('starred', false) {
+    if context.actor == nil {
+      raise SignInNeeded()
+    }
+
+    found = found.where(
+      'id in (select snippet_id from snippet_stars where account_id = ?)',
+      [context.actor.id],
+    )
+  } else if !mine {
+    found = found.where({ is_public: true })
+  }
+
+  if visibility != nil {
+    found = found.where({ is_public: visibility == 'public' })
+  }
+
+  if given.get('since', nil) != nil {
+    found = found.where('updated_at >= ?', [given.since])
+  }
+
+  for word in given.get('words', '').lower().split('/\\s+/') {
+    if !word.is_empty() {
+      found = _with_word(found, word)
+    }
+  }
+
+  var column = SORTS[given.get('sort', 'updated')].column
+
+  return found
+      .order(['${column} desc', 'id desc'])
+      .page(given.get('page', 1), given.get('size', 20))
+}
+
+# Only the ones with a word in the title or in one of the files.
+def _with_word(found, word) {
+  var part = '%' + word.replace('/([%_!])/', '!$1') + '%'
+
+  return found.where(
+    "lower(title) like ? escape '!' or token in (" +
+        "select target from search_docs where kind = 'snippet' and " +
+        "(lower(title) like ? escape '!' or lower(body) like ? escape '!'))",
+    [part, part, part],
+  )
+}
+
+/**
+ * The number of snippets of a user that the current user can see in lists.
+ *
+ * @param Context context
+ * @param Account owner
+ * @returns number
+ */
+def count_of(context, owner) {
+  var found = context.db
+      .model(Snippet)
+      .where({ owner_id: owner.id })
+      .where('version is not null')
+
+  return (context.actor != nil and context.actor.id == owner.id
+      ? found
+      : found.where({ is_public: true }))
+      .count()
+}
+
+# Files.
+
+/**
+ * The files of a version, in the order of their names.
+ *
+ * @param Context context
+ * @param Snippet snippet
+ * @param string version: from `version_of()`
+ * @returns list: of `Entry`
+ */
+def entries(context, snippet, version: string) {
+  return _files_at(folder_of(context, snippet), version)
+}
+
+def _files_at(folder, version) {
+  return trees
+      .files(folder, version)
+      .filter(@(entry) => entry.kind == 'file' and !entry.path.contains('/'))
+}
+
+/**
+ * The contents of files.
+ *
+ * @param Context context
+ * @param Snippet snippet
+ * @param list entries: from `entries()`
+ * @param ?number largest: larger files are left out, in bytes
+ * @returns dict: the bytes by the name of the file
+ */
+def contents(context, snippet, entries: list, largest: ?number) {
+  return _contents_in(folder_of(context, snippet), entries, largest)
+}
+
+def _contents_in(folder, entries, largest) {
+  var wanted = entries.filter(
+    @(entry) => largest == nil or entry.size <= largest,
+  )
+  var found = {}
+
+  for i, object in git.objects(folder, wanted.map(@(entry) => entry.id)) {
+    if object != nil {
+      found[wanted[i].path] = object.data
+    }
+  }
+
+  return found
+}
+
+/**
+ * Finds a version of a snippet.
+ *
+ * @param Context context
+ * @param Snippet snippet
+ * @param string id: the hash of a commit, which can be shortened
+ * @returns string: the full hash
+ * @throws NotFound
+ */
+def version_of(context, snippet, id: string) {
+  var folder = folder_of(context, snippet)
+  var found = id.match('/^[0-9a-f]{7,40}$/i')
+      ? refs.full_ids(folder, [id])[0]
+      : nil
+
+  if found == nil or
+      (found != snippet.version and
+          !merges.is_ancestor(folder, found, snippet.version)) {
+    raise NotFound('This version of the snippet no longer exists.')
+  }
+
+  return found
+}
+
+/**
+ * The versions of a snippet, with the latest one first.
+ *
+ * @param Context context
+ * @param Snippet snippet
+ * @param number page
+ * @param number size
+ * @returns dict: `commits` and `has_more`
+ */
+def history(context, snippet, page: number, size: number) {
+  return commits.log(
+    folder_of(context, snippet),
+    [snippet.version],
+    { skip: (page - 1) * size, limit: size },
+  )
+}
+
+/**
+ * How many lines each version added and removed.
+ *
+ * @param Context context
+ * @param Snippet snippet
+ * @param list ids: the hashes of the commits
+ * @returns dict: `added` and `removed` by hash
+ */
+def changes_in(context, snippet, ids: list) {
+  var found = {}
+  var last = nil
+
+  if ids.is_empty() {
+    return found
+  }
+
+  for line in git.lines(
+    ['log', '--no-walk=unsorted', '--numstat', '--format=%x01%H'] +
+        ids +
+        ['--'],
+    { folder: folder_of(context, snippet) },
+  ) {
+    var numbers = line.match('/^(\\d+)\\t(\\d+)\\t/')
+
+    if line.starts_with('\x01') {
+      last = line[1,]
+      found[last] = { added: 0, removed: 0 }
+    } else if numbers {
+      found[last].added += numbers[1].to_number()
+      found[last].removed += numbers[2].to_number()
+    }
+  }
+
+  return found
+}
+
+# Reads the title and the visibility from a form.
+def _details_in(checks, given) {
+  return {
+    title: checks.line('title', 'The description', 255),
+    is_public: given.get('is_public', true) == true,
+  }
+}
+
+# The name for a file without one.
+def _free_name(names) {
+  var number = 1
+
+  while names.contains('file${number}.txt') {
+    number++
+  }
+
+  return 'file${number}.txt'
+}
+
+# Checks the files of a form. Returns a list of `{ name, was, content }`. `content` is
+# `nil` if it stays as it is.
+def _files_in(checks, files) {
+  var found = []
+  var names = []
+
+  for i, file in files {
+    var name = file.get('name', nil)
+    var content = file.get('content', nil)
+    var field = 'files.${i}'
+
+    name = name == nil ? '' : name.trim()
+
+    if name.is_empty() {
+      name = _free_name(names + files.map(@(each) => each.get('name', nil)))
+    }
+
+    var problem = name.contains('/')
+        ? "Files of a snippet can't be in folders."
+        : edits.problem_with(name)
+
+    if problem == nil and names.contains(name) {
+      problem = 'There are two files named ${name}.'
+    }
+
+    if problem == nil and content != nil {
+      content = content.replace('\r\n', '\n')
+
+      if content.trim().is_empty() {
+        problem = 'Enter the content of ${name}.'
+      } else if content.length() > LARGEST {
+        problem = "${name} can't be longer than ${LARGEST} characters. Push larger files with Git."
+      } else if !content.ends_with('\n') {
+        content += '\n'
+      }
+    }
+
+    if problem != nil {
+      checks.add(field, problem)
+    }
+
+    names.append(name)
+    found.append({ name, was: file.get('was', nil), content })
+  }
+
+  if found.is_empty() {
+    checks.add('files', 'Add at least one file.')
+  } else if found.length() > MOST_FILES {
+    checks.add('files', "A snippet can't have more than ${MOST_FILES} files.")
+  }
+
+  return found
+}
+
+/**
+ * Creates a snippet.
+ *
+ * @param Context context
+ * @param dict given: `title`, `is_public`, by default `true`, and `files`, a list of
+ *    `{ name, content }`. Files without a name get one.
+ * @returns Snippet
+ * @throws Invalid
+ */
+def create(context, given: dict) {
+  check_signed_in(context, 'snippet:write')
+
+  var checks = Checks(given)
+  var values = _details_in(checks, given)
+  var files = _files_in(checks, given.get('files', []))
+
+  for i, each in files {
+    if each.content == nil {
+      checks.add('files.${i}', 'Enter the content of ${each.name}.')
+    }
+  }
+
+  checks.done()
+  _take_from_limit(context)
+
+  var snippet = _insert(context, values)
+
+  catch {
+    store.create(context.config, snippet.id, BRANCH, 'snippet')
+    _save_files(context, snippet, files, nil)
+  } as problem
+
+  if problem != nil {
+    _forget(context, snippet)
+
+    raise problem
+  }
+
+  return snippet
+}
+
+def _take_from_limit(context) {
+  limits.take(context, 'snippets by ${context.limit_name()}', _PER_HOUR, 3600)
+}
+
+def _insert(context, values) {
+  var now = db.now_ms()
+  var row = {
+    token: uuid.v4().replace('-', '', false),
+    owner_id: context.actor.id,
+    created_at: now,
+    updated_at: now,
+  }
+
+  row.extend(values)
+
+  var snippet = context.db.model(Snippet).create(row)
+
+  snippet.owner = context.actor
+
+  return snippet
+}
+
+# Removes a snippet that couldn't be created.
+def _forget(context, snippet) {
+  snippet.delete(context.db)
+  store.remove(context.config, snippet.id, 'snippet')
+}
+
+/**
+ * Changes a snippet.
+ *
+ * @param Context context
+ * @param Snippet snippet
+ * @param dict given: `title`, `is_public` and `files`, a list of `{ name, was,
+ *    content }` with all files that the snippet should have. `was` is the name that
+ *    the file has now, and `content` can be left out if it doesn't change. `version`
+ *    is the one that the user has seen.
+ * @throws Invalid
+ * @throws Conflict if the files were changed since
+ */
+def edit(context, snippet, given: dict) {
+  check_change(context, snippet)
+
+  var checks = Checks(given)
+  var values = _details_in(checks, given)
+  var files = given.contains('files') ? _files_in(checks, given.files) : nil
+
+  checks.done()
+
+  if files != nil {
+    _save_files(context, snippet, files, given.get('version', nil))
+  }
+
+  db.change(context.db, snippet, {
+    title: given.contains('title') ? values.title : snippet.title,
+    is_public: given.contains('is_public')
+        ? values.is_public
+        : snippet.is_public,
+    updated_at: db.now_ms(),
+  })
+  _process_later(context.db, snippet)
+}
+
+# Adds a commit with exactly these files.
+def _save_files(context, snippet, files, seen) {
+  for _ in 0.._TRIES {
+    if _try(context, snippet, files, seen) {
+      return
+    }
+  }
+
+  raise Conflict('This snippet is being changed. Try again in a moment.')
+}
+
+def _try(context, snippet, files, seen) {
+  var folder = folder_of(context, snippet)
+  var branch = refs.branch(folder, BRANCH)
+  var parent_id = branch == nil ? nil : branch.commit
+
+  if seen != nil and seen != parent_id {
+    raise Conflict(
+      'The files were changed while you were editing them. Open the snippet again to see the latest version.',
+    )
+  }
+
+  var known = {}
+
+  for entry in parent_id == nil ? [] : _files_at(folder, parent_id) {
+    known[entry.path] = entry
+  }
+
+  return writer.build(
+    folder,
+    context.config.path('tmp', 'commit-${secrets.token()}'),
+    @(builder) {
+      var changes = _changes_for(folder, builder, known, files)
+
+      if changes.is_empty() {
+        return true
+      }
+
+      var refs = [
+        {
+          ref: _REF,
+          before: parent_id == nil ? store.NOTHING : parent_id,
+          after: edits.add_commit(
+            context,
+            builder,
+            builder.write_tree(parent_id, changes),
+            parent_id == nil ? [] : [parent_id],
+            _message_for(known, files, changes),
+            nil,
+          ),
+        },
+      ]
+
+      accept(context, snippet, refs, builder.fresh, builder.known)
+      pushes.check_format(builder)
+      builder.keep()
+
+      if !writer.move(folder, refs) {
+        return false
+      }
+
+      record(context, snippet, refs)
+
+      return true
+    },
+  )
+}
+
+# The text of a file as it's saved. Forms and the API don't say how lines ended before,
+# so a file keeps its line breaks, and one that only differs in these stays as it is.
+def _bytes_for(folder, content, old) {
+  var before = old == nil or old.size > _LARGEST_TEXT * 4
+      ? nil
+      : git.objects(folder, [old.id])[0].data
+
+  if before == nil or !code.is_text(before) {
+    return content.to_bytes()
+  }
+
+  var text = before.to_string()
+  var plain = text.replace('\r\n', '\n')
+
+  if plain == content or plain + '\n' == content {
+    return before
+  }
+
+  return (text.count('\r\n') > text.count('\n') / 2
+      ? content.replace('\n', '\r\n')
+      : content)
+      .to_bytes()
+}
+
+# The entries of the tree that are different: the files to remove, and the new ones.
+def _changes_for(folder, builder, known, files) {
+  var kept = files.map(@(file) => file.name)
+  var changes = known
+      .keys()
+      .filter(@(name) => !kept.contains(name))
+      .map(@(path) => ({ path }))
+
+  for i, file in files {
+    var old = known.get(file.was == nil ? file.name : file.was, nil)
+
+    if file.content == nil and old == nil {
+      raise Invalid('Enter the content of ${file.name}.', 'files.${i}')
+    }
+
+    var id = file.content == nil
+        ? old.id
+        : builder.add(_bytes_for(folder, file.content, old))
+    var now = known.get(file.name, nil)
+
+    if now == nil or now.id != id {
+      changes.append({
+        path: file.name,
+        id,
+        mode: old == nil ? writer.FILE : old.mode,
+      })
+    }
+  }
+
+  return changes
+}
+
+# A renamed file counts once, although the tree has two changes for it.
+def _message_for(known, files, changes) {
+  if changes.length() > 1 {
+    var paths = changes.map(@(each) => each.path)
+    var moved = files.filter(
+      @(file) => file.was != nil and
+          file.was != file.name and
+          paths.contains(file.was) and
+          paths.contains(file.name),
+    )
+
+    return moved.length() == 1 and changes.length() == 2
+        ? 'Rename ${moved[0].was} to ${moved[0].name}'
+        : '${known.is_empty() ? "Create" : "Update"} ${counted(changes.length() - moved.length(), "file")}'
+  }
+
+  var change = changes[0]
+
+  return !change.contains('id')
+      ? 'Delete ${change.path}'
+      : known.contains(change.path)
+      ? 'Update ${change.path}'
+      : 'Create ${change.path}'
+}
+
+# Pushes.
+
+/**
+ * Checks a push to a snippet.
+ *
+ * @param Context context
+ * @param Snippet snippet
+ * @param list refs: from `pushes.read()`
+ * @param ?string fresh: the folder with the new objects
+ * @param ?string known: the folder with the others
+ * @throws Rejected
+ */
+def accept(context, snippet, refs: list, fresh: ?string, known: ?string) {
+  check_change(context, snippet)
+
+  for change in refs {
+    if change.ref != _REF {
+      raise pushes.Rejected([
+        'Snippets only have the branch ${BRANCH}. Push your branch to it:',
+        '  git push origin HEAD:${BRANCH}',
+      ])
+    }
+
+    if change.after == store.NOTHING {
+      raise pushes.Rejected([
+        "${BRANCH} has the files of the snippet and can't be deleted.",
+      ])
+    }
+  }
+
+  var all = fresh == nil
+      ? nil
+      : { GIT_OBJECT_DIRECTORY: fresh, GIT_ALTERNATE_OBJECT_DIRECTORIES: known }
+  var folder = folder_of(context, snippet)
+
+  if fresh != nil {
+    pushes.check_files(context, folder, refs, {
+      GIT_OBJECT_DIRECTORY: fresh,
+    }, all)
+  }
+
+  for change in refs {
+    _check_tree(folder, change.after, all)
+  }
+}
+
+# A snippet only has files.
+def _check_tree(folder, commit, env) {
+  var lines = git.lines(['ls-tree', commit], { folder, env })
+  var other = lines.find(@(line) => !line.match('/^100[0-7]{3} blob /'))
+
+  if other != nil {
+    raise pushes.Rejected([
+      "Snippets can't have folders, symbolic links or submodules: ${other.split('\t').last()}",
+    ])
+  }
+
+  if lines.is_empty() {
+    raise pushes.Rejected(['A snippet needs at least one file.'])
+  }
+
+  if lines.length() > MOST_FILES {
+    raise pushes.Rejected([
+      "A snippet can't have more than ${MOST_FILES} files. This push has ${lines.length()}.",
+    ])
+  }
+}
+
+/**
+ * Updates what lists show after the files have changed, and queues the work that
+ * follows.
+ *
+ * @param Context context
+ * @param Snippet snippet
+ * @param list refs: from `pushes.read()`
+ */
+def record(context, snippet, refs: list) {
+  var version = refs.last().after
+  var values = _look_of(folder_of(context, snippet), version)
+
+  values.extend({ version, updated_at: db.now_ms() })
+  db.write(context.db, @(conn) {
+    db.change(conn, snippet, values)
+    _process_later(conn, snippet)
+  })
+}
+
+# The details of the files, for lists.
+def _look_of(folder, version) {
+  var all = _files_at(folder, version)
+  var rules = languages.rules_for(
+    folder,
+    version,
+    all.map(@(entry) => entry.path),
+  )
+  var texts = _contents_in(folder, all.take(MOST_FILES), _LARGEST_TEXT)
+  var excerpt = nil
+  var files = all.map(@(entry) {
+    var data = texts.get(entry.path, nil)
+    var text = data != nil and code.is_text(data) ? data.to_string() : nil
+    var language = rules.language_of(entry.path, text)
+    var look = {
+      name: entry.path,
+      size: entry.size,
+      language: language == nil ? nil : language.name,
+    }
+
+    if data != nil and text == nil {
+      look['is_binary'] = true
+    }
+
+    return look
+  })
+
+  # Lists show the first file that can be read.
+  for entry in all {
+    var data = texts.get(entry.path, nil)
+
+    if excerpt == nil and data != nil and code.is_text(data) {
+      var lines = data.to_string().split('\n')
+
+      excerpt = { name: entry.path, text: '\n'.join(lines.take(_LINES)) }
+    }
+  }
+
+  if excerpt != nil {
+    var first = files.find(@(file) => file.name == excerpt.name)
+
+    first['is_excerpt'] = true
+  }
+
+  return {
+    files,
+    excerpt: excerpt == nil
+        ? nil
+        : excerpt.text.length() > _EXCERPT
+        ? excerpt.text[0, _EXCERPT]
+        : excerpt.text.replace('\x00', '', false),
+  }
+}
+
+# Jobs.
+
+def _process_later(conn, snippet) {
+  queue.enqueue(
+    conn,
+    'snippets.process',
+    { id: snippet.id },
+    { key: 'snippets.process:${snippet.id}', priority: 3 },
+  )
+}
+
+/**
+ * The job that follows a change of a snippet.
+ *
+ * @param JobContext context
+ * @param dict payload: the `id`
+ */
+def process(context, payload: dict) {
+  var snippet = by_id(context, payload.id)
+
+  if snippet == nil or
+      snippet.version == nil or
+      !store.exists(context.config, snippet.id, 'snippet') {
+    return
+  }
+
+  _copy_texts(context, snippet)
+  store.index_history(context.config, snippet.id, 'snippet')
+  _measure(context, snippet.id)
+  queue.enqueue(
+    context.db,
+    'snippets.clean',
+    { id: snippet.id },
+    { key: 'snippets.clean:${snippet.id}', delay: _CLEAN_AFTER, priority: 9 },
+  )
+}
+
+# Updates the text for the search.
+def _copy_texts(context, snippet) {
+  var known = entries(context, snippet, snippet.version)
+  var found = contents(context, snippet, known, _LARGEST_TEXT)
+  var body = ''
+
+  for entry in known {
+    var data = found.get(entry.path, nil)
+
+    body += '${entry.path}\n'
+
+    if data != nil and code.is_text(data) and body.length() < _SEARCHED {
+      body += '${data.to_string()}\n'
+    }
+  }
+
+  db.write(context.db, @(conn) {
+    texts.put(
+      conn,
+      'snippet',
+      { owner_id: snippet.owner_id },
+      [
+        {
+          target: snippet.token,
+          title: snippet.name(),
+          body,
+          version: snippet.version,
+        },
+      ],
+    )
+  })
+}
+
+def _measure(context, id) {
+  context.db.update(
+    'snippets',
+    { size: store.size(context.config, id, 'snippet') },
+    { id },
+  )
+}
+
+/**
+ * The job that packs the repository of a snippet.
+ *
+ * @param JobContext context
+ * @param dict payload: the `id`
+ */
+def clean(context, payload: dict) {
+  if !store.exists(context.config, payload.id, 'snippet') {
+    return
+  }
+
+  store.clean(context.config, payload.id, @{
+    context.renew()
+  }, 'snippet')
+  _measure(context, payload.id)
+}
+
+/**
+ * The job that deletes the files of snippets.
+ *
+ * @param JobContext context
+ * @param dict payload: `ids`
+ */
+def remove_files(context, payload: dict) {
+  for id in payload.ids {
+    store.remove(context.config, id, 'snippet')
+    context.renew()
+  }
+}
+
+# Stars.
+
+/**
+ * Adds a star of the current user, or removes it.
+ *
+ * @param Context context
+ * @param Snippet snippet
+ * @param bool is_on
+ * @returns number: how many stars the snippet has now
+ */
+def star(context, snippet, is_on: bool) {
+  check_signed_in(context, 'snippet:write')
+  _check_not_blocked(context, snippet)
+
+  var key = { snippet_id: snippet.id, account_id: context.actor.id }
+
+  return db.write(context.db, @(conn) {
+    var has_changed = false
+
+    if is_on {
+      var row = key.clone()
+
+      row['created_at'] = db.now_ms()
+      has_changed = db.add_if_missing(conn, 'snippet_stars', row)
+    } else {
+      has_changed = conn.delete('snippet_stars', key) > 0
+    }
+
+    if has_changed {
+      conn.exec('update snippets set stars = stars + ? where id = ?', [
+        is_on ? 1 : -1,
+        snippet.id,
+      ])
+    }
+
+    return conn.fetch_value('select stars from snippets where id = ?', [
+      snippet.id,
+    ])
+  })
+}
+
+def _check_not_blocked(context, snippet) {
+  if blocks.has_blocked(context, [snippet.owner_id], context.actor.id) {
+    raise Forbidden("You can't do this because you've been blocked.")
+  }
+}
+
+/**
+ * The snippets that the current user has starred.
+ *
+ * @param Context context
+ * @param list ids: the IDs of snippets
+ * @returns list: the IDs of the ones with a star
+ */
+def starred(context, ids: list) {
+  return context.actor == nil or ids.is_empty()
+      ? []
+      : context.db.fetch_column(
+          'select snippet_id from snippet_stars where account_id = ? ' +
+              'and snippet_id in (${", ".join(["?"] * ids.length())})',
+          [context.actor.id] + ids,
+        )
+}
+
+/**
+ * The people who starred a snippet, with the latest first.
+ *
+ * @param Context context
+ * @param Snippet snippet
+ * @param number page
+ * @param ?number size
+ * @returns dict: `records`, a list of `Account`, `page`, `pages` and `total`
+ */
+def stargazers(context, snippet, page: number, size: ?number) {
+  var found = context.db
+      .model(Star)
+      .include('account')
+      .where({ snippet_id: snippet.id })
+      .order('id desc')
+      .page(page, size == nil ? 50 : size)
+
+  found['records'] = found.records.map(@(star) => star.account)
+
+  return found
+}
+
+# Forks.
+
+/**
+ * The forks of a snippet that the current user can see, with the latest first.
+ *
+ * @param Context context
+ * @param Snippet snippet
+ * @param number page
+ * @param ?number size
+ * @returns dict: `records`, `page`, `pages` and `total`
+ */
+def forks_of(context, snippet, page: number, size: ?number) {
+  return _all(context)
+      .where({ origin_id: snippet.id })
+      .where('version is not null')
+      .where('is_public = ? or owner_id = ?', [
+        true,
+        context.actor == nil ? 0 : context.actor.id,
+      ])
+      .order('id desc')
+      .page(page, size == nil ? 50 : size)
+}
+
+/**
+ * The current user's fork of a snippet.
+ *
+ * @param Context context
+ * @param Snippet snippet
+ * @returns ?Snippet
+ */
+def own_fork(context, snippet) {
+  return context.actor == nil
+      ? nil
+      : _all(context)
+            .where({ origin_id: snippet.id, owner_id: context.actor.id })
+            .where('version is not null')
+            .first()
+}
+
+/**
+ * The snippet that another one was forked from. Hidden ones are only named to their
+ * owner and to the owner of the fork, because others could open them with the address.
+ *
+ * @param Context context
+ * @param Snippet snippet
+ * @returns ?Snippet
+ */
+def origin_of(context, snippet) {
+  var origin = snippet.origin
+
+  return origin != nil and
+          (origin.is_public or
+              (context.actor != nil and
+                  [
+                    origin.owner_id,
+                    snippet.owner_id,
+                  ].contains(context.actor.id)))
+      ? origin
+      : nil
+}
+
+/**
+ * Copies a snippet with its history to the current user. Someone who has a fork
+ * already gets that one.
+ *
+ * @param Context context
+ * @param Snippet snippet
+ * @returns Snippet
+ * @throws Conflict if it's their own snippet
+ */
+def fork(context, snippet) {
+  check_signed_in(context, 'snippet:write')
+  _check_not_blocked(context, snippet)
+
+  if snippet.owner_id == context.actor.id {
+    raise Conflict("You can't fork your own snippet.")
+  }
+
+  var known = own_fork(context, snippet)
+
+  if known != nil {
+    return known
+  }
+
+  _take_from_limit(context)
+
+  var made = _insert(context, {
+    title: snippet.title,
+    is_public: snippet.is_public,
+    origin_id: snippet.id,
+  })
+
+  catch {
+    store.copy(context.config, snippet.id, made.id, BRANCH, nil, 'snippet')
+
+    var branch = refs.branch(folder_of(context, made), BRANCH)
+
+    record(context, made, [
+      { after: branch.commit },
+    ])
+    context.db.exec('update snippets set forks = forks + 1 where id = ?', [
+      snippet.id,
+    ])
+  } as problem
+
+  if problem != nil {
+    _forget(context, made)
+
+    raise problem
+  }
+
+  made.origin = snippet
+
+  return made
+}
+
+# Deletion.
+
+/**
+ * Whether the current user can delete a snippet: the owner, and administrators of the
+ * server.
+ *
+ * @param Context context
+ * @param Snippet snippet
+ * @returns bool
+ */
+def can_delete(context, snippet) {
+  return can_change(context, snippet) or
+      (context.actor != nil and
+          context.actor.is_admin and
+          _allows(context, 'server:admin'))
+}
+
+/**
+ * Deletes a snippet with its history and comments. Forks stay.
+ *
+ * @param Context context
+ * @param Snippet snippet
+ */
+def delete(context, snippet) {
+  if !can_delete(context, snippet) {
+    check_change(context, snippet)
+  }
+
+  db.write(context.db, @(conn) {
+    if snippet.owner_id != context.actor.id {
+      audit.record(context, 'snippet.delete', snippet.owner, {
+        snippet: snippet.name(),
+      })
+    }
+
+    _remove(conn, snippet.owner_id, [snippet])
+  })
+}
+
+def _remove(conn, owner_id, all) {
+  texts.remove(conn, 'snippet', {
+    owner_id,
+  }, all.map(@(snippet) => snippet.token))
+
+  for snippet in all {
+    if snippet.origin_id != nil {
+      conn.exec(
+        'update snippets set forks = forks - 1 where id = ? and forks > 0',
+        [snippet.origin_id],
+      )
+    }
+
+    snippet.delete(conn)
+  }
+
+  queue.enqueue(conn, 'snippets.remove_files', {
+    ids: all.map(@(snippet) => snippet.id),
+  })
+}
+
+/**
+ * Deletes all snippets of an account. Call this before the account is deleted.
+ *
+ * @param Connection conn
+ * @param Account account
+ */
+def forget_all_of(conn, account) {
+  var all = conn.model(Snippet).where({ owner_id: account.id }).all()
+
+  if !all.is_empty() {
+    _remove(conn, account.id, all)
+  }
+
+  # Their stars on the snippets of others.
+  conn.exec(
+    'update snippets set stars = stars - 1 where id in (' +
+        'select snippet_id from snippet_stars where account_id = ?)',
+    [account.id],
+  )
+}
