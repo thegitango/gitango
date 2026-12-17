@@ -93,6 +93,7 @@ branches:
 | `.tango/CODEOWNERS` | [Ask the right people for reviews](reviews.md#code-owners) |
 | `.tango/ISSUE_TEMPLATE` | [Templates and forms for issues](issues.md#templates) |
 | `.tango/PULL_REQUEST_TEMPLATE.md` | [The description of new pull requests](pull-requests.md#templates) |
+| `.tango/merge-message.md`, `.tango/squash-message.md` | [The messages of merges](pull-requests.md#commit-messages) |
 
 To share templates between all your repositories, add them to the folder `.tango`
 of a repository that is also named `.tango`.

@@ -129,6 +129,47 @@ Gitango signs the commits that it creates, so they show as **Verified**.
 If you push the commits of a pull request to the base branch yourself, Gitango
 marks it as merged.
 
+### Commit messages
+
+The message of a merge commit or squashed commit starts with the title and description
+that you choose in the [settings](#settings). You can edit it before you merge.
+
+To write your own one, add the file `.tango/merge-message.md` or
+`.tango/squash-message.md` to the base branch:
+
+```text
+${{ pull.title }} (#${{ pull.number }})
+
+${{ pull.description }}
+
+${{ pull.co_authors }}
+${{ pull.reviewed_by }}
+```
+
+The first line is the title. These values are available:
+
+| Value | Content |
+| --- | --- |
+| `pull.title`, `pull.number`, `pull.description`, `pull.url` | What the pull request shows |
+| `pull.author` | Username of who opened it |
+| `pull.base`, `pull.head` | The names of the branches |
+| `pull.labels` | List of the labels |
+| `pull.issues` | List of the issues that it closes, such as `#12` |
+| `pull.approved_by` | List of who approved it, with their usernames |
+| `pull.commits` | The titles of all commits, one on each line |
+| `pull.co_authors` | `Co-authored-by: Name <email>` for everyone else who wrote a commit |
+| `pull.reviewed_by` | `Reviewed-by: Name <email>` for everyone who approved it |
+
+You can use the [operators and functions](workflow-syntax.md#expressions) of workflows, for
+example to add a line only if there's something to show:
+
+```text
+${{ contains(pull.labels, 'security') && 'This fixes a security problem.' || '' }}
+```
+
+Empty lines in a row are combined. If the file has a mistake, people with write access see
+it when they open the file, and the message comes from the settings.
+
 ### Merge automatically
 
 If requirements are missing, select **Enable auto merge**. Gitango merges the pull
@@ -194,7 +235,7 @@ Go to **Settings > General > Pull requests**. You need admin access.
 | Setting | Use |
 | --- | --- |
 | Merge methods | Turn off the ones you don't want |
-| Commit messages | Choose what the messages of merge commits and squashed commits start with |
+| Commit messages | Choose what the messages of merge commits and squashed commits start with, or [write your own](#commit-messages) |
 | Default method | The one that's selected at first |
 | Allow auto merge | Let people merge pull requests as soon as they meet all requirements |
 | Suggest updating branches | Show **Update branch** even if no rule requires it |
