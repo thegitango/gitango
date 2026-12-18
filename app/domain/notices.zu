@@ -8,6 +8,7 @@
  * twice, but nobody gets the same message twice.
  */
 
+import sql.model { Definition, Model }
 import uuid
 
 import ..db
@@ -25,7 +26,20 @@ import .mail_tokens
 import .references
 import .repositories
 import .watches
-import .watches { Watch }
+import .watches { Subscription, Watch }
+
+/**
+ * A message that was sent, so that a job that runs again doesn't send it twice.
+ */
+class Delivery < Model {
+  var id
+  var once
+  var created_at
+
+  static define(model: Definition) {
+    model.table('deliveries')
+  }
+}
 
 # The reasons from the most to the least specific. Someone gets the first one
 # that applies.
@@ -91,10 +105,16 @@ def send_later(context, what: string, issue, given: ?dict) {
       reply: 'review_comments',
     } {
       if payload.get(name, nil) != nil {
-        text = context.db.fetch_value(
-          'select body from ${table} where id = ?',
-          [payload[name]],
-        )
+        text = context.db
+            .find(
+              table,
+              { id: payload[name] },
+              {
+                columns: ['body'],
+                limit: 1,
+              },
+            )
+            .scalar(nil)
       }
     }
 
@@ -222,14 +242,30 @@ def _put(found, ids, reason) {
 
 # The members of some teams, and of the teams below them.
 def _members_of(context, ids) {
-  return ids.is_empty()
-      ? []
-      : context.db.fetch_column(
-          'select distinct account_id from team_members ' +
-              'join team_ancestors on team_ancestors.team_id = team_members.team_id ' +
-              'where ancestor_id in (${", ".join(["?"] * ids.length())})',
-          ids,
-        )
+  if ids.is_empty() {
+    return []
+  }
+
+  var below = context.db
+      .find(
+        'team_ancestors',
+        { ancestor_id: ids },
+        {
+          columns: ['team_id'],
+        },
+      )
+      .column('team_id')
+
+  return context.db
+      .find(
+        'team_members',
+        { team_id: below },
+        {
+          columns: ['account_id'],
+        },
+      )
+      .column('account_id')
+      .unique()
 }
 
 # The people and team members that a text mentions, with their reason.
@@ -413,12 +449,10 @@ def send(context, payload: dict) {
   var mentioned = found.clone()
 
   if !['assigned', 'edited', 'review_requested'].contains(payload.what) {
-    for row in context.db.fetch_all(
-      'select account_id, reason, case when is_on = true then 1 else 0 end as is_on ' +
-          'from subscriptions where issue_id = ?',
-      [issue.id],
-    ) {
-      if row.is_on == 1 {
+    for row in context.db.model(Subscription).where({
+      issue_id: issue.id,
+    }).all() {
+      if row.is_on {
         _put(found, [row.account_id], row.reason)
       } else if !mentioned.contains(row.account_id) {
         # Unsubscribed, so watching the repository doesn't count either.
@@ -605,12 +639,13 @@ def send_snippet(context, payload: dict) {
   if !is_edit {
     var is_off = false
 
-    for row in context.db.fetch_all(
-      'select account_id, reason, case when is_on = true then 1 else 0 end as is_on ' +
-          'from snippet_subscriptions where snippet_id = ?',
-      [snippet.id],
-    ) {
-      if row.is_on == 1 {
+    # Snippet comments send their notices through this module.
+    import .snippet_comments { SnippetSubscription }
+
+    for row in context.db.model(SnippetSubscription).where({
+      snippet_id: snippet.id,
+    }).all() {
+      if row.is_on {
         _put(found, [row.account_id], row.reason)
       } else if row.account_id == snippet.owner_id {
         is_off = true
@@ -672,9 +707,12 @@ def send_project_update(context, payload: dict) {
 
   _put(found, project_updates.subscribers_of(context, project), 'manual')
 
-  var people = _allowed(context, nil, actor, found.keys()).filter(
-    @(account) => projects.role_for(context, project, account) != nil,
-  )
+  var people = _allowed(
+    context,
+    nil,
+    actor,
+    found.keys(),
+  ).filter(@(account) => projects.role_for(context, project, account) != nil)
 
   _deliver(context, payload.once, people, {
     actor,
@@ -999,10 +1037,12 @@ def _notify(conn, account, given) {
 # Whether a notification already links to something that is unread and newer than
 # the link in `values`. The jobs for two events can run in any order.
 def _has_newer_link(conn, account, subject, values) {
-  var known = conn.fetch_one(
-    'select comment_id, anchor from notifications where account_id = ? and ' +
-        'subject = ? and is_unread = true',
-    [account.id, subject],
+  var known = conn.find_one(
+    'notifications',
+    { account_id: account.id, subject, is_unread: true },
+    {
+      columns: ['comment_id', 'anchor'],
+    },
   )
 
   if known == nil {
@@ -1040,7 +1080,7 @@ def _addresses(context, people) {
         account_id: people.map(@(account) => account.id),
         is_primary: true,
       })
-      .where('confirmed_address is not null')
+      .where_not({ confirmed_address: nil })
       .all() {
     found[email.account_id] = email.address
   }
@@ -1074,6 +1114,29 @@ var DEFAULTS = {
 }
 
 /**
+ * What someone chose in their notification settings. The names are the ones
+ * in `DEFAULTS`.
+ */
+class NoticeSettings < Model {
+  var id
+  var account_id
+  var mail_participating
+  var mail_watching
+  var mail_own
+  var mail_runs
+  var watches_own
+  var updated_at
+
+  static define(model: Definition) {
+    model.table('notice_settings')
+
+    for name in DEFAULTS.keys() {
+      model.cast(name, 'bool')
+    }
+  }
+}
+
+/**
  * What some people chose in their notification settings.
  *
  * @param Context context
@@ -1091,21 +1154,11 @@ def settings_of(context, ids: list) {
     return found
   }
 
-  var columns = ', '.join(
-    DEFAULTS.keys().map(
-      @(name) => 'case when ${name} = true then 1 else 0 end as ${name}',
-    ),
-  )
-
-  for row in context.db.fetch_all(
-    'select account_id, ${columns} from notice_settings ' +
-        'where account_id in (${", ".join(["?"] * ids.length())})',
-    ids,
-  ) {
+  for row in context.db.model(NoticeSettings).where({ account_id: ids }).all() {
     var choices = {}
 
     for name in DEFAULTS.keys() {
-      choices[name] = row[name] == 1
+      choices[name] = getprop(row, name) == true
     }
 
     found[row.account_id] = choices
@@ -1431,7 +1484,7 @@ def _for_one(context, message, account, given) {
  * @param Connection conn
  */
 def sweep(conn) {
-  conn.exec('delete from deliveries where created_at < ?', [
+  conn.model(Delivery).where('created_at < ?', [
     db.now_ms() - _REMEMBERED,
-  ])
+  ]).delete()
 }
