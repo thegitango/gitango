@@ -147,6 +147,8 @@ payload if the order matters.
 | `deployment_status` | `created` |
 | `merge_group` | `checks_requested`, `destroyed` |
 | `release` | `created`, `edited`, `published`, `released`, `prereleased`, `deleted` |
+| `registry_package` | `published`, `updated`. Sent when a version of a [package](packages.md) is published, or gets new files or tags. Webhooks of the linked repository get it, and those of the organization that owns the package. |
+| `package` | The same as `registry_package`, for tools that still use the older event |
 | `gollum` | None. Sent when pages of the wiki change. `pages` lists them, each with the `action` `created`, `edited` or `deleted`. |
 | `fork` | None |
 | `label` | `created`, `edited`, `deleted` |

@@ -1,0 +1,328 @@
+/**
+ * @module app.packages.generic
+ *
+ * Plain files, such as builds of programs, at
+ * `/packages/generic/<owner>/<name>/<version>/<file>`. A version can have several
+ * files, and a file never changes once it's uploaded.
+ *
+ * ```sh
+ * curl --user ada:$TOKEN --upload-file engine.tar.gz \
+ *   https://git.example.com/packages/generic/ada/engine/1.4.0/engine.tar.gz
+ * ```
+ */
+
+import ..db
+import ..domain.package_versions
+import ..domain.packages
+import ..errors { BadRequest, Conflict, GitangoError, NotFound, SignInNeeded }
+import .names
+import .registry
+
+/**
+ * @param HttpServer server
+ * @param Site site
+ */
+def register(server, site) {
+  var path = '/packages/generic/:owner/:name/:version/:file'
+
+  for route in [
+    ['PUT', upload],
+    ['GET', download],
+    ['HEAD', download],
+    ['DELETE', remove],
+  ] {
+    server.transfer(route[0], path, site.transfer(_handler(route[1])))
+  }
+}
+
+# Errors are JSON. In a separate function because closures in a loop share the
+# loop variable.
+def _handler(action) {
+  return @(transfer) {
+    catch {
+      if !transfer.site.config.get('packages.enabled') {
+        raise NotFound('Packages are turned off on this server.')
+      }
+
+      action(transfer)
+    } as problem
+
+    if problem == nil {
+      return
+    }
+
+    if !instance_of(problem, GitangoError) {
+      raise problem
+    }
+
+    if instance_of(problem, SignInNeeded) {
+      transfer.response.headers.set('WWW-Authenticate', 'Basic realm="Gitango"')
+    }
+
+    transfer.response.json({
+      message: problem.message,
+    }, problem.status == nil ? 500 : problem.status)
+  }
+}
+
+# The names in the address, checked.
+def _address_of(transfer) {
+  var request = transfer.request
+  var found = {
+    owner: request.param('owner'),
+    name: request.param('name'),
+    version: request.param('version'),
+    file: request.param('file'),
+  }
+  var problem = names.problem_with('generic', found.name) or
+      names.version_problem(found.version) or
+      names.file_problem(found.file)
+
+  if problem != nil {
+    raise BadRequest(problem)
+  }
+
+  return found
+}
+
+/**
+ * Receives a file.
+ *
+ * @param Transfer transfer
+ */
+def upload(transfer) {
+  var at = _address_of(transfer)
+
+  # Checks the permission before the upload, because that can take a while.
+  transfer.with_context(@(context) {
+    registry.recognize(transfer, context, nil)
+
+    registry.check_publish(
+      context,
+      registry.owner_named(context, at.owner),
+      'generic',
+      at.name,
+    )
+  })
+
+  var received = registry.receive(transfer)
+  var wanted = transfer.request.header('x-checksum-sha256', nil)
+
+  if wanted != nil and wanted.trim().lower() != received.sums.sha256 {
+    file(received.path).delete()
+
+    raise BadRequest(
+      "The file doesn't match the SHA-256 hash in X-Checksum-Sha256.",
+    )
+  }
+
+  var key = nil
+  var stored = nil
+
+  catch {
+    stored = transfer.with_context(@(context) {
+      registry.recognize(transfer, context, nil)
+
+      var owner = registry.owner_named(context, at.owner)
+
+      key = package_versions.store(context, received.path)
+
+      return db.write(context.db, @(conn) {
+        var package = registry.package_to_publish(context, owner, {
+          type: 'generic',
+          name: at.name,
+        })
+        var version = package_versions.find(
+          context,
+          package,
+          at.version.lower(),
+        )
+        var is_new = version == nil
+
+        if is_new {
+          var added = _new_version(context, package, at.version)
+
+          version = added.version
+          is_new = added.is_new
+        }
+
+        if version.is_yanked() {
+          raise Conflict(
+            '${at.name} ${version.version} is yanked, so it gets no more files.',
+          )
+        }
+
+        var added = package_versions.add_file(context, version, {
+          name: at.file,
+          key,
+          sums: received.sums,
+          content_type: _type_of(transfer),
+        })
+
+        packages.index(conn, package)
+        packages.announce(
+          context,
+          package,
+          version,
+          is_new ? 'published' : 'updated',
+        )
+
+        return { package, version, file: added }
+      })
+    })
+  } as problem
+
+  if problem != nil {
+    transfer.with_context(@(context) {
+      package_versions.unstore(context, key)
+    })
+
+    if file(received.path).exists() {
+      file(received.path).delete()
+    }
+
+    raise problem
+  }
+
+  transfer.response.json({
+    message: 'Uploaded.',
+    package: stored.package.name,
+    version: stored.version.version,
+    file: {
+      name: stored.file.name,
+      size: stored.file.size,
+      sha256: stored.file.sha256,
+    },
+  }, 201)
+}
+
+# Several files of a new version can arrive at the same moment, and only one of
+# them adds the version.
+def _new_version(context, package, name: string) {
+  catch {
+    return {
+      version: package_versions.add(context, package, {
+        version: name,
+        version_key: name.lower(),
+      }),
+      is_new: true,
+    }
+  } as problem {
+    if !instance_of(problem, Conflict) {
+      raise problem
+    }
+  }
+
+  var found = package_versions.find(context, package, name.lower())
+
+  if found == nil {
+    raise Conflict(
+      '${package.name} ${name} is being added by another upload. Try again.',
+    )
+  }
+
+  return { version: found, is_new: false }
+}
+
+def _type_of(transfer) {
+  var type = transfer.request
+      .header('content-type', '')
+      .replace('/;.*$/s', '')
+      .trim()
+
+  return type.length() <= 120 and type.match('/^[\\w.+-]+\\/[\\w.+-]+$/')
+      ? type
+      : 'application/octet-stream'
+}
+
+# Finds a file that the current user can read.
+def _find(context, transfer, at) {
+  registry.recognize(transfer, context, nil)
+
+  var owner = registry.owner_named(context, at.owner)
+  var package = registry.package_for(context, owner, 'generic', at.name, 'read')
+  var version = package_versions.find(context, package, at.version.lower())
+  var found = version == nil
+      ? nil
+      : package_versions.file_named(context, version, at.file)
+
+  if found == nil {
+    raise NotFound('File not found.')
+  }
+
+  return { package, version, file: found }
+}
+
+/**
+ * Sends a file.
+ *
+ * @param Transfer transfer
+ */
+def download(transfer) {
+  var at = _address_of(transfer)
+  var request = transfer.request
+  var path = transfer.with_context(@(context) {
+    var found = _find(context, transfer, at)
+    var headers = transfer.response.headers
+    var tag = '"${found.file.sha256}"'
+
+    headers.set('ETag', tag)
+
+    # Files never change.
+    headers.set('Cache-Control', 'private, max-age=31536000, immutable')
+
+    if request.header('if-none-match', nil) == tag {
+      return nil
+    }
+
+    headers.set('Content-Type', found.file.content_type)
+    headers.set('X-Checksum-Sha256', found.file.sha256)
+    headers.set('X-Checksum-Sha1', found.file.sha1)
+    headers.set('X-Checksum-Md5', found.file.md5)
+    headers.set(
+      'Content-Disposition',
+      'attachment; filename="${found.file.name}"',
+    )
+
+    # Parts of a file count once, with the first part.
+    var range = request.header('range', nil)
+
+    if request.method == 'GET' and
+        (range == nil or range.match('/^bytes=0-/')) {
+      package_versions.count_download(context, found.file)
+    }
+
+    return package_versions.path_of(context, found.file)
+  })
+
+  if path == nil {
+    transfer.response.status = 304
+
+    return
+  }
+
+  transfer.send_file(path)
+}
+
+/**
+ * Deletes a file. Deleting the last file of a version deletes the version.
+ *
+ * @param Transfer transfer
+ */
+def remove(transfer) {
+  var at = _address_of(transfer)
+
+  transfer.with_context(@(context) {
+    var found = _find(context, transfer, at)
+
+    packages.check(context, found.package, 'admin')
+    package_versions.delete_file(
+      context,
+      found.package,
+      found.version,
+      found.file,
+    )
+  })
+
+  transfer.response.status = 204
+}

@@ -240,6 +240,7 @@ permissions:
 | `deployments` | Create deployments |
 | `id-token` | Get an [ID token](deployments.md#sign-in-without-stored-keys) for other services |
 | `issues` | Change and comment on issues |
+| `packages` | Publish [packages](packages.md) for the owner of the repository, and delete versions of the ones linked to it. With `read`, the job can install the private packages that are linked to the repository. |
 | `pull-requests` | Change, review and comment on pull requests |
 | `statuses` | Set the status of commits |
 

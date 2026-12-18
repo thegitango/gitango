@@ -1,0 +1,1594 @@
+/**
+ * @module app.domain.packages
+ *
+ * Packages: container images, npm, PyPI, Maven and Zuri packages, and plain files.
+ * A person or an organization owns each one.
+ *
+ * A package can be linked to a repository of the same owner. Then everyone who can
+ * read the repository can read the package, and so on, unless its admins turn that
+ * off. Without a linked repository, the package has a visibility of its own, and
+ * people and teams get a role in it. The person who owns a package and the owners of
+ * an organization can always do everything.
+ */
+
+import sql { UniqueViolation }
+import sql.model { Definition, Model }
+
+import ..db
+import ..errors { Conflict, Forbidden, Invalid, NotFound, SignInNeeded }
+import ..search.texts
+import .access
+import .accounts { Account }
+import .audit
+import .blocks
+import .checks { Checks }
+import .events
+import .limits
+import .repositories { Repository }
+import .teams { Team }
+
+/**
+ * A package.
+ */
+class Package < Model {
+  var id
+  var owner_id
+
+  # One of `TYPES`.
+  var type
+
+  # The name as it was first published, and the form that lookups use.
+  var name
+  var name_key
+
+  # The owner, or 0 for Zuri packages.
+  var realm
+  var repository_id
+
+  # Whether the access follows the linked repository.
+  var inherits_access = true
+
+  # One of `VISIBILITIES`, for a package without a linked repository.
+  var visibility
+  var description
+
+  # The rules for deleting old versions, `keep` and `days`, or `nil`. A version is
+  # deleted when no tag points to it, it isn't one of the `keep` newest, and it's
+  # older than `days`.
+  var cleanup
+  var downloads = 0
+  var versions = 0
+  var size = 0
+  var created_at
+  var updated_at
+
+  /**
+   * @type Account
+   */
+  var owner
+
+  /**
+   * @type ?Repository
+   */
+  var repository
+
+  /**
+   * What the current user can do: `read`, `write` or `admin`. Set by `check()`,
+   * `role_of()` and the lists.
+   * @type ?string
+   */
+  var role
+
+  static define(model: Definition) {
+    model.table('packages')
+    model.cast('inherits_access', 'bool')
+    model.cast('cleanup', 'json')
+    model.transient(['role'])
+    model.belongs_to('owner', Account)
+    model.belongs_to('repository', Repository)
+  }
+
+  /**
+   * The address of the package's page.
+   *
+   * @returns string
+   */
+  path() {
+    return '/${self.owner.name}/packages/${self.type}/${self.name}'
+  }
+
+  /**
+   * The name that people use to install it, such as `@ada/engine` for npm.
+   *
+   * @returns string
+   */
+  full_name() {
+    return self.type == 'npm'
+        ? '@${self.owner.name.lower()}/${self.name}'
+        : self.name
+  }
+
+  /**
+   * The name of the type, such as `PyPI`.
+   *
+   * @returns string
+   */
+  type_name() {
+    return TYPES[self.type]
+  }
+
+  /**
+   * Whether the access follows a linked repository.
+   *
+   * @returns bool
+   */
+  follows_repository() {
+    return self.repository_id != nil and self.inherits_access
+  }
+
+  /**
+   * Who can read it: the visibility of the linked repository when the access
+   * follows it, or its own.
+   *
+   * @returns string: `public`, `internal` or `private`
+   */
+  current_visibility() {
+    return self.follows_repository() and self.repository != nil
+        ? self.repository.visibility
+        : self.visibility
+  }
+
+  /**
+   * Whether the current user can do something.
+   *
+   * @param string least: `read`, `write` or `admin`
+   * @returns bool
+   */
+  allows(least: string) {
+    return includes(self.role, least)
+  }
+}
+
+/**
+ * A role that a person or a team has in a package.
+ */
+class Grant < Model {
+  var id
+  var package_id
+  var account_id
+  var team_id
+  var role
+  var created_at
+
+  /**
+   * @type ?Account
+   */
+  var account
+
+  /**
+   * @type ?Team
+   */
+  var team
+
+  static define(model: Definition) {
+    model.table('package_access')
+    model.belongs_to('account', Account)
+    model.belongs_to('team', Team)
+  }
+}
+
+/**
+ * The types of packages, with the names that pages show.
+ *
+ * @type dict
+ */
+var TYPES = {
+  container: 'Container',
+  npm: 'npm',
+  pypi: 'PyPI',
+  maven: 'Maven',
+  zuri: 'Zuri',
+  generic: 'Generic',
+}
+
+/**
+ * The roles, from the lowest.
+ *
+ * @type list
+ */
+var ROLES = ['read', 'write', 'admin']
+
+/**
+ * What each role allows.
+ *
+ * @type dict
+ */
+var ABOUT_ROLES = {
+  read: 'Can download and install the package',
+  write: 'Can also publish new versions and change tags',
+  admin: 'Can also delete versions, and change the settings and the access',
+}
+
+/**
+ * Who can read a package without a linked repository.
+ *
+ * @type dict
+ */
+var VISIBILITIES = {
+  public: "Everyone, including people who aren't signed in",
+  internal: 'Everyone who can sign in to this server',
+  private: 'Only the people and teams that you choose',
+}
+
+/**
+ * The orders of lists.
+ *
+ * @type dict
+ */
+var ORDERS = {
+  'updated-desc': ['Recently updated', 'updated_at desc'],
+  'created-desc': ['Newest', 'created_at desc'],
+  'downloads-desc': ['Most downloads', 'downloads desc'],
+  'name-asc': ['Name', 'name_key asc'],
+}
+
+# How many packages someone can create in an hour.
+var _PER_HOUR = 100
+
+# The longest description that is kept, in characters.
+var _LONGEST_DESCRIPTION = 1000
+
+# The teams of a user and the teams above them, for the packages they give access to.
+var _THROUGH_TEAMS = 'from package_access ' +
+    'join team_ancestors on ancestor_id = package_access.team_id ' +
+    'join team_members on team_members.team_id = team_ancestors.team_id ' +
+    'where team_members.account_id = ?'
+
+# The role in a package that a level in its repository gives.
+var _FROM_LEVELS = {
+  read: 'read',
+  triage: 'read',
+  write: 'write',
+  maintain: 'write',
+  admin: 'admin',
+}
+
+def _rank(role) {
+  return role == nil ? -1 : ROLES.index_of(role)
+}
+
+def _higher(one, other) {
+  return _rank(one) >= _rank(other) ? one : other
+}
+
+def _lower(one, other) {
+  return _rank(one) <= _rank(other) ? one : other
+}
+
+/**
+ * Whether a role allows something.
+ *
+ * @param ?string role
+ * @param string least
+ * @returns bool
+ */
+def includes(role: ?string, least: string) {
+  return role != nil and _rank(role) >= _rank(least)
+}
+
+/**
+ * The realm of a package. Zuri packages share one realm on the server, and the
+ * other types have one for each owner.
+ *
+ * @param string type
+ * @param Account owner
+ * @returns number
+ */
+def realm_of(type: string, owner) {
+  return type == 'zuri' ? 0 : owner.id
+}
+
+# The most that the token of the request allows, or `nil` without a token.
+def _token_cap(context) {
+  var token = context.token
+
+  if token == nil {
+    return nil
+  }
+
+  return token.allows('package:admin')
+      ? 'admin'
+      : token.allows('package:write')
+      ? 'write'
+      : token.allows('package:read')
+      ? 'read'
+      : 'none'
+}
+
+# Whether the current user only gets what visitors get.
+def _is_visitor(context) {
+  return context.actor == nil or
+      context.actor.is_suspended() or
+      context.deploy_key != nil or
+      _token_cap(context) == 'none'
+}
+
+# What visibility alone gives. Everyone can read packages of public repositories;
+# members of the server get the rest through `_through_repositories()`.
+def _open_role(context, package) {
+  if package.follows_repository() {
+    var repository = package.repository
+
+    return repository != nil and
+            !repository.is_deleted() and
+            repository.visibility == 'public'
+        ? 'read'
+        : nil
+  }
+
+  if package.visibility == 'public' {
+    return 'read'
+  }
+
+  return package.visibility == 'internal' and
+          context.job == nil and
+          !_is_visitor(context)
+      ? 'read'
+      : nil
+}
+
+# The roles that people and teams give the current user, by package.
+def _granted(context, ids) {
+  var found = {}
+
+  if ids.is_empty() {
+    return found
+  }
+
+  var holders = [
+    { account_id: context.actor.id },
+    { team_id: _teams_of(context) },
+  ]
+
+  for holder in holders {
+    for grant in context.db
+        .model(Grant)
+        .where({ package_id: ids })
+        .where(holder)
+        .all() {
+      found[grant.package_id] = _higher(
+        found.get(grant.package_id, nil),
+        grant.role,
+      )
+    }
+  }
+
+  return found
+}
+
+# The teams of the current user and the teams above them.
+def _teams_of(context) {
+  var own = context.db
+      .find(
+        'team_members',
+        { account_id: context.actor.id },
+        {
+          columns: ['team_id'],
+        },
+      )
+      .column('team_id')
+
+  return context.db
+      .find(
+        'team_ancestors',
+        { team_id: own },
+        {
+          columns: ['ancestor_id'],
+        },
+      )
+      .column('ancestor_id')
+}
+
+# The roles that the linked repositories give, by package. The levels are the ones of
+# the person, because their token only needs the permissions for packages.
+def _through_repositories(context, packages) {
+  var linked = packages.filter(@(package) {
+    return package.follows_repository() and
+        package.repository != nil and
+        !package.repository.is_deleted()
+  })
+  var found = {}
+
+  if linked.is_empty() {
+    return found
+  }
+
+  var levels = access.levels_of(
+    context.acting(context.actor),
+    linked.map(@(package) => package.repository),
+  )
+
+  for package in linked {
+    var level = levels[linked.index_of(package)]
+
+    found[package.id] = level == nil ? nil : _FROM_LEVELS[level]
+  }
+
+  return found
+}
+
+# Whether a limited token works for a package: only for one linked to a repository it
+# covers.
+def _is_covered(context, package) {
+  var token = context.token
+
+  if token == nil or !token.is_limited {
+    return true
+  }
+
+  return package.repository_id != nil and
+      context.db.count('token_repositories', {
+            token_id: token.id,
+            repository_id: package.repository_id,
+          }) >
+          0
+}
+
+/**
+ * Sets what the current user can do in each package.
+ *
+ * @param Context context
+ * @param list packages: with their owners and repositories
+ * @returns list: the same packages
+ */
+def with_roles(context, packages: list) {
+  var job = context.job
+
+  if job != nil {
+    # As on GitHub, the workflows of the linked repository can also delete versions,
+    # which cleanup actions need.
+    var given = job.of('packages')
+    var linked = given == 'write' ? 'admin' : given
+
+    for package in packages {
+      var role = package.repository_id == job.repository_id ? linked : nil
+
+      package.role = _higher(role, _open_role(context, package))
+    }
+
+    return packages
+  }
+
+  if _is_visitor(context) {
+    for package in packages {
+      package.role = _open_role(context, package)
+    }
+
+    return packages
+  }
+
+  var actor = context.actor
+  var granted = _granted(context, packages.map(@(package) => package.id))
+  var through = _through_repositories(context, packages)
+  var standings = {}
+  var cap = _token_cap(context)
+
+  for package in packages {
+    if package.owner.is_organization() and
+        !standings.contains(package.owner_id) {
+      standings[package.owner_id] = access.standing_in(context, package.owner)
+    }
+  }
+
+  for package in packages {
+    var role = nil
+
+    if package.owner_id == actor.id {
+      role = 'admin'
+    } else if package.owner.is_organization() and
+        standings[package.owner_id].role == 'owner' {
+      role = 'admin'
+    }
+
+    if package.follows_repository() {
+      role = _higher(role, through.get(package.id, nil))
+    } else if !package.owner.is_organization() or
+        !standings[package.owner_id].is_blocked {
+      role = _higher(role, granted.get(package.id, nil))
+    }
+
+    if cap != nil {
+      role = _is_covered(context, package) ? _lower(role, cap) : nil
+    }
+
+    package.role = _higher(role, _open_role(context, package))
+  }
+
+  return packages
+}
+
+/**
+ * What the current user can do in a package.
+ *
+ * @param Context context
+ * @param Package package
+ * @returns ?string: `read`, `write`, `admin`, or `nil` if they can't see it
+ */
+def role_of(context, package) {
+  return with_roles(context, [package])[0].role
+}
+
+/**
+ * What another person can do in a package. The role of the current user stays.
+ *
+ * @param Context context
+ * @param Package package
+ * @param Account account
+ * @returns ?string
+ */
+def role_for(context, package, account) {
+  var mine = package.role
+  var found = role_of(context.acting(account), package)
+
+  package.role = mine
+
+  return found
+}
+
+/**
+ * The SQL condition for the packages that the current user can see.
+ *
+ * @param Context context
+ * @returns list: the condition and its parameters, for `where()`
+ */
+def visible(context) {
+  var own = "(repository_id is null or inherits_access = false)"
+  var public = access.either([
+    ["${own} and visibility = 'public'", []],
+    [
+      'repository_id is not null and inherits_access = true and repository_id in ' +
+          "(select id from repositories where deleted_at is null and visibility = 'public')",
+      [],
+    ],
+  ])
+  var job = context.job
+
+  if job != nil {
+    return access.either([
+      public,
+      [
+        'repository_id = ?',
+        [job.of('packages') == nil ? 0 : job.repository_id],
+      ],
+    ])
+  }
+
+  if _is_visitor(context) {
+    return public
+  }
+
+  var id = context.actor.id
+  var repositories = access.visible(context.acting(context.actor))
+
+  # Organizations that require two factor authentication don't count without it.
+  var unlocked = context.is_protected()
+      ? ''
+      : ' and owner_id not in ' +
+            '(select account_id from org_settings where needs_two_factor = true)'
+  var granted = access.either([
+    ["${own} and visibility in ('public', 'internal')", []],
+    [
+      'owner_id = ?',
+      [id],
+    ],
+    [
+      "owner_id in (select org_id from org_members where account_id = ? and role = 'owner')" +
+          unlocked,
+      [id],
+    ],
+    [
+      '${own} and (id in (select package_id from package_access where account_id = ?) ' +
+          'or id in (select package_access.package_id ${_THROUGH_TEAMS}))' +
+          unlocked,
+      [id, id],
+    ],
+    [
+      'repository_id is not null and inherits_access = true and repository_id in ' +
+          '(select id from repositories where deleted_at is null and (${repositories[0]}))',
+      repositories[1],
+    ],
+  ])
+  var token = context.token
+
+  if token != nil and token.is_limited {
+    granted = [
+      '(${granted[0]}) and repository_id in ' +
+          '(select repository_id from token_repositories where token_id = ?)',
+      granted[1] + [token.id],
+    ]
+  }
+
+  return access.either([public, granted])
+}
+
+/**
+ * Raises an error unless the current user can do something in a package, and sets
+ * `role`.
+ *
+ * @param Context context
+ * @param Package package
+ * @param string least: `read`, `write` or `admin`
+ * @throws NotFound if they can't see it
+ * @throws SignInNeeded
+ * @throws Forbidden
+ */
+def check(context, package, least: string) {
+  var role = role_of(context, package)
+
+  if role == nil {
+    raise NotFound('Package not found.')
+  }
+
+  if includes(role, least) {
+    return
+  }
+
+  if context.actor == nil and context.job == nil {
+    raise SignInNeeded('Sign in to change this package.')
+  }
+
+  if context.job != nil {
+    raise Forbidden(
+      package.repository_id != context.job.repository_id
+          ? "The token of a job can only change packages linked to the job's repository."
+          : "The token of this job doesn't have the permission packages: write. Add it to permissions in the workflow.",
+    )
+  }
+
+  var cap = _token_cap(context)
+
+  if cap != nil and !includes(cap, least) {
+    raise Forbidden('This token needs the permission package:${least}.')
+  }
+
+  raise Forbidden(
+    least == 'admin'
+        ? 'Only admins of this package can do this.'
+        : "You don't have permission to publish to this package.",
+  )
+}
+
+/**
+ * Raises an error unless the current user can create packages for an account. A job
+ * can create packages for the owner of its repository, which are linked to it.
+ *
+ * @param Context context
+ * @param Account owner
+ * @param ?Repository repository: the repository that the package will be linked to
+ * @throws SignInNeeded
+ * @throws Forbidden
+ */
+def check_create(context, owner, repository) {
+  var job = context.job
+
+  if job != nil {
+    if repository == nil or
+        repository.id != job.repository_id or
+        repository.owner_id != owner.id {
+      raise Forbidden(
+        "The token of a job can only create packages for the owner of the job's repository.",
+      )
+    }
+
+    if job.of('packages') != 'write' {
+      raise Forbidden(
+        "The token of this job doesn't have the permission packages: write. Add it to permissions in the workflow.",
+      )
+    }
+
+    return
+  }
+
+  var actor = context.actor
+
+  if actor == nil {
+    raise SignInNeeded('Sign in to publish packages.')
+  }
+
+  if context.deploy_key != nil {
+    raise Forbidden("Deploy keys can't publish packages.")
+  }
+
+  var cap = _token_cap(context)
+
+  if cap != nil and !includes(cap, 'write') {
+    raise Forbidden('This token needs the permission package:write.')
+  }
+
+  if actor.is_suspended() {
+    raise Forbidden('Your account is suspended.')
+  }
+
+  if !access.can_create_for(context, owner) {
+    raise Forbidden(
+      owner.is_organization()
+          ? "You can't create packages in ${owner.name}."
+          : "You can't create packages for ${owner.name}.",
+    )
+  }
+}
+
+def _all(context) {
+  return context.db.model(Package).include(['owner', 'repository.owner'])
+}
+
+/**
+ * Finds a package by its ID, without checking permissions.
+ *
+ * @param Context context
+ * @param number id
+ * @returns ?Package
+ */
+def by_id(context, id: number) {
+  return _all(context).find_by({ id })
+}
+
+/**
+ * Finds a package by its type and name, without checking permissions.
+ *
+ * @param Context context
+ * @param string type
+ * @param number realm: from `realm_of()`
+ * @param string name_key
+ * @returns ?Package
+ */
+def find(context, type: string, realm: number, name_key: string) {
+  return _all(context).find_by({ type, realm, name_key })
+}
+
+/**
+ * Finds a package that the current user can see, by its owner, type and name.
+ *
+ * @param Context context
+ * @param Account owner
+ * @param string type
+ * @param string name_key
+ * @returns Package: with `role`
+ * @throws NotFound
+ */
+def named(context, owner, type: string, name_key: string) {
+  var package = TYPES.contains(type)
+      ? find(context, type, realm_of(type, owner), name_key)
+      : nil
+
+  if package == nil or package.owner_id != owner.id {
+    raise NotFound('Package not found.')
+  }
+
+  check(context, package, 'read')
+
+  return package
+}
+
+/**
+ * The packages that the current user can see.
+ *
+ * @param Context context
+ * @param ?Account owner: `nil` for all owners
+ * @param dict given: `type`, `visibility`, `words`, `repository`, `sort`, one of
+ *    `ORDERS`, `page` and `size`
+ * @returns dict: `records`, `page`, `pages` and `total`
+ */
+def listed(context, owner, given: dict) {
+  var seen = visible(context)
+  var found = _all(context).where(seen[0], seen[1])
+
+  if owner != nil {
+    found = found.where({ owner_id: owner.id })
+  }
+
+  var type = given.get('type', nil)
+
+  if type != nil and TYPES.contains(type) {
+    found = found.where({ type })
+  }
+
+  var repository = given.get('repository', nil)
+
+  if repository != nil {
+    found = found.where({ repository_id: repository.id })
+  }
+
+  # Packages that follow their repository have its visibility.
+  var visibility = given.get('visibility', nil)
+
+  if visibility != nil {
+    found = found.where(
+      '((repository_id is null or inherits_access = false) and visibility = ?) or ' +
+          '(repository_id is not null and inherits_access = true and repository_id in ' +
+          '(select id from repositories where visibility = ?))',
+      [visibility, visibility],
+    )
+  }
+
+  var words = given.get('words', '').trim()
+
+  if !words.is_empty() {
+    for word in words
+        .lower()
+        .split(' ')
+        .filter(@(each) => !each.is_empty())
+        .take(10) {
+      found = found.where("name_key like ? escape '!'", [
+        '%' + word.replace('/([%_!])/', '!$1') + '%',
+      ])
+    }
+  }
+
+  var order = ORDERS.get(given.get('sort', 'updated-desc'), nil)
+
+  if order == nil {
+    order = ORDERS['updated-desc']
+  }
+
+  var result = found
+      .order([order[1], 'id desc'])
+      .page(given.get('page', 1), given.get('size', 30))
+
+  with_roles(context, result.records)
+
+  return result
+}
+
+/**
+ * The number of packages of an account that the current user can see.
+ *
+ * @param Context context
+ * @param Account owner
+ * @returns number
+ */
+def count_of(context, owner) {
+  var seen = visible(context)
+
+  return context.db
+      .model(Package)
+      .where({ owner_id: owner.id })
+      .where(seen[0], seen[1])
+      .count()
+}
+
+/**
+ * The packages linked to a repository that the current user can see.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param ?number most
+ * @returns list
+ */
+def linked_to(context, repository, most: ?number) {
+  return listed(
+    context,
+    repository.owner,
+    { repository, size: most == nil ? 100 : most },
+  ).records
+}
+
+def _visibility_problem(checks, given) {
+  if given.contains('visibility') and !VISIBILITIES.contains(given.visibility) {
+    checks.add('visibility', 'Choose public, internal or private.')
+  }
+}
+
+# The cleanup rules in a form, or `nil` to remove them.
+def _cleanup_of(checks, given) {
+  var rules = given.cleanup
+
+  if rules == nil {
+    return nil
+  }
+
+  if !is_dict(rules) {
+    checks.add('cleanup', 'The cleanup rules are missing.')
+
+    return nil
+  }
+
+  var keep = rules.get('keep', nil)
+  var days = rules.get('days', nil)
+
+  if keep != nil and
+      (!is_number(keep) or keep != keep.floor() or keep < 1 or keep > 10000) {
+    checks.add('keep', 'Keep between 1 and 10,000 versions.')
+  }
+
+  if days != nil and
+      (!is_number(days) or days != days.floor() or days < 1 or days > 3650) {
+    checks.add('days', 'Choose between 1 and 3,650 days.')
+  }
+
+  if keep == nil and days == nil {
+    return nil
+  }
+
+  return { keep, days }
+}
+
+/**
+ * Creates a package. Registries call this when the first version is published.
+ * A member who creates one for an organization gets the role admin in it.
+ *
+ * @param Context context
+ * @param Account owner
+ * @param dict given: `type`, `name`, `name_key`, and optionally `repository`,
+ *    `description` and `visibility`
+ * @returns Package
+ * @throws Forbidden
+ * @throws Conflict if another request created it at the same moment
+ */
+def create(context, owner, given: dict) {
+  var repository = given.get('repository', nil)
+
+  if repository != nil and repository.owner_id != owner.id {
+    repository = nil
+  }
+
+  check_create(context, owner, repository)
+  limits.take(context, 'packages by ${context.limit_name()}', _PER_HOUR, 3600)
+
+  var type = given.type
+  var now = db.now_ms()
+  var visibility = given.get('visibility', nil)
+
+  if visibility == nil {
+    visibility = repository == nil ? 'private' : repository.visibility
+  }
+
+  var values = {
+    owner_id: owner.id,
+    type,
+    name: given.name,
+    name_key: given.name_key,
+    realm: realm_of(type, owner),
+    repository_id: repository == nil ? nil : repository.id,
+    inherits_access: true,
+    visibility,
+    description: _short(given.get('description', nil)),
+    created_at: now,
+    updated_at: now,
+  }
+
+  var package = nil
+
+  # Members who create a package of an organization can manage it, as on GitHub.
+  var actor = context.actor
+  var creator = context.job == nil and
+          actor != nil and
+          owner.is_organization() and
+          access.role_in(context, owner) != 'owner'
+      ? actor
+      : nil
+
+  # Another upload can create the same package at the same moment.
+  catch {
+    package = db.write(context.db, @(conn) {
+      var made = conn.model(Package).create(values)
+
+      if creator != nil {
+        conn.model(Grant).create({
+          package_id: made.id,
+          account_id: creator.id,
+          role: 'admin',
+          created_at: now,
+        })
+      }
+
+      return made
+    })
+  } as problem {
+    raise instance_of(problem, UniqueViolation)
+        ? Conflict('${given.name} already exists.')
+        : problem
+  }
+
+  package.owner = owner
+  package.repository = repository
+  package.role = 'admin'
+
+  return package
+}
+
+def _short(text) {
+  if text == nil {
+    return nil
+  }
+
+  var trimmed = text.to_string().trim()
+
+  return trimmed.is_empty()
+      ? nil
+      : trimmed[0, trimmed.length().min(_LONGEST_DESCRIPTION)]
+}
+
+/**
+ * Changes the description that the latest version brought.
+ *
+ * @param Connection conn
+ * @param Package package
+ * @param ?string description
+ */
+def describe(conn, package, description) {
+  var text = _short(description)
+
+  if text != package.description {
+    conn.update('packages', { description: text }, { id: package.id })
+    package.description = text
+  }
+}
+
+/**
+ * Changes the settings of a package.
+ *
+ * @param Context context
+ * @param Package package
+ * @param dict given: `visibility`, `inherits_access` and `cleanup`
+ * @returns Package
+ * @throws Invalid
+ * @throws Forbidden
+ */
+def edit(context, package, given: dict) {
+  check(context, package, 'admin')
+
+  var checks = Checks(given)
+  var values = {}
+
+  _visibility_problem(checks, given)
+
+  if given.contains('visibility') {
+    values['visibility'] = given.visibility
+  }
+
+  if given.contains('inherits_access') {
+    if !is_bool(given.inherits_access) {
+      checks.add(
+        'inherits_access',
+        'Choose whether the access follows the repository.',
+      )
+    } else {
+      values['inherits_access'] = given.inherits_access
+    }
+  }
+
+  if given.contains('cleanup') {
+    values['cleanup'] = _cleanup_of(checks, given)
+  }
+
+  checks.done()
+
+  var before = {
+    visibility: package.visibility,
+    inherits_access: package.inherits_access,
+  }
+
+  values['updated_at'] = db.now_ms()
+
+  return db.write(context.db, @(conn) {
+    db.change(conn, package, values)
+
+    if package.visibility != before.visibility {
+      audit.record(context, 'package.visibility', package.owner, {
+        package: package.full_name(),
+        visibility: package.visibility,
+      })
+    }
+
+    if package.inherits_access != before.inherits_access {
+      audit.record(context, 'package.inherit', package.owner, {
+        package: package.full_name(),
+        choice: package.inherits_access ? 'follows' : 'no longer follows',
+      })
+    }
+
+    index(conn, package)
+
+    return package
+  })
+}
+
+/**
+ * Links a package to a repository of the same owner. People need admin access to
+ * both.
+ *
+ * @param Context context
+ * @param Package package
+ * @param Repository repository
+ * @throws Invalid
+ * @throws Forbidden
+ */
+def link(context, package, repository) {
+  check(context, package, 'admin')
+
+  if repository.owner_id != package.owner_id {
+    raise Invalid([
+      {
+        field: 'repository',
+        message: 'Choose a repository of ${package.owner.name}.',
+      },
+    ])
+  }
+
+  access.check(context.acting(context.actor), repository, 'admin')
+
+  db.write(context.db, @(conn) {
+    conn.update(
+      'packages',
+      { repository_id: repository.id, updated_at: db.now_ms() },
+      { id: package.id },
+    )
+    package.repository_id = repository.id
+    package.repository = repository
+    audit.record(context, 'package.link', package.owner, {
+      package: package.full_name(),
+      repository: repository.path(),
+    })
+  })
+}
+
+/**
+ * Links a package to the repository that a newly published version names, unless it
+ * already has one. The current user needs write access to the repository.
+ *
+ * @param Context context
+ * @param Package package
+ * @param ?Repository repository
+ */
+def link_on_publish(context, package, repository) {
+  if repository == nil or
+      package.repository_id != nil or
+      repository.owner_id != package.owner_id {
+    return
+  }
+
+  var allowed = context.job != nil
+      ? context.job.repository_id == repository.id
+      : context.actor != nil and
+            access.can(context.acting(context.actor), repository, 'write')
+
+  if !allowed {
+    return
+  }
+
+  context.db.update(
+    'packages',
+    { repository_id: repository.id },
+    { id: package.id },
+  )
+  package.repository_id = repository.id
+  package.repository = repository
+}
+
+/**
+ * Removes the link to a repository. The package keeps the visibility it has.
+ *
+ * @param Context context
+ * @param Package package
+ * @throws Forbidden
+ */
+def unlink(context, package) {
+  check(context, package, 'admin')
+
+  if package.repository_id == nil {
+    return
+  }
+
+  var repository = package.repository
+
+  db.write(context.db, @(conn) {
+    # Readers of the repository keep what they had, until an admin changes it.
+    var visibility = package.follows_repository() and repository != nil
+        ? repository.visibility
+        : package.visibility
+
+    conn.update(
+      'packages',
+      { repository_id: nil, visibility, updated_at: db.now_ms() },
+      { id: package.id },
+    )
+    package.repository_id = nil
+    package.repository = nil
+    package.visibility = visibility
+    audit.record(context, 'package.unlink', package.owner, {
+      package: package.full_name(),
+      repository: repository == nil ? '' : repository.path(),
+    })
+  })
+}
+
+/**
+ * All packages, for administrators.
+ *
+ * @param Context context
+ * @param dict given: `words` to search for in names and owners, `type`, `page` and
+ *    `size`
+ * @returns dict: `records`, `page`, `pages` and `total`
+ */
+def everything(context, given: dict) {
+  var words = given.get('words', '').trim().lower()
+  var found = _all(context)
+
+  if !words.is_empty() {
+    var part = '%' + words.replace('/([%_!])/', '!$1') + '%'
+
+    found = found.where(
+      "name_key like ? escape '!' or owner_id in " +
+          "(select id from accounts where lower_name like ? escape '!')",
+      [part, part],
+    )
+  }
+
+  var type = given.get('type', nil)
+
+  if type != nil and TYPES.contains(type) {
+    found = found.where({ type })
+  }
+
+  return found
+      .order(['size desc', 'id desc'])
+      .page(given.get('page', 1), given.get('size', 50))
+}
+
+/**
+ * The storage that packages of each type use, for administrators.
+ *
+ * @param Context context
+ * @returns dict: `count` and `size` by type
+ */
+def totals(context) {
+  var found = {}
+
+  for type in TYPES.keys() {
+    var query = context.db.model(Package).where({ type })
+    var count = query.count()
+
+    if count > 0 {
+      found[type] = { count, size: db.total_size(query) }
+    }
+  }
+
+  return found
+}
+
+/**
+ * Deletes any package, as an administrator.
+ *
+ * @param Context context
+ * @param number id
+ * @returns Package
+ * @throws NotFound
+ */
+def delete_any(context, id: number) {
+  var package = by_id(context, id)
+
+  if package == nil or context.actor == nil or !context.actor.is_admin {
+    raise NotFound('Package not found.')
+  }
+
+  _delete(context, package)
+
+  return package
+}
+
+/**
+ * Deletes a package with all its versions and files.
+ *
+ * @param Context context
+ * @param Package package
+ * @throws Forbidden
+ */
+def delete(context, package) {
+  check(context, package, 'admin')
+  _delete(context, package)
+}
+
+def _delete(context, package) {
+  db.write(context.db, @(conn) {
+    import .action_files
+
+    action_files.remove(
+      conn,
+      conn
+          .find(
+            'package_files',
+            { package_id: package.id },
+            {
+              columns: ['key'],
+            },
+          )
+          .column('key'),
+    )
+    audit.record(context, 'package.delete', package.owner, {
+      package: package.full_name(),
+      type: package.type_name(),
+    })
+    texts.remove(
+      conn,
+      'package',
+      { owner_id: package.owner_id },
+      [package.id.to_string()],
+    )
+    conn.delete('packages', { id: package.id })
+  })
+}
+
+/**
+ * Updates the copy of a package that search uses.
+ *
+ * @param Connection conn
+ * @param Package package
+ */
+def index(conn, package) {
+  var newest = conn.find_one(
+    'package_versions',
+    { package_id: package.id, yanked_at: nil },
+    {
+      columns: ['readme'],
+      order: ['id desc'],
+    },
+  )
+  var readme = newest == nil ? nil : newest.readme
+
+  texts.put(
+    conn,
+    'package',
+    { owner_id: package.owner_id },
+    [
+      {
+        target: package.id.to_string(),
+        title: package.full_name(),
+        body:
+            '${package.type_name()}\n' +
+            '${package.description == nil ? "" : package.description}\n' +
+            (readme == nil ? '' : readme),
+        version: nil,
+      },
+    ],
+  )
+}
+
+/**
+ * Announces a new or changed version to webhooks and workflows: of the linked
+ * repository, or of the organization that owns the package.
+ *
+ * @param Context context
+ * @param Package package
+ * @param PackageVersion version
+ * @param string action: `published` or `updated`
+ */
+def announce(context, package, version, action: string) {
+  var place = package.repository != nil
+      ? package.repository
+      : package.owner.is_organization()
+      ? package.owner
+      : nil
+
+  if place == nil {
+    return
+  }
+
+  var details = { package: package.id, version: version.id }
+
+  events.announce(context, 'registry_package', action, place, details)
+  events.announce(context, 'package', action, place, details)
+}
+
+/**
+ * The people and teams with a role of their own.
+ *
+ * @param Context context
+ * @param Package package
+ * @returns list: of `Grant`, people first
+ */
+def grants_of(context, package) {
+  check(context, package, 'admin')
+
+  return context.db
+      .model(Grant)
+      .include(['account', 'team.organization'])
+      .where({ package_id: package.id })
+      .all()
+      .sort(@(a, b) {
+        var one = a.account == nil ? '1${a.team.name}' : '0${a.account.name}'
+        var other = b.account == nil ? '1${b.team.name}' : '0${b.account.name}'
+
+        return one.lower().compare(other.lower())
+      })
+}
+
+def _check_role(role) {
+  if !ROLES.contains(role) {
+    raise Invalid([
+      { field: 'role', message: 'Choose read, write or admin.' },
+    ])
+  }
+}
+
+def _record_access(context, package, who, role) {
+  audit.record(context, 'package.access', package.owner, {
+    package: package.full_name(),
+    who,
+    role: role == nil ? 'no access' : role,
+  })
+}
+
+/**
+ * Gives a person a role in a package, or changes it.
+ *
+ * @param Context context
+ * @param Package package
+ * @param Account account: a person
+ * @param string role
+ * @throws Invalid
+ * @throws Forbidden
+ */
+def grant_person(context, package, account, role: string) {
+  check(context, package, 'admin')
+  _check_role(role)
+
+  if account.is_organization() {
+    raise Invalid([
+      { field: 'name', message: 'Choose a person or a team.' },
+    ])
+  }
+
+  if account.id == package.owner_id {
+    raise Invalid([
+      { field: 'name', message: '${account.name} owns this package.' },
+    ])
+  }
+
+  if blocks.has_blocked(context, [package.owner_id], account.id) {
+    raise Forbidden(
+      "${package.owner.name} has blocked ${account.name}, so they can't get access.",
+    )
+  }
+
+  db.write(context.db, @(conn) {
+    db.put(
+      conn,
+      'package_access',
+      { package_id: package.id, account_id: account.id },
+      { role, created_at: db.now_ms() },
+    )
+    _record_access(context, package, account.name, role)
+  })
+}
+
+/**
+ * Gives a team of the organization that owns a package a role, or changes it.
+ *
+ * @param Context context
+ * @param Package package
+ * @param Team team
+ * @param string role
+ * @throws Invalid
+ * @throws Forbidden
+ */
+def grant_team(context, package, team, role: string) {
+  check(context, package, 'admin')
+  _check_role(role)
+
+  if team.org_id != package.owner_id {
+    raise Invalid([
+      {
+        field: 'name',
+        message: 'Only teams of ${package.owner.name} can get access.',
+      },
+    ])
+  }
+
+  db.write(context.db, @(conn) {
+    db.put(
+      conn,
+      'package_access',
+      { package_id: package.id, team_id: team.id },
+      { role, created_at: db.now_ms() },
+    )
+    _record_access(context, package, '${package.owner.name}/${team.slug}', role)
+  })
+}
+
+/**
+ * Takes away the role of a person or a team.
+ *
+ * @param Context context
+ * @param Package package
+ * @param Grant grant
+ * @throws Forbidden
+ */
+def revoke(context, package, grant) {
+  check(context, package, 'admin')
+
+  if grant.package_id != package.id {
+    raise NotFound('Not found.')
+  }
+
+  db.write(context.db, @(conn) {
+    conn.delete('package_access', { id: grant.id })
+    _record_access(
+      context,
+      package,
+      grant.account == nil
+          ? '${package.owner.name}/${grant.team.slug}'
+          : grant.account.name,
+      nil,
+    )
+  })
+}
+
+/**
+ * Finds a role that a person or a team has in a package.
+ *
+ * @param Context context
+ * @param Package package
+ * @param number id
+ * @returns Grant
+ * @throws NotFound
+ */
+def grant_by_id(context, package, id: number) {
+  var grant = context.db.model(Grant).include(['account', 'team']).find_by({
+    id,
+    package_id: package.id,
+  })
+
+  if grant == nil {
+    raise NotFound('Not found.')
+  }
+
+  return grant
+}
+
+/**
+ * The people who can publish a package: the person who owns it, or the owners of the
+ * organization, and the people with write access of their own. Teams aren't
+ * included. Registries that have owners, such as Zuri's, show this list.
+ *
+ * @param Context context
+ * @param Package package
+ * @returns list: of `Account`
+ */
+def publishers_of(context, package) {
+  var found = []
+
+  if package.owner.is_organization() {
+    var owners = context.db
+        .find(
+          'org_members',
+          { org_id: package.owner_id, role: 'owner' },
+          {
+            columns: ['account_id'],
+          },
+        )
+        .column('account_id')
+
+    found.extend(
+      context.db.model(Account).where({ id: owners }).order(['name asc']).all(),
+    )
+  } else {
+    found.append(package.owner)
+  }
+
+  for grant in context.db
+      .model(Grant)
+      .include('account')
+      .where({ package_id: package.id })
+      .where_not({ account_id: nil })
+      .where({
+        role: ['write', 'admin'],
+      })
+      .all() {
+    if !found.some(@(each) => each.id == grant.account_id) {
+      found.append(grant.account)
+    }
+  }
+
+  return found
+}

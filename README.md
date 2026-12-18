@@ -78,6 +78,7 @@ For users:
 * [Runners](docs/guide/runners.md)
 * [Notifications](docs/guide/notifications.md)
 * [Large files](docs/guide/large-files.md)
+* [Packages](docs/guide/packages.md)
 * [Webhooks](docs/guide/webhooks.md)
 * [Apps and sign in](docs/guide/apps.md)
 * [Access tokens and the API](docs/guide/api.md)

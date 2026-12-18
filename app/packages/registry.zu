@@ -1,0 +1,294 @@
+/**
+ * @module app.packages.registry
+ *
+ * What all registries share: who sends a request, reading uploads into files, and
+ * finding packages.
+ *
+ * Registries are transfer routes, because files can be large. They take a database
+ * connection only for as long as they need it, and never while a file arrives.
+ */
+
+import ..domain.access
+import ..domain.access_tokens
+import ..domain.accounts
+import ..domain.job_tokens
+import ..domain.package_versions { Sums }
+import ..domain.packages
+import ..domain.repositories
+import ..errors { Conflict, Invalid, NotFound, SignInNeeded, TooLarge }
+import ..storage
+import ..web.credentials
+import .names
+
+/**
+ * Sets who sends a request: a person with an access token, or the job of a
+ * workflow. Without a token, nobody is signed in.
+ *
+ * @param Transfer transfer
+ * @param Context context
+ * @param ?string token: the token, if the client sent it in another way
+ * @throws SignInNeeded for a token that doesn't work
+ */
+def recognize(transfer, context, token: ?string) {
+  var sent = token == nil ? credentials.token_in(transfer.request) : token
+
+  if sent == nil {
+    return
+  }
+
+  if job_tokens.looks_right(sent) {
+    var job = job_tokens.find(context, sent, 'api')
+
+    if job == nil {
+      raise SignInNeeded('This token has expired, because its job has ended.')
+    }
+
+    job_tokens.enter(context, job)
+
+    return
+  }
+
+  var found = access_tokens.find(context, sent)
+
+  if found == nil {
+    raise SignInNeeded(
+      access_tokens.looks_right(sent)
+          ? 'This access token is invalid or has expired.'
+          : "Passwords don't work for packages. Use an access token as the password. " +
+                'Create one at ${context.config.url("/settings/tokens")}',
+    )
+  }
+
+  context.actor = found.account
+  context.token = found.token
+}
+
+/**
+ * The owner in the address, such as `ada` in `/packages/pypi/ada/`.
+ *
+ * @param Context context
+ * @param string name
+ * @returns Account
+ * @throws NotFound
+ */
+def owner_named(context, name: string) {
+  var owner = accounts.named(context, name)
+
+  if owner.is_suspended() {
+    raise NotFound('Package not found.')
+  }
+
+  return owner
+}
+
+/**
+ * Finds a package, and raises an error unless the current user can do something
+ * with it. Visitors are asked to sign in instead of being told that it doesn't
+ * exist, so that clients send their token.
+ *
+ * @param Context context
+ * @param Account owner
+ * @param string type
+ * @param string name
+ * @param string least: `read`, `write` or `admin`
+ * @returns ?Package: `nil` if it doesn't exist and `least` isn't `read`
+ * @throws NotFound
+ * @throws SignInNeeded
+ * @throws Forbidden
+ */
+def package_for(context, owner, type: string, name: string, least: string) {
+  var package = packages.find(
+    context,
+    type,
+    packages.realm_of(type, owner),
+    names.key_of(type, name),
+  )
+
+  if package != nil and package.owner_id != owner.id {
+    package = nil
+  }
+
+  if package == nil {
+    if least != 'read' {
+      return nil
+    }
+
+    _hidden(context)
+
+    raise NotFound('Package not found.')
+  }
+
+  if packages.role_of(context, package) == nil {
+    _hidden(context)
+  }
+
+  packages.check(context, package, least)
+
+  return package
+}
+
+# Asks visitors for a token, since the package may be private.
+def _hidden(context) {
+  if context.actor == nil and context.job == nil {
+    raise SignInNeeded('Sign in with an access token to see this package.')
+  }
+}
+
+/**
+ * Raises an error unless the current user can publish a version of a package,
+ * before the upload arrives. The package doesn't have to exist yet.
+ *
+ * @param Context context
+ * @param Account owner
+ * @param string type
+ * @param string name
+ * @returns ?Package: `nil` if it doesn't exist yet
+ * @throws SignInNeeded
+ * @throws Forbidden
+ */
+def check_publish(context, owner, type: string, name: string) {
+  var package = package_for(context, owner, type, name, 'write')
+
+  if package == nil {
+    packages.check_create(
+      context,
+      owner,
+      context.job == nil
+          ? nil
+          : repositories.by_id(context, context.job.repository_id),
+    )
+  }
+
+  return package
+}
+
+/**
+ * Finds the package for a version that is about to be published, or creates it.
+ *
+ * @param Context context
+ * @param Account owner
+ * @param dict given: `type`, `name`, and optionally `repository`, the linked
+ *    repository, and `description`
+ * @returns Package
+ * @throws Forbidden
+ */
+def package_to_publish(context, owner, given: dict) {
+  var found = package_for(context, owner, given.type, given.name, 'write')
+
+  if found != nil {
+    packages.link_on_publish(context, found, given.get('repository', nil))
+
+    return found
+  }
+
+  # A job always publishes for its own repository.
+  var repository = context.job != nil
+      ? repositories.by_id(context, context.job.repository_id)
+      : given.get('repository', nil)
+
+  if repository != nil and
+      context.job == nil and
+      (context.actor == nil or
+          !access.can(context.acting(context.actor), repository, 'write')) {
+    repository = nil
+  }
+
+  catch {
+    return packages.create(context, owner, {
+      type: given.type,
+      name: given.name,
+      name_key: names.key_of(given.type, given.name),
+      repository,
+      description: given.get('description', nil),
+    })
+  } as problem {
+    if !instance_of(problem, Conflict) {
+      raise problem
+    }
+  }
+
+  # Another upload created it at the same moment.
+  found = package_for(context, owner, given.type, given.name, 'write')
+
+  if found == nil {
+    raise Conflict(
+      '${given.name} is being created by another upload. Try again.',
+    )
+  }
+
+  return found
+}
+
+/**
+ * The repository that a URL in a package points to, such as the `repository` of a
+ * `package.json`, if it's a repository of this server.
+ *
+ * @param Context context
+ * @param ?string address
+ * @returns ?Repository
+ */
+def repository_at(context, address) {
+  if !is_string(address) {
+    return nil
+  }
+
+  var base = context.config.url('/')
+  var text = address.trim().replace('/^git\\+/', '').replace('/\\.git$/', '')
+
+  for prefix in [base, base.replace('/^https:/', 'http:')] {
+    if text.starts_with(prefix) {
+      var parts = text[prefix.length(),].split('/')
+
+      if parts.length() >= 2 {
+        return repositories.at(context, parts[0], parts[1])
+      }
+    }
+  }
+
+  return nil
+}
+
+/**
+ * Reads the body of a request into a new file, with its hashes.
+ *
+ * @param Transfer transfer
+ * @returns dict: the `path` and the `sums`, as `Sums.done()` returns them
+ * @throws TooLarge
+ */
+def receive(transfer) {
+  var limit = largest_file(transfer.site.config)
+  var stated = transfer.request.header('content-length', nil)
+
+  if limit != nil and
+      stated != nil and
+      stated.match('/^\\d{1,18}$/') and
+      stated.to_number() > limit {
+    raise TooLarge(limit)
+  }
+
+  var path = storage.open(transfer.site.config).scratch_path()
+  var sums = Sums()
+
+  # Only the limit makes `save()` raise `Invalid`.
+  catch {
+    transfer.save(path, limit, @(piece) {
+      sums.update(piece)
+    })
+  } as problem {
+    raise instance_of(problem, Invalid) ? TooLarge(limit) : problem
+  }
+
+  return { path, sums: sums.done() }
+}
+
+/**
+ * The largest file that a package can have, in bytes.
+ *
+ * @param Config config
+ * @returns ?number: `nil` without a limit
+ */
+def largest_file(config) {
+  var limit = config.get('packages.max_file_size')
+
+  return limit == 0 ? nil : limit
+}

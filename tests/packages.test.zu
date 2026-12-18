@@ -1,0 +1,711 @@
+import base64
+import hash
+import http
+import json
+import test { * }
+
+import ..app.db
+import ..app.domain.access_tokens
+import ..app.domain.members
+import ..app.domain.organizations
+import ..app.domain.package_versions
+import ..app.domain.packages
+import ..app.domain.people
+import ..app.domain.repositories
+import ..app.domain.runner_jobs
+import ..app.domain.teams
+import ..app.domain.webhooks
+import ..app.errors { Conflict, Forbidden, Invalid, NotFound }
+import ..app.packages.names
+import ..app.payloads
+import ..app.storage
+import ._support.actions { JOB, Workbench }
+import ._support.databases { empty, label, servers }
+import ._support.people { problems_of }
+
+describe('Names of packages', @{
+  it('have one form for lookups', @{
+    expect(names.key_of('pypi', 'Web_Tools.Extra')).to_be('web-tools-extra')
+    expect(names.key_of('zuri', 'Web-Tools')).to_be('web_tools')
+    expect(names.key_of('npm', 'Engine')).to_be('engine')
+    expect(names.key_of('maven', 'com.Example:Engine'))
+        .to_be('com.example:engine')
+  })
+
+  it('are checked for each type', @{
+    expect(names.problem_with('generic', 'engine-1.x')).to_be_nil()
+    expect(names.problem_with('generic', '.hidden')).not.to_be_nil()
+    expect(names.problem_with('generic', 'a' * 256)).not.to_be_nil()
+    expect(names.problem_with('container', 'tools/web')).to_be_nil()
+    expect(names.problem_with('container', 'Tools')).not.to_be_nil()
+    expect(names.problem_with('container', 'tools/-/web')).not.to_be_nil()
+    expect(names.problem_with('container', 'tools/versions')).not.to_be_nil()
+    expect(names.problem_with('npm', 'engine.js')).to_be_nil()
+    expect(names.problem_with('npm', 'Engine')).not.to_be_nil()
+    expect(names.problem_with('pypi', 'Web_Tools')).to_be_nil()
+    expect(names.problem_with('pypi', 'web-')).not.to_be_nil()
+    expect(names.problem_with('maven', 'com.example:engine')).to_be_nil()
+    expect(names.problem_with('maven', 'engine')).not.to_be_nil()
+    expect(names.problem_with('zuri', 'web-tools')).to_be_nil()
+    expect(names.problem_with('zuri', 'json')).to_contain('standard library')
+  })
+
+  it('of versions and files are checked', @{
+    expect(names.version_problem('1.4.0+build.7')).to_be_nil()
+    expect(names.version_problem('-1')).not.to_be_nil()
+    expect(names.file_problem('engine-1.4.0.tar.gz')).to_be_nil()
+    expect(names.file_problem('a/b')).not.to_be_nil()
+    expect(names.file_problem('.env')).not.to_be_nil()
+  })
+})
+
+for each in servers() {
+  var server = each
+
+  describe('Packages of files on ${label(server)}', @{
+    var bench = nil
+    var by = nil
+    var client = nil
+    var receiver = nil
+    var tokens = {}
+
+    before_all(@{
+      bench = Workbench(server, true)
+      client = http.HttpClient(
+        bench.serve({ 'packages.max_file_size': '4096' }),
+      )
+      receiver = bench.receiver
+    })
+
+    after_all(@{
+      client.close()
+      bench.close()
+    })
+
+    before_each(@{
+      empty(bench.conn, ['search_docs', 'webhooks'])
+      bench.reset()
+      by = bench.by
+      tokens = {}
+
+      for name in ['ada', 'ben', 'cy', 'dee'] {
+        tokens[name] = token_for(name, ['package:admin'])
+      }
+    })
+
+    def token_for(name, scopes) {
+      return access_tokens.make(by[name], by[name].actor, {
+        name: 'Test',
+        scopes,
+        days: 7,
+      }).token
+    }
+
+    def basic(user, token) {
+      return 'Basic ${base64.encode("${user}:${token}".to_bytes())}'
+    }
+
+    def address(owner, name, version, file) {
+      return '/packages/generic/${owner}/${name}/${version}/${file}'
+    }
+
+    # Sends a request as a user, with the token of `tokens` unless another is given.
+    # Without a name, it's a visitor.
+    def send(who, method, path, body, headers) {
+      var sent = { headers: headers == nil ? {} : headers.clone() }
+
+      if who != nil {
+        sent.headers['authorization'] = basic(who, tokens[who])
+      }
+
+      if body != nil {
+        sent['body'] = body
+      }
+
+      var answer = client.request(method, path, sent)
+
+      if answer.status >= 500 {
+        raise Error(
+          bench.server
+              .log()
+              .split('\n')
+              .filter(@(line) => line.contains('ERROR'))
+              .last(),
+        )
+      }
+
+      bench.work()
+
+      return answer
+    }
+
+    def upload(who, path, body) {
+      return send(who, 'PUT', path, body.to_bytes())
+    }
+
+    def package_named(owner, name) {
+      return packages.find(
+        by.zoe,
+        'generic',
+        packages.realm_of('generic', owner),
+        name,
+      )
+    }
+
+    def versions_of(package) {
+      return package_versions
+          .all_of(by.zoe, package)
+          .map(@(version) => version.version)
+    }
+
+    it('publishes and sends files', @{
+      var path = address('ada', 'engine', '1.0.0', 'engine.txt')
+      var made = upload('ada', path, 'first build')
+
+      expect(made.status).to_be(201)
+
+      var said = made.as_dict()
+
+      expect([said.package, said.version, said.file.name, said.file.size])
+          .to_equal(['engine', '1.0.0', 'engine.txt', 11])
+      expect(said.file.sha256).to_be(hash.sha256('first build'))
+
+      var package = package_named(by.ada.actor, 'engine')
+
+      expect([
+        package.visibility,
+        package.versions,
+        package.size,
+        package.repository_id,
+      ])
+          .to_equal(['private', 1, 11, nil])
+
+      var got = send('ada', 'GET', path)
+
+      expect([got.status, got.as_text()]).to_equal([200, 'first build'])
+      expect(got.headers.get('x-checksum-sha256'))
+          .to_be(hash.sha256('first build'))
+      expect(got.headers.get('x-checksum-sha1')).to_be(hash.sha1('first build'))
+      expect(got.headers.get('x-checksum-md5')).to_be(hash.md5('first build'))
+      expect(got.headers.get('content-disposition'))
+          .to_be('attachment; filename="engine.txt"')
+
+      var again = send('ada', 'GET', path, nil, {
+        'if-none-match': got.headers.get('etag'),
+      })
+
+      expect(again.status).to_be(304)
+
+      var head = send('ada', 'HEAD', path)
+
+      expect([head.status, head.as_text()]).to_equal([200, ''])
+      expect(package_named(by.ada.actor, 'engine').downloads).to_be(1)
+
+      # More files for the same version, and the next version.
+      expect(
+        upload(
+          'ada',
+          address('ada', 'engine', '1.0.0', 'notes.md'),
+          '# Notes',
+        ).status,
+      )
+          .to_be(201)
+      expect(
+        upload(
+          'ada',
+          address('ada', 'Engine', '1.1.0', 'engine.txt'),
+          'second',
+        ).status,
+      )
+          .to_be(201)
+
+      package = package_named(by.ada.actor, 'engine')
+      expect([package.name, package.versions, package.size])
+          .to_equal(['engine', 2, 24])
+      expect(versions_of(package)).to_equal(['1.1.0', '1.0.0'])
+      expect(
+        send('ada', 'GET', address('ada', 'engine', '1.0.0', 'missing')).status,
+      ).to_be(404)
+    })
+
+    it('keeps files unchanged', @{
+      var path = address('ada', 'engine', '1.0.0', 'engine.txt')
+
+      upload('ada', path, 'first build')
+
+      var twice = upload('ada', path, 'other build')
+
+      expect(twice.status).to_be(409)
+      expect(twice.as_dict().message).to_contain('already exists')
+      expect(send('ada', 'GET', path).as_text()).to_be('first build')
+
+      var wrong = send(
+        'ada',
+        'PUT',
+        address('ada', 'engine', '1.0.0', 'other.txt'),
+        'some text'.to_bytes(),
+        { 'x-checksum-sha256': hash.sha256('other text') },
+      )
+
+      expect(wrong.status).to_be(400)
+      expect(bench.conn.count('package_files')).to_be(1)
+
+      var right = send(
+        'ada',
+        'PUT',
+        address('ada', 'engine', '1.0.0', 'other.txt'),
+        'some text'.to_bytes(),
+        { 'x-checksum-sha256': hash.sha256('some text') },
+      )
+
+      expect(right.status).to_be(201)
+
+      var large = upload(
+        'ada',
+        address('ada', 'engine', '1.0.0', 'large.bin'),
+        'x' * 5000,
+      )
+
+      expect(large.status).to_be(413)
+      expect(bench.conn.count('package_files')).to_be(2)
+
+      for wrong_path in [
+        address('ada', '-engine', '1.0.0', 'a.txt'),
+        address('ada', 'engine', '-1', 'a.txt'),
+        address('ada', 'engine', '1.0.0', '.env'),
+      ] {
+        expect(upload('ada', wrong_path, 'text').status).to_be(400)
+      }
+    })
+
+    it('needs a token that allows it', @{
+      var path = address('ada', 'engine', '1.0.0', 'engine.txt')
+      var visitor = upload(nil, path, 'build')
+
+      expect(visitor.status).to_be(401)
+      expect(visitor.headers.get('www-authenticate'))
+          .to_be('Basic realm="Gitango"')
+
+      tokens['ada'] = token_for('ada', ['package:read'])
+      expect(upload('ada', path, 'build').status).to_be(403)
+
+      tokens['ada'] = 'wrong password'
+
+      var password = upload('ada', path, 'build')
+
+      expect(password.status).to_be(401)
+      expect(password.as_dict().message)
+          .to_contain('Use an access token as the password')
+
+      tokens['ada'] = token_for('ada', ['repo:write'])
+      expect(upload('ada', path, 'build').status).to_be(403)
+
+      # Ben can't publish for Ada.
+      expect(upload('ben', path, 'build').status).to_be(403)
+      expect(bench.conn.count('packages')).to_be(0)
+    })
+
+    it('shows private packages only to people with access', @{
+      var path = address('ada', 'engine', '1.0.0', 'engine.txt')
+
+      upload('ada', path, 'build')
+
+      var package = package_named(by.ada.actor, 'engine')
+
+      expect(send(nil, 'GET', path).status).to_be(401)
+      expect(send('ben', 'GET', path).status).to_be(404)
+      expect(
+        upload(
+          'ben',
+          address('ada', 'engine', '2.0.0', 'engine.txt'),
+          'b',
+        ).status,
+      )
+          .to_be(404)
+
+      packages.edit(by.ada, package, { visibility: 'internal' })
+      expect(send('ben', 'GET', path).status).to_be(200)
+      expect(send(nil, 'GET', path).status).to_be(401)
+      expect(
+        upload(
+          'ben',
+          address('ada', 'engine', '2.0.0', 'engine.txt'),
+          'b',
+        ).status,
+      )
+          .to_be(403)
+
+      packages.edit(by.ada, package, { visibility: 'public' })
+      expect(send(nil, 'GET', path).status).to_be(200)
+
+      packages.edit(by.ada, package, { visibility: 'private' })
+      packages.grant_person(by.ada, package, by.ben.actor, 'write')
+      expect(send('ben', 'GET', path).status).to_be(200)
+      expect(
+        upload(
+          'ben',
+          address('ada', 'engine', '2.0.0', 'engine.txt'),
+          'b',
+        ).status,
+      )
+          .to_be(201)
+      expect(send('ben', 'DELETE', path).status).to_be(403)
+
+      packages.grant_person(by.ada, package, by.ben.actor, 'admin')
+      expect(send('ben', 'DELETE', path).status).to_be(204)
+      expect(versions_of(package)).to_equal(['2.0.0'])
+    })
+
+    it('give roles through the teams above a team', @{
+      var acme = organizations.create(by.ada, by.ada.actor, { name: 'acme' })
+      var builders = teams.create(by.ada, acme, { name: 'Builders' })
+      var core = teams.create(by.ada, acme, { name: 'Core', above: builders })
+      var path = address('acme', 'engine', '1.0.0', 'engine.txt')
+
+      members.put(by.ada, acme, by.cy.actor, 'member')
+      members.put(by.ada, acme, by.dee.actor, 'member')
+      teams.add_member(by.ada, core, by.cy.actor, 'member')
+      upload('ada', path, 'build')
+
+      var package = package_named(acme, 'engine')
+
+      expect(send('cy', 'GET', path).status).to_be(404)
+
+      packages.grant_team(by.ada, package, builders, 'read')
+      expect(send('cy', 'GET', path).status).to_be(200)
+      expect(send('cy', 'DELETE', path).status).to_be(403)
+
+      # People who publish are the owners of the organization and people with
+      # write access of their own.
+      packages.grant_person(by.ada, package, by.dee.actor, 'write')
+      expect(packages.publishers_of(by.ada, package).map(@(each) => each.name))
+          .to_equal(['ada', 'dee'])
+    })
+
+    it('follows the access of a linked repository', @{
+      var path = address('ada', 'engine', '1.0.0', 'engine.txt')
+
+      upload('ada', path, 'build')
+
+      var package = package_named(by.ada.actor, 'engine')
+
+      packages.link(by.ada, package, bench.engine)
+
+      # The repository is public, Ben can write and Dee can read.
+      expect(send(nil, 'GET', path).status).to_be(200)
+      expect(
+        upload(
+          'ben',
+          address('ada', 'engine', '1.1.0', 'engine.txt'),
+          'b',
+        ).status,
+      )
+          .to_be(201)
+      expect(send('ben', 'DELETE', path).status).to_be(403)
+      expect(
+        upload(
+          'dee',
+          address('ada', 'engine', '1.2.0', 'engine.txt'),
+          'd',
+        ).status,
+      )
+          .to_be(403)
+
+      repositories.set_visibility(by.ada, bench.engine, 'private')
+      expect(send(nil, 'GET', path).status).to_be(401)
+      expect(send('dee', 'GET', path).status).to_be(200)
+
+      # Without the link, the package keeps the visibility it had.
+      packages.edit(by.ada, package_named(by.ada.actor, 'engine'), {
+        inherits_access: false,
+      })
+      expect(send('dee', 'GET', path).status).to_be(404)
+
+      packages.unlink(by.ada, package_named(by.ada.actor, 'engine'))
+      expect(package_named(by.ada.actor, 'engine').visibility).to_be('private')
+    })
+
+    it('can only be linked to repositories of its owner', @{
+      upload('ada', address('ada', 'engine', '1.0.0', 'engine.txt'), 'build')
+
+      var package = package_named(by.ada.actor, 'engine')
+      var other = repositories.create(by.ben, { name: 'other' })
+
+      expect(
+        problems_of(@{
+          packages.link(by.ada, package, other)
+        }),
+      ).to_equal({ repository: 'Choose a repository of ada.' })
+
+      packages.grant_person(by.ada, package, by.ben.actor, 'admin')
+      packages.with_roles(by.ben, [package])
+
+      # Ben has admin access to the package, but can only write to the repository.
+      expect(@{
+        packages.link(by.ben, package, bench.engine)
+      }).to_raise(Forbidden)
+    })
+
+    it('are published by workflows', @{
+      bench.workflow(
+        'on: push\npermissions: { contents: read, packages: write }\njobs:\n  build:\n${JOB}',
+      )
+
+      var runner = bench.runner()
+      var order = bench.ask(runner)
+      var job_token = order.token
+      var path = address('ada', 'tool', '1.0.0', 'tool.bin')
+
+      tokens['job'] = job_token
+
+      var made = upload('job', path, 'tool')
+
+      expect(made.status).to_be(201)
+
+      var package = package_named(by.ada.actor, 'tool')
+
+      expect([package.repository_id, package.visibility])
+          .to_equal([bench.engine.id, 'public'])
+
+      var version = package_versions.listed(by.zoe, package, {}).records[0]
+
+      expect([version.run_id != nil, version.publisher.name])
+          .to_equal([true, 'actions[bot]'])
+
+      # Only for the owner of the repository, and only linked packages can be
+      # deleted.
+      expect(
+        upload('job', address('ben', 'tool', '1.0.0', 'tool.bin'), 'b').status,
+      ).to_be(403)
+      upload('ada', address('ada', 'own', '1.0.0', 'own.bin'), 'own')
+      expect(
+        send('job', 'DELETE', address('ada', 'own', '1.0.0', 'own.bin')).status,
+      ).to_be(404)
+      expect(
+        upload(
+          'job',
+          address('ada', 'tool', '1.1.0', 'tool.bin'),
+          'tool',
+        ).status,
+      )
+          .to_be(201)
+      expect(send('job', 'DELETE', path).status).to_be(204)
+
+      runner_jobs.finish(by.visitor, runner, order.id, {
+        conclusion: 'success',
+      })
+      bench.work()
+      expect(
+        upload(
+          'job',
+          address('ada', 'tool', '1.2.0', 'tool.bin'),
+          'tool',
+        ).status,
+      )
+          .to_be(401)
+    })
+
+    it('need the permission in a workflow', @{
+      bench.workflow(
+        'on: push\npermissions: { contents: read }\njobs:\n  build:\n${JOB}',
+      )
+
+      var runner = bench.runner()
+
+      tokens['job'] = bench.ask(runner).token
+      expect(
+        upload(
+          'job',
+          address('ada', 'tool', '1.0.0', 'tool.bin'),
+          'tool',
+        ).status,
+      )
+          .to_be(403)
+    })
+
+    it('delete files, versions and packages with their storage', @{
+      upload('ada', address('ada', 'engine', '1.0.0', 'a.txt'), 'a')
+      upload('ada', address('ada', 'engine', '1.0.0', 'b.txt'), 'b')
+      upload('ada', address('ada', 'engine', '2.0.0', 'a.txt'), 'c')
+
+      var keys = bench.conn
+          .find('package_files', nil, {
+            columns: ['key'],
+            order: ['id'],
+          })
+          .column('key')
+      var files = storage.open(bench.settings)
+
+      expect(keys.every(@(key) => files.exists(key))).to_be_truthy()
+
+      expect(
+        send(
+          'ada',
+          'DELETE',
+          address('ada', 'engine', '1.0.0', 'a.txt'),
+        ).status,
+      )
+          .to_be(204)
+      expect(files.exists(keys[0])).to_be_falsy()
+
+      var package = package_named(by.ada.actor, 'engine')
+
+      expect([package.versions, package.size]).to_equal([2, 2])
+
+      # The last file of a version takes the version with it.
+      send('ada', 'DELETE', address('ada', 'engine', '1.0.0', 'b.txt'))
+      package = package_named(by.ada.actor, 'engine')
+      expect(versions_of(package)).to_equal(['2.0.0'])
+      expect([package.versions, package.size]).to_equal([1, 1])
+
+      packages.delete(by.ada, package)
+      bench.work()
+      expect(bench.conn.count('packages')).to_be(0)
+      expect(bench.conn.count('package_files')).to_be(0)
+      expect(files.exists(keys[2])).to_be_falsy()
+      expect(bench.last_entry())
+          .to_equal([
+            'package.delete',
+            { package: 'engine', type: 'Generic' },
+          ])
+    })
+
+    it('can be deleted by administrators', @{
+      upload('ada', address('ada', 'engine', '1.0.0', 'a.txt'), 'a')
+
+      var package = package_named(by.ada.actor, 'engine')
+
+      expect(@{
+        packages.delete_any(by.ben, package.id)
+      }).to_raise(NotFound)
+
+      packages.delete_any(by.zoe, package.id)
+      expect(bench.conn.count('packages')).to_be(0)
+    })
+
+    it('go with the account that owns them', @{
+      var acme = organizations.create(by.ada, by.ada.actor, { name: 'acme' })
+
+      upload('ada', address('acme', 'engine', '1.0.0', 'a.txt'), 'a')
+      upload('ben', address('ben', 'engine', '1.0.0', 'a.txt'), 'b')
+
+      var keys = bench.conn
+          .find('package_files', nil, {
+            columns: ['key'],
+            order: ['id'],
+          })
+          .column('key')
+      var files = storage.open(bench.settings)
+
+      organizations.delete(by.ada, acme)
+      people.delete(by.ben, by.ben.actor)
+      bench.work()
+
+      expect(bench.conn.count('packages')).to_be(0)
+      expect(keys.some(@(key) => files.exists(key))).to_be_falsy()
+    })
+
+    it('delete old versions by their rules', @{
+      for number in [1, 2, 3, 4, 5] {
+        upload(
+          'ada',
+          address('ada', 'engine', '${number}.0', 'a.txt'),
+          'v${number}',
+        )
+      }
+
+      var package = package_named(by.ada.actor, 'engine')
+      var first = package_versions.find(by.zoe, package, '1.0')
+
+      package_versions.tag(by.ada, package, 'stable', first)
+      packages.edit(by.ada, package, {
+        cleanup: { keep: 2 },
+      })
+      bench.run_job('packages.clean_up')
+      expect(versions_of(package)).to_equal(['5.0', '4.0', '1.0'])
+
+      # Only versions older than a day, beyond the newest one.
+      upload('ada', address('ada', 'engine', '6.0', 'a.txt'), 'v6')
+      bench.conn.update(
+        'package_versions',
+        { created_at: db.now_ms() - 3 * 86400000 },
+        { version_key: '4.0' },
+      )
+      packages.edit(by.ada, package_named(by.ada.actor, 'engine'), {
+        cleanup: { keep: 1, days: 1 },
+      })
+      bench.run_job('packages.clean_up')
+      expect(versions_of(package)).to_equal(['6.0', '5.0', '1.0'])
+
+      expect(
+        problems_of(@{
+          packages.edit(by.ada, package, {
+            cleanup: { keep: 0, days: 5000 },
+          })
+        }),
+      ).to_equal({ keep: 'Keep between 1 and 10,000 versions.', days: 'Choose between 1 and 3,650 days.' })
+    })
+
+    it('are found by search', @{
+      upload('ada', address('ada', 'engine', '1.0.0', 'a.txt'), 'a')
+
+      var row = bench.conn.find_one('search_docs', { kind: 'package' })
+
+      expect(row.title).to_be('engine')
+      expect(row.body).to_contain('Generic')
+    })
+
+    it('send events to webhooks', @{
+      webhooks.create(by.ada, bench.engine, {
+        url: receiver.url + '/hook',
+        events: ['registry_package', 'package'],
+      })
+      bench.work()
+      receiver.clear()
+
+      upload('ada', address('ada', 'engine', '1.0.0', 'a.txt'), 'a')
+
+      var package = package_named(by.ada.actor, 'engine')
+
+      packages.link(by.ada, package, bench.engine)
+      upload('ada', address('ada', 'engine', '1.0.0', 'b.txt'), 'b')
+      upload('ada', address('ada', 'engine', '2.0.0', 'a.txt'), 'c')
+
+      var heard = receiver.received().map(@(request) {
+        var body = json.decode(request.body)
+
+        return [request.headers['x-gitango-event'], body.action]
+      })
+
+      expect(heard.sort())
+          .to_equal(
+            [
+              ['package', 'published'],
+              ['package', 'updated'],
+              ['registry_package', 'published'],
+              ['registry_package', 'updated'],
+            ].sort(),
+          )
+
+      var body = json.decode(
+        receiver.received().find(@(request) {
+          return request.headers['x-gitango-event'] == 'registry_package' and
+              json.decode(request.body).action == 'published'
+        }).body,
+      )
+      var shown = body.registry_package
+
+      expect([shown.name, shown.ecosystem, shown.package_type, shown.namespace])
+          .to_equal(['engine', 'generic', 'generic', 'ada'])
+      expect(shown.package_version.version).to_be('2.0.0')
+      expect(shown.package_version.package_files.map(@(found) => found.name))
+          .to_equal(['a.txt'])
+      expect(shown.package_version.package_files[0].download_url)
+          .to_end_with('/packages/generic/ada/engine/2.0.0/a.txt')
+      expect(shown.package_version.installation_command).to_contain('curl')
+      expect(shown.registry.type).to_be('generic')
+      expect([body.repository.full_name, body.sender.login])
+          .to_equal(['ada/engine', 'ada'])
+    })
+  })
+}

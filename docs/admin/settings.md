@@ -81,6 +81,13 @@ See [Git over SSH](ssh.md).
 | --- | --- | --- |
 | `uploads.max_size` | `26214400` | Maximum size of a file attached to an issue or comment, in bytes. Set to `0` for no limit. |
 
+## Packages
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| `packages.enabled` | `true` | Turn on the package registries for containers, npm, PyPI, Maven, Zuri and files. |
+| `packages.max_file_size` | `5368709120` | Maximum size of a file in a package, such as a layer of a container image, in bytes. Set to `0` for no limit. |
+
 ## Actions
 
 | Setting | Default | Description |

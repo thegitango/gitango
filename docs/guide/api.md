@@ -270,6 +270,9 @@ curl "https://git.example.com/api/v1/repos/ada/engine/releases/12/assets?name=en
 | `repo:read` | View and clone your private repositories and internal ones, read issues, watch repositories and manage your notifications |
 | `repo:write` | Push to repositories, change files, branches, issues and releases, open, review and merge pull requests, report status checks, write comments, and create new repositories |
 | `repo:admin` | Full access, including settings, rules, webhooks, collaborators, deploy keys and deletion |
+| `package:read` | Download and install packages that you can see |
+| `package:write` | Publish packages, and change their tags |
+| `package:admin` | Delete packages and versions, and change their settings and access |
 | `project:read` | View private projects, and manage your notifications about status updates |
 | `project:write` | Create, change and delete projects, add items and change their fields, and post status updates |
 | `snippet:read` | List your hidden snippets and stars, and manage your notifications about snippets |
