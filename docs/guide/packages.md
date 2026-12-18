@@ -173,3 +173,8 @@ jobs:
 
 The [API](api.md) lists packages and versions, and deletes them, at
 `/users/<name>/packages` and `/orgs/<name>/packages`, the same as on GitHub.
+
+Gitango adds what GitHub's API leaves out. A `PATCH` on a package changes its
+visibility, the repository it's linked to and its cleanup rules. Its
+`collaborators` and `teams` give people and teams a role. Server administrators
+can list and delete any package at `/admin/packages`.
