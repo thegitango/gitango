@@ -94,12 +94,21 @@ Run the tests with:
 zuri test
 ```
 
-Tests use SQLite by default. To also test against other databases, list your
-servers in `GITANGO_TEST_DATABASES`. Each test creates its own database and
-drops it when it's done.
+Tests use SQLite by default. To test other databases, list them in
+`GITANGO_TEST_DATABASES`: `sqlite`, and your servers. Each test creates its own
+database and drops it when it's done.
 
 ```sh
-export GITANGO_TEST_DATABASES="postgresql://user:password@localhost:5432,mysql://root:password@localhost:3306"
+export GITANGO_TEST_DATABASES="sqlite,postgresql://user:password@localhost:5432,mysql://root:password@localhost:3306"
+```
+
+The suite finishes sooner with one run for each database, side by side, and a few
+files at once in each:
+
+```sh
+GITANGO_TEST_DATABASES=sqlite zuri test --jobs 2 &
+GITANGO_TEST_DATABASES=postgresql://user:password@localhost:5432 zuri test --jobs 2 &
+wait
 ```
 
 The tests for jobs in containers run if Docker has the images `alpine:latest` and
