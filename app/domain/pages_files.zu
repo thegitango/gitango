@@ -1,0 +1,545 @@
+/**
+ * @module app.domain.pages_files
+ *
+ * Collects the files of a site, from a branch or from what a workflow has uploaded.
+ *
+ * The files are collected in a folder for temporary files, with their hashes as
+ * names, before the deployment moves them into the storage.
+ */
+
+import compress.tar { TarCorruptedError, TarReader }
+import compress.zip { ZipArchive, ZipCorruptedError }
+import hash
+import os
+
+import ..errors { Invalid }
+import ..git
+import ..git.store
+import ..git.trees
+import ..storage
+import ..words { file_size }
+import .code
+import .lfs
+
+# How much of a file is read at once, in bytes.
+var _PIECE = 1048576
+
+# Files up to this size are read together, and this is how much at once.
+var _SMALL = 1048576
+var _TOGETHER = 16777216
+
+# The most files that a site can have, and the longest path.
+var _MOST_FILES = 100000
+var _LONGEST_PATH = 1000
+
+# How many links can lead to each other.
+var _MOST_LINKS = 20
+
+# The archive inside an artifact from GitHub's `actions/upload-pages-artifact`.
+var _ARCHIVE = 'artifact.tar'
+
+# The types of files and links in a tar archive.
+var _TAR_FILES = [0, 7]
+var _TAR_LINKS = [1, 2]
+
+# How often the job says that it's still running, in seconds.
+var _SIGN_EVERY = 20
+
+/**
+ * The collected files.
+ */
+class Collection {
+
+  /**
+   * The `{ digest, size }` of each file by its path.
+   * @type dict
+   */
+  var files = {}
+
+  /**
+   * The size of all files, in bytes.
+   * @type number
+   */
+  var size = 0
+
+  var _folder
+  var _limit
+  var _renew
+  var _renewed_at
+
+  # The file that's being written.
+  var _path
+  var _target
+  var _hasher
+  var _length = 0
+
+  /**
+   * @param string folder: for the files. It's replaced if it exists.
+   * @param number limit: for the size of the site, or 0 without one
+   * @param function(0) renew: called every few seconds
+   */
+  @new(folder: string, limit: number, renew) {
+    self.files = {}
+    self._folder = folder
+    self._limit = limit
+    self._renew = renew
+    self._renewed_at = time()
+    self.remove()
+    os.create_dir(folder, 0c700, true)
+  }
+
+  /**
+   * Deletes the folder.
+   */
+  remove() {
+    self._close()
+
+    if os.dir_exists(self._folder) {
+      os.remove_dir(self._folder, true)
+    }
+  }
+
+  _close() {
+    if self._target != nil {
+      self._target.close()
+      self._target = nil
+    }
+  }
+
+  /**
+   * Where the content with this hash is.
+   *
+   * @param string digest
+   * @returns string
+   */
+  path_of(digest: string) {
+    return os.join_paths(self._folder, digest)
+  }
+
+  /**
+   * Starts a file.
+   *
+   * @param string path: on the site
+   * @throws Invalid if the site can't have it
+   */
+  start(path: string) {
+    var parts = path
+        .split('/')
+        .filter(@(part) => !part.is_empty() and part != '.')
+    var name = '/'.join(parts)
+
+    if name.is_empty() or parts.contains('..') or name.contains('\x00') {
+      raise Invalid("The file ${path} can't be a part of a site.")
+    }
+
+    if name.to_bytes().length() > _LONGEST_PATH {
+      raise Invalid('The path ${name[0, 100]}... is too long for a site.')
+    }
+
+    if self.files.length() >= _MOST_FILES and !self.files.contains(name) {
+      raise Invalid('A site can have up to ${_MOST_FILES} files.')
+    }
+
+    self._path = name
+    self._length = 0
+    self._hasher = hash.Hasher('sha256')
+    self._target = file(os.join_paths(self._folder, 'unfinished'), 'wb')
+    self._target.open()
+    self.sign()
+  }
+
+  /**
+   * Adds to the file that was started.
+   *
+   * @param bytes piece
+   * @throws Invalid if the site is too large
+   */
+  write(piece: bytes) {
+    self._length += piece.length()
+
+    if self._limit > 0 and self.size + self._length > self._limit {
+      raise Invalid(
+        'The site is larger than ${file_size(self._limit)}, the limit of this server.',
+      )
+    }
+
+    self._hasher.update(piece)
+    self._target.write(piece)
+    self.sign()
+  }
+
+  /**
+   * Finishes the file.
+   */
+  finish() {
+    var digest = self._hasher.digest()
+    var before = self.files.get(self._path, nil)
+
+    self._close()
+
+    var written = file(os.join_paths(self._folder, 'unfinished'))
+
+    if file(self.path_of(digest)).exists() {
+      written.delete()
+    } else {
+      written.rename(self.path_of(digest))
+    }
+
+    # The last of two files with the same path counts.
+    if before != nil {
+      self.size -= before.size
+    }
+
+    self.files[self._path] = { digest, size: self._length }
+    self.size += self._length
+  }
+
+  /**
+   * Adds a file that fits into memory.
+   *
+   * @param string path
+   * @param bytes content
+   */
+  add(path: string, content: bytes) {
+    self.start(path)
+    self.write(content)
+    self.finish()
+  }
+
+  /**
+   * Adds the content of a file on this machine.
+   *
+   * @param string path: on the site
+   * @param string source
+   */
+  add_file(path: string, source: string) {
+    var given = file(source, 'rb')
+
+    given.open()
+    self.start(path)
+
+    catch {
+      while true {
+        var piece = given.read(_PIECE)
+
+        if piece.is_empty() {
+          break
+        }
+
+        self.write(piece)
+      }
+    } as problem
+
+    given.close()
+
+    if problem != nil {
+      raise problem
+    }
+
+    self.finish()
+  }
+
+  /**
+   * Says that the job is still running, if it's time for that.
+   */
+  sign() {
+    if time() - self._renewed_at > _SIGN_EVERY {
+      var renew = self._renew
+
+      self._renewed_at = time()
+      renew()
+    }
+  }
+}
+
+# Whether a file of a branch is left out. Names that start with a dot are for
+# settings and tools, such as `.gitignore`.
+def _is_hidden(path) {
+  return path
+      .split('/')
+      .some(@(part) => part.starts_with('.') and part != '.well-known')
+}
+
+# The path that a link leads to, or `nil` if it leaves the folder.
+def _target_of(path, text) {
+  if text.starts_with('/') {
+    return nil
+  }
+
+  var parts = path.split('/')
+
+  parts.pop()
+
+  for part in text.split('/') {
+    if part == '..' {
+      if parts.is_empty() {
+        return nil
+      }
+
+      parts.pop()
+    } else if !part.is_empty() and part != '.' {
+      parts.append(part)
+    }
+  }
+
+  return '/'.join(parts)
+}
+
+# Replaces links by what they lead to. Returns `[path, entry]` for each file.
+def _resolved(folder, entries) {
+  var known = {}
+  var found = []
+  var waiting = []
+
+  for entry in entries {
+    known[entry.path] = entry
+
+    if _is_hidden(entry.path) {
+      continue
+    }
+
+    if entry.kind == 'file' {
+      found.append([entry.path, entry])
+    } else if entry.kind == 'link' {
+      waiting.append([entry.path, entry, 1])
+    }
+  }
+
+  while !waiting.is_empty() {
+    var next = waiting
+    var texts = git.objects(folder, next.map(@(each) => each[1].id))
+
+    waiting = []
+
+    for i, each in next {
+      var target = _target_of(each[1].path, texts[i].data.to_string())
+      var entry = target == nil ? nil : known.get(target, nil)
+      var below = target == nil or entry != nil
+          ? []
+          : entries.filter(
+              @(other) => target.is_empty() or
+                  other.path.starts_with('${target}/'),
+            )
+
+      if entry == nil and below.is_empty() {
+        raise Invalid(
+          "The link ${each[0]} leads to something that isn't a part of the site.",
+        )
+      }
+
+      if each[2] > _MOST_LINKS or found.length() > _MOST_FILES {
+        raise Invalid('The link ${each[0]} never ends.')
+      }
+
+      for other in entry == nil ? below : [entry] {
+        var path = entry == nil
+            ? each[0] +
+                  '/' +
+                  (target.is_empty()
+                      ? other.path
+                      : other.path[target.length() + 1,])
+            : each[0]
+
+        if _is_hidden(path) {
+          continue
+        }
+
+        if other.kind == 'file' {
+          found.append([path, other])
+        } else if other.kind == 'link' {
+          waiting.append([path, other, each[2] + 1])
+        }
+      }
+    }
+  }
+
+  return found
+}
+
+# Adds a file that's too large to be read at once.
+def _add_large(folder, path, entry, collection) {
+  var process = git.start(
+    ['cat-file', 'blob', entry.id],
+    { folder, max_buffer: _PIECE * 4 },
+  )
+
+  collection.start(path)
+
+  catch {
+    while true {
+      var piece = process.read_stdout(_PIECE)
+
+      if piece.is_empty() {
+        break
+      }
+
+      collection.write(piece)
+    }
+  } as problem
+
+  if problem != nil {
+    process.kill()
+    process.wait()
+
+    raise problem
+  }
+
+  if process.wait() != 0 {
+    raise Error("Git couldn't read ${entry.id}.")
+  }
+
+  collection.finish()
+}
+
+/**
+ * Collects the files of a branch. Files in Git LFS have their real content.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param dict place: `commit_id` and `folder`
+ * @param Collection collection
+ * @throws Invalid
+ */
+def from_branch(context, repository, place: dict, collection) {
+  var folder = store.path_of(context.config, repository.id)
+  var files = storage.open(context.config)
+  var root = place.commit_id
+
+  if !place.folder.is_empty() {
+    var entry = trees.find(folder, place.commit_id, place.folder)
+
+    if entry == nil or !entry.is_folder() {
+      raise Invalid(
+        "The folder ${place.folder} doesn't exist any more. Choose another one in the settings of the site.",
+      )
+    }
+
+    root = entry.id
+  }
+
+  var batch = []
+  var size = 0
+  var add_batch = @() {
+    var found = git.objects(folder, batch.map(@(each) => each[1].id))
+
+    for i, each in batch {
+      var data = found[i].data
+      var object = code.pointer_in(data)
+
+      if object == nil {
+        collection.add(each[0], data)
+
+        continue
+      }
+
+      if lfs.find(context, repository, object.oid) == nil {
+        raise Invalid(
+          "The file ${each[0]} is in Git LFS, but its content was never uploaded.",
+        )
+      }
+
+      collection.add_file(each[0], files.path_of(lfs.key_of(object.oid)))
+    }
+
+    batch = []
+    size = 0
+  }
+
+  for each in _resolved(folder, trees.files(folder, root)) {
+    var entry = each[1]
+
+    if entry.size > _SMALL {
+      _add_large(folder, each[0], entry, collection)
+
+      continue
+    }
+
+    batch.append(each)
+    size += entry.size
+
+    if size >= _TOGETHER {
+      add_batch()
+    }
+  }
+
+  add_batch()
+}
+
+def _refuse_link(path) {
+  raise Invalid(
+    "The artifact has the link ${path}. A site can only have files, so upload what it leads to.",
+  )
+}
+
+# Reads the archive that GitHub's action puts into the artifact.
+def _from_tar(item, collection) {
+  var is_open = false
+  var reader = TarReader({
+    on_entry: @(header) {
+      if _TAR_LINKS.contains(header.typeflag) {
+        _refuse_link(header.filename)
+      }
+
+      is_open = _TAR_FILES.contains(header.typeflag)
+
+      if is_open {
+        collection.start(header.filename)
+      }
+    },
+    on_data: @(piece) {
+      if is_open {
+        collection.write(piece)
+      }
+    },
+    on_end: @(_header) {
+      if is_open {
+        collection.finish()
+      }
+    },
+  })
+
+  item.each(@(piece) {
+    reader.feed(piece)
+  })
+  reader.close()
+}
+
+/**
+ * Collects the files of an artifact.
+ *
+ * @param string path: of the ZIP file
+ * @param Collection collection
+ * @throws Invalid
+ */
+def from_artifact(path: string, collection) {
+  catch {
+    var items = ZipArchive(path).entries().files
+
+    if items.length() == 1 and items[0].path == _ARCHIVE {
+      _from_tar(items[0], collection)
+    } else {
+      for item in items {
+        if item.is_link {
+          _refuse_link(item.path)
+        }
+
+        collection.start(item.path)
+        item.each(@(piece) {
+          collection.write(piece)
+        })
+        collection.finish()
+      }
+    }
+  } as problem
+
+  if problem == nil {
+    return
+  }
+
+  if instance_of(problem, ZipCorruptedError) or
+      instance_of(problem, TarCorruptedError) {
+    raise Invalid("The artifact can't be read: ${problem.message}")
+  }
+
+  raise problem
+}

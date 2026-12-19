@@ -1,0 +1,617 @@
+import compress.zip
+import os
+import test { * }
+
+import ..app.db
+import ..app.domain.artifacts
+import ..app.domain.deployments
+import ..app.domain.environments
+import ..app.domain.pages_deploys
+import ..app.domain.pages_places
+import ..app.domain.pages_sites
+import ..app.domain.repositories
+import ..app.errors { Conflict, NotFound }
+import ..app.models { Deployment }
+import ..app.storage
+import ._support.actions { JOB, Workbench }
+import ._support.databases { label, servers }
+import ._support.people { problems_of }
+
+var _DOMAIN = 'example-pages.test'
+
+for each in servers() {
+  var server = each
+
+  describe('Pages on ${label(server)}', @{
+    var bench = nil
+    var by = nil
+
+    before_all(@{
+      bench = Workbench(server)
+      bench.settings.values['pages.domain'] = _DOMAIN
+      bench.settings.values['pages.keep_deploys'] = 2
+    })
+
+    after_all(@{
+      bench.close()
+    })
+
+    before_each(@{
+      bench.reset()
+      bench.settings.values['pages.max_size'] = 1048576
+      by = bench.by
+      bench.commit('ada', 'main', {
+        'index.html': '<h1>Hello</h1>',
+        'docs/index.html': '<h1>Docs</h1>',
+        'docs/guide/start.html': '<h1>Start</h1>',
+        'docs/.secret': 'hidden',
+        'docs/.well-known/security.txt': 'Contact: ada@example.com',
+      })
+    })
+
+    def create(given) {
+      var made = pages_sites.create(
+        by.ada,
+        bench.engine,
+        given == nil ? { source: 'branch' } : given,
+      )
+
+      bench.work()
+
+      return pages_sites.of(by.ada, bench.engine)
+    }
+
+    def fresh() {
+      return pages_sites.of(by.ada, bench.engine)
+    }
+
+    def latest() {
+      return pages_deploys.latest(by.ada, fresh())
+    }
+
+    # The paths of the live files, sorted.
+    def paths() {
+      return bench.conn
+          .find(
+            'pages_files',
+            { deploy_id: fresh().live_id },
+            {
+              columns: ['path'],
+            },
+          )
+          .column('path')
+          .sort()
+    }
+
+    # The content that visitors get for a path.
+    def content(path) {
+      var found = pages_deploys.file_at(by.ada, fresh().live_id, [path])
+
+      return found == nil
+          ? nil
+          : file(
+              storage
+                  .open(bench.settings)
+                  .path_of(pages_sites.key_of(fresh(), found.blob.digest)),
+            )
+                .read()
+    }
+
+    # How many files of a site are in the storage.
+    def stored(label) {
+      var count = 0
+      var look = nil
+
+      look = @(folder) {
+        for name in os.dir_exists(folder) ? os.read_dir(folder) : [] {
+          if name == '.' or name == '..' {
+            continue
+          }
+
+          var path = os.join_paths(folder, name)
+
+          if os.dir_exists(path) {
+            look(path)
+          } else {
+            count++
+          }
+        }
+      }
+
+      look(bench.settings.path('storage', 'pages', label))
+
+      return count
+    }
+
+    it('deploy the files of a branch right away', @{
+      var site = create()
+      var deploy = latest()
+
+      expect([site.source, site.branch, site.folder])
+          .to_equal(['branch', 'main', ''])
+      expect([deploy.state, deploy.problem, deploy.creator.name, deploy.ref])
+          .to_equal(['done', nil, 'ada', 'main'])
+      expect(deploy.commit_id).to_be(bench.tip('main'))
+      expect(site.live_id).to_be(deploy.id)
+      expect(paths()).to_equal([
+        'README.md',
+        'docs/.well-known/security.txt',
+        'docs/guide/start.html',
+        'docs/index.html',
+        'index.html',
+      ])
+      expect(content('index.html')).to_be('<h1>Hello</h1>')
+      expect(deploy.files).to_be(5)
+      expect(deploy.size).to_be_greater_than(50)
+    })
+
+    it('can use a folder', @{
+      create({ source: 'branch', branch: 'main', folder: '/docs/' })
+      expect(fresh().folder).to_be('docs')
+      expect(
+        paths(),
+      ).to_equal(['.well-known/security.txt', 'guide/start.html', 'index.html'])
+    })
+
+    it('are deployed again after a push to the branch', @{
+      create()
+
+      var first = latest().id
+
+      bench.commit('ben', 'other', { 'index.html': 'No' })
+      expect(latest().id).to_be(first)
+
+      bench.commit('ben', 'main', { 'index.html': 'New', 'README.md': nil })
+      expect([latest().state, latest().creator.name]).to_equal(['done', 'ben'])
+      expect(content('index.html')).to_be('New')
+      expect(content('README.md')).to_be_nil()
+    })
+
+    it('store each content once', @{
+      bench.commit('ada', 'main', {
+        'copy.html': '<h1>Hello</h1>',
+        'big.css': 'a { color: red }\n' * 200,
+      })
+      create()
+
+      # Seven files with six contents, and the compressed version of one.
+      expect(paths().length()).to_be(7)
+      expect(stored(fresh().label)).to_be(7)
+    })
+
+    it('have an environment with the state of the deployment', @{
+      create()
+
+      var found = bench.conn.model(Deployment).find_by({
+        id: latest().deployment_id,
+      })
+
+      expect([found.environment, found.state, found.url, found.is_production])
+          .to_equal([
+            'tango-pages',
+            'success',
+            'https://ada.${_DOMAIN}/engine/',
+            true,
+          ])
+      bench.commit('ada', 'main', { 'index.html': 'New' })
+      expect(deployments.active(by.ada, bench.engine).map(@(each) => each.id))
+          .to_equal([latest().deployment_id])
+    })
+
+    it('say what went wrong', @{
+      create({ source: 'branch', folder: 'docs' })
+
+      var live = fresh().live_id
+
+      bench.commit('ada', 'main', {
+        'docs/index.html': nil,
+        'docs/guide/start.html': nil,
+        'docs/.secret': nil,
+        'docs/.well-known/security.txt': nil,
+      })
+      expect([latest().state, fresh().live_id]).to_equal(['failed', live])
+      expect(latest().problem).to_contain('docs')
+      expect(
+        bench.conn.model(Deployment).find_by({
+          id: latest().deployment_id,
+        }).state,
+      )
+          .to_be('failure')
+      expect(content('index.html')).to_be('<h1>Docs</h1>')
+    })
+
+    it('can be as large as the server allows', @{
+      bench.settings.values['pages.max_size'] = 1000
+      bench.commit('ada', 'main', { 'large.txt': 'x' * 2000 })
+      create()
+      expect([latest().state, fresh().is_live()]).to_equal(['failed', false])
+      expect(latest().problem).to_contain('larger than 1000 bytes')
+      expect(stored(fresh().label)).to_be(0)
+    })
+
+    it('cancel what waits when something newer comes', @{
+      var site = create()
+      var first = pages_deploys.again(by.ada, bench.engine, site)
+      var second = pages_deploys.again(by.ada, bench.engine, site)
+
+      bench.work()
+      expect(
+        [
+          first,
+          second,
+        ].map(@(deploy) => pages_deploys.find(by.ada, site, deploy.id).state),
+      )
+          .to_equal(['cancelled', 'done'])
+      expect(pages_deploys.find(by.ada, site, first.id).problem)
+          .to_contain('newer')
+    })
+
+    it('can be cancelled before they are done', @{
+      var site = create()
+      var live = site.live_id
+      var deploy = pages_deploys.again(by.ada, bench.engine, site)
+
+      pages_deploys.cancel(by.ada, bench.engine, deploy)
+      bench.work()
+      expect([latest().state, latest().problem, fresh().live_id])
+          .to_equal(['cancelled', nil, live])
+    })
+
+    it('need a branch and a folder that exist', @{
+      expect(
+        problems_of(@{
+          create({ source: 'branch', branch: 'nothing' })
+        }),
+      ).to_equal({ branch: 'Choose a branch of this repository.' })
+
+      for folder in ['nothing', 'index.html', '../docs', 'docs//guide'] {
+        expect(
+          problems_of(@{
+            create({ source: 'branch', folder })
+          }).keys(),
+        ).to_equal(['folder'])
+      }
+
+      expect(
+        problems_of(@{
+          create({ source: 'ftp' })
+        }).keys(),
+      ).to_equal(['source'])
+      expect(fresh()).to_be_nil()
+    })
+
+    it('are only changed by people who maintain the repository', @{
+      var site = create()
+
+      for name in ['ben', 'cy', 'dee', 'visitor'] {
+        expect(@{
+          pages_sites.edit(by[name], bench.engine, site, { folder: 'docs' })
+        }).to_raise()
+        expect(@{
+          pages_deploys.again(by[name], bench.engine, site)
+        }).to_raise()
+        expect(@{
+          pages_sites.remove(by[name], bench.engine, site)
+        }).to_raise()
+      }
+
+      repositories.set_archived(by.ada, bench.engine, true)
+      expect(@{
+        pages_sites.unpublish(by.ada, bench.engine, site)
+      }).to_raise_instance_of(Conflict)
+    })
+
+    it('exist only once per repository and only with a domain', @{
+      create()
+      expect(@{
+        create()
+      }).to_raise_instance_of(Conflict)
+
+      bench.settings.values['pages.domain'] = nil
+      expect(fresh()).to_be_nil()
+
+      catch {
+        pages_sites.create(by.ada, bench.engine, { source: 'branch' })
+      } as problem
+
+      bench.settings.values['pages.domain'] = _DOMAIN
+      expect(instance_of(problem, Conflict)).to_be_true()
+      expect(problem.message).to_contain('pages.domain')
+    })
+
+    it('are below the address of the owner', @{
+      var site = create()
+
+      expect(pages_sites.address_of(by.ada, site, bench.engine))
+          .to_be('https://ada.${_DOMAIN}/engine/')
+      pages_sites.edit(by.ada, bench.engine, site, { is_root: true })
+      expect(pages_sites.address_of(by.ada, fresh(), bench.engine))
+          .to_be('https://ada.${_DOMAIN}/')
+
+      var other = repositories.create(by.ada, {
+        name: 'tools',
+        visibility: 'public',
+        readme: true,
+      })
+
+      bench.work()
+
+      var second = pages_sites.create(by.ada, other, { source: 'branch' })
+
+      expect(@{
+        pages_sites.edit(by.ada, other, second, { is_root: true })
+      }).to_raise_instance_of(Conflict)
+      pages_sites.edit(by.ada, bench.engine, fresh(), { is_root: false })
+      pages_sites.edit(by.ada, other, second, { is_root: true })
+      expect(pages_sites.root_of(by.ada, by.ada.actor.id).repository_id)
+          .to_be(other.id)
+    })
+
+    it('have the address of the owner with the right name', @{
+      var home = repositories.create(by.ada, {
+        name: 'Ada.${_DOMAIN}',
+        visibility: 'public',
+        readme: true,
+      })
+
+      bench.work()
+
+      var site = pages_sites.create(by.ada, home, { source: 'branch' })
+
+      expect(site.root_of).to_be(by.ada.actor.id)
+    })
+
+    it('are found by host and path', @{
+      var site = create()
+      var place = @(host, path) {
+        var found = pages_places.find(by.visitor, host, path)
+
+        return found == nil ? nil : [found.kind, found.path]
+      }
+
+      expect(place('ada.${_DOMAIN}', '/engine/docs/'))
+          .to_equal(['site', 'docs/'])
+      expect(place('ADA.${_DOMAIN.upper()}.', '/engine/'))
+          .to_equal(['site', ''])
+      expect(place('ada.${_DOMAIN}', '/engine')[0]).to_be('moved')
+      expect(place('ada.${_DOMAIN}', '/')[0]).to_be('missing')
+      expect(place('ada.${_DOMAIN}', '/tools/')[0]).to_be('missing')
+      expect(place('nobody.${_DOMAIN}', '/')[0]).to_be('missing')
+      expect(place('a.ada.${_DOMAIN}', '/engine/')[0]).to_be('missing')
+      expect(place(_DOMAIN, '/')[0]).to_be('home')
+      expect(place('${site.label}.${_DOMAIN}', '/docs/'))
+          .to_equal(['moved', 'docs/'])
+
+      for host in ['git.example.com', 'localhost', '127.0.0.1', 'x.test'] {
+        expect(place(host, '/')).to_be_nil()
+      }
+    })
+
+    it('of other repositories are for people who can see those', @{
+      repositories.set_visibility(by.ada, bench.engine, 'private')
+
+      var site = create()
+
+      expect(pages_sites.is_open(site, bench.engine)).to_be_false()
+      expect(pages_sites.address_of(by.ada, site, bench.engine))
+          .to_be('https://${site.label}.${_DOMAIN}/')
+      expect(site.label).to_match('/^[a-z0-9]{6}--[a-z0-9]{6}$/')
+      expect(pages_places.find(by.visitor, 'ada.${_DOMAIN}', '/engine/').kind)
+          .to_be('missing')
+      expect(
+        pages_places.find(by.visitor, '${site.label}.${_DOMAIN}', '/').kind,
+      ).to_be('site')
+
+      pages_sites.edit(by.ada, bench.engine, site, { is_public: true })
+      expect(pages_sites.address_of(by.ada, fresh(), bench.engine))
+          .to_be('https://ada.${_DOMAIN}/engine/')
+      expect(bench.last_entry())
+          .to_equal([
+            'pages.visibility',
+            { repository: 'ada/engine', people: 'everyone' },
+          ])
+    })
+
+    it('are hidden again when a public repository becomes private', @{
+      create()
+      repositories.set_visibility(by.ada, bench.engine, 'private')
+      expect(pages_sites.is_open(fresh(), bench.engine)).to_be_false()
+    })
+
+    it('can go back to an earlier deployment', @{
+      create()
+
+      var first = latest()
+
+      bench.commit('ada', 'main', { 'index.html': 'Two' })
+
+      var second = latest()
+
+      pages_deploys.restore(by.ada, bench.engine, fresh(), first)
+      expect([fresh().live_id, content('index.html')])
+          .to_equal([first.id, '<h1>Hello</h1>'])
+      expect(deployments.active(by.ada, bench.engine).map(@(each) => each.id))
+          .to_equal([first.deployment_id])
+      expect(bench.last_entry()[0]).to_be('pages.restore')
+
+      # The next one counts again.
+      bench.commit('ada', 'main', { 'index.html': 'Three' })
+      expect(content('index.html')).to_be('Three')
+      expect(pages_deploys.find(by.ada, fresh(), second.id).is_kept)
+          .to_be_true()
+    })
+
+    it('keep a few earlier deployments', @{
+      create()
+
+      var first = latest()
+
+      for name in ['Two', 'Three', 'Four'] {
+        bench.commit('ada', 'main', { 'index.html': name })
+      }
+
+      expect(
+        pages_deploys
+            .listed(by.ada, fresh(), 1, 10)
+            .records
+            .map(@(deploy) => deploy.is_kept),
+      )
+          .to_equal([true, true, true, false])
+      expect(@{
+        pages_deploys.restore(by.ada, bench.engine, fresh(), first)
+      }).to_raise_instance_of(Conflict)
+
+      # Four contents of the other files, and three of the start page.
+      expect(stored(fresh().label)).to_be(7)
+    })
+
+    it('can go offline until the next deployment', @{
+      create()
+      pages_sites.unpublish(by.ada, bench.engine, fresh())
+      expect(fresh().is_live()).to_be_false()
+      expect(deployments.active(by.ada, bench.engine)).to_be_empty()
+      expect(pages_places.find(by.visitor, 'ada.${_DOMAIN}', '/engine/').kind)
+          .to_be('missing')
+      pages_deploys.again(by.ada, bench.engine, fresh())
+      bench.work()
+      expect(fresh().is_live()).to_be_true()
+    })
+
+    it('are deleted with their files', @{
+      var site = create()
+      expect(stored(site.label)).to_be_greater_than(0)
+      pages_sites.remove(by.ada, bench.engine, site)
+      bench.work()
+      expect(fresh()).to_be_nil()
+
+      for table in ['pages_deploys', 'pages_blobs', 'pages_files'] {
+        expect([table, bench.conn.count(table)]).to_equal([table, 0])
+      }
+
+      expect(stored(site.label)).to_be(0)
+    })
+
+    it('give up the address of an owner who loses the repository', @{
+      var site = create()
+
+      pages_sites.edit(by.ada, bench.engine, site, { is_root: true })
+      db.write(bench.conn, @(conn) {
+        repositories.change_owner(conn, bench.engine, by.ben.actor)
+      })
+      expect(fresh().root_of).to_be_nil()
+    })
+
+    # Uploads an artifact with a ZIP file.
+    def upload(name, files, job) {
+      var made = artifacts.reserve(by.visitor, bench.engine, job, {
+        name,
+        replaces: true,
+      })
+      var path = storage.open(bench.settings).scratch_path()
+      var archive = zip.ZipArchive(path)
+
+      for name, text in files {
+        archive.create_file(name, text)
+      }
+
+      archive.save()
+      artifacts.finish(by.visitor, made, {
+        path,
+        size: file(path).stats().size,
+        sha256: 'a' * 64,
+      })
+
+      return made
+    }
+
+    describe('from a workflow', @{
+      var job = nil
+
+      before_each(@{
+        create({ source: 'workflow' })
+        bench.workflow('on: push\njobs:\n  build:\n${JOB}')
+        bench.start('build')
+        job = bench.job('build')
+      })
+
+      it('show what it has uploaded', @{
+        upload('tango-pages', { 'index.html': 'Built', 'a/b.txt': 'b' }, job)
+
+        var deploy = pages_deploys.from_workflow(by.visitor, bench.engine, {
+          job,
+        })
+
+        expect(deploy.state).to_be('queued')
+        bench.work()
+        deploy = latest()
+        expect([deploy.state, deploy.source, deploy.creator.name, deploy.ref])
+            .to_equal(['done', 'workflow', 'ada', 'main'])
+        expect(deploy.run.number).to_be(1)
+        expect(paths()).to_equal(['a/b.txt', 'index.html'])
+        expect(content('index.html')).to_be('Built')
+      })
+
+      it('find the artifact by its name or ID', @{
+        var made = upload('github-pages', { 'index.html': 'One' }, job)
+
+        pages_deploys.from_workflow(by.visitor, bench.engine, { job })
+        bench.work()
+        expect(content('index.html')).to_be('One')
+
+        upload('preview', { 'index.html': 'Two' }, job)
+        pages_deploys.from_workflow(by.visitor, bench.engine, {
+          job,
+          artifact: 'preview',
+        })
+        bench.work()
+        expect(content('index.html')).to_be('Two')
+
+        pages_deploys.from_workflow(by.ada, bench.engine, { artifact: made.id })
+        bench.work()
+        expect(content('index.html')).to_be('One')
+
+        expect(@{
+          pages_deploys.from_workflow(by.visitor, bench.engine, {
+            job,
+            artifact: 'nothing',
+          })
+        }).to_raise_instance_of(NotFound)
+      })
+
+      it('do not change with a push', @{
+        var before = pages_deploys.listed(by.ada, fresh(), 1, 10).total
+
+        bench.commit('ada', 'main', { 'index.html': 'New' })
+        expect(pages_deploys.listed(by.ada, fresh(), 1, 10).total).to_be(before)
+        expect(@{
+          pages_deploys.again(by.ada, bench.engine, fresh())
+        }).to_raise_instance_of(Conflict)
+      })
+
+      it('refuse files that lead outside', @{
+        upload('tango-pages', { 'index.html': 'x', '../up.html': 'y' }, job)
+        pages_deploys.from_workflow(by.visitor, bench.engine, { job })
+        bench.work()
+        expect(latest().state).to_be('failed')
+      })
+
+      it('are not deployed by workflows if a branch is the source', @{
+        pages_sites.edit(by.ada, bench.engine, fresh(), { source: 'branch' })
+        bench.work()
+        upload('tango-pages', { 'index.html': 'x' }, job)
+        expect(@{
+          pages_deploys.from_workflow(by.visitor, bench.engine, { job })
+        }).to_raise_instance_of(Conflict)
+      })
+
+      it('have an environment for the default branch', @{
+        expect(
+          environments
+              .of(by.ada, bench.engine)
+              .map(@(environment) => [environment.name, environment.refs]),
+        )
+            .to_contain(['tango-pages', 'selected'])
+      })
+    })
+  })
+}

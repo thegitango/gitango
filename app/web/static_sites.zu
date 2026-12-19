@@ -1,0 +1,511 @@
+/**
+ * @module app.web.static_sites
+ *
+ * Answers requests for the sites of Pages, which have hosts of their own. They never
+ * reach the routes, cookies and policies of Gitango.
+ */
+
+import http.files { etag_matches, parse_range }
+import http.negotiate
+import http.util
+
+import ..domain.context { Context }
+import ..domain.pages_deploys
+import ..domain.pages_domains
+import ..domain.pages_passes
+import ..domain.pages_places
+import ..domain.pages_sites
+import ..domain.repositories
+import ..domain.site_types
+import ..errors { NotFound }
+import ..models { PagesSite }
+import ..secrets
+import ..storage
+import .client
+import .visit { safe_path }
+
+# Where people sign in to a site that isn't for everyone, on Gitango and on the site.
+# Files of a site can't start with a dot, so this hides none of them.
+var _HERE = '/pages/sign-in'
+var _THERE = '.tango/sign-in'
+
+# The cookies of these sites.
+var _PASS = 'tango-pages'
+var _SECRET = 'tango-pages-secret'
+
+# How long the secret of a sign in is kept, in seconds.
+var _SECRET_FOR = 900
+
+# How long browsers and caches can keep a public file, in seconds.
+var _KEPT_FOR = 600
+
+# How long browsers remember to use HTTPS, in seconds.
+var _HTTPS_MEMORY = 31536000
+
+# The page for an address without a file.
+var _MISSING = '404.html'
+
+/**
+ * Adds the middleware. It comes before the one of Gitango itself.
+ *
+ * @param HttpServer server
+ * @param Site site
+ */
+def prepare(server, site) {
+  if !pages_sites.is_on(site.config) {
+    return
+  }
+
+  server.use(@(request, response, next) {
+    if !_answer(site, request, response) {
+      next()
+    }
+  })
+}
+
+/**
+ * Registers the page of Gitango where people sign in to a site.
+ *
+ * @param HttpServer server
+ * @param Site site
+ */
+def register(server, site) {
+  server.get(_HERE, site.page(_give_ticket))
+}
+
+# Answers a request for a site. Returns `false` if it's for Gitango.
+def _answer(site, request, response) {
+  var host = request.host()
+
+  if host == nil {
+    return false
+  }
+
+  var place = nil
+
+  request.context['started'] = time()
+  site.request = request
+
+  catch {
+    var context = Context(
+      site.connection(),
+      site.config,
+      nil,
+      site.address_of(request),
+    )
+
+    place = pages_places.find(context, host, request.path)
+
+    if place != nil {
+      _Answer(site, context, request, response, host.lower()).give(place)
+    }
+  } as problem
+
+  site.release()
+
+  if place == nil and
+      (problem == nil or
+          !host.lower().ends_with(site.config.get('pages.domain'))) {
+    return false
+  }
+
+  var id = util.random_token(9)
+
+  request.context['id'] = id
+
+  if problem != nil {
+    site.log.error(
+      '${request.method} ${host}${request.path} failed: ${problem.message}',
+      { id, trace: problem.stacktrace },
+    )
+    _show_problem(
+      site,
+      response,
+      500,
+      'Something went wrong',
+      "We've logged the error. Try again in a moment.",
+    )
+  }
+
+  _dress(site, response, id, host)
+  site.note(request, response, 'site ${host}')
+
+  return true
+}
+
+def _dress(site, response, id, host) {
+  var headers = response.headers
+
+  headers.set('Server', 'Gitango')
+  headers.set('X-Request-Id', id)
+  headers.set('X-Content-Type-Options', 'nosniff')
+
+  # The owner of another domain can want to use it without HTTPS later.
+  if site.config.is_https() and
+      host.lower().ends_with(site.config.get('pages.domain')) {
+    headers.set('Strict-Transport-Security', 'max-age=${_HTTPS_MEMORY}')
+  }
+}
+
+# A small page that needs nothing else.
+def _show_problem(site, response, status, title, message, link) {
+  response.headers.remove('Content-Encoding')
+  response.headers.set('Cache-Control', 'no-cache')
+  response.html(
+    site.render('sites/problem.html', { status, title, message, link }),
+    status,
+  )
+}
+
+# The name of a cookie. With the prefix, browsers only accept it from this exact host
+# over HTTPS.
+def _cookie_name(config, name) {
+  return config.is_https() ? '__Host-${name}' : name
+}
+
+/**
+ * The answer to one request.
+ */
+class _Answer {
+  var _site
+  var _context
+  var _request
+  var _response
+  var _host
+
+  @new(_site, _context, _request, _response, _host) {
+    self._site = _site
+    self._context = _context
+    self._request = _request
+    self._response = _response
+    self._host = _host
+  }
+
+  give(place) {
+    if !['GET', 'HEAD'].contains(self._request.method) {
+      self._response.headers.set('Allow', 'GET, HEAD')
+      self._refuse(
+        405,
+        'Method not allowed',
+        'This site only has files to read.',
+      )
+
+      return
+    }
+
+    using place.kind {
+      when 'home' {
+        self._response.redirect(self._site.config.url('/'), 302)
+      }
+      when 'missing' {
+        self._refuse_missing()
+      }
+      when 'moved' {
+        self._move(place.address + client.encoded_path(place.path))
+      }
+      when 'site' {
+        if pages_sites.is_open(place.site, place.repository) or
+            self._is_let_in(place) {
+          self._show(place)
+        }
+      }
+    }
+  }
+
+  _refuse(status, title, message, link) {
+    _show_problem(self._site, self._response, status, title, message, link)
+  }
+
+  _refuse_missing() {
+    self._refuse(
+      404,
+      'Nothing here yet',
+      "There's no site at this address, or it has no content.",
+    )
+  }
+
+  # Sends the browser to another address, with the same query.
+  _move(address) {
+    var query = self._request.query_string
+
+    self._response.redirect(
+      address + (query.is_empty() ? '' : '?${query}'),
+      301,
+    )
+    self._response.headers.set('Cache-Control', 'public, max-age=${_KEPT_FOR}')
+  }
+
+  _set_cookie(name, value, age) {
+    self._response.set_cookie(_cookie_name(self._site.config, name), value, {
+      path: '/',
+      max_age: age,
+      secure: self._site.config.is_https(),
+    })
+  }
+
+  # Whether someone can see a site that isn't for everyone. If not, this answers the
+  # request.
+  _is_let_in(place) {
+    self._response.headers.set('Cache-Control', 'private, no-cache')
+    self._response.headers.add('Vary', 'Cookie')
+
+    var request = self._request
+    var pass = request.cookie(_cookie_name(self._site.config, _PASS))
+    var secret = request.cookie(_cookie_name(self._site.config, _SECRET))
+
+    if place.path == _THERE {
+      self._finish_sign_in(place, secret)
+
+      return false
+    }
+
+    if pass != nil and
+        pages_passes.is_valid(
+          self._context,
+          place.site,
+          place.repository,
+          pass,
+        ) {
+      return true
+    }
+
+    if !client.wants_page(request) {
+      self._refuse(
+        401,
+        'Sign in required',
+        'Only people with access to the repository can see this site.',
+      )
+
+      return false
+    }
+
+    # Two tabs can sign in at the same time.
+    if secret == nil {
+      secret = secrets.token()
+      self._set_cookie(_SECRET, secret, _SECRET_FOR)
+    }
+
+    var query = request.query_string
+    var back = '/${client.encoded_path(place.path)}' +
+        (query.is_empty() ? '' : '?${query}')
+
+    self._response.redirect(
+      self._site.config.url(_HERE) +
+          '?site=${place.site.label}&host=${self._host}' +
+          '&mark=${pages_passes.mark_of(secret)}' +
+          '&next=${client.encoded(back)}',
+      302,
+    )
+    self._response.headers.set('Cache-Control', 'no-store')
+
+    return false
+  }
+
+  # Exchanges the ticket that the browser has brought from Gitango.
+  _finish_sign_in(place, secret) {
+    var home = self._site.config.url_at(self._host)
+    var pass = secret == nil
+        ? nil
+        : pages_passes.pass(
+            self._context,
+            place.site,
+            self._request.query_param('ticket', ''),
+            secret,
+          )
+
+    self._response.headers.set('Cache-Control', 'no-store')
+    self._response.headers.set('Referrer-Policy', 'no-referrer')
+
+    if pass == nil {
+      self._refuse(
+        403,
+        "Signing in didn't work",
+        'This can happen if it took too long, or if the browser refuses cookies for this site.',
+        { url: home + '/', title: 'Try again' },
+      )
+
+      return
+    }
+
+    self._set_cookie(_PASS, pass, nil)
+    self._set_cookie(_SECRET, '', 0)
+    self._response.redirect(
+      home + safe_path(self._request.query_param('next', '/')),
+      303,
+    )
+  }
+
+  # Finds the file for a path and sends it.
+  _show(place) {
+    var site = place.site
+    var path = place.path
+
+    if !site.is_live() {
+      self._refuse_missing()
+
+      return
+    }
+
+    var is_folder = path.is_empty() or path.ends_with('/')
+    var file = pages_deploys.file_at(
+      self._context,
+      site.live_id,
+      is_folder
+          ? ['${path}index.html', '${path}index.htm']
+          : [path, '${path}.html', '${path}/index.html'],
+    )
+
+    # Relative links in a folder need the slash at the end.
+    if file != nil and !is_folder and file.path == '${path}/index.html' {
+      var base = self._request.path
+
+      self._move(
+        self._site.config.url_at(self._host) + client.encoded_path(base) + '/',
+      )
+
+      return
+    }
+
+    if file != nil {
+      self._send(place, file, 200)
+
+      return
+    }
+
+    file = pages_deploys.file_at(self._context, site.live_id, [_MISSING])
+
+    if file == nil {
+      self._refuse(
+        404,
+        'Page not found',
+        "The site doesn't have a file at this address.",
+        { url: place.address, title: 'Go to the start page' },
+      )
+    } else {
+      self._send(place, file, 404)
+    }
+  }
+
+  # Sends a file, or only a part of it, or nothing if the browser has it already.
+  _send(place, file, status) {
+    var headers = self._response.headers
+    var blob = file.blob
+    var files = storage.open(self._site.config)
+    var key = pages_sites.key_of(place.site, blob.digest)
+    var mark = '"${blob.digest}"'
+    var size = blob.size
+
+    if pages_sites.is_open(place.site, place.repository) {
+      headers.set(
+        'Cache-Control',
+        status == 200 ? 'public, max-age=${_KEPT_FOR}' : 'no-cache',
+      )
+      headers.set('Access-Control-Allow-Origin', '*')
+    }
+
+    headers.set('Content-Type', site_types.of(file.path))
+
+    var range = self._request.header('range', nil)
+
+    if site_types.is_compressible(file.path, size) {
+      headers.add('Vary', 'Accept-Encoding')
+
+      # A part is always one of the original.
+      if range == nil and
+          negotiate.preferred_encoding(
+                self._request.header('accept-encoding', ''),
+                ['gzip', 'identity'],
+              ) ==
+              'gzip' and
+          files.exists(key + site_types.PACKED) {
+        key += site_types.PACKED
+        size = files.size(key)
+        mark = '"${blob.digest}-gzip"'
+        headers.set('Content-Encoding', 'gzip')
+      }
+    }
+
+    if status != 200 {
+      self._response.file(files.path_of(key))
+      self._response.status = status
+      headers.set('Content-Type', site_types.of(file.path))
+
+      return
+    }
+
+    headers.set('ETag', mark)
+    headers.set('Accept-Ranges', 'bytes')
+
+    var known = self._request.header('if-none-match', nil)
+
+    if known != nil and etag_matches(known, mark) {
+      headers.remove('Content-Type')
+      headers.remove('Content-Encoding')
+      self._response.status = 304
+
+      return
+    }
+
+    var condition = self._request.header('if-range', nil)
+    var ranges = range == nil or (condition != nil and condition != mark)
+        ? nil
+        : parse_range(range, size)
+
+    if ranges != nil and ranges.is_empty() {
+      headers.set('Content-Range', 'bytes */${size}')
+      self._response.status = 416
+
+      return
+    }
+
+    # Several parts in one answer are rare, and a client has to accept the whole file.
+    if ranges == nil or ranges.length() > 1 {
+      self._response.file(files.path_of(key))
+
+      return
+    }
+
+    self._response.file(files.path_of(key), ranges[0].start, ranges[0].length())
+    self._response.status = 206
+    headers.set('Content-Range', ranges[0].to_content_range(size))
+  }
+}
+
+# Gives someone who can see the repository a ticket for its site, and takes them back.
+def _give_ticket(visit) {
+  var context = visit.context()
+  var refuse = @() {
+    raise NotFound(
+      "This site doesn't exist, or you don't have access to its repository.",
+    )
+  }
+  var site = pages_sites.is_on(context.config)
+      ? context.db.model(PagesSite).find_by({ label: visit.query('site') })
+      : nil
+  var mark = visit.query('mark')
+
+  visit.person()
+
+  if site == nil or !mark.match('/^[0-9a-f]{64}$/') {
+    refuse()
+  }
+
+  var repository = repositories.by_id(context, site.repository_id)
+  var host = visit.query('host')
+
+  # Only an address of this site can get the ticket.
+  if repository == nil or
+      (host != pages_sites.host_of(context.config, site, repository) and
+          !pages_domains
+              .of(context, site)
+              .some(@(domain) => domain.active_name == host)) or
+      !pages_passes.can_see(context, repository) {
+    refuse()
+  }
+
+  var ticket = pages_passes.ticket(context, site, visit.session_key(), mark)
+  var address = context.config.url_at(host) +
+      '/${_THERE}?ticket=${client.encoded(ticket)}&next=${client.encoded(visit.next())}'
+
+  visit.leave(address, repository.path())
+}

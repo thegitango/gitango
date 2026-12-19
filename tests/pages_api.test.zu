@@ -1,0 +1,377 @@
+import compress.zip
+import json
+import test { * }
+
+import ..app.domain.access_tokens
+import ..app.domain.artifacts
+import ..app.domain.pages_sites
+import ..app.domain.repositories
+import ..app.domain.webhooks
+import ..app.storage
+import ._support.actions { JOB, Workbench }
+import ._support.api { Api }
+import ._support.databases { label, servers }
+import ._support.dns_server { DnsServer }
+
+var _DOMAIN = 'example-pages.test'
+var _HERE = '/repos/ada/engine/pages'
+
+for each in servers() {
+  var server = each
+
+  describe('The API for Pages on ${label(server)}', @{
+    var bench = nil
+    var api = nil
+    var dns = nil
+    var by = nil
+
+    before_all(@{
+      bench = Workbench(server, true)
+      dns = DnsServer(bench.database.folder())
+      bench.settings.values['pages.domain'] = _DOMAIN
+      bench.settings.values['pages.dns_servers'] = [dns.address]
+      bench.serve({
+        'api.limit': '0',
+        'api.anonymous_limit': '0',
+        'pages.domain': _DOMAIN,
+        'pages.dns_servers': dns.address,
+      })
+      api = Api(bench.server)
+    })
+
+    after_all(@{
+      api.close()
+      dns.stop()
+      bench.close()
+    })
+
+    before_each(@{
+      bench.reset()
+      dns.clear()
+      dns.put('ada.${_DOMAIN}', {
+        A: ['192.0.2.7'],
+      })
+      by = bench.by
+      bench.commit('ada', 'main', {
+        'index.html': 'Hello',
+        'docs/index.html': 'Docs',
+      })
+
+      for name in ['ada', 'ben', 'dee'] {
+        api.tokens[name] = access_tokens.make(by[name], by[name].actor, {
+          name: 'Test',
+          scopes: ['repo:admin'],
+          days: 7,
+        }).token
+      }
+    })
+
+    def turn_on(body) {
+      var made = api.got(
+        'ada',
+        'POST',
+        _HERE,
+        body == nil
+            ? {
+                source: { branch: 'main', path: '/' },
+              }
+            : body,
+      )
+
+      bench.work()
+
+      return made
+    }
+
+    # Uploads an artifact as a job does.
+    def upload(job, files) {
+      var made = artifacts.reserve(by.visitor, bench.engine, job, {
+        name: 'tango-pages',
+        replaces: true,
+      })
+      var path = storage.open(bench.settings).scratch_path()
+      var archive = zip.ZipArchive(path)
+
+      for name, text in files {
+        archive.create_file(name, text)
+      }
+
+      archive.save()
+      artifacts.finish(by.visitor, made, {
+        path,
+        size: file(path).stats().size,
+        sha256: 'a' * 64,
+      })
+
+      return made
+    }
+
+    it('turns Pages on and shows the site', @{
+      expect(api.refused(404, 'ada', 'GET', _HERE))
+          .to_be("This repository doesn't have a site.")
+      expect(api.got('ada', 'GET', '/repos/ada/engine').has_pages).to_be_false()
+
+      var made = turn_on()
+
+      expect([made.build_type, made.source, made.html_url, made.public])
+          .to_equal([
+            'legacy',
+            { branch: 'main', path: '/' },
+            'http://ada.${_DOMAIN}:${bench.server.port}/engine/',
+            true,
+          ])
+
+      var now = api.got(nil, 'GET', _HERE)
+
+      expect([now.status, now.live, now.custom_404, now.cname])
+          .to_equal(['built', true, false, nil])
+      expect(api.got('ada', 'GET', '/repos/ada/engine').has_pages).to_be_true()
+      expect(api.refused(409, 'ada', 'POST', _HERE, {}))
+          .to_be('This repository already has a site.')
+    })
+
+    it('changes the source', @{
+      turn_on()
+      api.got('ada', 'PUT', _HERE, {
+        source: { branch: 'main', path: '/docs' },
+      })
+      bench.work()
+      expect(api.got('ada', 'GET', _HERE).source)
+          .to_equal({ branch: 'main', path: '/docs' })
+      api.got('ada', 'PUT', _HERE, { build_type: 'workflow' })
+
+      var now = api.got('ada', 'GET', _HERE)
+
+      expect([now.build_type, now.source]).to_equal(['workflow', nil])
+      expect(
+        api.refused(422, 'ada', 'PUT', _HERE, {
+          source: { branch: 'nothing', path: '/' },
+        }),
+      ).to_be('source.branch: Choose a branch of this repository.')
+      expect(api.refused(422, 'ada', 'PUT', _HERE, { build_type: 'magic' }))
+          .to_be('build_type: build_type must be legacy or workflow.')
+    })
+
+    it('is only for people with access', @{
+      turn_on()
+
+      for name in ['ben', 'dee'] {
+        for method, path in {
+          PUT: _HERE,
+          DELETE: _HERE,
+          POST: '${_HERE}/builds',
+        } {
+          expect([
+            name,
+            method,
+            api.ask(name, method, path, method == 'PUT' ? {} : nil).status,
+          ])
+              .to_equal([name, method, 403])
+        }
+      }
+
+      expect(api.ask(nil, 'DELETE', _HERE).status).to_be(401)
+      repositories.set_visibility(by.ada, bench.engine, 'private')
+      expect(api.ask(nil, 'GET', _HERE).status).to_be(404)
+      expect(api.got('dee', 'GET', _HERE).public).to_be_false()
+    })
+
+    it('changes who can see the site and its address', @{
+      repositories.set_visibility(by.ada, bench.engine, 'private')
+      expect(turn_on().html_url)
+          .to_match('/^http:\\/\\/[a-z0-9]{6}--[a-z0-9]{6}\\./')
+      api.got('ada', 'PUT', _HERE, { public: true, owner_address: true })
+
+      var now = api.got('ada', 'GET', _HERE)
+
+      expect([now.public, now.owner_address, now.html_url])
+          .to_equal([true, true, 'http://ada.${_DOMAIN}:${bench.server.port}/'])
+    })
+
+    it('lists builds and starts them', @{
+      turn_on()
+
+      var made = api.got('ada', 'POST', '${_HERE}/builds')
+
+      expect([made.status, made.pusher.login, made.commit])
+          .to_equal(['queued', 'ada', bench.tip('main')])
+      bench.work()
+      expect(api.list(nil, '${_HERE}/builds', 'status'))
+          .to_equal(['built', 'built'])
+
+      var last = api.got(nil, 'GET', '${_HERE}/builds/latest')
+
+      expect([last.status, last.error.message]).to_equal(['built', nil])
+      expect(made.url).to_be(last.url)
+      expect(
+        api.got(nil, 'GET', '${_HERE}/builds/${last.url.split("/").last()}'),
+      ).to_equal(last)
+      expect(api.ask(nil, 'GET', '${_HERE}/builds/999999').status).to_be(404)
+    })
+
+    it('restores and cancels deployments', @{
+      turn_on()
+      bench.commit('ada', 'main', { 'index.html': 'Two' })
+
+      var all = api.got(nil, 'GET', '${_HERE}/deployments')
+
+      expect(all.map(@(each) => [each.status, each.live, each.restorable]))
+          .to_equal([
+            ['succeed', true, true],
+            ['succeed', false, true],
+          ])
+      api.got('ada', 'POST', '${_HERE}/deployments/${all[1].id}/restore')
+      expect(api.got(nil, 'GET', '${_HERE}/deployments/${all[1].id}').live)
+          .to_be_true()
+      api.got('ada', 'POST', '${_HERE}/builds')
+      api.got(
+        'ada',
+        'POST',
+        '${_HERE}/deployments/${api.got(nil, "GET", "${_HERE}/deployments")[0].id}/cancel',
+      )
+      bench.work()
+      api.got('ada', 'POST', '${_HERE}/unpublish')
+      expect(api.got(nil, 'GET', _HERE).live).to_be_false()
+    })
+
+    it('deletes the site', @{
+      turn_on()
+      api.got('ada', 'DELETE', _HERE)
+      expect(api.ask('ada', 'GET', _HERE).status).to_be(404)
+    })
+
+    it('manages domains', @{
+      turn_on()
+
+      var made = api.got('ada', 'POST', '${_HERE}/domains', {
+        name: 'docs.example.test',
+      })
+
+      expect([made.name, made.main, made.verified, made.reachable])
+          .to_equal(['docs.example.test', true, false, false])
+      expect(made.records.map(@(each) => each.type)).to_equal(['TXT', 'CNAME'])
+      expect(
+        api.refused(422, 'ada', 'POST', '${_HERE}/domains', {
+          name: 'not a domain',
+        }),
+      )
+          .to_start_with('name: ')
+      dns.put(made.records[0].name, {
+        TXT: [made.records[0].value],
+      })
+      dns.put('docs.example.test', {
+        A: ['192.0.2.7'],
+      })
+      api.got('ada', 'POST', '${_HERE}/domains/docs.example.test/check')
+      bench.work()
+
+      var now = api.got('ada', 'GET', '${_HERE}/domains/docs.example.test')
+
+      expect([now.verified, now.reachable, now.problem, now.https_certificate])
+          .to_equal([true, true, nil, nil])
+      expect(api.got(nil, 'GET', _HERE).cname).to_be('docs.example.test')
+
+      var health = api.got('ada', 'GET', '${_HERE}/health')
+
+      expect([health.domain.host, health.domain.is_valid, health.alt_domain])
+          .to_equal(['docs.example.test', true, nil])
+
+      # `cname` adds a domain that's new.
+      api.got('ada', 'PUT', _HERE, { cname: 'www.example.test' })
+      expect(api.list('ada', '${_HERE}/domains', 'main'))
+          .to_equal([false, true])
+      api.got('ada', 'PUT', _HERE, { cname: nil })
+      expect(api.list('ada', '${_HERE}/domains', 'main'))
+          .to_equal([false, false])
+      expect(api.refused(409, 'ada', 'GET', '${_HERE}/health'))
+          .to_be('The site has no custom domain.')
+      api.got('ada', 'DELETE', '${_HERE}/domains/www.example.test')
+      expect(api.list('ada', '${_HERE}/domains', 'name'))
+          .to_equal(['docs.example.test'])
+      expect(api.ask('dee', 'GET', '${_HERE}/domains').status).to_be(403)
+    })
+
+    describe('for jobs', @{
+      var job = nil
+
+      # Starts a job with these permissions, whose token is `job`.
+      def start(permissions) {
+        turn_on({ build_type: 'workflow' })
+        bench.workflow(
+          'on: push\npermissions:\n  ${permissions}\njobs:\n  build:\n${JOB}',
+        )
+        api.tokens['job'] = bench.ask(bench.runner()).token
+        job = bench.job('build')
+      }
+
+      it('deploys an artifact', @{
+        start('pages: write')
+
+        var made = api.got('job', 'POST', '${_HERE}/deployments', {
+          artifact_id: upload(job, { 'index.html': 'Built' }).id,
+        })
+
+        expect([made.status, made.run_id, made.creator.login])
+            .to_equal(['deployment_in_progress', bench.run().id, 'ada'])
+        bench.work()
+        expect(api.got('job', 'GET', '${_HERE}/deployments/${made.id}').status)
+            .to_be('succeed')
+        expect(api.ask('job', 'PUT', _HERE, { public: true }).status).to_be(403)
+      })
+
+      it('needs the permission pages', @{
+        start('contents: write')
+        expect(
+          api.refused(403, 'job', 'POST', '${_HERE}/deployments', {
+            artifact_id: upload(job, { 'index.html': 'Built' }).id,
+          }),
+        ).to_contain('pages: write')
+      })
+    })
+
+    it('sends the event page_build', @{
+      webhooks.create(by.ada, bench.engine, {
+        url: bench.receiver.url + '/hook',
+        events: ['page_build'],
+      })
+      bench.work()
+      bench.receiver.clear()
+      turn_on()
+
+      var heard = bench.receiver.received()
+
+      expect(heard.length()).to_be(1)
+      expect(heard[0].headers['x-gitango-event']).to_be('page_build')
+
+      var body = json.decode(heard[0].body)
+
+      expect([
+        body.build.status,
+        body.build.commit,
+        body.build.error.message,
+        body.repository.full_name,
+        body.sender.login,
+      ])
+          .to_equal(['built', bench.tip('main'), nil, 'ada/engine', 'ada'])
+      expect(body.id).to_be_greater_than(0)
+    })
+
+    it('starts workflows for deployments from a branch only', @{
+      turn_on()
+      bench.workflow('on: page_build\njobs:\n  check:\n${JOB}')
+      expect(bench.run().event).to_be('page_build')
+      bench.clear()
+      pages_sites.edit(
+        by.ada,
+        bench.engine,
+        pages_sites.of(by.ada, bench.engine),
+        { source: 'workflow' },
+      )
+      bench.workflow(
+        'on: workflow_dispatch\njobs:\n  build:\n${JOB}',
+        'build.yml',
+      )
+      expect(bench.runs()).to_equal([])
+    })
+  })
+}

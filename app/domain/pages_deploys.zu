@@ -1,0 +1,864 @@
+/**
+ * @module app.domain.pages_deploys
+ *
+ * The deployments of sites: every version of a site that a push, a person or a
+ * workflow has published.
+ *
+ * A job collects the files and stores them. Visitors see the new version when all of
+ * them are there.
+ */
+
+import hash
+import http.body
+
+import ..db
+import ..errors { Conflict, GitangoError, Invalid, NotFound }
+import ..git.refs
+import ..git.store
+import ..jobs.queue
+import ..models {
+  Artifact,
+  Deployment,
+  PagesBlob,
+  PagesDeploy,
+  PagesFile,
+  PagesSite,
+}
+import ..storage
+import .accounts
+import .audit
+import .deployments
+import .environments
+import .events
+import .pages_files
+import .pages_files { Collection }
+import .pages_sites
+import .site_types
+
+/**
+ * The states, and how they're shown.
+ *
+ * @type dict
+ */
+var STATES = {
+  queued: 'Queued',
+  building: 'In progress',
+  done: 'Deployed',
+  failed: 'Failed',
+  cancelled: 'Cancelled',
+}
+
+/**
+ * The names of artifacts that a workflow can deploy without naming one. The second
+ * one is what GitHub's action uses.
+ *
+ * @type list
+ */
+var ARTIFACTS = ['tango-pages', 'github-pages']
+
+# How many deployments of a site are listed at most.
+var _HISTORY = 100
+
+# How many rows are written or read at once.
+var _AT_ONCE = 500
+
+var _REPLACED = 'A newer deployment replaced it.'
+
+def _all(context, site) {
+  return context.db.model(PagesDeploy).include(['creator', 'run']).where({
+    site_id: site.id,
+  })
+}
+
+/**
+ * The deployments of a site, with the latest first.
+ *
+ * @param Context context
+ * @param PagesSite site
+ * @param number page
+ * @param number size
+ * @param ?string source: one of `pages_sites.SOURCES` to list only these
+ * @returns dict: `records`, `page`, `pages` and `total`
+ */
+def listed(context, site, page: number, size: number, source: ?string) {
+  var found = _all(context, site)
+
+  if source != nil {
+    found = found.where({ source })
+  }
+
+  return found.order('id desc').page(page, size)
+}
+
+/**
+ * The latest deployment of a site.
+ *
+ * @param Context context
+ * @param PagesSite site
+ * @param ?string source: as in `listed()`
+ * @returns ?PagesDeploy
+ */
+def latest(context, site, source: ?string) {
+  var found = _all(context, site)
+
+  if source != nil {
+    found = found.where({ source })
+  }
+
+  return found.order('id desc').first()
+}
+
+/**
+ * Finds a deployment of a site.
+ *
+ * @param Context context
+ * @param PagesSite site
+ * @param number id
+ * @returns PagesDeploy
+ * @throws NotFound
+ */
+def find(context, site, id: number) {
+  var found = _all(context, site).where({ id }).first()
+
+  if found == nil {
+    raise NotFound('Deployment not found.')
+  }
+
+  return found
+}
+
+/**
+ * The deployment that visitors see.
+ *
+ * @param Context context
+ * @param PagesSite site
+ * @returns ?PagesDeploy
+ */
+def live(context, site) {
+  return site.live_id == nil
+      ? nil
+      : _all(context, site).where({ id: site.live_id }).first()
+}
+
+# Adds a deployment and the job that does it.
+def _start(context, repository, site, given) {
+  return db.write(context.db, @(conn) {
+    db.lock(conn, 'pages_sites', site.id)
+
+    # Only the latest one of those that wait is useful.
+    for old in conn.model(PagesDeploy).where({
+      site_id: site.id,
+      state: 'queued',
+    }).all() {
+      _end(context, repository, old, 'cancelled', _REPLACED)
+    }
+
+    var values = {
+      site_id: site.id,
+      state: 'queued',
+      source: site.source,
+      creator_id: context.actor == nil ? nil : context.actor.id,
+      created_at: db.now_ms(),
+    }
+
+    values.extend(given)
+
+    if values.get('deployment_id', nil) == nil {
+      values['deployment_id'] = deployments.for_site(context, repository, {
+        environment: environments
+            .of_deployment(context, repository, pages_sites.ENVIRONMENT)
+            .name,
+        ref: values.ref,
+        commit_id: values.commit_id,
+        is_own: values.source == 'workflow',
+      }).id
+    }
+
+    var made = conn.model(PagesDeploy).create(values)
+
+    made.creator = context.actor
+    queue.enqueue(conn, 'pages.deploy', { id: made.id }, { priority: 3 })
+
+    return made
+  })
+}
+
+/**
+ * Deploys a site from its branch.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param PagesSite site
+ * @returns PagesDeploy
+ * @throws Conflict if the branch doesn't exist or the files come from a workflow
+ */
+def from_branch(context, repository, site) {
+  if site.source != 'branch' {
+    raise Conflict(
+      'The files of this site come from a workflow. Run the workflow to deploy it.',
+    )
+  }
+
+  var branch = repository.state == 'ready'
+      ? refs.branch(store.path_of(context.config, repository.id), site.branch)
+      : nil
+
+  if branch == nil {
+    raise Conflict(
+      "The branch ${site.branch} doesn't exist any more. Choose another one in the settings of the site.",
+    )
+  }
+
+  return _start(context, repository, site, {
+    ref: site.branch,
+    commit_id: branch.commit,
+    folder: site.folder,
+  })
+}
+
+/**
+ * Deploys a site again because someone asks for it.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param PagesSite site
+ * @returns PagesDeploy
+ */
+def again(context, repository, site) {
+  pages_sites.check_access(context, repository)
+
+  return from_branch(context, repository, site)
+}
+
+/**
+ * Deploys the site of a repository after a push to its branch.
+ *
+ * @param Context context: of the person who pushed
+ * @param Repository repository
+ * @param Push push
+ */
+def after_push(context, repository, push) {
+  var site = pages_sites.of(context, repository)
+
+  if site == nil or
+      site.source != 'branch' or
+      repository.is_archived() or
+      !push.refs.some(
+        @(change) => change.ref == 'refs/heads/${site.branch}' and
+            change.after != store.NOTHING,
+      ) {
+    return
+  }
+
+  # Nothing changes if a later push has deleted the branch.
+  catch {
+    from_branch(context, repository, site)
+  } as problem
+
+  if problem != nil and !instance_of(problem, Conflict) {
+    raise problem
+  }
+}
+
+# The artifact to deploy: the one with an ID, or one by its name.
+def _artifact_in(context, repository, run, wish) {
+  import .artifacts
+
+  if is_number(wish) {
+    var found = artifacts.find(context, repository, wish)
+
+    if found.has_expired() {
+      raise NotFound('This artifact has expired.')
+    }
+
+    return found
+  }
+
+  var names = wish == nil ? ARTIFACTS : [wish]
+  var all = run == nil ? [] : artifacts.of_run(context, run.id)
+
+  for name in names {
+    for artifact in all {
+      if artifact.name == name {
+        return artifact
+      }
+    }
+  }
+
+  raise NotFound(
+    "This run doesn't have the artifact ${names[0]}. Upload the files with actions/upload-pages-artifact first.",
+  )
+}
+
+/**
+ * Deploys what a workflow has uploaded.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param dict given: `artifact`, the ID or the name of an artifact, or `nil` for the
+ *    usual names, and `job`, the job that asks, or `nil`
+ * @returns PagesDeploy
+ * @throws Conflict if the files of the site don't come from a workflow
+ * @throws NotFound if the artifact doesn't exist
+ */
+def from_workflow(context, repository, given: dict) {
+  var site = pages_sites.of(context, repository)
+
+  if site == nil or site.source != 'workflow' {
+    raise Conflict(
+      site == nil
+          ? 'This repository has no site. Turn on Pages in its settings, and choose a workflow as the source.'
+          : 'The files of this site come from the branch ${site.branch}. Choose a workflow as the source in the settings of the repository.',
+    )
+  }
+
+  if repository.is_archived() {
+    raise Conflict('This repository is archived and read only.')
+  }
+
+  import .workflow_runs
+
+  var job = given.get('job', nil)
+  var run = job == nil ? nil : workflow_runs.by_id(context, job.run_id)
+  var artifact = _artifact_in(
+    context,
+    repository,
+    run,
+    given.get('artifact', nil),
+  )
+
+  if run == nil {
+    run = workflow_runs.by_id(context, artifact.run_id)
+  }
+
+  # A job with an environment already has a deployment.
+  var own = job == nil ? nil : deployments.of_job(context, job)
+  var acting = job == nil or run.starter_id == nil
+      ? context
+      : context.acting(accounts.find(context, run.starter_id))
+
+  return _start(acting, repository, site, {
+    ref: run.ref.replace('/^refs\\/(?:heads|tags)\\//', ''),
+    commit_id: run.commit_id,
+    run_id: run.id,
+    artifact_id: artifact.id,
+    deployment_id: own == nil ? nil : own.id,
+  })
+}
+
+/**
+ * Cancels a deployment that hasn't finished.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param PagesDeploy deploy
+ */
+def cancel(context, repository, deploy) {
+  db.write(context.db, @(conn) {
+    db.lock(conn, 'pages_sites', deploy.site_id)
+
+    var now = conn.model(PagesDeploy).find_by({ id: deploy.id })
+
+    if now != nil and now.is_open() {
+      _end(context, repository, now, 'cancelled', nil)
+    }
+  })
+}
+
+# The deployment in the environment of the site.
+def _deployment_of(context, deploy) {
+  return deploy == nil or deploy.deployment_id == nil
+      ? nil
+      : context.db.model(Deployment).include('creator').find_by({
+          id: deploy.deployment_id,
+        })
+}
+
+# The same, unless it belongs to a job, whose result it has.
+def _own_deployment(context, deploy) {
+  var found = _deployment_of(context, deploy)
+
+  return found == nil or found.job_id != nil ? nil : found
+}
+
+# The same context for the person who caused a deployment.
+def _for_creator(context, deploy) {
+  return context.acting(
+    deploy.creator_id == nil ? nil : accounts.find(context, deploy.creator_id),
+  )
+}
+
+# Saves the result of a deployment, and tells others about it. What a workflow
+# deploys starts no other workflows.
+def _end(context, repository, deploy, state, problem) {
+  var deployment = _own_deployment(context, deploy)
+  var acting = _for_creator(context, deploy)
+  var is_own = deploy.source == 'workflow'
+
+  db.change(context.db, deploy, { state, problem, finished_at: db.now_ms() })
+
+  if deployment != nil {
+    deployments.set_state(acting, repository, deployment, {
+      state: state == 'done'
+          ? 'success'
+          : state == 'failed'
+          ? 'failure'
+          : 'inactive',
+      description: problem,
+      is_own,
+      url: state == 'done'
+          ? pages_sites.address_of(
+              context,
+              pages_sites.of(context, repository),
+              repository,
+            )
+          : nil,
+    })
+  }
+
+  if state != 'cancelled' {
+    events.announce(acting, 'page_build', nil, repository, {
+      build: deploy.id,
+      is_own,
+    })
+  }
+}
+
+# Saves which files a deployment has. After this, the contents that it names aren't
+# deleted.
+def _save_files(conn, site, deploy, collection) {
+  db.lock(conn, 'pages_sites', site.id)
+
+  # An earlier attempt may have stopped halfway.
+  conn.delete('pages_files', { deploy_id: deploy.id })
+
+  var sizes = {}
+
+  for path, entry in collection.files {
+    sizes[entry.digest] = entry.size
+  }
+
+  var digests = sizes.keys()
+  var ids = {}
+
+  iter var start = 0; start < digests.length(); start += _AT_ONCE {
+    var some = digests[start, digests.length().min(start + _AT_ONCE)]
+    var read = @() {
+      for blob in conn.model(PagesBlob).where({
+        site_id: site.id,
+        digest: some,
+      }).all() {
+        ids[blob.digest] = blob.id
+      }
+    }
+
+    read()
+
+    var missing = some.filter(@(digest) => !ids.contains(digest))
+
+    if !missing.is_empty() {
+      conn.insert_many(
+        'pages_blobs',
+        missing.map(
+          @(digest) => { site_id: site.id, digest, size: sizes[digest] },
+        ),
+      )
+      read()
+    }
+  }
+
+  var rows = []
+
+  for path, entry in collection.files {
+    rows.append({
+      deploy_id: deploy.id,
+      blob_id: ids[entry.digest],
+      path,
+      path_hash: hash.sha256(path),
+    })
+  }
+
+  iter var start = 0; start < rows.length(); start += _AT_ONCE {
+    conn.insert_many(
+      'pages_files',
+      rows[start, rows.length().min(start + _AT_ONCE)],
+    )
+  }
+
+  return digests
+}
+
+# Deletes the files of a deployment that nobody can go back to.
+def _drop_files(conn, deploy) {
+  conn.delete('pages_files', { deploy_id: deploy.id })
+  db.change(conn, deploy, { is_kept: false })
+  queue.enqueue(
+    conn,
+    'pages.clean',
+    { id: deploy.site_id },
+    { key: 'pages.clean:${deploy.site_id}', priority: 8 },
+  )
+}
+
+# Deletes old deployments beyond the number that the server keeps.
+def _prune(context, site) {
+  var conn = context.db
+  var kept = conn
+      .model(PagesDeploy)
+      .where({ site_id: site.id, is_kept: true })
+      .where('id <> ?', [site.live_id])
+      .order('id desc')
+      .all()
+
+  for deploy in kept[context.config
+      .get('pages.keep_deploys')
+      .min(kept.length()),] {
+    _drop_files(conn, deploy)
+  }
+
+  var last = conn
+      .model(PagesDeploy)
+      .where({ site_id: site.id })
+      .order('id desc')
+      .offset(_HISTORY)
+      .first()
+
+  if last != nil {
+    conn
+        .model(PagesDeploy)
+        .where({ site_id: site.id, is_kept: false })
+        .where('id <= ?', [last.id])
+        .where('id <> ?', [site.live_id])
+        .where("state in ('done', 'failed', 'cancelled')", [])
+        .delete()
+  }
+}
+
+# Shows a new version to visitors. Returns whether it's the one they see.
+def _show(context, repository, deploy, collection) {
+  return db.write(context.db, @(conn) {
+    db.lock(conn, 'pages_sites', deploy.site_id)
+
+    var site = conn.model(PagesSite).find_by({ id: deploy.site_id })
+    var now = conn.model(PagesDeploy).find_by({ id: deploy.id })
+
+    # The site was deleted in the meantime.
+    if site == nil or now == nil {
+      return nil
+    }
+
+    if now.state != 'building' {
+      _drop_files(conn, now)
+
+      return false
+    }
+
+    if conn.model(PagesDeploy).where({ site_id: site.id, state: 'done' }).where(
+          'id > ?',
+          [deploy.id],
+        ).count() >
+        0 {
+      _drop_files(conn, now)
+      _end(context, repository, now, 'cancelled', _REPLACED)
+
+      return false
+    }
+
+    db.change(conn, site, { live_id: now.id, updated_at: db.now_ms() })
+    db.change(conn, now, {
+      is_kept: true,
+      files: collection.files.length(),
+      size: collection.size,
+    })
+    _end(context, repository, now, 'done', nil)
+    _prune(context, site)
+    pages_sites.ask_for_certificates(conn, context.config)
+
+    return true
+  })
+}
+
+# Collects and stores the files of a deployment, and shows them.
+def _deploy(context, repository, site, deploy, collection) {
+  if deploy.source == 'branch' {
+    pages_files.from_branch(context, repository, {
+      commit_id: deploy.commit_id,
+      folder: deploy.folder,
+    }, collection)
+  } else {
+    import .artifacts
+
+    var artifact = deploy.artifact_id == nil
+        ? nil
+        : context.db.model(Artifact).find_by({ id: deploy.artifact_id })
+
+    if artifact == nil {
+      raise Invalid('The artifact was deleted before it was deployed.')
+    }
+
+    pages_files.from_artifact(artifacts.path_of(context, artifact), collection)
+  }
+
+  if collection.files.is_empty() {
+    raise Invalid(
+      deploy.source == 'workflow'
+          ? 'The artifact has no files.'
+          : "There are no files to deploy. Names that start with a dot are left out.",
+    )
+  }
+
+  var digests = db.write(
+    context.db,
+    @(conn) => _save_files(conn, site, deploy, collection),
+  )
+  var files = storage.open(context.config)
+  var packed = {}
+  var added = []
+
+  for path, entry in collection.files {
+    if site_types.is_compressible(path, entry.size) {
+      packed[entry.digest] = true
+    }
+  }
+
+  for digest in digests {
+    var key = pages_sites.key_of(site, digest)
+
+    # Browsers get this version if they can read it.
+    if packed.contains(digest) and !files.exists(key + site_types.PACKED) {
+      var path = files.exists(key)
+          ? files.path_of(key)
+          : collection.path_of(digest)
+
+      files.write(
+        key + site_types.PACKED,
+        body.encode_content(file(path, 'rb').read(), 'gzip'),
+      )
+    }
+
+    if !files.exists(key) {
+      files.adopt(key, collection.path_of(digest))
+      added.append(digest)
+    }
+
+    collection.sign()
+  }
+
+  # The site was deleted in the meantime, so nothing else deletes these.
+  if _show(context, repository, deploy, collection) == nil {
+    pages_sites.delete_files(files, site, added)
+  }
+}
+
+/**
+ * The job that deploys a site.
+ *
+ * @param JobContext context
+ * @param dict payload: the `id` of the deployment
+ */
+def run(context, payload: dict) {
+  import .repositories
+
+  var deploy = context.db.model(PagesDeploy).find_by({ id: payload.id })
+
+  if deploy == nil or !deploy.is_open() {
+    return
+  }
+
+  var site = context.db.model(PagesSite).find_by({ id: deploy.site_id })
+  var repository = repositories.by_id(context, site.repository_id)
+
+  # A deleted repository can come back. Its site is deployed again with a push.
+  if repository == nil {
+    db.change(context.db, deploy, {
+      state: 'cancelled',
+      finished_at: db.now_ms(),
+    })
+
+    return
+  }
+
+  db.change(context.db, deploy, { state: 'building', started_at: db.now_ms() })
+
+  var deployment = _own_deployment(context, deploy)
+
+  if deployment != nil and deployment.state != 'in_progress' {
+    deployments.set_state(
+      _for_creator(context, deploy),
+      repository,
+      deployment,
+      {
+        state: 'in_progress',
+        replaces: false,
+        is_own: deploy.source == 'workflow',
+      },
+    )
+  }
+
+  var collection = Collection(
+    context.config.path('tmp', 'pages-${deploy.id}'),
+    context.config.get('pages.max_size'),
+    @{
+      context.renew()
+    },
+  )
+
+  catch {
+    _deploy(context, repository, site, deploy, collection)
+  } as problem
+
+  collection.remove()
+
+  if problem == nil {
+    return
+  }
+
+  var is_known = instance_of(problem, GitangoError)
+
+  if !is_known {
+    context.log.error(
+      'deploying ${repository.path()} failed: ${problem.message}',
+      { trace: problem.stacktrace },
+    )
+  }
+
+  db.write(context.db, @(conn) {
+    db.lock(conn, 'pages_sites', site.id)
+
+    var now = conn.model(PagesDeploy).find_by({ id: deploy.id })
+
+    if now != nil and now.state == 'building' {
+      _drop_files(conn, now)
+      _end(
+        context,
+        repository,
+        now,
+        'failed',
+        is_known
+            ? problem.message
+            : 'Something went wrong on the server. The log has the details.',
+      )
+    }
+  })
+}
+
+/**
+ * Shows an earlier version of a site again.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param PagesSite site
+ * @param PagesDeploy deploy
+ * @throws Conflict if its files don't exist any more
+ */
+def restore(context, repository, site, deploy) {
+  pages_sites.check_access(context, repository)
+
+  db.write(context.db, @(conn) {
+    db.lock(conn, 'pages_sites', site.id)
+
+    var now = conn.model(PagesDeploy).find_by({ id: deploy.id })
+
+    if now == nil or !now.is_kept {
+      raise Conflict(
+        'The files of this deployment were deleted, because there are newer ones.',
+      )
+    }
+
+    # The environment shows what's active.
+    var last = _deployment_of(context, live(context, site))
+    var deployment = _deployment_of(context, now)
+
+    if last != nil and last.id != now.deployment_id {
+      deployments.set_state(context, repository, last, { state: 'inactive' })
+    }
+
+    db.change(conn, site, { live_id: now.id, updated_at: db.now_ms() })
+
+    if deployment != nil {
+      deployments.set_state(context, repository, deployment, {
+        state: 'success',
+        is_own: now.source == 'workflow',
+        url: pages_sites.address_of(context, site, repository),
+      })
+    }
+
+    audit.record(context, 'pages.restore', repository.owner, {
+      repository: repository.path(),
+      deployment: now.id,
+    })
+    pages_sites.ask_for_certificates(conn, context.config)
+  })
+}
+
+/**
+ * The job that deletes the contents that no deployment of a site has.
+ *
+ * @param JobContext context
+ * @param dict payload: the `id` of the site
+ */
+def clean(context, payload: dict) {
+  var files = storage.open(context.config)
+
+  while true {
+    var count = db.write(context.db, @(conn) {
+      # No deployment can start to use one of them until this ends.
+      db.lock(conn, 'pages_sites', payload.id)
+
+      var site = conn.model(PagesSite).find_by({ id: payload.id })
+
+      if site == nil {
+        return 0
+      }
+
+      var unused = conn
+          .model(PagesBlob)
+          .where({ site_id: site.id })
+          .where(
+            'not exists (select 1 from pages_files where blob_id = pages_blobs.id)',
+            [],
+          )
+          .limit(_AT_ONCE)
+          .all()
+
+      if !unused.is_empty() {
+        conn.delete('pages_blobs', { id: unused.map(@(blob) => blob.id) })
+      }
+
+      pages_sites.delete_files(files, site, unused.map(@(blob) => blob.digest))
+
+      return unused.length()
+    })
+
+    if count < _AT_ONCE {
+      return
+    }
+
+    context.renew()
+  }
+}
+
+/**
+ * Finds the file that answers a path of a site.
+ *
+ * @param Context context
+ * @param number deploy_id
+ * @param list paths: the possible ones, with the best one first
+ * @returns ?PagesFile: with its `blob`
+ */
+def file_at(context, deploy_id: number, paths: list) {
+  var found = context.db.model(PagesFile).include('blob').where({
+    deploy_id,
+    path_hash: paths.map(@(path) => hash.sha256(path)),
+  }).all()
+
+  for path in paths {
+    for each in found {
+      if each.path == path {
+        return each
+      }
+    }
+  }
+
+  return nil
+}

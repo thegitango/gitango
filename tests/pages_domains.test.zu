@@ -1,0 +1,284 @@
+import test { * }
+
+import ..app.db
+import ..app.domain.pages_domains
+import ..app.domain.pages_places
+import ..app.domain.pages_sites
+import ..app.domain.repositories
+import ..app.errors { Conflict, NotFound }
+import ..app.models { PagesDomain }
+import ._support.actions { Workbench }
+import ._support.databases { label, servers }
+import ._support.dns_server { DnsServer }
+import ._support.people { problems_of }
+
+var _DOMAIN = 'example-pages.test'
+var _NAME = 'docs.example.test'
+
+for each in servers() {
+  var server = each
+
+  describe('Domains of sites on ${label(server)}', @{
+    var bench = nil
+    var by = nil
+    var dns = nil
+    var site = nil
+
+    before_all(@{
+      bench = Workbench(server)
+      dns = DnsServer(bench.database.folder())
+      bench.settings.values['pages.domain'] = _DOMAIN
+      bench.settings.values['pages.dns_servers'] = [dns.address]
+    })
+
+    after_all(@{
+      dns.stop()
+      bench.close()
+    })
+
+    before_each(@{
+      bench.reset()
+      dns.clear()
+      dns.put('ada.${_DOMAIN}', {
+        A: ['192.0.2.7'],
+      })
+      by = bench.by
+      site = pages_sites.create(by.ada, bench.engine, { source: 'branch' })
+      bench.work()
+    })
+
+    def add(name, where) {
+      return pages_domains.add(
+        by.ada,
+        where == nil ? bench.engine : where.repository,
+        where == nil ? site : where.site,
+        name == nil ? _NAME : name,
+      )
+    }
+
+    # The current state of a domain.
+    def now(domain) {
+      return bench.conn.model(PagesDomain).find_by({ id: domain.id })
+    }
+
+    # Creates the records that a domain needs.
+    def prepare(domain, address) {
+      dns.put('_tango-pages.${domain.name}', {
+        TXT: [domain.code],
+      })
+      dns.put(domain.name, {
+        A: [address == nil ? '192.0.2.7' : address],
+      })
+    }
+
+    # Checks the domains as if it was time for it.
+    def look() {
+      bench.conn.update('pages_domains', { next_check_at: 1 }, {})
+      bench.run_job('pages.domains')
+    }
+
+    it('are checked as soon as they are added', @{
+      var domain = add()
+
+      expect(domain.code).to_match('/^[0-9a-f]{32}$/')
+      expect(
+        pages_domains.records_of(bench.settings, site, bench.engine, domain),
+      ).to_equal([
+        { type: 'TXT', name: '_tango-pages.${_NAME}', value: domain.code },
+        { type: 'CNAME', name: _NAME, value: 'ada.${_DOMAIN}' },
+      ])
+      bench.work()
+      domain = now(domain)
+      expect([domain.is_active(), domain.is_here]).to_equal([false, false])
+      expect(domain.checked_at).not.to_be_nil()
+      expect(domain.next_check_at).to_be_greater_than(db.now_ms())
+      expect(domain.problem)
+          .to_contain("The text record _tango-pages.${_NAME} wasn't found")
+    })
+
+    it('show the site once both records exist', @{
+      var domain = add()
+
+      prepare(domain)
+      bench.work()
+      domain = now(domain)
+      expect(
+        [domain.is_active(), domain.is_here, domain.is_main, domain.problem],
+      ).to_equal([true, true, true, nil])
+      expect(pages_sites.address_of(by.ada, site, bench.engine))
+          .to_be('https://${_NAME}/')
+      expect(pages_places.find(by.visitor, _NAME, '/docs/').kind).to_be('site')
+      expect(pages_places.find(by.visitor, 'ada.${_DOMAIN}', '/engine/').kind)
+          .to_be('moved')
+      expect(bench.last_entry())
+          .to_equal([
+            'pages.domain_verify',
+            { repository: 'ada/engine', domain: _NAME },
+          ])
+    })
+
+    it('say which record is wrong', @{
+      var domain = add()
+
+      dns.put('_tango-pages.${_NAME}', {
+        TXT: ['something else'],
+      })
+      bench.work()
+      expect(now(domain).problem).to_contain('has another value')
+
+      prepare(domain, '198.51.100.1')
+      look()
+      expect(now(domain).is_active()).to_be_true()
+      expect(now(domain).problem)
+          .to_be("The domain doesn't lead to this server.")
+
+      # The site keeps its address until the domain works.
+      expect(pages_sites.address_of(by.ada, site, bench.engine))
+          .to_be('https://ada.${_DOMAIN}/engine/')
+    })
+
+    it('keep the site if the text record is deleted later', @{
+      var domain = add()
+
+      prepare(domain)
+      bench.work()
+      dns.put('_tango-pages.${_NAME}', nil)
+      look()
+      expect([now(domain).is_active(), now(domain).problem])
+          .to_equal([true, nil])
+    })
+
+    it('belong to the site whose record was found last', @{
+      var first = add()
+
+      prepare(first)
+      bench.work()
+
+      var other = repositories.create(by.ben, {
+        name: 'tools',
+        visibility: 'public',
+        readme: true,
+      })
+
+      bench.work()
+
+      var theirs = pages_sites.create(by.ben, other, { source: 'branch' })
+      var second = pages_domains.add(by.ben, other, theirs, _NAME)
+
+      bench.work()
+
+      # Without the record, the domain stays where it is.
+      expect([now(first).is_active(), now(second).is_active()])
+          .to_equal([true, false])
+
+      dns.put('_tango-pages.${_NAME}', {
+        TXT: [second.code],
+      })
+      look()
+      expect([now(first).is_active(), now(second).is_active()])
+          .to_equal([false, true])
+      expect(now(first).problem).to_contain('Another site uses this domain')
+    })
+
+    it('say that the DNS servers did not answer', @{
+      bench.settings.values['pages.dns_servers'] = ['127.0.0.1:9']
+
+      var domain = add()
+
+      bench.work()
+      bench.settings.values['pages.dns_servers'] = [dns.address]
+      expect(now(domain).problem).to_contain("didn't answer")
+    })
+
+    it('are not checked forever', @{
+      var domain = add()
+
+      bench.conn.update(
+        'pages_domains',
+        { created_at: db.now_ms() - 31 * 86400000 },
+        { id: domain.id },
+      )
+      bench.work()
+      expect(now(domain).next_check_at).to_be_nil()
+      pages_domains.check_again(by.ada, bench.engine, now(domain))
+      prepare(domain)
+      bench.work()
+      expect(now(domain).is_active()).to_be_true()
+    })
+
+    it('have names that work', @{
+      for name, wanted in {
+        'Docs.Example.test.': 'docs.example.test',
+        'https://www.example.test/start?a=1': 'www.example.test',
+        'xn--bcher-kva.example:8443': 'xn--bcher-kva.example',
+      } {
+        expect(add(name).name).to_be(wanted)
+      }
+
+      for name in [
+        '',
+        'localhost',
+        '192.0.2.7',
+        'a..b',
+        '-a.example.test',
+        'a_b.example.test',
+        'bücher.example',
+        'ben.${_DOMAIN}',
+        _DOMAIN,
+        'git.example.com',
+        '${"a" * 64}.example.test',
+        'docs.example.test',
+      ] {
+        expect([
+          name,
+          problems_of(@{
+            add(name)
+          }).keys(),
+        ]).to_equal([
+          name,
+          ['domain'],
+        ])
+      }
+    })
+
+    it('have one that the others lead to', @{
+      var first = add()
+      var second = add('www.example.test')
+
+      expect([now(first).is_main, now(second).is_main]).to_equal([true, false])
+      pages_domains.choose(by.ada, bench.engine, site, second)
+      expect([now(first).is_main, now(second).is_main]).to_equal([false, true])
+      pages_domains.choose(by.ada, bench.engine, site, nil)
+      expect([now(first).is_main, now(second).is_main]).to_equal([false, false])
+    })
+
+    it('can be removed', @{
+      var domain = add()
+
+      prepare(domain)
+      bench.work()
+      pages_domains.remove(by.ada, bench.engine, site, now(domain))
+      expect(pages_domains.of(by.ada, site)).to_be_empty()
+      expect(pages_places.find(by.visitor, _NAME, '/')).to_be_nil()
+      expect(@{
+        pages_domains.find(by.ada, site, _NAME)
+      }).to_raise_instance_of(NotFound)
+    })
+
+    it('are limited and only for people who maintain the repository', @{
+      for i in 0..20 {
+        add('site-${i}.example.test')
+      }
+
+      expect(@{
+        add('one-more.example.test')
+      }).to_raise_instance_of(Conflict)
+
+      for name in ['ben', 'dee', 'visitor'] {
+        expect(@{
+          pages_domains.add(by[name], bench.engine, site, 'a.example.test')
+        }).to_raise()
+      }
+    })
+  })
+}

@@ -61,6 +61,20 @@ Some things are different:
 * The command `gh` isn't installed in the images of the runner. Use the
   [API](api.md), or install it in a step.
 
+## Pages
+
+[Pages](pages.md) works like on GitHub, if your administrator has turned it on. Create the
+site under **Settings > Pages**. Workflows that use `actions/configure-pages`,
+`actions/upload-pages-artifact` and `actions/deploy-pages` run without changes. The
+environment `github-pages` works too.
+
+Some things are different:
+
+* The address of the site has another domain. `actions/configure-pages` tells the build
+  about it.
+* Gitango doesn't run Jekyll for the files of a branch. Build the site in a workflow.
+* The file `CNAME` has no effect. Add your domain under **Settings > Pages**.
+
 ## Push your repository
 
 1. [Create a repository](repositories.md#create-a-repository) without a README and

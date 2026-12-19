@@ -88,6 +88,20 @@ See [Git over SSH](ssh.md).
 | `packages.enabled` | `true` | Turn on the package registries for containers, npm, PyPI, Maven, Zuri and files. |
 | `packages.max_file_size` | `5368709120` | Maximum size of a file in a package, such as a layer of a container image, in bytes. Set to `0` for no limit. |
 
+## Pages
+
+[Pages](pages.md) publishes websites from repositories.
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| `pages.domain` | None | Domain for the sites, such as `example-pages.com`. Each owner gets a subdomain. Without it, Pages is off. |
+| `pages.tls_cert` | None | Path to a TLS certificate for all subdomains of `pages.domain`, in PEM format. |
+| `pages.tls_key` | None | Path to the private key for `pages.tls_cert`, in PEM format. |
+| `pages.auto_certificate` | The value of `web.auto_certificate` | Request certificates for the addresses of sites from Let's Encrypt. |
+| `pages.max_size` | `1073741824` | Maximum size of a site, in bytes. The default is 1 GB. Set to `0` for no limit. |
+| `pages.keep_deploys` | `10` | Number of earlier versions of each site that people can go back to. |
+| `pages.dns_servers` | None | DNS servers that check custom domains, such as `9.9.9.9`. The default are the ones of this machine. |
+
 ## Actions
 
 | Setting | Default | Description |

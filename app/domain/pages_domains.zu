@@ -1,0 +1,445 @@
+/**
+ * @module app.domain.pages_domains
+ *
+ * The domains that people use for their sites.
+ *
+ * Whoever controls a domain shows that with a text record. Several sites can ask for
+ * the same domain, and the one whose record was found last gets it, so nobody can
+ * hold a domain that belongs to someone else.
+ */
+
+import convert
+import crypto
+import net.resolver { NameError, Resolver }
+
+import ..db
+import ..errors { Conflict, Invalid, NotFound }
+import ..jobs.queue
+import ..models { PagesDomain, PagesSite }
+import ..networks { read_address }
+import .audit
+import .pages_sites
+
+/**
+ * What the name of the text record starts with.
+ *
+ * @type string
+ */
+var RECORD = '_tango-pages'
+
+# How many domains a site can have.
+var _MOST = 20
+
+var _LONGEST = 253
+
+# How long a DNS server can take to answer, in milliseconds.
+var _TIMEOUT = 4000
+
+# How many domains one job checks.
+var _AT_ONCE = 50
+
+# The time between two checks, in milliseconds. It grows with the age of the domain.
+var _SOONEST = 60000
+var _LATEST = 6 * 3600000
+var _DAY = 86400000
+
+# For how long Gitango waits for the text record, in milliseconds.
+var _PATIENCE = 30 * _DAY
+
+/**
+ * The domains of a site, sorted by name.
+ *
+ * @param Context context
+ * @param PagesSite site
+ * @returns list
+ */
+def of(context, site) {
+  return context.db
+      .model(PagesDomain)
+      .where({ site_id: site.id })
+      .order('name')
+      .all()
+}
+
+/**
+ * Finds a domain of a site.
+ *
+ * @param Context context
+ * @param PagesSite site
+ * @param string name
+ * @returns PagesDomain
+ * @throws NotFound
+ */
+def find(context, site, name: string) {
+  var found = context.db.model(PagesDomain).find_by({
+    site_id: site.id,
+    name: name.lower(),
+  })
+
+  if found == nil {
+    raise NotFound("The site doesn't have this domain.")
+  }
+
+  return found
+}
+
+# Reads a domain, also from an address that was copied from a browser.
+def _name_in(context, text) {
+  var name = text
+      .trim()
+      .lower()
+      .replace('/^https?:\\/\\//', '')
+      .replace('/[\\/:?#].*$/s', '')
+      .replace('/\\.$/', '')
+  var refuse = @(message) {
+    raise Invalid(message, 'domain')
+  }
+
+  if name.is_empty() {
+    refuse('Enter a domain.')
+  }
+
+  if name.match('/[^\\x00-\\x7f]/') {
+    refuse(
+      'Enter the domain in the form that DNS uses, for example xn--bcher-kva.example.',
+    )
+  }
+
+  if name.length() > _LONGEST or
+      read_address(name) != nil or
+      !name.match(
+        '/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/',
+      ) or
+      name.match('/\\.[0-9]+$/') {
+    refuse('Enter a domain, for example docs.example.com.')
+  }
+
+  var config = context.config
+  var domain = config.get('pages.domain')
+
+  if name == domain or name.ends_with('.${domain}') {
+    refuse('${domain} belongs to this server. Enter a domain of your own.')
+  }
+
+  if name == config.host().lower() {
+    refuse('This is the address of ${config.get("name")}.')
+  }
+
+  return name
+}
+
+def _record(context, action, repository, name) {
+  audit.record(context, action, repository.owner, {
+    repository: repository.path(),
+    domain: name,
+  })
+}
+
+# Queues the job that checks the domains that are due.
+def _check_soon(conn) {
+  queue.enqueue(conn, 'pages.domains', nil, { key: 'pages.domains' })
+}
+
+/**
+ * Adds a domain to a site. It shows the site after its text record was found.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param PagesSite site
+ * @param string name
+ * @returns PagesDomain
+ * @throws Invalid
+ */
+def add(context, repository, site, name: string) {
+  pages_sites.check_access(context, repository)
+
+  var wanted = _name_in(context, name)
+
+  return db.write(context.db, @(conn) {
+    db.lock(conn, 'pages_sites', site.id)
+
+    var own = of(context, site)
+
+    if own.some(@(each) => each.name == wanted) {
+      raise Invalid('The site already has this domain.', 'domain')
+    }
+
+    if own.length() >= _MOST {
+      raise Conflict('A site can have up to ${_MOST} domains.')
+    }
+
+    var now = db.now_ms()
+    var made = conn.model(PagesDomain).create({
+      site_id: site.id,
+      name: wanted,
+      code: convert.bytes_to_hex(crypto.random_bytes(16)),
+      is_main: !own.some(@(each) => each.is_main),
+      next_check_at: now,
+      created_at: now,
+    })
+
+    _record(context, 'pages.domain_add', repository, wanted)
+    _check_soon(conn)
+
+    return made
+  })
+}
+
+/**
+ * Chooses the domain that the other addresses of a site lead to.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param PagesSite site
+ * @param ?PagesDomain domain: `nil` for the address on this server
+ */
+def choose(context, repository, site, domain) {
+  pages_sites.check_access(context, repository)
+
+  db.write(context.db, @(conn) {
+    conn.update('pages_domains', { is_main: false }, { site_id: site.id })
+
+    if domain != nil {
+      db.change(conn, domain, { is_main: true })
+    }
+
+    pages_sites.record_address(context, repository)
+  })
+}
+
+/**
+ * Removes a domain from a site.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param PagesSite site
+ * @param PagesDomain domain
+ */
+def remove(context, repository, site, domain) {
+  pages_sites.check_access(context, repository)
+
+  db.write(context.db, @(conn) {
+    conn.delete('pages_domains', { id: domain.id })
+    _record(context, 'pages.domain_remove', repository, domain.name)
+  })
+}
+
+/**
+ * Checks the records of a domain again as soon as possible.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param PagesDomain domain
+ */
+def check_again(context, repository, domain) {
+  pages_sites.check_access(context, repository)
+
+  db.write(context.db, @(conn) {
+    db.change(conn, domain, { next_check_at: db.now_ms() })
+    _check_soon(conn)
+  })
+}
+
+/**
+ * The DNS records that a domain needs.
+ *
+ * @param Config config
+ * @param PagesSite site
+ * @param Repository repository
+ * @param PagesDomain domain
+ * @returns list: the `{ type, name, value }` of the record that shows who controls
+ *    the domain, and of the one that leads to this server
+ */
+def records_of(config, site, repository, domain) {
+  return [
+    { type: 'TXT', name: '${RECORD}.${domain.name}', value: domain.code },
+    {
+      type: 'CNAME',
+      name: domain.name,
+      value: pages_sites.host_of(config, site, repository),
+    },
+  ]
+}
+
+def _resolver(config) {
+  var options = { timeout: _TIMEOUT, attempts: 1, cache: false }
+  var servers = config.get('pages.dns_servers')
+
+  if !servers.is_empty() {
+    options['servers'] = servers
+  }
+
+  return Resolver(options)
+}
+
+# The answers of a DNS server, or an empty list if the name doesn't exist.
+def _ask(body) {
+  catch {
+    return body()
+  } as problem {
+    if !instance_of(problem, NameError) {
+      raise problem
+    }
+  }
+
+  return []
+}
+
+# Whether a domain leads to the same machines as another name.
+def _leads_to(resolver, name, home) {
+  var own = _ask(@() => resolver.addresses('${name}.'))
+
+  if own.is_empty() {
+    return false
+  }
+
+  var there = _ask(@() => resolver.addresses('${home}.'))
+
+  return own.some(@(each) => there.contains(each))
+}
+
+# When the next check is, if this one was at `now`.
+def _next_after(domain, now, is_verified, is_here) {
+  if is_verified and is_here {
+    return now + _DAY
+  }
+
+  var age = now - domain.created_at
+
+  return !is_verified and age > _PATIENCE
+      ? nil
+      : now + (age / 4).floor().max(_SOONEST).min(_LATEST)
+}
+
+# Gives a domain to the site whose text record was found. Another site loses it.
+def _take(context, repository, domain, now) {
+  var conn = context.db
+
+  conn
+      .model(PagesDomain)
+      .where({ active_name: domain.name })
+      .where('id <> ?', [domain.id])
+      .update({
+        active_name: nil,
+        verified_at: nil,
+        is_here: false,
+        next_check_at: nil,
+        problem: 'Another site uses this domain now, because its text record was found. If that is a mistake, remove the other text record and check the domain again.',
+      })
+  db.change(conn, domain, { active_name: domain.name, verified_at: now })
+  _record(context, 'pages.domain_verify', repository, domain.name)
+}
+
+/**
+ * Looks up the records of a domain and saves what it found.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param PagesSite site
+ * @param PagesDomain domain
+ */
+def check(context, repository, site, domain) {
+  var resolver = _resolver(context.config)
+  var problem = nil
+  var is_here = domain.is_here
+  var is_proven = false
+
+  catch {
+    var texts = _ask(@() => resolver.txt('${RECORD}.${domain.name}.'))
+
+    is_proven = texts.some(@(text) => text.trim() == domain.code)
+    is_here = _leads_to(
+      resolver,
+      domain.name,
+      pages_sites.host_of(context.config, site, repository),
+    )
+
+    if !is_proven and !domain.is_active() {
+      problem = texts.is_empty()
+          ? "The text record ${RECORD}.${domain.name} wasn't found. New records can take a few hours until every server knows them."
+          : 'The text record ${RECORD}.${domain.name} has another value.'
+    } else if !is_here {
+      problem = "The domain doesn't lead to this server."
+    }
+  } as failed
+
+  if failed != nil {
+    problem = "The DNS servers of this server didn't answer. We'll try again later."
+    context.log.warn('the DNS servers did not answer for ${domain.name}', {
+      problem: failed.message,
+    })
+  }
+
+  db.write(context.db, @(conn) {
+    db.lock(conn, 'pages_domains', domain.id)
+
+    var now = db.now_ms()
+    var current = conn.model(PagesDomain).find_by({ id: domain.id })
+
+    # It was removed in the meantime.
+    if current == nil {
+      return
+    }
+
+    if is_proven and !current.is_active() {
+      _take(context, repository, current, now)
+    }
+
+    db.change(conn, current, {
+      problem,
+      is_here,
+      checked_at: now,
+      next_check_at: _next_after(current, now, current.is_active(), is_here),
+    })
+
+    if current.is_active() and is_here {
+      pages_sites.ask_for_certificates(conn, context.config)
+    }
+  })
+}
+
+/**
+ * The job that checks the domains that are due.
+ *
+ * @param JobContext context
+ * @param dict payload
+ */
+def check_due(context, payload) {
+  import .repositories
+
+  for domain in context.db
+      .model(PagesDomain)
+      .where('next_check_at <= ?', [db.now_ms()])
+      .order('next_check_at')
+      .limit(_AT_ONCE)
+      .all() {
+    var site = context.db.model(PagesSite).find_by({ id: domain.site_id })
+    var repository = site == nil
+        ? nil
+        : repositories.by_id(context, site.repository_id)
+
+    if repository == nil {
+      db.change(context.db, domain, { next_check_at: db.now_ms() + _DAY })
+
+      continue
+    }
+
+    check(context, repository, site, domain)
+    context.renew()
+  }
+}
+
+/**
+ * Saves that a domain leads to this server, because a request has arrived for it.
+ *
+ * @param Context context
+ * @param PagesDomain domain
+ */
+def has_arrived(context, domain) {
+  if !domain.is_here {
+    db.write(context.db, @(conn) {
+      db.change(conn, domain, { is_here: true, problem: nil })
+      pages_sites.ask_for_certificates(conn, context.config)
+    })
+  }
+}

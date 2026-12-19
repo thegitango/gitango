@@ -1,0 +1,152 @@
+/**
+ * @module app.domain.pages_certificates
+ *
+ * Requests certificates for the addresses of sites, one for each host. Certificate
+ * authorities limit how many they issue, so each job only requests a few, and a host
+ * that fails waits longer and longer.
+ */
+
+import date
+
+import ..certificates
+import ..db
+import ..models { PagesCertificate, PagesDomain, PagesSite }
+import .pages_sites
+import .repositories
+
+# How many certificates one job requests.
+var _AT_ONCE = 20
+
+var _HOUR = 3600000
+var _LONGEST_WAIT = 24 * _HOUR
+
+# The part of its life after which a certificate is renewed.
+var _RENEW_AFTER = 2 / 3
+
+# The hosts that need a certificate.
+def _wanted(context) {
+  var found = {}
+
+  for domain in context.db
+      .model(PagesDomain)
+      .where({ is_here: true })
+      .where('active_name is not null', [])
+      .all() {
+    found[domain.name] = true
+  }
+
+  # One certificate for all subdomains is enough.
+  if context.config.get('pages.tls_cert') != nil {
+    return found
+  }
+
+  for site in context.db
+      .model(PagesSite)
+      .where('live_id is not null', [])
+      .all() {
+    var repository = repositories.by_id(context, site.repository_id)
+
+    if repository != nil {
+      found[pages_sites.host_of(context.config, site, repository)] = true
+    }
+  }
+
+  return found
+}
+
+# Adds the hosts that are new, and removes the ones that no site has any more.
+def _compare(context) {
+  var wanted = _wanted(context)
+  var now = db.now_ms()
+
+  for row in context.db.model(PagesCertificate).all() {
+    if wanted.contains(row.host) {
+      wanted.remove(row.host)
+    } else {
+      context.db.delete('pages_certificates', { id: row.id })
+      certificates.forget_site(context.config, row.host)
+    }
+  }
+
+  for host in wanted.keys() {
+    db.add_if_missing(context.db, 'pages_certificates', {
+      host,
+      next_at: now,
+      created_at: now,
+    })
+  }
+}
+
+def _obtain(context, row) {
+  var until = nil
+
+  catch {
+    until = certificates.obtain_for_site(context.config, row.host)
+  } as problem
+
+  var now = db.now_ms()
+
+  if problem != nil {
+    var failures = row.failures + 1
+
+    context.log.warn(
+      'certificate request for ${row.host} failed: ${problem.message}',
+    )
+    db.change(context.db, row, {
+      failures,
+      problem: problem.message,
+      next_at: now + (_HOUR * 2 ** (failures - 1).min(10)).min(_LONGEST_WAIT),
+    })
+
+    return
+  }
+
+  var expires_at = (until * 1000).floor()
+
+  db.change(context.db, row, {
+    expires_at,
+    failures: 0,
+    problem: nil,
+    next_at: now + ((expires_at - now) * _RENEW_AFTER).floor(),
+  })
+  context.log.info(
+    'certificate for ${row.host} issued, valid until ${date.from_time(until).format("j F Y")}',
+  )
+}
+
+/**
+ * The job that requests the certificates that are missing or about to expire.
+ *
+ * @param JobContext context
+ * @param dict payload
+ */
+def request(context, payload) {
+  if !context.config.get('pages.auto_certificate') {
+    return
+  }
+
+  _compare(context)
+
+  for row in context.db
+      .model(PagesCertificate)
+      .where('next_at <= ?', [db.now_ms()])
+      .order('next_at')
+      .limit(_AT_ONCE)
+      .all() {
+    context.renew()
+    _obtain(context, row)
+  }
+}
+
+/**
+ * The certificate for a host.
+ *
+ * @param Context context
+ * @param string host
+ * @returns ?PagesCertificate: `nil` if Gitango doesn't request one for it
+ */
+def of(context, host: string) {
+  return context.config.get('pages.auto_certificate')
+      ? context.db.model(PagesCertificate).find_by({ host })
+      : nil
+}

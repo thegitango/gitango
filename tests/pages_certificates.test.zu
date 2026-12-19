@@ -1,0 +1,255 @@
+import acme
+import json
+import net
+import net.tls
+import os
+import test { * }
+
+import ..app.certificates
+import ..app.domain.pages_domains
+import ..app.domain.pages_sites
+import ..app.models { PagesCertificate }
+import ._support.acme_server { AcmeServer }
+import ._support.actions { Workbench }
+import ._support.api { check_answer }
+import ._support.dns_server { DnsServer }
+import ._support.gitango { free_port }
+import ._support.host { ask_host }
+
+var _URL = 'https://git.example.test'
+var _DOMAIN = 'example-pages.test'
+var _HOST = 'ada.${_DOMAIN}'
+
+# Retries until `done()` returns true, for up to ten seconds.
+def until(done) {
+  var give_up_at = time() + 10
+
+  while time() < give_up_at {
+    if done() {
+      return true
+    }
+
+    os.sleep(0.05)
+  }
+
+  return false
+}
+
+# The issuer of the certificate that a server shows for a host.
+def issuer_at(port, host) {
+  var socket = net.TcpStream()
+  var config = tls.TlsConfig()
+
+  config.set_insecure(true)
+  socket.connect('127.0.0.1:${port}')
+
+  var secured = tls.TlsStream.connect(socket, config, host)
+  var found = secured.peer_certificate().issuer()
+
+  secured.close()
+
+  return found
+}
+
+describe('A certificate for all sites', @{
+  var bench = nil
+
+  before_all(@{
+    bench = Workbench(nil)
+
+    var made = acme.self_signed(['*.${_DOMAIN}', _DOMAIN])
+    var own = acme.self_signed(['git.example.test'])
+    var values = { url: _URL, 'pages.domain': _DOMAIN }
+
+    for name, pair in { web: own, pages: made } {
+      for kind, text in { cert: pair.certificate, key: pair.key } {
+        var path = os.join_paths(bench.database.folder(), '${name}-${kind}.pem')
+
+        file(path, 'w').write(text)
+        values['${name}.tls_${kind}'] = path
+      }
+    }
+
+    bench.serve(values)
+  })
+
+  after_all(@{
+    bench.close()
+  })
+
+  it('is only used for their addresses', @{
+    var port = bench.server.port
+    var sites = issuer_at(port, _HOST)
+
+    expect(issuer_at(port, 'ben.${_DOMAIN}')).to_be(sites)
+    expect(issuer_at(port, _DOMAIN)).to_be(sites)
+    expect(issuer_at(port, 'git.example.test')).not.to_be(sites)
+    expect(issuer_at(port, 'other.example.test'))
+        .to_be(issuer_at(port, 'git.example.test'))
+  })
+})
+
+describe('Certificates for sites', @{
+  var bench = nil
+  var by = nil
+  var authority = nil
+  var dns = nil
+  var site = nil
+  var port = nil
+  var plain_port = nil
+
+  before_all(@{
+    plain_port = free_port()
+    bench = Workbench(nil)
+
+    var folder = bench.database.folder()
+
+    authority = AcmeServer(folder, plain_port)
+    dns = DnsServer(folder)
+
+    var own = acme.self_signed(['git.example.test'])
+    var more = {
+      url: _URL,
+      'web.acme_server': authority.url,
+      'web.acme_email': 'admin@example.test',
+      'web.redirect_port': '${plain_port}',
+      'web.tls_cert': os.join_paths(folder, 'own-cert.pem'),
+      'web.tls_key': os.join_paths(folder, 'own-key.pem'),
+      'pages.domain': _DOMAIN,
+      'pages.auto_certificate': 'true',
+      'pages.dns_servers': dns.address,
+    }
+
+    file(more['web.tls_cert'], 'w').write(own.certificate)
+    file(more['web.tls_key'], 'w').write(own.key)
+    bench.serve(more, { SSL_CERT_FILE: authority.root })
+    port = bench.server.port
+
+    for name, value in {
+      url: _URL,
+      'pages.domain': _DOMAIN,
+      'pages.auto_certificate': true,
+      'pages.dns_servers': [dns.address],
+      'web.acme_server': authority.url,
+    } {
+      bench.settings.values[name] = value
+    }
+
+    bench.reset()
+    by = bench.by
+  })
+
+  after_all(@{
+    dns.stop()
+    authority.stop()
+    bench.close()
+  })
+
+  # The certificate of a host in the database.
+  def row(host) {
+    return bench.conn.model(PagesCertificate).find_by({ host })
+  }
+
+  # The certificate that the API shows for the custom domain of the site.
+  def shown() {
+    var path = '/repos/ada/engine/pages'
+    var answer = ask_host(port, 'git.example.test', '/api/v1${path}', {
+      is_secure: true,
+    })
+
+    check_answer('GET', path, answer)
+
+    return json.decode(answer.as_text()).https_certificate
+  }
+
+  # Runs the job in the server, which trusts the authority.
+  def look() {
+    bench.conn.update(
+      'job_schedules',
+      { next_run_at: 0 },
+      { name: 'pages.certificates' },
+    )
+  }
+
+  it('are requested for the address of an owner with a site', @{
+    expect(issuer_at(port, _HOST)).not.to_contain('authority.test')
+    site = pages_sites.create(by.ada, bench.engine, { source: 'branch' })
+    expect(until(@() => issuer_at(port, _HOST).contains('authority.test')))
+        .to_be_true()
+    expect(row(_HOST).expires_at).to_be_greater_than(time() * 1000)
+    expect(issuer_at(port, 'git.example.test')).not.to_contain('authority.test')
+  })
+
+  it('are requested for domains that lead here', @{
+    dns.put(_HOST, {
+      A: ['192.0.2.7'],
+    })
+
+    var domain = pages_domains.add(
+      by.ada,
+      bench.engine,
+      site,
+      'docs.example.test',
+    )
+
+    dns.put('_tango-pages.docs.example.test', {
+      TXT: [domain.code],
+    })
+    dns.put('docs.example.test', {
+      A: ['192.0.2.7'],
+    })
+    pages_domains.check_again(by.ada, bench.engine, domain)
+    expect(
+      until(
+        @() => issuer_at(port, 'docs.example.test').contains('authority.test'),
+      ),
+    )
+        .to_be_true()
+
+    # Now the domain is the main address.
+    expect(pages_sites.address_of(by.ada, site, bench.engine))
+        .to_be('https://docs.example.test/')
+
+    expect([shown().state, shown().domains])
+        .to_equal([
+          'issued',
+          ['docs.example.test'],
+        ])
+    expect(shown().expires_at).to_match('/^\\d{4}-\\d\\d-\\d\\d$/')
+
+    # Plain HTTP leads to HTTPS on the same host.
+    var answer = ask_host(plain_port, 'docs.example.test', '/a?b=1')
+
+    expect([answer.status, answer.headers.get('location')])
+        .to_equal([301, 'https://docs.example.test/a?b=1'])
+  })
+
+  it('wait longer after each refusal', @{
+    authority.plan({ refuse: true })
+    bench.conn.update(
+      'pages_certificates',
+      { next_at: 0 },
+      { host: 'docs.example.test' },
+    )
+    look()
+    expect(until(@() => row('docs.example.test').failures == 1)).to_be_true()
+
+    var found = row('docs.example.test')
+
+    expect(found.problem).to_contain('that name is on our list')
+    expect(found.next_at).to_be_greater_than(time() * 1000 + 3500000)
+    expect([shown().state, shown().description])
+        .to_equal(['errored', found.problem])
+
+    # The current one still works.
+    expect(issuer_at(port, 'docs.example.test')).to_contain('authority.test')
+    authority.plan({ refuse: false })
+  })
+
+  it('are deleted with the site', @{
+    pages_sites.remove(by.ada, bench.engine, site)
+    look()
+    expect(until(@() => row(_HOST) == nil)).to_be_true()
+    expect(certificates.files_of_sites(bench.settings)).to_equal({})
+  })
+})

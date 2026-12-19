@@ -1,0 +1,685 @@
+/**
+ * @module app.domain.pages_sites
+ *
+ * Pages: the static sites of repositories, with their settings and addresses.
+ *
+ * All sites are on subdomains of `pages.domain`, so that a script on a site can't
+ * reach Gitango. The sites of an owner that everyone can see share the address of
+ * the owner. A site that only some people can see has an address of its own, so
+ * that the other sites can't read it either.
+ */
+
+import crypto
+
+import ..db
+import ..errors { Conflict, Forbidden, Invalid, NotFound }
+import ..git.refs
+import ..git.store
+import ..git.trees
+import ..jobs.queue
+import ..models { Deployment, PagesBlob, PagesDomain, PagesSite, Repository }
+import .access
+import .audit
+import .checks { Checks }
+import .deployments
+import .environments
+import .site_types
+
+/**
+ * Where the files of a site can come from.
+ *
+ * @type dict
+ */
+var SOURCES = { branch: 'A branch', workflow: 'A workflow' }
+
+/**
+ * The environment of the deployments of a site.
+ *
+ * @type string
+ */
+var ENVIRONMENT = 'tango-pages'
+
+# The letters and digits of random names, without the ones that look alike.
+var _LETTERS = 'abcdefghijkmnpqrstuvwxyz23456789'
+
+# How many of them are on each side of the two hyphens.
+var _HALF = 6
+
+var _LONGEST_FOLDER = 255
+
+# How many files one job deletes.
+var _AT_ONCE = 500
+
+/**
+ * Whether this server has Pages.
+ *
+ * @param Config config
+ * @returns bool
+ */
+def is_on(config) {
+  return config.get('pages.domain') != nil
+}
+
+# @throws Conflict
+def _check_is_on(config) {
+  if !is_on(config) {
+    raise Conflict(
+      "This server doesn't have Pages. An administrator can turn it on with the setting pages.domain.",
+    )
+  }
+}
+
+/**
+ * The site of a repository.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns ?PagesSite
+ */
+def of(context, repository) {
+  return is_on(context.config)
+      ? context.db.model(PagesSite).find_by({ repository_id: repository.id })
+      : nil
+}
+
+/**
+ * The same for someone who needs the site to exist.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns PagesSite
+ * @throws NotFound
+ */
+def found(context, repository) {
+  var site = of(context, repository)
+
+  if site == nil {
+    raise NotFound("This repository doesn't have a site.")
+  }
+
+  return site
+}
+
+/**
+ * Which repositories have a site.
+ *
+ * @param Context context
+ * @param list some: repositories
+ * @returns list: a bool for each one
+ */
+def known(context, some: list) {
+  var ids = is_on(context.config) and !some.is_empty()
+      ? context.db
+            .model(PagesSite)
+            .where({ repository_id: some.map(@(each) => each.id) })
+            .pluck('repository_id')
+      : []
+
+  return some.map(@(each) => ids.contains(each.id))
+}
+
+/**
+ * Whether everyone can see a site.
+ *
+ * @param PagesSite site
+ * @param Repository repository
+ * @returns bool
+ */
+def is_open(site, repository) {
+  return repository.visibility == 'public' or site.is_public
+}
+
+/**
+ * The host of a site below `pages.domain`.
+ *
+ * @param Config config
+ * @param PagesSite site
+ * @param Repository repository
+ * @returns string
+ */
+def host_of(config, site, repository) {
+  return '${is_open(site, repository) ? repository.owner.lower_name : site.label}.${config.get("pages.domain")}'
+}
+
+/**
+ * The path of a site on this host.
+ *
+ * @param PagesSite site
+ * @param Repository repository
+ * @returns string: starts and ends with a slash
+ */
+def path_of(site, repository) {
+  return !is_open(site, repository) or site.root_of == repository.owner_id
+      ? '/'
+      : '/${repository.name}/'
+}
+
+/**
+ * The address of a site below `pages.domain`.
+ *
+ * @param Config config
+ * @param PagesSite site
+ * @param Repository repository
+ * @returns string
+ */
+def own_address(config, site, repository) {
+  return config.url_at(host_of(config, site, repository)) +
+      path_of(site, repository)
+}
+
+/**
+ * The domain that the other addresses of a site lead to.
+ *
+ * @param Context context
+ * @param PagesSite site
+ * @returns ?PagesDomain: `nil` until the domain works
+ */
+def main_domain(context, site) {
+  var found = context.db.model(PagesDomain).find_by({
+    site_id: site.id,
+    is_main: true,
+    is_here: true,
+  })
+
+  if found == nil or !found.is_active() {
+    return nil
+  }
+
+  # Browsers would show a warning without a certificate.
+  if context.config.get('pages.auto_certificate') and
+      context.db
+              .find(
+                'pages_certificates',
+                { host: found.name },
+                {
+                  columns: ['expires_at'],
+                  limit: 1,
+                },
+              )
+              .scalar(nil) ==
+          nil {
+    return nil
+  }
+
+  return found
+}
+
+/**
+ * The address that people use for a site.
+ *
+ * @param Context context
+ * @param PagesSite site
+ * @param Repository repository
+ * @returns string: ends with a slash
+ */
+def address_of(context, site, repository) {
+  var domain = main_domain(context, site)
+
+  return domain == nil
+      ? own_address(context.config, site, repository)
+      : context.config.url_at(domain.name) + '/'
+}
+
+# A name that no account can have, because it has two hyphens in a row.
+def _new_label() {
+  var letters = ''
+
+  for part in crypto.random_bytes(_HALF * 2) {
+    letters += _LETTERS[part % _LETTERS.length()]
+  }
+
+  return '${letters[0, _HALF]}--${letters[_HALF,]}'
+}
+
+def _record(context, action, repository, details) {
+  var all = { repository: repository.path() }
+
+  if details != nil {
+    all.extend(details)
+  }
+
+  audit.record(context, action, repository.owner, all)
+}
+
+/**
+ * Adds to the audit log that a site has another address. Call this in the same
+ * `db.write()` as the change.
+ *
+ * @param Context context
+ * @param Repository repository
+ */
+def record_address(context, repository) {
+  _record(context, 'pages.address', repository)
+}
+
+/**
+ * Raises an error unless the current user can change the site of a repository.
+ *
+ * @param Context context
+ * @param Repository repository
+ */
+def check_access(context, repository) {
+  access.check(context, repository, 'maintain')
+  _check_is_on(context.config)
+
+  if repository.is_archived() {
+    raise Conflict('This repository is archived and read only.')
+  }
+}
+
+# A site in a private repository is only for the people who can see the repository,
+# until an administrator says something else.
+def _check_public(context, repository) {
+  if !access.can(context, repository, 'admin') {
+    raise Forbidden(
+      'Only administrators of the repository can change who sees its site.',
+    )
+  }
+}
+
+# Reads a folder, such as `/docs`. GitHub calls the main folder `/`.
+def _folder_in(checks, given) {
+  var text = given.get('folder', '')
+  var folder = (text == nil ? '' : text).trim().replace('/^\\/+|\\/+$/', '')
+
+  if folder.length() > _LONGEST_FOLDER {
+    checks.add(
+      'folder',
+      "The folder can't be longer than ${_LONGEST_FOLDER} characters.",
+    )
+  } else if !folder.is_empty() and
+      folder.split('/').some(@(part) => ['', '.', '..'].contains(part)) {
+    checks.add('folder', 'Enter a folder of the repository, such as docs.')
+  }
+
+  return folder
+}
+
+# The source in `given`, or the current one.
+def _source_in(context, repository, site, given) {
+  var checks = Checks(given)
+  var source = given.get('source', site == nil ? 'branch' : site.source)
+
+  if !SOURCES.contains(source) {
+    checks.add('source', 'Choose where the files of the site come from.')
+    checks.done()
+  }
+
+  if source == 'workflow' {
+    return { source, branch: nil, folder: '' }
+  }
+
+  var fallback = site == nil or site.branch == nil
+      ? repository.default_branch
+      : site.branch
+  var branch = given.get('branch', fallback)
+  var folder = given.contains('folder')
+      ? _folder_in(checks, given)
+      : site == nil
+      ? ''
+      : site.folder
+  var place = store.path_of(context.config, repository.id)
+  var ref = branch == nil or repository.state != 'ready'
+      ? nil
+      : refs.branch(place, branch)
+
+  if ref == nil {
+    checks.add('branch', 'Choose a branch of this repository.')
+  } else if !folder.is_empty() and checks.is_fine('folder') {
+    var entry = trees.find(place, ref.commit, folder)
+
+    if entry == nil or !entry.is_folder() {
+      checks.add('folder', "The branch ${branch} doesn't have this folder.")
+    }
+  }
+
+  checks.done()
+
+  return { source, branch, folder }
+}
+
+# Whether a repository is named like the address of its owner, such as
+# `ada.example-pages.com`. People know this from GitHub.
+def _is_named_like_host(config, repository) {
+  return [
+    '${repository.owner.lower_name}.${config.get("pages.domain")}',
+    '${repository.owner.lower_name}.github.io',
+  ].contains(repository.lower_name)
+}
+
+/**
+ * The site that the address of an owner shows without the name of a repository.
+ *
+ * @param Context context
+ * @param number owner_id
+ * @returns ?PagesSite
+ */
+def root_of(context, owner_id: number) {
+  return context.db.model(PagesSite).find_by({ root_of: owner_id })
+}
+
+/**
+ * The repository of the site from `root_of()`.
+ *
+ * @param Context context
+ * @param Repository repository: one of the owner
+ * @returns ?Repository: `nil` if there's no such site, or if it's the one of
+ *    `repository`
+ */
+def other_root(context, repository) {
+  var site = root_of(context, repository.owner_id)
+
+  return site == nil or site.repository_id == repository.id
+      ? nil
+      : context.db.model(Repository).include('owner').find_by({
+          id: site.repository_id,
+        })
+}
+
+/**
+ * Creates the site of a repository. If its files come from a branch, the first
+ * deployment starts right away.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param dict given: `source`, one of `SOURCES`, `branch` and `folder`
+ * @returns PagesSite
+ * @throws Invalid
+ * @throws Conflict if it already has one
+ */
+def create(context, repository, given: dict) {
+  check_access(context, repository)
+
+  if of(context, repository) != nil {
+    raise Conflict('This repository already has a site.')
+  }
+
+  var values = _source_in(context, repository, nil, given)
+  var now = db.now_ms()
+
+  values.extend({
+    repository_id: repository.id,
+    root_of: _is_named_like_host(context.config, repository) and
+            root_of(context, repository.owner_id) == nil
+        ? repository.owner_id
+        : nil,
+    label: _new_label(),
+    is_public: false,
+    created_at: now,
+    updated_at: now,
+  })
+
+  return db.write(context.db, @(conn) {
+    var site = conn.model(PagesSite).create(values)
+
+    _record(context, 'pages.create', repository)
+    _prepare(context, repository, site)
+
+    return site
+  })
+}
+
+# Starts a deployment from the branch, or prepares the environment for a workflow.
+def _prepare(context, repository, site) {
+  if site.source == 'branch' {
+    import .pages_deploys
+
+    pages_deploys.from_branch(context, repository, site)
+  } else {
+    environments.add_for_default_branch(context, repository, ENVIRONMENT)
+  }
+}
+
+/**
+ * Changes the settings of a site.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param PagesSite site
+ * @param dict given: `source`, `branch` and `folder` as for `create()`,
+ *    `is_public`, whether everyone can see the site of a repository that isn't
+ *    public, and `is_root`, whether the address of the owner shows this site. Only
+ *    these are changed.
+ * @throws Invalid
+ * @throws Conflict if the address of the owner shows another site
+ */
+def edit(context, repository, site, given: dict) {
+  check_access(context, repository)
+
+  var values = {}
+  var actions = {}
+
+  if ['source', 'branch', 'folder'].some(@(name) => given.contains(name)) {
+    var source = _source_in(context, repository, site, given)
+
+    if source.some(@(value, name) => getprop(site, name) != value) {
+      values.extend(source)
+      actions['pages.source'] = {
+        source: source.source == 'workflow'
+            ? 'a workflow'
+            : 'the branch ${source.branch}',
+      }
+    }
+  }
+
+  var is_public = given.get('is_public', nil)
+
+  if is_public != nil and is_public != site.is_public {
+    if repository.visibility == 'public' and !is_public {
+      raise Invalid(
+        'Everyone can see the site of a public repository.',
+        'is_public',
+      )
+    }
+
+    _check_public(context, repository)
+    values['is_public'] = is_public
+    actions['pages.visibility'] = {
+      people: is_public ? 'everyone' : 'people who can see the repository',
+    }
+  }
+
+  var is_root = given.get('is_root', nil)
+
+  if is_root != nil and is_root != (site.root_of == repository.owner_id) {
+    var other = is_root ? other_root(context, repository) : nil
+
+    if other != nil {
+      raise Conflict(
+        '${repository.owner.lower_name}.${context.config.get("pages.domain")} shows the site of ${other.path()}. Change that one first.',
+      )
+    }
+
+    values['root_of'] = is_root ? repository.owner_id : nil
+    actions['pages.address'] = {}
+  }
+
+  if values.is_empty() {
+    return
+  }
+
+  values['updated_at'] = db.now_ms()
+
+  db.write(context.db, @(conn) {
+    db.change(conn, site, values)
+
+    for action, details in actions {
+      _record(context, action, repository, details)
+    }
+
+    if values.contains('source') {
+      _prepare(context, repository, site)
+    }
+
+    ask_for_certificates(conn, context.config)
+  })
+}
+
+/**
+ * Queues the job that requests certificates, for a new address.
+ *
+ * @param Connection conn
+ * @param Config config
+ */
+def ask_for_certificates(conn, config) {
+  if config.get('pages.auto_certificate') {
+    queue.enqueue(conn, 'pages.certificates', nil, {
+      key: 'pages.certificates',
+    })
+  }
+}
+
+# The deployments of the site are no longer active. They can be in an environment
+# with another name if a workflow has created them.
+def _deactivate(context, repository, site) {
+  var ids = context.db
+      .find(
+        'pages_deploys',
+        { site_id: site.id },
+        {
+          columns: ['deployment_id'],
+        },
+      )
+      .column('deployment_id')
+      .compact()
+
+  if ids.is_empty() {
+    return
+  }
+
+  for deployment in context.db.model(Deployment).where({
+    repository_id: repository.id,
+    state: 'success',
+    id: ids,
+  }).all() {
+    deployments.set_state(context, repository, deployment, {
+      state: 'inactive',
+    })
+  }
+}
+
+/**
+ * Takes a site offline until the next deployment.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param PagesSite site
+ */
+def unpublish(context, repository, site) {
+  check_access(context, repository)
+
+  if !site.is_live() {
+    return
+  }
+
+  db.write(context.db, @(conn) {
+    db.change(conn, site, { live_id: nil, updated_at: db.now_ms() })
+    _deactivate(context, repository, site)
+    _record(context, 'pages.unpublish', repository)
+  })
+}
+
+/**
+ * Deletes a site with its deployments and domains.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param PagesSite site
+ */
+def remove(context, repository, site) {
+  check_access(context, repository)
+
+  db.write(context.db, @(conn) {
+    _deactivate(context, repository, site)
+    _forget(conn, site)
+    _record(context, 'pages.delete', repository)
+  })
+}
+
+/**
+ * Deletes files of a site from the storage, with their compressed versions.
+ *
+ * @param LocalStorage files
+ * @param PagesSite site
+ * @param list digests
+ */
+def delete_files(files, site, digests: list) {
+  for digest in digests {
+    files.delete(key_of(site, digest))
+    files.delete(key_of(site, digest) + site_types.PACKED)
+  }
+}
+
+/**
+ * The storage key of a file of a site.
+ *
+ * @param PagesSite site
+ * @param string digest
+ * @returns string
+ */
+def key_of(site, digest: string) {
+  return 'pages/${site.label}/${digest[0, 2]}/${digest}'
+}
+
+def _forget(conn, site) {
+  # A deployment that's being saved has to finish first.
+  db.lock(conn, 'pages_sites', site.id)
+
+  var digests = conn
+      .model(PagesBlob)
+      .where({ site_id: site.id })
+      .pluck('digest')
+
+  iter var start = 0; start < digests.length(); start += _AT_ONCE {
+    queue.enqueue(conn, 'care.delete_files', {
+      files: digests[start, digests.length().min(start + _AT_ONCE)].reduce(
+        @(keys, digest) {
+          var key = key_of(site, digest)
+
+          keys.extend([key, key + site_types.PACKED])
+
+          return keys
+        },
+        [],
+      ),
+    })
+  }
+
+  conn.delete('pages_sites', { id: site.id })
+}
+
+/**
+ * Deletes the site of a repository that is about to be deleted.
+ *
+ * @param Connection conn
+ * @param number repository_id
+ */
+def forget_files_of(conn, repository_id: number) {
+  var site = conn.model(PagesSite).find_by({ repository_id })
+
+  if site != nil {
+    _forget(conn, site)
+  }
+}
+
+/**
+ * Changes the site of a repository that gets another owner. The address of the new
+ * owner can already show another site.
+ *
+ * @param Connection conn
+ * @param number repository_id
+ */
+def leave_root(conn, repository_id: number) {
+  conn.update('pages_sites', { root_of: nil }, { repository_id })
+}
+
+/**
+ * Hides the site of a repository that is no longer public from people who can't see
+ * the repository.
+ *
+ * @param Connection conn
+ * @param number repository_id
+ */
+def hide(conn, repository_id: number) {
+  conn.update('pages_sites', { is_public: false }, { repository_id })
+}

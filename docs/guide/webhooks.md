@@ -145,6 +145,7 @@ payload if the order matters.
 | `repository_dispatch` | The `event_type` that the other service chose |
 | `deployment` | `created` |
 | `deployment_status` | `created` |
+| `page_build` | None. Sent when a site of [Pages](pages.md) was published, or when that failed. `build` has the details. |
 | `merge_group` | `checks_requested`, `destroyed` |
 | `release` | `created`, `edited`, `published`, `released`, `prereleased`, `deleted` |
 | `registry_package` | `published`, `updated`. Sent when a version of a [package](packages.md) is published, or gets new files or tags. Webhooks of the linked repository get it, and those of the organization that owns the package. |

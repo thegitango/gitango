@@ -167,6 +167,7 @@ These actions are a part of the runner and don't have to be downloaded:
 | `actions/cache` | Keeps files for later runs |
 | `actions/upload-artifact` | Uploads files of a run |
 | `actions/download-artifact` | Downloads files of a run |
+| `actions/configure-pages`, `actions/upload-pages-artifact`, `actions/deploy-pages` | Publish a [website](pages.md) |
 
 ## Pass files to other jobs
 
