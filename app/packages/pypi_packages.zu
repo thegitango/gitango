@@ -1,0 +1,403 @@
+/**
+ * @module app.packages.pypi_packages
+ *
+ * The work of the Python registries: publishing files, and the lists that pip and
+ * other clients read. `app.packages.pypi` answers their requests with it.
+ *
+ * Every owner has a registry of their own, where names differ only if PyPI would
+ * tell them apart: `My.Tools` and `my-tools` are the same package.
+ */
+
+import hash
+import html.entities
+
+import ..db
+import ..domain.package_versions
+import ..domain.packages
+import ..errors { BadRequest, Conflict, NotFound }
+import ..models { Package, PackageFile }
+import ..words { timestamp }
+import .names
+import .python_files
+import .python_versions
+import .registry
+import .usage
+
+/**
+ * The name of the metadata of a wheel ends with this, after the name of the wheel.
+ *
+ * @type string
+ */
+var METADATA_ENDING = '.metadata'
+
+# The version of the list format, which all answers name.
+var _FORMAT = '1.1'
+
+/**
+ * What a file holds, checked against what its upload said.
+ *
+ * @param string path
+ * @param dict given: `file_name`, and from the form `name`, `version` and
+ *    `file_type`
+ * @returns dict: as from `python_files.read_metadata()`, with the `kind` of the file
+ *    and `metadata_sha256` for wheels
+ * @throws BadRequest
+ */
+def inspect(path: string, given: dict) {
+  var kind = python_files.kind_of(given.file_name)
+
+  # Checks the name first, because reading the file takes longer.
+  python_files.check_name(given.file_name, given.name, given.version)
+
+  if given.file_type != nil and
+      given.file_type != (kind == 'wheel' ? 'bdist_wheel' : 'sdist') {
+    raise BadRequest(
+      "${given.file_name} doesn't have the file type ${given.file_type}.",
+    )
+  }
+
+  var data = kind == 'wheel'
+      ? python_files.wheel_metadata(path)
+      : python_files.source_metadata(path, given.file_name)
+  var found = python_files.read_metadata(data)
+
+  if names.key_of('pypi', found.name) != names.key_of('pypi', given.name) or
+      python_versions.key_of(found.version) !=
+          python_versions.key_of(given.version) {
+    raise BadRequest(
+      'This is an upload of ${given.name} ${given.version}, but the metadata in the file says ${found.name} ${found.version}.',
+    )
+  }
+
+  found.kind = kind
+
+  # pip reads the metadata of a wheel without downloading the wheel, and compares
+  # this hash.
+  found.metadata_sha256 = kind == 'wheel' ? hash.sha256(data) : nil
+
+  return found
+}
+
+# The repository of this server that the links of a package point to. A link to the
+# source counts more than the rest.
+def _repository_of(context, links: list) {
+  var ordered = links.filter(
+        @(link) => !!link.label.match('/source|repository|code|git/i'),
+      ) +
+      links
+
+  for link in ordered {
+    var found = registry.repository_at(context, link.url)
+
+    if found != nil {
+      return found
+    }
+  }
+
+  return nil
+}
+
+/**
+ * Publishes a file. The first file of a version adds the version. Uploading the same
+ * file again changes nothing.
+ *
+ * @param Context context
+ * @param Account owner
+ * @param dict given: `file_name`, `path`, `sums` and `about`, from `inspect()`
+ * @returns bool: whether the file is new
+ * @throws Conflict if the file exists with other content
+ * @throws Forbidden
+ */
+def publish(context, owner, given: dict) {
+  var about = given.about
+  var number = python_versions.normalized(about.version)
+  var version_key = python_versions.key_of(about.version)
+  var package = registry.check_publish(context, owner, 'pypi', about.name)
+
+  if package != nil {
+    var version = package_versions.find(context, package, version_key)
+    var found = version == nil
+        ? nil
+        : package_versions.file_named(context, version, given.file_name)
+
+    if found != nil {
+      if found.sha256 == given.sums.sha256 {
+        return false
+      }
+
+      raise Conflict(
+        "${found.name} already exists with other content. A published file never changes, so publish a new version.",
+      )
+    }
+  }
+
+  var key = package_versions.store(context, given.path)
+
+  catch {
+    return db.write(context.db, @(conn) {
+      var target = registry.package_to_publish(context, owner, {
+        type: 'pypi',
+        name: about.name,
+        repository: _repository_of(context, about.links),
+        description: about.summary,
+      })
+      var found = package_versions.find_or_add(context, target, {
+        version: number,
+        version_key,
+        metadata: {
+          description: about.summary,
+          license: about.license,
+          requires_python: about.requires_python,
+          dependencies: about.dependencies,
+          links: about.links,
+          keywords: about.keywords,
+          author: about.author,
+          readme_type: about.readme_type,
+        },
+        readme: about.readme,
+      })
+      var version = found.version
+
+      if version.is_yanked() {
+        raise BadRequest(
+          '${target.name} ${version.version} is yanked, so it gets no more files.',
+        )
+      }
+
+      package_versions.add_file(context, version, {
+        name: given.file_name,
+        key,
+        sums: given.sums,
+        content_type: about.kind == 'wheel' or given.file_name.ends_with('.zip')
+            ? 'application/zip'
+            : 'application/gzip',
+        metadata: {
+          kind: about.kind,
+          requires_python: about.requires_python,
+          metadata_sha256: about.metadata_sha256,
+        },
+      })
+      packages.refresh(conn, target)
+      packages.announce(
+        context,
+        target,
+        version,
+        found.is_new ? 'published' : 'updated',
+      )
+
+      return true
+    })
+  } as problem {
+    package_versions.unstore(context, key)
+
+    raise problem
+  }
+}
+
+/**
+ * The names of the Python packages of an owner that the current user can see.
+ *
+ * @param Context context
+ * @param Account owner
+ * @returns list: sorted
+ */
+def names_of(context, owner) {
+  var seen = packages.visible(context)
+
+  return context.db
+      .model(Package)
+      .where({ owner_id: owner.id, type: 'pypi' })
+      .where(seen[0], seen[1])
+      .order(['name_key asc'])
+      .all()
+      .map(@(package) => package.name)
+}
+
+/**
+ * The files of a package, lowest version first.
+ *
+ * @param Context context
+ * @param Package package
+ * @returns dict: `name`, in the form that lookups use, `versions` and `files`, each
+ *    with its `file` and `version`
+ */
+def files_of(context, package) {
+  # Without the READMEs, which the lists don't show.
+  var versions = context.db
+      .find(
+        'package_versions',
+        { package_id: package.id },
+        {
+          columns: ['id', 'version', 'yanked_at', 'yank_reason'],
+        },
+      )
+      .rows
+      .sort(@(a, b) => python_versions.compare(a.version, b.version))
+  var by_version = package_versions.files_of(context, versions)
+  var files = []
+
+  for version in versions {
+    for each in by_version[version.id] {
+      files.append({ file: each, version })
+    }
+  }
+
+  return {
+    name: names.key_of('pypi', package.name),
+    versions: versions.map(@(version) => version.version),
+    files,
+  }
+}
+
+# An attribute of a link. `<` and `>` are escaped too, as PEP 503 asks for.
+def _attribute(name, value) {
+  return value == nil
+      ? ''
+      : ' ${name}="${entities.escape_text(value).replace("\"", "&quot;", false)}"'
+}
+
+def _page(title, body) {
+  return '<!DOCTYPE html>\n' +
+      '<html lang="en">\n' +
+      '<head>\n' +
+      '<meta charset="utf-8">\n' +
+      '<meta name="pypi:repository-version" content="${_FORMAT}">\n' +
+      '<title>${entities.escape_text(title)}</title>\n' +
+      '</head>\n' +
+      '<body>\n' +
+      '<h1>${entities.escape_text(title)}</h1>\n' +
+      body +
+      '</body>\n' +
+      '</html>\n'
+}
+
+/**
+ * The list of packages as a page, as PEP 503 describes it.
+ *
+ * @param Account owner
+ * @param list found: the names
+ * @param string base: where the pages of the packages are, from the address of the
+ *    list
+ * @returns string
+ */
+def names_page(owner, found: list, base: string) {
+  return _page(
+    'Python packages of ${owner.name}',
+    ''.join(
+      found.map(@(name) {
+        return '<a href="${base}${names.key_of("pypi", name)}/">${entities.escape_text(name)}</a><br>\n'
+      }),
+    ),
+  )
+}
+
+/**
+ * The list of packages as PEP 691 describes it.
+ *
+ * @param list found: the names
+ * @returns dict
+ */
+def names_document(found: list) {
+  return {
+    meta: { 'api-version': _FORMAT },
+    projects: found.map(@(name) {
+      return { name }
+    }),
+  }
+}
+
+/**
+ * The files of a package as a page, as PEP 503 describes it.
+ *
+ * @param dict listed: from `files_of()`
+ * @param string base: where the files are, from the address of the page
+ * @returns string
+ */
+def files_page(listed: dict, base: string) {
+  return _page(
+    'Files of ${listed.name}',
+    ''.join(
+      listed.files.map(@(each) {
+        var found = each.file
+        var sha256 = found.about('metadata_sha256', nil)
+        var metadata = sha256 == nil ? nil : 'sha256=${sha256}'
+        var is_yanked = each.version.yanked_at != nil
+        var reason = each.version.yank_reason
+
+        return '<a href="${base}${usage.python_file_at(found)}#sha256=${found.sha256}"' +
+            _attribute(
+              'data-requires-python',
+              found.about('requires_python', nil),
+            ) +
+            _attribute('data-core-metadata', metadata) +
+            _attribute('data-dist-info-metadata', metadata) +
+            _attribute(
+              'data-yanked',
+              is_yanked ? (reason == nil ? '' : reason) : nil,
+            ) +
+            '>${entities.escape_text(found.name)}</a><br>\n'
+      }),
+    ),
+  )
+}
+
+/**
+ * The files of a package as PEP 691 and PEP 700 describe them.
+ *
+ * @param dict listed: from `files_of()`
+ * @param string base: where the files are, from the address of the document
+ * @returns dict
+ */
+def files_document(listed: dict, base: string) {
+  return {
+    meta: { 'api-version': _FORMAT },
+    name: listed.name,
+    versions: listed.versions,
+    files: listed.files.map(@(each) {
+      var found = each.file
+      var sha256 = found.about('metadata_sha256', nil)
+      var metadata = sha256 == nil ? false : { sha256 }
+      var is_yanked = each.version.yanked_at != nil
+      var reason = each.version.yank_reason
+
+      return {
+        filename: found.name,
+        url: base + usage.python_file_at(found),
+        hashes: { sha256: found.sha256 },
+        'requires-python': found.about('requires_python', nil),
+        'core-metadata': metadata,
+        'dist-info-metadata': metadata,
+        size: found.size,
+        'upload-time': timestamp(found.created_at),
+        yanked: is_yanked and reason != nil ? reason : is_yanked,
+      }
+    }),
+  }
+}
+
+/**
+ * Finds a file by its hash and its name.
+ *
+ * @param Context context
+ * @param Account owner
+ * @param string sha256
+ * @param string name
+ * @returns dict: the `package` and the `file`
+ * @throws NotFound
+ */
+def file_at(context, owner, sha256: string, name: string) {
+  for found in context.db.model(PackageFile).where({ sha256, name }).all() {
+    var package = packages.by_id(context, found.package_id)
+
+    if package != nil and
+        package.type == 'pypi' and
+        package.owner_id == owner.id and
+        packages.role_of(context, package) != nil {
+      packages.check(context, package, 'read')
+
+      return { package, file: found }
+    }
+  }
+
+  raise NotFound('File not found.')
+}

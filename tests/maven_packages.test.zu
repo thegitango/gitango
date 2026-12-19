@@ -1,0 +1,755 @@
+import base64
+import compress.zip { ZipArchive }
+import hash
+import html
+import http
+import json
+import os
+import test { * }
+import uuid
+
+import ..app.domain.access_tokens
+import ..app.domain.package_versions
+import ..app.domain.packages
+import ..app.domain.webhooks
+import ..app.packages.maven_files
+import ..app.packages.maven_packages
+import ._support.actions { JOB, Workbench }
+import ._support.browser { Browser }
+import ._support.databases { label, servers }
+import ._support.people { PASSWORD }
+import ._support.programs { program }
+
+# The folder of the installed Maven, with its libraries, or `nil`.
+def maven_home() {
+  var path = program('mvn')
+
+  if path == nil {
+    return nil
+  }
+
+  var home = os.dir_name(os.dir_name(os.real_path(path)))
+
+  # Homebrew has a script in front of it.
+  for place in [home, os.join_paths(home, 'libexec')] {
+    if os.dir_exists(os.join_paths(place, 'boot')) {
+      return place
+    }
+  }
+
+  return nil
+}
+
+for each in servers() {
+  var server = each
+
+  describe('Maven packages on ${label(server)}', @{
+    var bench = nil
+    var by = nil
+    var base = nil
+    var client = nil
+    var receiver = nil
+    var folder = nil
+    var tokens = {}
+    var opened = []
+
+    before_all(@{
+      bench = Workbench(server, true)
+      base = bench.serve()
+      client = http.HttpClient(base)
+      receiver = bench.receiver
+      folder = os.join_paths(os.temp_dir(), 'gitango_maven_${uuid.v4()}')
+      os.create_dir(folder, 0c755, true)
+    })
+
+    after_all(@{
+      client.close()
+      bench.close()
+      os.remove_dir(folder, true)
+    })
+
+    after_each(@{
+      for browser in opened {
+        browser.close()
+      }
+
+      opened = []
+    })
+
+    before_each(@{
+      bench.reset()
+      by = bench.by
+      tokens = {}
+
+      for name in ['ada', 'ben', 'cy', 'dee'] {
+        tokens[name] = token_for(name, ['package:admin'])
+      }
+    })
+
+    def token_for(name, scopes) {
+      return access_tokens.make(by[name], by[name].actor, {
+        name: 'Test',
+        scopes,
+        days: 7,
+      }).token
+    }
+
+    # A POM. `more` has more elements.
+    def pom(group, artifact, version, more) {
+      return '<?xml version="1.0" encoding="UTF-8"?>\n' +
+          '<project xmlns="http://maven.apache.org/POM/4.0.0">' +
+          '<modelVersion>4.0.0</modelVersion>' +
+          '<groupId>${group}</groupId><artifactId>${artifact}</artifactId>' +
+          '<version>${version}</version>' +
+          (more == nil ? '' : more) +
+          '</project>\n'
+    }
+
+    def headers_of(who) {
+      if who == nil {
+        return {}
+      }
+
+      var sent = base64.encode('${who}:${tokens[who]}'.to_bytes())
+
+      return { authorization: 'Basic ${sent}' }
+    }
+
+    def checked(answer) {
+      if answer.status >= 500 {
+        raise Error(
+          bench.server
+              .log()
+              .split('\n')
+              .filter(@(line) => line.contains('ERROR'))
+              .last(),
+        )
+      }
+
+      bench.work()
+
+      return answer
+    }
+
+    # Sends a request to the registry of Ada, or of `owner`.
+    def call(who, method, path, body, owner) {
+      var sent = { headers: headers_of(who) }
+
+      if body != nil {
+        sent['body'] = is_string(body) ? body.to_bytes() : body
+      }
+
+      return checked(
+        client.request(
+          method,
+          '/packages/maven/${owner == nil ? "ada" : owner}/${path}',
+          sent,
+        ),
+      )
+    }
+
+    # Publishes a file with its SHA-1 checksum, as Maven does.
+    def put(who, path, body, owner) {
+      var answer = call(who, 'PUT', path, body, owner)
+
+      if answer.status == 201 {
+        expect(call(who, 'PUT', path + '.sha1', hash.sha1(body), owner).status)
+            .to_be(201)
+      }
+
+      return answer
+    }
+
+    # Publishes a JAR and a POM of `com.example`, and the list at the end.
+    def publish(who, artifact, version, more, owner) {
+      var place = 'com/example/${artifact}'
+      var start = '${place}/${version}/${artifact}-${version}'
+      var answer = put(who, '${start}.jar', 'The JAR of ${version}', owner)
+
+      if answer.status != 201 {
+        return answer
+      }
+
+      put(
+        who,
+        '${start}.pom',
+        pom('com.example', artifact, version, more),
+        owner,
+      )
+
+      return call(
+        who,
+        'PUT',
+        '${place}/maven-metadata.xml',
+        '<metadata></metadata>',
+        owner,
+      )
+    }
+
+    def told(answer) {
+      return [answer.status, answer.as_text().trim()]
+    }
+
+    def package_named(owner, name) {
+      return packages.find(by.ada, 'maven', by[owner].actor.id, name)
+    }
+
+    # The texts of the elements in a list that match a selector.
+    def texts(who, path, selector) {
+      return html
+          .parse(call(who, 'GET', path).as_text(), { xml: true })
+          .query_selector_all(selector)
+          .map(@(found) => found.text_content())
+    }
+
+    it('are published, listed and downloaded', @{
+      var about = '<name>Engine</name><description>Runs things</description>' +
+          '<licenses><license><name>MIT</name></license></licenses>' +
+          '<dependencies><dependency><groupId>org.slf4j</groupId>' +
+          '<artifactId>slf4j-api</artifactId><version>2.0.9</version>' +
+          '</dependency></dependencies>'
+
+      expect(publish('ada', 'engine', '1.9', about).status).to_be(201)
+      expect(publish('ada', 'engine', '1.10', about).status).to_be(201)
+      expect(publish('ada', 'engine', '2.0-SNAPSHOT', about).status).to_be(201)
+
+      var list = 'com/example/engine/maven-metadata.xml'
+      var answer = call('ada', 'GET', list)
+
+      expect([answer.status, answer.headers.get('content-type')])
+          .to_equal([200, 'application/xml'])
+      expect(texts('ada', list, 'versions > version'))
+          .to_equal(['1.9', '1.10', '2.0-SNAPSHOT'])
+      expect(texts('ada', list, 'latest, release, groupId, artifactId'))
+          .to_equal(['com.example', 'engine', '2.0-SNAPSHOT', '1.10'])
+      expect(texts('ada', list, 'lastUpdated')[0]).to_match('/^\\d{14}$/')
+
+      for name, make in {
+        md5: hash.md5,
+        sha1: hash.sha1,
+        sha256: hash.sha256,
+        sha512: hash.sha512,
+      } {
+        expect(call('ada', 'GET', '${list}.${name}').as_text())
+            .to_be(make(answer.as_text()))
+      }
+
+      var path = 'com/example/engine/1.10/engine-1.10.jar'
+      var jar = call('ada', 'GET', path)
+
+      expect([
+        jar.as_text(),
+        jar.headers.get('content-type'),
+        jar.headers.get('x-checksum-sha1'),
+        jar.headers.get('cache-control'),
+      ])
+          .to_equal([
+            'The JAR of 1.10',
+            'application/java-archive',
+            hash.sha1('The JAR of 1.10'),
+            'private, max-age=31536000, immutable',
+          ])
+      expect(call('ada', 'GET', path + '.sha512').as_text())
+          .to_be(hash.sha512('The JAR of 1.10'))
+      expect(call('ada', 'HEAD', path).status).to_be(200)
+      expect(call('ada', 'GET', path.replace('.jar', '.pom')).as_text())
+          .to_be(pom('com.example', 'engine', '1.10', about))
+      expect(call('ada', 'GET', path.replace('.jar', '.war')).status).to_be(404)
+
+      var package = package_named('ada', 'com.example:engine')
+
+      # Reading the POM and the checksums doesn't count as a download.
+      expect([package.name, package.description, package.downloads])
+          .to_equal(['com.example:engine', 'Runs things', 1])
+
+      var version = package_versions.find(by.ada, package, '1.10')
+
+      expect([
+        version.about('license', nil),
+        version.about('dependencies', nil),
+        version.about('waiting', nil),
+      ])
+          .to_equal([
+            'MIT',
+            [
+              { name: 'org.slf4j:slf4j-api', range: '2.0.9' },
+            ],
+            nil,
+          ])
+    })
+
+    it('never change a published version', @{
+      publish('ada', 'engine', '1.0')
+
+      var path = 'com/example/engine/1.0/engine-1.0.jar'
+
+      expect(call('ada', 'PUT', path, 'The JAR of 1.0').status).to_be(201)
+      expect(told(call('ada', 'PUT', path, 'Another JAR'))).to_equal([
+        409,
+        'engine-1.0.jar already exists with other content. A published version never changes, so publish a new one.',
+      ])
+      expect(call('ada', 'GET', path).as_text()).to_be('The JAR of 1.0')
+      expect(told(call('ada', 'PUT', path + '.sha1', '0' * 40))).to_equal([
+        400,
+        "engine-1.0.jar doesn't match this sha1 checksum. Publish it again.",
+      ])
+      expect(
+        call(
+          'ada',
+          'PUT',
+          'com/example/engine/1.0/engine-1.0-sources.jar.sha1',
+          '0' * 40,
+        ).status,
+      )
+          .to_be(404)
+    })
+
+    it('are checked', @{
+      var start = 'com/example/engine/1.0/engine-1.0'
+
+      expect(
+        told(
+          call('ada', 'PUT', start + '.pom', pom('com.example', 'x', '1.0')),
+        ),
+      )
+          .to_equal([
+            400,
+            'This is the POM of com.example:x 1.0, and its address says com.example:engine 1.0.',
+          ])
+      expect(
+        told(
+          call('ada', 'PUT', start + '.pom', ' ' * (maven_files.LARGEST + 9)),
+        ),
+      )
+          .to_equal([400, 'This POM is larger than 4 MB.'])
+      expect(told(call('ada', 'PUT', start + '.pom', 'not XML')))
+          .to_equal([400, "This POM isn't valid XML."])
+      expect(call('ada', 'PUT', 'engine-1.0.jar', 'x').as_text())
+          .to_contain('com/example/engine/1.0/engine-1.0.jar')
+      expect(package_named('ada', 'com.example:engine')).to_be_nil()
+
+      publish('ada', 'engine', '1.0-RC1')
+      expect(
+        told(
+          call(
+            'ada',
+            'PUT',
+            'com/example/engine/1.0-rc1/engine-1.0-rc1.jar',
+            'x',
+          ),
+        ),
+      )
+          .to_equal([
+            409,
+            'com.example:engine already has the version 1.0-RC1, which only differs in upper and lower case.',
+          ])
+    })
+
+    it('have snapshots with builds', @{
+      var place = 'com/example/engine/1.0-SNAPSHOT'
+
+      # Publishes a build, as Maven names its files.
+      def build(number, more) {
+        var start = '${place}/engine-1.0-20261219.1200${number.to_string().lpad(2, "0")}-${number}'
+
+        expect(put('ada', '${start}.jar', 'Build ${number}').status).to_be(201)
+
+        if more {
+          put('ada', '${start}-sources.jar', 'Sources ${number}')
+        }
+
+        put('ada', '${start}.pom', pom('com.example', 'engine', '1.0-SNAPSHOT'))
+        expect(
+          call(
+            'ada',
+            'PUT',
+            '${place}/maven-metadata.xml',
+            '<metadata/>',
+          ).status,
+        )
+            .to_be(201)
+      }
+
+      build(1, true)
+      build(2)
+
+      var list = '${place}/maven-metadata.xml'
+
+      expect(texts('ada', list, 'metadata > version, timestamp, buildNumber'))
+          .to_equal(['1.0-SNAPSHOT', '20261219.120002', '2'])
+      expect(texts('ada', list, 'snapshotVersion > value')).to_equal([
+        '1.0-20261219.120002-2',
+        '1.0-20261219.120002-2',
+        '1.0-20261219.120001-1',
+      ])
+      expect(
+        texts(
+          'ada',
+          list,
+          'snapshotVersion > extension, snapshotVersion > classifier',
+        ),
+      )
+          .to_equal(['jar', 'pom', 'sources', 'jar'])
+
+      # Without a build, the address has the newest one.
+      var newest = call('ada', 'GET', '${place}/engine-1.0-SNAPSHOT.jar')
+
+      expect([newest.as_text(), newest.headers.get('cache-control')])
+          .to_equal(['Build 2', 'private, no-cache'])
+      expect(
+        call(
+          'ada',
+          'GET',
+          '${place}/engine-1.0-20261219.120001-1.jar',
+        ).as_text(),
+      )
+          .to_be('Build 1')
+
+      iter var i = 3; i <= 21; i++ {
+        build(i)
+      }
+
+      expect(texts('ada', list, 'buildNumber')).to_equal(['21'])
+      expect(
+        call('ada', 'GET', '${place}/engine-1.0-20261219.120001-1.jar').status,
+      ).to_be(404)
+      expect(
+        call(
+          'ada',
+          'GET',
+          '${place}/engine-1.0-20261219.120002-2.jar',
+        ).as_text(),
+      )
+          .to_be('Build 2')
+    })
+
+    it('replace the files of a snapshot without builds', @{
+      var path = 'com/example/engine/1.0-SNAPSHOT/engine-1.0-SNAPSHOT.jar'
+
+      expect(put('ada', path, 'First').status).to_be(201)
+      expect(put('ada', path, 'And a second one').status).to_be(201)
+      expect(call('ada', 'GET', path).as_text()).to_be('And a second one')
+      expect(package_named('ada', 'com.example:engine').size).to_be(16)
+
+      # Maven then takes the files by the name of the version.
+      expect(
+        call(
+          'ada',
+          'GET',
+          'com/example/engine/1.0-SNAPSHOT/maven-metadata.xml',
+        ).status,
+      )
+          .to_be(404)
+    })
+
+    it('ask visitors for a token when there is more to see', @{
+      publish('ada', 'engine', '1.0')
+
+      var path = 'com/example/engine/1.0/engine-1.0.jar'
+      var asked = call(nil, 'GET', path)
+
+      expect(asked.status).to_be(401)
+      expect(asked.headers.get('www-authenticate')).to_contain('Basic')
+      expect(call(nil, 'GET', 'org/slf4j/slf4j-api/maven-metadata.xml').status)
+          .to_be(401)
+      expect(told(call('ben', 'GET', path))).to_equal([404, 'File not found.'])
+      expect(
+        call('ada', 'GET', 'org/slf4j/slf4j-api/maven-metadata.xml').status,
+      ).to_be(404)
+
+      # With nothing hidden, the client can go on with its other registries.
+      packages.edit(by.ada, package_named('ada', 'com.example:engine'), {
+        visibility: 'public',
+      })
+      expect(call(nil, 'GET', path).as_text()).to_be('The JAR of 1.0')
+      expect(call(nil, 'GET', 'org/slf4j/slf4j-api/maven-metadata.xml').status)
+          .to_be(404)
+    })
+
+    it('need a token that can publish', @{
+      expect(publish(nil, 'engine', '1.0').status).to_be(401)
+
+      tokens['reader'] = token_for('ada', ['package:read'])
+      expect(told(publish('reader', 'engine', '1.0')))
+          .to_equal([403, 'This token needs the permission package:write.'])
+      expect(publish('ben', 'engine', '1.0').status).to_be(403)
+      expect(publish('ben', 'engine', '1.0', nil, 'ben').status).to_be(201)
+    })
+
+    it('belong to the repository that their POM names', @{
+      var scm = '<scm><url>${base}/ada/engine</url></scm>'
+
+      publish('ada', 'engine', '1.0', scm)
+
+      var package = package_named('ada', 'com.example:engine')
+
+      expect([package.repository_id, package.current_visibility()])
+          .to_equal([bench.engine.id, 'public'])
+
+      publish('ben', 'engine', '1.0', scm, 'ben')
+      expect(package_named('ben', 'com.example:engine').repository_id)
+          .to_be_nil()
+    })
+
+    it('are published by workflows', @{
+      bench.workflow(
+        'on: push\npermissions: { contents: read, packages: write }\njobs:\n  build:\n${JOB}',
+      )
+
+      tokens['job'] = bench.ask(bench.runner()).token
+
+      expect(publish('job', 'engine', '1.0').status).to_be(201)
+      expect(package_named('ada', 'com.example:engine').repository_id)
+          .to_be(bench.engine.id)
+    })
+
+    it('are announced once all their files have arrived', @{
+      webhooks.create(by.ada, bench.engine, {
+        url: receiver.url + '/hook',
+        events: ['registry_package'],
+      })
+
+      var scm = '<scm><url>${base}/ada/engine</url></scm>'
+
+      # Links the package first.
+      publish('ada', 'engine', '0.9', scm)
+      receiver.clear()
+
+      def heard() {
+        return receiver.received().map(@(request) {
+          var body = json.decode(request.body)
+          var version = body.registry_package.package_version
+
+          return [body.action, version.version, version.package_files.length()]
+        })
+      }
+
+      var start = 'com/example/engine/1.0/engine-1.0'
+
+      put('ada', start + '.pom', pom('com.example', 'engine', '1.0', scm))
+      put('ada', start + '.jar', 'The JAR')
+      put('ada', start + '-sources.jar', 'The sources')
+      expect(heard()).to_be_empty()
+      call('ada', 'PUT', 'com/example/engine/maven-metadata.xml', '<metadata/>')
+      expect(heard())
+          .to_equal([
+            ['published', '1.0', 3],
+          ])
+
+      # sbt uploads no list, so these are announced after a while.
+      receiver.clear()
+      start = 'com/example/engine/1.1/engine-1.1'
+      put('ada', start + '.pom', pom('com.example', 'engine', '1.1', scm))
+      put('ada', start + '.jar', 'The JAR')
+      expect(heard()).to_be_empty()
+
+      var version = package_versions.find(
+        by.ada,
+        package_named('ada', 'com.example:engine'),
+        '1.1',
+      )
+
+      maven_packages.announce_later(by.ada, { version: version.id })
+      maven_packages.announce_later(by.ada, { version: version.id })
+      bench.work()
+      expect(heard())
+          .to_equal([
+            ['published', '1.1', 2],
+          ])
+    })
+
+    it('list the plugins of a group', @{
+      var path = os.join_paths(folder, '${uuid.v4()}.jar')
+      var archive = ZipArchive(path)
+
+      archive.create_file(
+        'META-INF/maven/plugin.xml',
+        '<plugin><name>Engine &amp; more</name><goalPrefix>engine</goalPrefix></plugin>',
+      )
+      archive.save()
+
+      publish('ada', 'tools', '1.0')
+
+      var start = 'com/example/engine-maven-plugin/1.0/engine-maven-plugin-1.0'
+
+      put('ada', start + '.jar', file(path, 'rb').read())
+      put(
+        'ada',
+        start + '.pom',
+        pom(
+          'com.example',
+          'engine-maven-plugin',
+          '1.0',
+          '<packaging>maven-plugin</packaging>',
+        ),
+      )
+
+      expect(
+        texts('ada', 'com/example/maven-metadata.xml', 'plugins > plugin > *'),
+      ).to_equal(['Engine & more', 'engine', 'engine-maven-plugin'])
+      expect(call('ada', 'GET', 'com/maven-metadata.xml').status).to_be(404)
+    })
+
+    it('have pages with the lines for a project', @{
+      publish('ada', 'engine', '1.0')
+      publish(
+        'ada',
+        'engine-maven-plugin',
+        '1.0',
+        '<packaging>maven-plugin</packaging>',
+      )
+
+      var page = Browser(bench.server.url)
+
+      opened = [page]
+      page.open('/sign-in')
+      page.send('/sign-in', { login: 'ada', password: PASSWORD })
+
+      def shown(name) {
+        expect(page.open('/ada/packages/maven/com.example:${name}')).to_be(200)
+
+        return page.document
+            .query_selector_all('pre.install')
+            .map(@(found) => found.text_content().trim())
+      }
+
+      var registry = '  <id>gitango</id>\n  <url>${base}/packages/maven/ada</url>\n'
+      var name = '  <groupId>com.example</groupId>\n  <artifactId>'
+
+      expect(shown('engine')).to_equal([
+        '<repository>\n${registry}</repository>',
+        '<dependency>\n${name}engine</artifactId>\n  <version>1.0</version>\n</dependency>',
+      ])
+      expect(shown('engine-maven-plugin')).to_equal([
+        '<pluginRepository>\n${registry}</pluginRepository>',
+        '<plugin>\n${name}engine-maven-plugin</artifactId>\n  <version>1.0</version>\n</plugin>',
+      ])
+    })
+
+    # What Maven sends doesn't depend on the database.
+    var try_maven = server == servers()[0] and
+            maven_home() != nil and
+            program('java') != nil
+        ? it
+        : it_skip
+
+    try_maven('work with Maven', @{
+      var home = os.join_paths(folder, uuid.v4())
+      var registry = '${base}/packages/maven/ada'
+      var settings = os.join_paths(home, 'settings.xml')
+      var client = os.join_paths(
+        os.dir_name(__file__),
+        '_support',
+        'MavenClient.java',
+      )
+      var separator = os.path_separator == '\\' ? ';' : ':'
+      var libraries = [
+        'lib',
+        'boot',
+      ].map(@(part) => os.join_paths(maven_home(), part, '*'))
+
+      os.create_dir(home, 0c755, true)
+
+      # Everything that Maven looks for elsewhere is refused, so that nothing comes from
+      # the internet.
+      file(settings, 'w').write(
+        '<settings><servers><server><id>gitango</id><username>ada</username>' +
+            '<password>${tokens.ada}</password></server></servers>' +
+            '<mirrors><mirror><id>nowhere</id><mirrorOf>*,!gitango</mirrorOf>' +
+            '<url>http://127.0.0.1:9/</url></mirror></mirrors></settings>',
+      )
+
+      def run(command, words, cwd) {
+        var process = os.spawn(command, words, {
+          cwd,
+          env: { MAVEN_NAME: 'ada', MAVEN_TOKEN: tokens.ada },
+          stdin: 'null',
+          stdout: 'pipe',
+          stderr: 'pipe',
+        })
+        var code = process.wait()
+        var said = process.read_stdout().to_string()
+        var problem = process.read_stderr().to_string()
+
+        if code != 0 {
+          raise Error('${command} failed: ${said}${problem}')
+        }
+
+        bench.work()
+
+        return said
+      }
+
+      # Runs the client with a local repository of its own, which has nothing yet.
+      def maven(words) {
+        return run(
+          program('java'),
+          [
+                '-cp',
+                separator.join(libraries),
+                client,
+                registry,
+                os.join_paths(home, uuid.v4()),
+              ] +
+              words,
+          home,
+        )
+      }
+
+      def deploy(version, content) {
+        var about = os.join_paths(home, 'engine.pom')
+        var jar = os.join_paths(home, 'engine.jar')
+
+        file(about, 'w').write(
+          pom('com.example', 'engine', version, '<packaging>pom</packaging>'),
+        )
+        file(jar, 'w').write(content)
+        maven(['deploy', 'com.example:engine:${version}', about, jar])
+      }
+
+      deploy('1.0', 'The release')
+      deploy('1.1-SNAPSHOT', 'The first build')
+      deploy('1.1-SNAPSHOT', 'The second build')
+
+      expect(
+        texts(
+          'ada',
+          'com/example/engine/1.1-SNAPSHOT/maven-metadata.xml',
+          'buildNumber',
+        ),
+      )
+          .to_equal(['2'])
+      expect(maven(['fetch', 'com.example:engine:1.0'])).to_be('The release')
+      expect(maven(['fetch', 'com.example:engine:1.1-SNAPSHOT']))
+          .to_be('The second build')
+
+      # A project whose parent is in the registry.
+      for version in ['1.0', '1.1-SNAPSHOT'] {
+        var project = os.join_paths(home, uuid.v4())
+
+        os.create_dir(project, 0c755, true)
+        file(os.join_paths(project, 'pom.xml'), 'w').write(
+          '<project xmlns="http://maven.apache.org/POM/4.0.0">' +
+              '<modelVersion>4.0.0</modelVersion><parent>' +
+              '<groupId>com.example</groupId><artifactId>engine</artifactId>' +
+              '<version>${version}</version><relativePath/></parent>' +
+              '<artifactId>car</artifactId><packaging>pom</packaging>' +
+              '<repositories><repository><id>gitango</id>' +
+              '<url>${registry}</url><snapshots><enabled>true</enabled>' +
+              '</snapshots></repository></repositories></project>',
+        )
+
+        expect(
+          run(program('mvn'), [
+            '--batch-mode',
+            '--settings',
+            settings,
+            '-Dmaven.repo.local=${os.join_paths(home, uuid.v4())}',
+            'validate',
+          ], project),
+        )
+            .to_contain('Building car ${version}')
+      }
+    })
+  })
+}

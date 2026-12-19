@@ -1,0 +1,975 @@
+import base64
+import compress.gzip
+import compress.tar { TarWriter }
+import hash
+import http
+import json
+import os
+import test { * }
+import uuid
+
+import ..app.domain.access_tokens
+import ..app.domain.members
+import ..app.domain.organizations
+import ..app.domain.package_versions
+import ..app.domain.packages
+import ..app.domain.teams
+import ._support.actions { JOB, Workbench }
+import ._support.databases { label, servers }
+import ._support.programs { program }
+
+for each in servers() {
+  var server = each
+
+  describe('npm packages on ${label(server)}', @{
+    var bench = nil
+    var by = nil
+    var base = nil
+    var client = nil
+    var folder = nil
+    var tokens = {}
+
+    before_all(@{
+      bench = Workbench(server, true)
+      base = bench.serve()
+      client = http.HttpClient(base)
+      folder = os.join_paths(os.temp_dir(), 'gitango_npm_${uuid.v4()}')
+      os.create_dir(folder, 0c755, true)
+    })
+
+    after_all(@{
+      client.close()
+      bench.close()
+      os.remove_dir(folder, true)
+    })
+
+    before_each(@{
+      bench.reset()
+      by = bench.by
+      tokens = {}
+
+      for name in ['ada', 'ben', 'cy', 'dee'] {
+        tokens[name] = token_for(name, ['package:admin'])
+      }
+    })
+
+    def token_for(name, scopes) {
+      return access_tokens.make(by[name], by[name].actor, {
+        name: 'Test',
+        scopes,
+        days: 7,
+      }).token
+    }
+
+    # A gzipped tarball with the files in the folder `package`, as `npm pack` makes.
+    def tarball(files: dict) {
+      var out = bytes(0)
+      var writer = TarWriter(@(data) {
+        out.extend(data)
+      })
+
+      for name, text in files {
+        var data = text.to_bytes()
+
+        writer.start({ filename: 'package/${name}', size: data.length() })
+        writer.write(data)
+      }
+
+      writer.close()
+
+      return gzip.compress(out)
+    }
+
+    # The body that `npm publish` sends for a version. `more` can have `manifest`,
+    # fields added to package.json, `tag`, `access`, and `inside`, the package.json in
+    # the tarball when it should differ.
+    def body_for(name, version, more) {
+      var given = more == nil ? {} : more
+      var manifest = {
+        name,
+        version,
+        description: 'Tools for web pages',
+        main: 'index.js',
+        license: 'MIT',
+      }
+
+      manifest.extend(given.get('manifest', {}))
+
+      var readme = '# ${name}\n\nThe README of ${version}.\n'
+      var data = tarball({
+        'package.json': json.encode(given.get('inside', manifest)),
+        'index.js': "module.exports = () => 'hello'\n",
+        'README.md': readme,
+      })
+      var sent = manifest.clone()
+
+      sent['_id'] = '${name}@${version}'
+      sent['readme'] = readme
+      sent['dist'] = {
+        integrity: 'sha512-${base64.encode(hash.sha512(data, true))}',
+        shasum: hash.sha1(data),
+        tarball: '${base}/packages/npm/${name}/-/${name}-${version}.tgz',
+      }
+
+      var tags = {}
+
+      tags[given.get('tag', 'latest')] = version
+
+      var attachments = {}
+
+      attachments['${name}-${version}.tgz'] = {
+        content_type: 'application/octet-stream',
+        data: base64.encode(data),
+        length: data.length(),
+      }
+
+      var versions = {}
+
+      versions[version] = sent
+
+      return {
+        _id: name,
+        name,
+        description: manifest.description,
+        'dist-tags': tags,
+        versions,
+        access: given.get('access', nil),
+        _attachments: attachments,
+        data,
+      }
+    }
+
+    def headers_of(who) {
+      return who == nil ? {} : { authorization: 'Bearer ${tokens[who]}' }
+    }
+
+    def checked(answer) {
+      if answer.status >= 500 {
+        raise Error(
+          bench.server
+              .log()
+              .split('\n')
+              .filter(@(line) => line.contains('ERROR'))
+              .last(),
+        )
+      }
+
+      bench.work()
+
+      return answer
+    }
+
+    # Sends a request to the registry, and fails the test on a server error.
+    def call(who, method, path, body, more) {
+      var sent = { headers: headers_of(who) }
+
+      if more != nil {
+        sent.headers.extend(more)
+      }
+
+      if body != nil {
+        sent['json'] = body
+      }
+
+      return checked(client.request(method, '/packages/npm' + path, sent))
+    }
+
+    # The address of a package as npm writes it, with its slash escaped.
+    def at(name) {
+      return '/' + name.replace('/', '%2f', false)
+    }
+
+    def publish(who, name, version, more) {
+      var body = body_for(name, version, more)
+
+      body.remove('data')
+
+      return call(who, 'PUT', at(name), body)
+    }
+
+    def error_of(answer) {
+      return [answer.status, answer.as_dict().error]
+    }
+
+    def package_named(owner, name) {
+      return packages.find(by.ada, 'npm', by[owner].actor.id, name)
+    }
+
+    it('are published and installed', @{
+      var body = body_for('@ada/web-tools', '1.0.0')
+      var made = publish('ada', '@ada/web-tools', '1.0.0')
+
+      expect(made.status).to_be(201)
+
+      var full = call('ada', 'GET', at('@ada/web-tools')).as_dict()
+      var version = full.versions['1.0.0']
+
+      expect([full['_id'], full.name, full.description, full['dist-tags']])
+          .to_equal([
+            '@ada/web-tools',
+            '@ada/web-tools',
+            'Tools for web pages',
+            { latest: '1.0.0' },
+          ])
+      expect(full.readme).to_be('# @ada/web-tools\n\nThe README of 1.0.0.\n')
+      expect(full.maintainers)
+          .to_equal([
+            { name: 'ada' },
+          ])
+      expect(full.license).to_be('MIT')
+      expect(full.time.contains('1.0.0')).to_be(true)
+      expect([version.name, version.version, version.main, version['_npmUser']])
+          .to_equal([
+            '@ada/web-tools',
+            '1.0.0',
+            'index.js',
+            { name: 'ada' },
+          ])
+      expect(version.contains('readme')).to_be(false)
+      expect([
+        version.dist.integrity,
+        version.dist.shasum,
+        version.dist.fileCount,
+      ])
+          .to_equal([
+            'sha512-${base64.encode(hash.sha512(body.data, true))}',
+            hash.sha1(body.data),
+            3,
+          ])
+      expect(version.dist.tarball)
+          .to_be('${base}/packages/npm/@ada/web-tools/-/web-tools-1.0.0.tgz')
+
+      # npm asks for the abbreviated document when it installs.
+      var short = call('ada', 'GET', at('@ada/web-tools'), nil, {
+        accept: 'application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8, */*',
+      })
+
+      expect(short.headers.get('content-type'))
+          .to_contain('application/vnd.npm.install-v1+json')
+      expect(short.as_dict().keys().sort())
+          .to_equal(['dist-tags', 'modified', 'name', 'versions'])
+      expect(short.as_dict().versions['1.0.0'].keys().sort())
+          .to_equal(['_hasShrinkwrap', 'dist', 'license', 'name', 'version'])
+
+      var again = call('ada', 'GET', at('@ada/web-tools'), nil, {
+        'if-none-match': call(
+          'ada',
+          'GET',
+          at('@ada/web-tools'),
+        ).headers.get('etag'),
+      })
+
+      expect(again.status).to_be(304)
+
+      var download = call('ada', 'GET', '/@ada/web-tools/-/web-tools-1.0.0.tgz')
+
+      expect(download.status).to_be(200)
+      expect(download.as_bytes()).to_equal(body.data)
+      expect(package_named('ada', 'web-tools').downloads).to_be(1)
+
+      # Without the escaped slash, and by version or tag.
+      expect(call('ada', 'GET', '/@ada/web-tools').as_dict().name)
+          .to_be('@ada/web-tools')
+      expect(call('ada', 'GET', '/@ada/web-tools/latest').as_dict()['_id'])
+          .to_be('@ada/web-tools@1.0.0')
+      expect(call('ada', 'GET', '/@ada/web-tools/1.0.0').as_dict().version)
+          .to_be('1.0.0')
+      expect(error_of(call('ada', 'GET', '/@ada/web-tools/2.0.0')))
+          .to_equal([404, '@ada/web-tools has no version or tag 2.0.0.'])
+
+      # Private packages ask visitors to sign in, without a challenge that npm
+      # would show instead of the message.
+      var hidden = call(nil, 'GET', at('@ada/web-tools'))
+
+      expect(hidden.status).to_be(401)
+      expect(hidden.headers.get('www-authenticate')).to_be_nil()
+      expect(error_of(call('ben', 'GET', at('@ada/web-tools'))))
+          .to_equal([404, 'Package not found.'])
+    })
+
+    it('never change a published version', @{
+      publish('ada', '@ada/web-tools', '1.0.0')
+
+      expect(error_of(publish('ada', '@ada/web-tools', '1.0.0'))).to_equal([
+        403,
+        'You cannot publish over the previously published versions: 1.0.0.',
+      ])
+
+      var body = body_for('@ada/web-tools', '1.1.0')
+
+      body.remove('data')
+      body.versions['1.1.0'].dist.shasum = '0' * 40
+      expect(error_of(call('ada', 'PUT', at('@ada/web-tools'), body))).to_equal(
+        [
+          400,
+          "The tarball doesn't match the shasum in its manifest. Pack it again and publish.",
+        ],
+      )
+      expect(
+        error_of(
+          publish('ada', '@ada/web-tools', '1.1.0', {
+            inside: { name: '@ada/web-tools', version: '9.9.9' },
+          }),
+        ),
+      ).to_equal([400, 'The package.json in the tarball is for another package or version.'])
+
+      body = body_for('@ada/web-tools', '1.1.0')
+      body.remove('data')
+      body['_attachments']['@ada/web-tools-1.1.0.sigstore'] = { data: '{}' }
+      expect(call('ada', 'PUT', at('@ada/web-tools'), body).as_dict().error)
+          .to_contain('provenance')
+      expect(error_of(call('ada', 'GET', '/lodash'))[0]).to_be(404)
+      expect(error_of(call('ada', 'GET', '/lodash'))[1])
+          .to_contain('such as @ada/engine')
+      expect(publish('ada', '@ada/web-tools', '1.1.0').status).to_be(201)
+    })
+
+    it('need a token that can publish', @{
+      expect(publish(nil, '@ada/web-tools', '1.0.0').status).to_be(401)
+
+      tokens['reader'] = token_for('ada', ['package:read'])
+      expect(error_of(publish('reader', '@ada/web-tools', '1.0.0')))
+          .to_equal([403, 'This token needs the permission package:write.'])
+      expect(publish('ben', '@ada/web-tools', '1.0.0').status).to_be(403)
+      expect(publish('ben', '@ben/web-tools', '1.0.0').status).to_be(201)
+      expect(error_of(publish('ada', '@nobody/web-tools', '1.0.0')))
+          .to_equal([404, 'Package not found.'])
+    })
+
+    it('belong to the repository that they name', @{
+      var linked = {
+        manifest: {
+          repository: { type: 'git', url: 'git+${base}/ada/engine.git' },
+        },
+      }
+
+      publish('ada', '@ada/engine', '1.0.0', linked)
+
+      var package = package_named('ada', 'engine')
+
+      expect([package.repository_id, package.current_visibility()])
+          .to_equal([bench.engine.id, 'public'])
+      expect(call(nil, 'GET', at('@ada/engine')).status).to_be(200)
+
+      # Ben can write to the repository, and publishes for himself.
+      publish('ben', '@ben/engine', '1.0.0', linked)
+      expect(package_named('ben', 'engine').repository_id).to_be_nil()
+
+      publish('ada', '@ada/open', '1.0.0', { access: 'public' })
+      expect(package_named('ada', 'open').current_visibility()).to_be('public')
+      publish('ada', '@ada/closed', '1.0.0', { access: 'restricted' })
+      expect(package_named('ada', 'closed').current_visibility())
+          .to_be('private')
+    })
+
+    it('are published by workflows', @{
+      bench.workflow(
+        'on: push\npermissions: { contents: read, packages: write }\njobs:\n  build:\n${JOB}',
+      )
+
+      tokens['job'] = bench.ask(bench.runner()).token
+
+      expect(publish('job', '@ada/engine-kit', '1.0.0').status).to_be(201)
+      expect(package_named('ada', 'engine-kit').repository_id)
+          .to_be(bench.engine.id)
+      expect(error_of(call('job', 'GET', '/-/whoami'))[0]).to_be(403)
+    })
+
+    it('have dist tags', @{
+      publish('ada', '@ada/web-tools', '1.0.0')
+      publish('ada', '@ada/web-tools', '2.0.0-beta.1', { tag: 'next' })
+
+      var tags = '/-/package/@ada%2fweb-tools/dist-tags'
+
+      expect(call('ada', 'GET', tags).as_dict())
+          .to_equal({ latest: '1.0.0', next: '2.0.0-beta.1' })
+      expect(call('ada', 'PUT', tags + '/stable', '1.0.0').status).to_be(200)
+      expect(call('ada', 'GET', tags).as_dict().stable).to_be('1.0.0')
+      expect(error_of(call('ada', 'PUT', tags + '/2.0', '1.0.0'))[1])
+          .to_be("A tag can't look like a version or a range, as 2.0 does.")
+      expect(error_of(call('ada', 'PUT', tags + '/old', '0.1.0')))
+          .to_equal([404, '@ada/web-tools has no version 0.1.0.'])
+      expect(call('dee', 'PUT', tags + '/stable', '1.0.0').status).to_be(404)
+      expect(call('ada', 'DELETE', tags + '/stable').as_dict())
+          .to_equal({ latest: '1.0.0', next: '2.0.0-beta.1' })
+      expect(error_of(call('ada', 'DELETE', tags + '/latest'))[0]).to_be(400)
+      expect(error_of(call('ada', 'DELETE', tags + '/stable')))
+          .to_equal([404, '@ada/web-tools has no tag stable.'])
+
+      # Moving latest brings the description of that version.
+      publish('ada', '@ada/web-tools', '1.1.0', {
+        tag: 'next',
+        manifest: { description: 'Better tools' },
+      })
+      call('ada', 'PUT', tags + '/latest', '1.1.0')
+      expect(package_named('ada', 'web-tools').description)
+          .to_be('Better tools')
+    })
+
+    it('are deprecated and restored', @{
+      publish('ada', '@ada/web-tools', '1.0.0')
+      publish('ada', '@ada/web-tools', '1.1.0')
+
+      var document = call(
+        'ada',
+        'GET',
+        at('@ada/web-tools') + '?write=true',
+      ).as_dict()
+
+      document
+          .versions['1.0.0'].deprecated = 'Use 1.1.0, which fixes the parser.'
+      expect(call('ada', 'PUT', at('@ada/web-tools'), document).status)
+          .to_be(200)
+      expect(call('ada', 'GET', '/@ada/web-tools/1.0.0').as_dict().deprecated)
+          .to_be('Use 1.1.0, which fixes the parser.')
+      expect(
+        call(
+          'ada',
+          'GET',
+          '/@ada/web-tools/1.1.0',
+        ).as_dict().contains('deprecated'),
+      )
+          .to_be(false)
+
+      var page = checked(
+        client.request(
+          'GET',
+          '/ada/packages/npm/web-tools/-/versions/${package_named("ada", "web-tools").id}',
+          {},
+        ),
+      )
+
+      expect(page.status).not.to_be(500)
+
+      # Readers can't deprecate.
+      expect(call('dee', 'PUT', at('@ada/web-tools'), document).status)
+          .to_be(404)
+
+      document.versions['1.0.0'].deprecated = ''
+      call('ada', 'PUT', at('@ada/web-tools'), document)
+      expect(
+        call(
+          'ada',
+          'GET',
+          '/@ada/web-tools/1.0.0',
+        ).as_dict().contains('deprecated'),
+      )
+          .to_be(false)
+    })
+
+    it('keep the tag latest when its version is deleted', @{
+      publish('ada', '@ada/web-tools', '1.0.0')
+      publish('ada', '@ada/web-tools', '1.1.0', {
+        manifest: { description: 'Better tools' },
+      })
+      publish('ada', '@ada/web-tools', '2.0.0-beta.1', { tag: 'next' })
+
+      var package = package_named('ada', 'web-tools')
+      var version = package_versions.find(by.ada, package, '1.1.0')
+
+      expect(package.description).to_be('Better tools')
+
+      # As the website and the API do it.
+      package_versions.delete(by.ada, package, [version])
+      expect(call('ada', 'GET', at('@ada/web-tools')).as_dict()['dist-tags'])
+          .to_equal({ latest: '1.0.0', next: '2.0.0-beta.1' })
+      expect(package_named('ada', 'web-tools').description)
+          .to_be('Tools for web pages')
+    })
+
+    it('are unpublished', @{
+      publish('ada', '@ada/web-tools', '1.0.0')
+      publish('ada', '@ada/web-tools', '1.1.0')
+      publish('ada', '@ada/web-tools', '2.0.0-beta.1', { tag: 'next' })
+
+      # npm sends the document without the version, then deletes its tarball.
+      var document = call(
+        'ada',
+        'GET',
+        at('@ada/web-tools') + '?write=true',
+      ).as_dict()
+      var rev = document['_rev']
+
+      document.versions.remove('1.1.0')
+      document['dist-tags'].latest = '1.0.0'
+      expect(
+        call(
+          'ada',
+          'PUT',
+          '${at("@ada/web-tools")}/-rev/${rev}',
+          document,
+        ).status,
+      )
+          .to_be(200)
+
+      var after = call('ada', 'GET', at('@ada/web-tools')).as_dict()
+
+      expect(after.versions.keys().sort()).to_equal(['1.0.0', '2.0.0-beta.1'])
+      expect(after['dist-tags'])
+          .to_equal({ latest: '1.0.0', next: '2.0.0-beta.1' })
+      expect(after['_rev']).not.to_be(rev)
+      expect(
+        call(
+          'ada',
+          'DELETE',
+          '/@ada/web-tools/-/web-tools-1.1.0.tgz/-rev/${after['_rev']}',
+        ).status,
+      )
+          .to_be(404)
+
+      # Registries that delete with the tarball work too.
+      expect(
+        call(
+          'ada',
+          'DELETE',
+          '/@ada/web-tools/-/web-tools-2.0.0-beta.1.tgz/-rev/${after['_rev']}',
+        ).status,
+      )
+          .to_be(200)
+      expect(
+        call('ada', 'GET', '/-/package/@ada%2fweb-tools/dist-tags').as_dict(),
+      ).to_equal({ latest: '1.0.0' })
+      expect(
+        error_of(
+          call('ada', 'DELETE', '/@ada/web-tools/-/web-tools-1.0.0.tgz/-rev/1'),
+        )[0],
+      )
+          .to_be(400)
+
+      # Ben can't see the package, and only admins unpublish.
+      expect(call('ben', 'DELETE', '${at("@ada/web-tools")}/-rev/1').status)
+          .to_be(404)
+      expect(call('ada', 'DELETE', '${at("@ada/web-tools")}/-rev/1').status)
+          .to_be(200)
+      expect(package_named('ada', 'web-tools')).to_be_nil()
+    })
+
+    it('have owners who can publish', @{
+      publish('ada', '@ada/web-tools', '1.0.0')
+
+      expect(call('ada', 'GET', '/-/user/org.couchdb.user:ben').as_dict())
+          .to_equal({ _id: 'org.couchdb.user:ben', name: 'ben' })
+      expect(error_of(call(nil, 'GET', '/-/user/org.couchdb.user:ben'))[0])
+          .to_be(401)
+
+      var document = call('ada', 'GET', at('@ada/web-tools')).as_dict()
+      var path = '${at("@ada/web-tools")}/-rev/${document['_rev']}'
+
+      expect(
+        call('ada', 'PUT', path, {
+          _id: document['_id'],
+          _rev: document['_rev'],
+          maintainers: [
+            { name: 'ada' },
+            { name: 'ben' },
+          ],
+        }).status,
+      ).to_be(200)
+      expect(call('ada', 'GET', at('@ada/web-tools')).as_dict().maintainers)
+          .to_equal([
+            { name: 'ada' },
+            { name: 'ben' },
+          ])
+      expect(publish('ben', '@ada/web-tools', '1.1.0').status).to_be(201)
+      expect(
+        error_of(
+          call('ada', 'PUT', path, {
+            maintainers: [
+              { name: 'ben' },
+            ],
+          }),
+        ),
+      ).to_equal([409, 'ada owns @ada/web-tools, so they can always publish it.'])
+      expect(
+        call('ada', 'PUT', path, {
+          maintainers: [
+            { name: 'ada' },
+          ],
+        }).status,
+      ).to_be(200)
+      expect(publish('ben', '@ada/web-tools', '1.2.0').status).to_be(404)
+
+      # A package that follows its repository gets its owners from it.
+      publish('ada', '@ada/engine', '1.0.0', {
+        manifest: { repository: '${base}/ada/engine' },
+      })
+      document = call('ada', 'GET', at('@ada/engine')).as_dict()
+      expect(document.maintainers)
+          .to_equal([
+            { name: 'ada' },
+            { name: 'ben' },
+          ])
+      expect(
+        error_of(
+          call('ada', 'PUT', '${at("@ada/engine")}/-rev/${document['_rev']}', {
+            maintainers: [
+              { name: 'ada' },
+              { name: 'ben' },
+              { name: 'cy' },
+            ],
+          }),
+        )[0],
+      ).to_be(409)
+    })
+
+    it('have access settings', @{
+      var acme = organizations.create(by.ada, by.ada.actor, { name: 'acme' })
+      var team = teams.create(by.ada, acme, { name: 'Builders' })
+
+      members.put(by.ada, acme, by.cy.actor, 'member')
+      teams.add_member(by.ada, team, by.cy.actor, 'member')
+      publish('ada', '@acme/rocket', '1.0.0')
+
+      var home = '/-/package/@acme%2frocket'
+
+      expect(call('ada', 'GET', home + '/visibility').as_dict())
+          .to_equal({ public: false })
+      expect(call('cy', 'GET', home + '/visibility').status).to_be(404)
+
+      var granted = { package: '@acme/rocket', permissions: 'read-only' }
+
+      expect(
+        call('ada', 'PUT', '/-/team/acme/${team.slug}/package', granted).status,
+      ).to_be(200)
+      expect(call('cy', 'GET', home + '/visibility').status).to_be(200)
+      expect(call('cy', 'GET', '/-/team/acme/${team.slug}/package').as_dict())
+          .to_equal({ '@acme/rocket': 'read-only' })
+      expect(call('cy', 'GET', '/-/org/acme/package').as_dict())
+          .to_equal({ '@acme/rocket': 'read-only' })
+      expect(call('ada', 'GET', '/-/org/acme/package').as_dict())
+          .to_equal({ '@acme/rocket': 'read-write' })
+      expect(call('ada', 'GET', '/-/org/ada/package').status).to_be(404)
+      expect(call('ada', 'GET', '/-/user/ada/package').as_dict()).to_equal({})
+      expect(call('ada', 'GET', home + '/collaborators').as_dict())
+          .to_equal({ ada: 'read-write' })
+
+      expect(call('ada', 'POST', home + '/access', { access: 'public' }).status)
+          .to_be(200)
+      expect(call(nil, 'GET', home + '/visibility').as_dict())
+          .to_equal({ public: true })
+      expect(
+        error_of(
+          call('ada', 'POST', home + '/access', { publish_requires_tfa: true }),
+        )[0],
+      )
+          .to_be(400)
+      expect(
+        call(
+          'ada',
+          'DELETE',
+          '/-/team/acme/${team.slug}/package',
+          granted,
+        ).status,
+      )
+          .to_be(200)
+      expect(call('cy', 'GET', '/-/team/acme/${team.slug}/package').as_dict())
+          .to_equal({})
+
+      publish('ada', '@ada/engine', '1.0.0', {
+        manifest: { repository: '${base}/ada/engine' },
+      })
+      expect(
+        error_of(
+          call('ada', 'POST', '/-/package/@ada%2fengine/access', {
+            access: 'restricted',
+          }),
+        )[0],
+      )
+          .to_be(409)
+      expect(
+        call('ada', 'GET', '/-/package/@ada%2fengine/collaborators').as_dict(),
+      )
+          .to_equal({
+            ada: 'read-write',
+            ben: 'read-write',
+            cy: 'read-only',
+            dee: 'read-only',
+          })
+      expect(call('ada', 'GET', '/-/user/ada/package').as_dict())
+          .to_equal({ '@ada/engine': 'read-write' })
+    })
+
+    it('sign in with a token as the password', @{
+      expect(call(nil, 'POST', '/-/v1/login', {}).status).to_be(404)
+
+      var signed = call(nil, 'PUT', '/-/user/org.couchdb.user:ada', {
+        _id: 'org.couchdb.user:ada',
+        name: 'ada',
+        password: tokens.ada,
+        type: 'user',
+        roles: [],
+      })
+
+      expect(signed.status).to_be(201)
+      expect(signed.as_dict().token).to_be(tokens.ada)
+      expect(
+        error_of(
+          call(nil, 'PUT', '/-/user/org.couchdb.user:ben', {
+            name: 'ben',
+            password: tokens.ada,
+          }),
+        ),
+      )
+          .to_equal([
+            401,
+            'This token belongs to ada. Sign in as ada, or use a token of your own.',
+          ])
+      expect(
+        error_of(
+          call(nil, 'PUT', '/-/user/org.couchdb.user:ada', {
+            name: 'ada',
+            password: 'secret',
+          }),
+        )[1],
+      )
+          .to_contain("Passwords don't work here.")
+
+      expect(call('ada', 'GET', '/-/whoami').as_dict())
+          .to_equal({ username: 'ada' })
+      expect(call('ada', 'GET', '/-/ping').status).to_be(200)
+      expect(call('ada', 'GET', '/-/npm/v1/user').as_dict().name).to_be('ada')
+      expect(call('ada', 'POST', '/-/npm/v1/user', {}).status).to_be(403)
+      expect(call('ada', 'POST', '/-/npm/v1/tokens', {}).status).to_be(403)
+
+      tokens['owner'] = token_for('ada', ['package:admin', 'account:write'])
+      tokens['other'] = token_for('ada', ['package:read'])
+
+      var listed = call('owner', 'GET', '/-/npm/v1/tokens').as_dict()
+
+      expect(listed.total).to_be(3)
+      expect(listed.objects.map(@(token) => token.readonly).sort())
+          .to_equal([false, false, true])
+
+      var other = listed.objects.filter(@(token) => token.readonly)[0]
+
+      expect(call('other', 'GET', '/-/npm/v1/tokens').status).to_be(403)
+      expect(
+        call('ada', 'DELETE', '/-/npm/v1/tokens/token/${other.key}').status,
+      ).to_be(403)
+      expect(
+        call('owner', 'DELETE', '/-/npm/v1/tokens/token/${other.key}').status,
+      ).to_be(204)
+      expect(call('other', 'GET', '/-/whoami').status).to_be(401)
+
+      # Signing out deletes the token itself.
+      expect(call('ada', 'DELETE', '/-/user/token/${tokens.ada}').status)
+          .to_be(200)
+      expect(call('ada', 'GET', '/-/whoami').status).to_be(401)
+    })
+
+    it('are found by search', @{
+      publish('ada', '@ada/web-tools', '1.0.0', {
+        access: 'public',
+        manifest: {
+          keywords: ['web'],
+        },
+      })
+      publish('ada', '@ada/tools', '1.0.0', {
+        access: 'public',
+        manifest: { description: 'Small helpers' },
+      })
+      publish('ben', '@ben/web-kit', '1.0.0', {
+        access: 'public',
+        manifest: { description: 'A kit for sites' },
+      })
+      publish('ben', '@ben/hidden-web', '1.0.0')
+
+      var found = call(nil, 'GET', '/-/v1/search?text=web').as_dict()
+
+      expect(found.total).to_be(2)
+      expect(found.objects.map(@(each) => each.package.name).sort())
+          .to_equal(['@ada/web-tools', '@ben/web-kit'])
+
+      var first = found.objects.filter(
+        @(each) => each.package.name == '@ada/web-tools',
+      )[0]
+
+      expect([
+        first.package.version,
+        first.package.scope,
+        first.package.keywords,
+        first.package.publisher,
+      ])
+          .to_equal([
+            '1.0.0',
+            'ada',
+            ['web'],
+            { username: 'ada' },
+          ])
+      expect(
+        call(
+          nil,
+          'GET',
+          '/-/v1/search?text=tools',
+        ).as_dict().objects[0].package.name,
+      )
+          .to_be('@ada/tools')
+      expect(
+        call(nil, 'GET', '/-/v1/search?text=web+scope:ben').as_dict().total,
+      ).to_be(1)
+      expect(call('ben', 'GET', '/-/v1/search?text=web').as_dict().total)
+          .to_be(3)
+      expect(
+        call(
+          nil,
+          'GET',
+          '/-/v1/search?text=web&size=1&from=1',
+        ).as_dict().objects.length(),
+      )
+          .to_be(1)
+    })
+
+    it('show how to install them', @{
+      publish('ada', '@ada/web-tools', '1.0.0', { access: 'public' })
+
+      var page = checked(
+        client.request('GET', '/ada/packages/npm/web-tools', {}),
+      ).as_text()
+
+      expect(page).to_contain('npm install @ada/web-tools@1.0.0')
+      expect(page).to_contain('The README of 1.0.0.')
+    })
+
+    var npm = program('npm')
+    var try_npm = npm == nil ? it_skip : it
+
+    try_npm('work with npm', @{
+      var home = os.join_paths(folder, uuid.v4())
+      var registry = '${base}/packages/npm/'
+      var config = os.join_paths(home, '.npmrc')
+      var key = registry.replace('/^https?:/', '')
+
+      # npm token list reads the account.
+      tokens['ada'] = token_for('ada', ['package:admin', 'account:read'])
+
+      os.create_dir(home, 0c755, true)
+      file(
+        config,
+        'w',
+      ).write('@ada:registry=${registry}\n${key}:_authToken=${tokens.ada}\n')
+
+      def start(where, words) {
+        var process = os.spawn(npm, words, {
+          cwd: where,
+          env: {
+            npm_config_userconfig: config,
+            npm_config_cache: os.join_paths(home, 'cache'),
+            npm_config_registry: registry,
+            npm_config_update_notifier: 'false',
+            npm_config_audit: 'false',
+            npm_config_fund: 'false',
+            npm_config_fetch_retries: '0',
+            NO_COLOR: '1',
+          },
+          stdin: 'null',
+          stdout: 'pipe',
+          stderr: 'pipe',
+        })
+        var code = process.wait()
+
+        bench.work()
+
+        return {
+          code,
+          said:
+              process.read_stdout().to_string() +
+              process.read_stderr().to_string(),
+        }
+      }
+
+      def run(where, ...words) {
+        return start(where, words)
+      }
+
+      # Runs a command that has to work, and shows what npm said if it doesn't.
+      def works(where, ...words) {
+        var done = start(where, words)
+
+        if done.code != 0 {
+          raise Error('npm ${' '.join(words)} failed: ${done.said}')
+        }
+      }
+
+      def project(name, version) {
+        var root = os.join_paths(home, uuid.v4())
+
+        os.create_dir(root, 0c755, true)
+        file(os.join_paths(root, 'package.json'), 'w').write(
+          json.encode({
+            name,
+            version,
+            description: 'Tools for web pages',
+            main: 'index.js',
+            license: 'MIT',
+          }),
+        )
+        file(
+          os.join_paths(root, 'index.js'),
+          'w',
+        ).write("module.exports = () => 'hello from ${version}'\n")
+        file(
+          os.join_paths(root, 'README.md'),
+          'w',
+        ).write('# ${name}\n\nThe README of ${version}.\n')
+
+        return root
+      }
+
+      var published = run(project('@ada/web-tools', '1.0.0'), 'publish')
+
+      expect(published.said).to_contain('+ @ada/web-tools@1.0.0')
+      expect(published.code).to_be(0)
+      expect(run(project('@ada/web-tools', '1.0.0'), 'publish').code).not
+          .to_be(0)
+      works(project('@ada/web-tools', '1.1.0'), 'publish')
+      works(
+        project('@ada/web-tools', '2.0.0-beta.1'),
+        'publish',
+        '--tag',
+        'next',
+      )
+
+      var app = project('site', '0.1.0')
+
+      works(app, 'install', '@ada/web-tools@^1.0.0')
+      expect(
+        file(
+          os.join_paths(app, 'node_modules', '@ada', 'web-tools', 'index.js'),
+        ).read(),
+      )
+          .to_contain('hello from 1.1.0')
+      expect(file(os.join_paths(app, 'package-lock.json')).read())
+          .to_contain('/packages/npm/@ada/web-tools/-/web-tools-1.1.0.tgz')
+
+      expect(run(app, 'view', '@ada/web-tools', 'version').said)
+          .to_contain('1.1.0')
+      expect(run(app, 'dist-tag', 'ls', '@ada/web-tools').said)
+          .to_contain('next: 2.0.0-beta.1')
+      works(app, 'dist-tag', 'add', '@ada/web-tools@1.0.0', 'stable')
+      works(app, 'dist-tag', 'rm', '@ada/web-tools', 'stable')
+      works(app, 'deprecate', '@ada/web-tools@1.0.0', 'Use 1.1.0 instead')
+      expect(run(app, 'view', '@ada/web-tools@1.0.0', 'deprecated').said)
+          .to_contain('Use 1.1.0 instead')
+      works(app, 'owner', 'add', 'ben', '@ada/web-tools')
+      expect(run(app, 'owner', 'ls', '@ada/web-tools').said).to_contain('ben')
+      works(app, 'owner', 'rm', 'ben', '@ada/web-tools')
+      expect(run(app, 'access', 'get', 'status', '@ada/web-tools').said)
+          .to_contain('private')
+      expect(run(app, 'whoami').said).to_contain('ada')
+      expect(run(app, 'search', 'web').said).to_contain('@ada/web-tools')
+      works(app, 'token', 'list')
+      works(app, 'ping')
+      works(app, 'unpublish', '@ada/web-tools@1.0.0')
+      expect(
+        call(
+          'ada',
+          'GET',
+          at('@ada/web-tools'),
+        ).as_dict().versions.keys().sort(),
+      )
+          .to_equal(['1.1.0', '2.0.0-beta.1'])
+      works(app, 'unpublish', '@ada/web-tools', '--force')
+      expect(package_named('ada', 'web-tools')).to_be_nil()
+    })
+  })
+}

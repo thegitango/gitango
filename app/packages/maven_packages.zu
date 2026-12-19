@@ -1,0 +1,606 @@
+/**
+ * @module app.packages.maven_packages
+ *
+ * The work of the Maven registries: publishing files, finding them, and the lists of
+ * versions that Maven and Gradle read. `app.packages.maven` answers their requests
+ * with it.
+ *
+ * A package is a group and an artifact, such as `com.example:engine`. Clients upload
+ * each file of a version with a request of its own, and the lists last. The lists are
+ * always made from what is stored, so what clients send for them isn't kept.
+ */
+
+import date
+import html.entities
+
+import ..db
+import ..domain.package_latest
+import ..domain.package_versions
+import ..domain.packages
+import ..errors { BadRequest, Conflict, NotFound, SignInNeeded }
+import ..jobs.queue
+import ..models { Package, PackageVersion }
+import .maven_files
+import .maven_versions
+import .registry
+
+# How many builds of a snapshot are kept.
+var _MOST_BUILDS = 20
+
+# How long to wait for the rest of a version before it's announced, in seconds, when
+# the client doesn't upload a list at the end.
+var _PATIENCE = 60
+
+/**
+ * The name of a package.
+ *
+ * @param dict address: from `maven_files.read_address()`
+ * @returns string
+ */
+def name_of(address: dict) {
+  return '${address.group}:${address.artifact}'
+}
+
+# Asks visitors for a token when the owner has packages that they can't see, since
+# Maven and Gradle only send one after that. Otherwise the package just isn't here,
+# and the client looks in its other registries.
+def _refuse_visitor(context, owner) {
+  if context.actor != nil or context.job != nil {
+    return
+  }
+
+  var seen = packages.visible(context)
+
+  var all = @{
+    return context.db.model(Package).where({
+      owner_id: owner.id,
+      type: 'maven',
+    })
+  }
+
+  if all().where(seen[0], seen[1]).count() < all().count() {
+    raise SignInNeeded('Sign in with an access token to see this package.')
+  }
+}
+
+/**
+ * Finds a package that the current user can read.
+ *
+ * @param Context context
+ * @param Account owner
+ * @param string name
+ * @returns ?Package
+ * @throws SignInNeeded for visitors, if the owner has packages that they can't see
+ * @throws Forbidden
+ */
+def find(context, owner, name: string) {
+  var package = packages.find(
+    context,
+    'maven',
+    packages.realm_of('maven', owner),
+    name.lower(),
+  )
+
+  if package == nil or packages.role_of(context, package) == nil {
+    _refuse_visitor(context, owner)
+
+    return nil
+  }
+
+  packages.check(context, package, 'read')
+
+  return package
+}
+
+# The number of a build, such as 3 for `20261219.120000-3`.
+def _number_of(build) {
+  return build.split('-').last().to_number()
+}
+
+# Compares builds by their numbers, and then by their times.
+def _compare_builds(a, b) {
+  var order = _number_of(a) - _number_of(b)
+
+  return order == 0 ? a.compare(b) : order
+}
+
+# The builds of a snapshot, oldest first.
+def _builds_of(files) {
+  var found = {}
+
+  for each in files {
+    var build = each.about('build', nil)
+
+    if build != nil {
+      found[build] = true
+    }
+  }
+
+  return found.keys().sort(_compare_builds)
+}
+
+/**
+ * Finds a file. The name of a snapshot without a build, such as
+ * `engine-1.0-SNAPSHOT.jar`, finds the file of the newest build.
+ *
+ * @param Context context
+ * @param Account owner
+ * @param dict address: from `maven_files.read_address()`
+ * @returns dict: the `package`, the `version` and the `file`
+ * @throws NotFound
+ * @throws SignInNeeded
+ * @throws Forbidden
+ */
+def file_at(context, owner, address: dict) {
+  var package = find(context, owner, name_of(address))
+  var version = package == nil
+      ? nil
+      : package_versions.find(context, package, address.version.lower())
+  var found = version == nil
+      ? nil
+      : package_versions.file_named(context, version, address.name)
+
+  if found == nil and
+      version != nil and
+      address.build == nil and
+      maven_versions.is_snapshot(address.version) {
+    var same = package_versions
+        .files_of(context, [version])[version.id]
+        .filter(@(each) {
+          return each.about('build', nil) != nil and
+              each.about('classifier', nil) == address.classifier and
+              each.about('extension', nil) == address.extension
+        })
+        .sort(
+          @(a, b) => _compare_builds(
+            a.about('build', ''),
+            b.about('build', ''),
+          ),
+        )
+
+    found = same.is_empty() ? nil : same.last()
+  }
+
+  if found == nil {
+    raise NotFound('File not found.')
+  }
+
+  return { package, version, file: found }
+}
+
+# What the pages and lists need to know from a POM.
+def _metadata_of(pom) {
+  return {
+    description: pom.description == nil ? pom.name : pom.description,
+    license: pom.license,
+    packaging: pom.packaging,
+    dependencies: pom.dependencies,
+    links: pom.url == nil
+        ? []
+        : [
+            { label: 'Homepage', url: pom.url },
+          ],
+  }
+}
+
+/**
+ * Checks that a POM is the one of its address.
+ *
+ * @param dict address: from `maven_files.read_address()`
+ * @param dict pom: from `maven_files.read_pom()`
+ * @throws BadRequest
+ */
+def check_pom(address: dict, pom: dict) {
+  for pair in [
+    [address.group, pom.group],
+    [address.artifact, pom.artifact],
+    [address.version, pom.version],
+  ] {
+    # Values that the POM leaves open can't be compared.
+    if pair[0] != pair[1] and !pair[1].contains('\${') {
+      raise BadRequest(
+        'This is the POM of ${pom.group}:${pom.artifact} ${pom.version}, and its address says ${name_of(address)} ${address.version}.',
+      )
+    }
+  }
+}
+
+# Deletes the files of old builds of a snapshot.
+def _forget_builds(context, package, version) {
+  var files = package_versions.files_of(context, [version])[version.id]
+  var builds = _builds_of(files)
+
+  if builds.length() <= _MOST_BUILDS {
+    return
+  }
+
+  var old = builds[0, builds.length() - _MOST_BUILDS]
+
+  for each in files {
+    if old.contains(each.about('build', nil)) {
+      package_versions.delete_file(context, package, version, each)
+    }
+  }
+}
+
+# Adds the file to its version, or replaces it. Returns `nil` if the same file is
+# there already.
+def _put_file(context, package, version, address, given, key) {
+  var before = package_versions.file_named(context, version, address.name)
+  var values = {
+    name: address.name,
+    key,
+    sums: given.sums,
+    content_type: given.content_type,
+    metadata: {
+      build: address.build,
+      classifier: address.classifier,
+      extension: address.extension,
+      plugin: given.plugin,
+    },
+  }
+
+  if before == nil {
+    return package_versions.add_file(context, version, values)
+  }
+
+  if before.sha256 == given.sums.sha256 {
+    return nil
+  }
+
+  # Only the files of a snapshot that has no builds change.
+  if address.build != nil or !maven_versions.is_snapshot(address.version) {
+    raise Conflict(
+      '${address.name} already exists with other content. A published version never changes, so publish a new one.',
+    )
+  }
+
+  return package_versions.replace_file(context, version, before, values)
+}
+
+/**
+ * Publishes a file. The first file of a version adds the version, and the POM
+ * describes it.
+ *
+ * @param Context context
+ * @param Account owner
+ * @param dict address: from `maven_files.read_address()`
+ * @param dict given: `path`, `sums`, `content_type`, `pom`, from
+ *    `maven_files.read_pom()` or `nil`, and `plugin`, from
+ *    `maven_files.read_plugin()` or `nil`
+ * @throws Conflict if the file exists with other content
+ * @throws Forbidden
+ */
+def publish(context, owner, address: dict, given: dict) {
+  var key = package_versions.store(context, given.path)
+  var is_kept = false
+
+  catch {
+    db.write(context.db, @(conn) {
+      var pom = given.pom
+      var package = registry.package_to_publish(context, owner, {
+        type: 'maven',
+        name: name_of(address),
+        repository: pom == nil
+            ? nil
+            : registry.repository_at(context, pom.source),
+      })
+      var found = package_versions.find_or_add(context, package, {
+        version: address.version,
+        version_key: address.version.lower(),
+        metadata: { waiting: 'published' },
+      })
+      var version = found.version
+
+      if version.version != address.version {
+        raise Conflict(
+          '${package.name} already has the version ${version.version}, which only differs in upper and lower case.',
+        )
+      }
+
+      is_kept = _put_file(context, package, version, address, given, key) != nil
+
+      if !is_kept or pom == nil {
+        return
+      }
+
+      # A new build of a snapshot is announced as an update.
+      var metadata = _metadata_of(pom)
+      var waiting = version.about('waiting', nil)
+
+      metadata['waiting'] = waiting == nil ? 'updated' : waiting
+      package_versions.remember(context, version, metadata)
+      _forget_builds(context, package, version)
+      packages.refresh(conn, package)
+      queue.enqueue(
+        conn,
+        'packages.announce',
+        { version: version.id },
+        { key: 'packages.announce:${version.id}', delay: _PATIENCE },
+      )
+    })
+  } as problem
+
+  if problem != nil or !is_kept {
+    package_versions.unstore(context, key)
+  }
+
+  if problem != nil {
+    raise problem
+  }
+}
+
+# Announces a version that waits for it.
+def _announce(context, package, version) {
+  var waiting = version.about('waiting', nil)
+
+  if waiting == nil {
+    return
+  }
+
+  db.write(context.db, @(_conn) {
+    var metadata = version.metadata.clone()
+
+    metadata.remove('waiting')
+    package_versions.remember(context, version, metadata)
+    packages.announce(context, package, version, waiting)
+  })
+}
+
+/**
+ * Announces the versions of a package whose files have all arrived. Clients upload
+ * the list of versions at the end, which is how the registry can tell.
+ *
+ * @param Context context
+ * @param Package package
+ */
+def finish(context, package) {
+  packages.check(context, package, 'write')
+
+  for version in context.db
+      .model(PackageVersion)
+      .where({ package_id: package.id })
+      .order(['updated_at desc', 'id desc'])
+      .limit(10)
+      .all() {
+    _announce(context, package, version)
+  }
+}
+
+/**
+ * Announces a version a while after its POM arrived, for clients that don't upload a
+ * list of versions at the end.
+ *
+ * @param JobContext context
+ * @param dict payload: `version`, the ID
+ */
+def announce_later(context, payload: dict) {
+  var version = context.db.model(PackageVersion).include('publisher').find_by({
+    id: payload.version,
+  })
+
+  if version == nil {
+    return
+  }
+
+  _announce(
+    context.acting(version.publisher),
+    packages.by_id(context, version.package_id),
+    version,
+  )
+}
+
+# A time as lists write it, such as 20261219120000.
+def _stamp(moment) {
+  return date.from_time((moment / 1000).floor()).to_offset(0).format('YmdHis')
+}
+
+def _element(name, value) {
+  return '<${name}>${entities.escape_text(value)}</${name}>'
+}
+
+def _elements(name, inside) {
+  return '<${name}>${"".join(inside)}</${name}>'
+}
+
+# The list of the versions of a package.
+def _versions_list(context, package) {
+  var versions = package_versions.all_of(context, package).sort(@(a, b) {
+    var order = maven_versions.compare(a.version, b.version)
+
+    return order == 0 ? a.id - b.id : order
+  })
+
+  if versions.is_empty() {
+    return []
+  }
+
+  var numbers = versions.map(@(version) => version.version)
+  var releases = numbers.filter(
+    @(number) => !maven_versions.is_snapshot(number),
+  )
+  var changed = versions.reduce(
+    @(last, version) => last.max(version.created_at),
+    0,
+  )
+  var parts = package.name.split(':')
+
+  return [
+    _element('groupId', parts[0]),
+    _element('artifactId', parts[1]),
+    _elements(
+      'versioning',
+      [_element('latest', numbers.last())] +
+          (releases.is_empty() ? [] : [_element('release', releases.last())]) +
+          [
+            _elements(
+              'versions',
+              numbers.map(@(number) => _element('version', number)),
+            ),
+            _element('lastUpdated', _stamp(changed)),
+          ],
+    ),
+  ]
+}
+
+# The plugins of a group, with the prefixes that their goals can be called by, such as
+# `engine` for `mvn engine:run`.
+def _plugins_list(context, owner, group) {
+  var seen = packages.visible(context)
+  var start = '${group.lower()}:'
+  var found = context.db
+      .model(Package)
+      .where({ owner_id: owner.id, type: 'maven' })
+      .where("name_key like ? escape '!'", [
+        start.replace('/([%_!])/', '!$1') + '%',
+      ])
+      .where(seen[0], seen[1])
+      .order(['name_key asc'])
+      .all()
+  var latest = package_latest.of(context.db, found)
+  var files = package_versions.files_of(context, latest.values())
+  var plugins = []
+
+  for package in found {
+    var version = latest.get(package.id, nil)
+    var plugin = nil
+
+    for each in version == nil ? [] : files[version.id] {
+      if each.about('plugin', nil) != nil {
+        plugin = each.about('plugin', nil)
+      }
+    }
+
+    if plugin != nil {
+      var artifact = package.name.split(':')[1]
+
+      plugins.append(
+        _elements('plugin', [
+          _element('name', plugin.name == nil ? artifact : plugin.name),
+          _element('prefix', plugin.prefix),
+          _element('artifactId', artifact),
+        ]),
+      )
+    }
+  }
+
+  return plugins.is_empty() ? [] : [_elements('plugins', plugins)]
+}
+
+# The list of the files of the newest build of a snapshot, from which clients learn
+# the names of its files.
+def _builds_list(context, package, version) {
+  var files = package_versions.files_of(context, [version])[version.id]
+  var builds = _builds_of(files)
+
+  if builds.is_empty() {
+    return []
+  }
+
+  var base = version.version[0, version.version.length() - 'SNAPSHOT'.length()]
+  var newest = {}
+  var changed = 0
+
+  # A file that only an older build has, such as its sources, is still the newest of
+  # its kind.
+  for each in files {
+    var build = each.about('build', nil)
+    var kind = '${each.about("classifier", "")}:${each.about("extension", "")}'
+
+    if build != nil and
+        (!newest.contains(kind) or
+            _compare_builds(newest[kind].about('build', ''), build) < 0) {
+      newest[kind] = each
+    }
+
+    changed = changed.max(each.created_at)
+  }
+
+  var parts = package.name.split(':')
+  var last = builds.last().split('-')
+
+  return [
+    _element('groupId', parts[0]),
+    _element('artifactId', parts[1]),
+    _element('version', version.version),
+    _elements('versioning', [
+      _elements('snapshot', [
+        _element('timestamp', last[0]),
+        _element('buildNumber', last[1]),
+      ]),
+      _element('lastUpdated', _stamp(changed)),
+      _elements(
+        'snapshotVersions',
+        newest.keys().sort(@(a, b) => a.compare(b)).map(@(kind) {
+          var each = newest[kind]
+          var classifier = each.about('classifier', nil)
+
+          return _elements(
+            'snapshotVersion',
+            (classifier == nil ? [] : [_element('classifier', classifier)]) +
+                [
+                  _element('extension', each.about('extension', '')),
+                  _element('value', base + each.about('build', '')),
+                  _element(
+                    'updated',
+                    each.about('build', '')[0, 15].replace('.', '', false),
+                  ),
+                ],
+          )
+        }),
+      ),
+    ]),
+  ]
+}
+
+/**
+ * The `maven-metadata.xml` of a folder: the versions of a package, the builds of a
+ * snapshot, or the plugins of a group.
+ *
+ * @param Context context
+ * @param Account owner
+ * @param list folder: the names in the address
+ * @returns string
+ * @throws NotFound
+ * @throws SignInNeeded
+ */
+def list_in(context, owner, folder: list) {
+  var inside = []
+  var length = folder.length()
+
+  if length >= 3 and maven_versions.is_snapshot(folder.last()) {
+    var package = find(
+      context,
+      owner,
+      '${".".join(folder[0, length - 2])}:${folder[length - 2]}',
+    )
+    var version = package == nil
+        ? nil
+        : package_versions.find(context, package, folder.last().lower())
+
+    if version != nil {
+      inside = _builds_list(context, package, version)
+    }
+  } else {
+    var package = length < 2
+        ? nil
+        : find(
+            context,
+            owner,
+            '${".".join(folder[0, length - 1])}:${folder.last()}',
+          )
+
+    inside = (package == nil ? [] : _versions_list(context, package)) +
+        (length == 0 ? [] : _plugins_list(context, owner, '.'.join(folder)))
+  }
+
+  if inside.is_empty() {
+    _refuse_visitor(context, owner)
+
+    raise NotFound('File not found.')
+  }
+
+  return '<?xml version="1.0" encoding="UTF-8"?>\n' +
+      _elements('metadata', inside) +
+      '\n'
+}

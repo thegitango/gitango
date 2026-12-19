@@ -1,0 +1,740 @@
+/**
+ * @module app.packages.npm
+ *
+ * The npm registry at `/packages/npm/`. Every package has the scope of its owner,
+ * and npm finds the registry of a scope in `.npmrc`:
+ *
+ * ```ini
+ * @ada:registry=https://git.example.com/packages/npm/
+ * //git.example.com/packages/npm/:_authToken=${TANGO_TOKEN}
+ * ```
+ *
+ * Then `npm publish`, `npm install`, `npm dist-tag`, `npm deprecate`,
+ * `npm unpublish`, `npm owner`, `npm access`, `npm search`, `npm whoami`,
+ * `npm login`, `npm logout`, `npm token` and `npm profile get` work with it.
+ *
+ * Every answer is JSON, except a tarball. A refusal is `{ "error": message }`,
+ * which npm shows after the status.
+ */
+
+import hash
+import json
+
+import ..domain.package_versions
+import ..errors { BadRequest, GitangoError, NotFound, TooLarge, TooMany }
+import ..words { read_number }
+import .npm_packages
+import .people
+import .registry
+import .registry { Refusal }
+
+# The largest JSON body of a request that doesn't publish, in bytes.
+var _LARGEST_BODY = 65536
+
+/**
+ * @param HttpServer server
+ * @param Site site
+ */
+def register(server, site) {
+  var at = '/packages/npm'
+
+  for route in [
+    ['GET', '/-/whoami', whoami],
+    ['GET', '/-/ping', ping],
+    ['GET', '/-/v1/search', search],
+    ['POST', '/-/v1/login', web_login],
+    ['GET', '/-/user/:user', person],
+    ['PUT', '/-/user/:user', sign_in],
+    ['PUT', '/-/user/:user/-rev/:rev', sign_in],
+    ['DELETE', '/-/user/token/:token', sign_out],
+    ['GET', '/-/user/:user/package', packages_of_person],
+    ['GET', '/-/org/:scope/package', packages_of_organization],
+    ['GET', '/-/team/:scope/:team/package', packages_of_team],
+    ['PUT', '/-/team/:scope/:team/package', grant_team],
+    ['DELETE', '/-/team/:scope/:team/package', revoke_team],
+    ['GET', '/-/npm/v1/user', profile],
+    ['POST', '/-/npm/v1/user', change_profile],
+    ['GET', '/-/npm/v1/tokens', tokens],
+    ['POST', '/-/npm/v1/tokens', create_token],
+    ['DELETE', '/-/npm/v1/tokens/token/:key', revoke_token],
+    ['GET', '/-/package/:scope/:name/dist-tags', tags],
+    ['PUT', '/-/package/:scope/:name/dist-tags/:tag', set_tag],
+    ['POST', '/-/package/:scope/:name/dist-tags/:tag', set_tag],
+    ['DELETE', '/-/package/:scope/:name/dist-tags/:tag', remove_tag],
+    ['GET', '/-/package/:scope/:name/collaborators', collaborators],
+    ['GET', '/-/package/:scope/:name/visibility', visibility],
+    ['POST', '/-/package/:scope/:name/access', set_access],
+    ['GET', '/:scope', unscoped],
+    ['PUT', '/:scope', unscoped],
+    ['GET', '/:scope/:name', document],
+    ['PUT', '/:scope/:name', publish],
+    ['PUT', '/:scope/:name/-rev/:rev', change],
+    ['DELETE', '/:scope/:name/-rev/:rev', delete_package],
+    ['GET', '/:scope/:name/:version', manifest],
+    ['GET', '/:scope/:name/-/:file', tarball],
+    ['HEAD', '/:scope/:name/-/:file', tarball],
+    ['DELETE', '/:scope/:name/-/:file/-rev/:rev', delete_tarball],
+  ] {
+    server.transfer(route[0], at + route[1], site.transfer(_handler(route[2])))
+  }
+
+  for method in ['GET', 'PUT', 'POST', 'DELETE'] {
+    server.transfer(method, at + '/*rest', site.transfer(_handler(missing)))
+  }
+}
+
+# Answers refusals as npm reads them. In a separate function because closures in
+# a loop share the loop variable.
+def _handler(action) {
+  return @(transfer) {
+    catch {
+      if !transfer.site.config.get('packages.enabled') {
+        raise NotFound('Packages are turned off on this server.')
+      }
+
+      action(transfer)
+    } as problem
+
+    if problem != nil {
+      _refuse(transfer, problem)
+    }
+  }
+}
+
+# npm shows the `error` of a refusal, except for a 401 with `WWW-Authenticate`,
+# so a 401 here never has one.
+def _refuse(transfer, problem) {
+  if !instance_of(problem, GitangoError) {
+    raise problem
+  }
+
+  var response = transfer.response
+
+  if instance_of(problem, TooMany) {
+    response.headers.set('Retry-After', problem.retry_after.to_string())
+  }
+
+  response.json({
+    error: problem.message,
+  }, problem.status == nil ? 500 : problem.status)
+}
+
+# Runs `body` with a context for the user who sent the request.
+def _as_sender(transfer, body) {
+  return transfer.with_context(@(context) {
+    registry.recognize(transfer, context, nil)
+
+    return body(context)
+  })
+}
+
+# Reads a JSON object from the body, of at most `largest` bytes.
+def _json_body(transfer, largest: number) {
+  var stated = transfer.request.header('content-length', nil)
+
+  if stated != nil and
+      stated.match('/^\\d{1,18}$/') and
+      stated.to_number() > largest {
+    raise TooLarge(largest)
+  }
+
+  var text = bytes(0)
+
+  while true {
+    var piece = transfer.read()
+
+    if piece.length() == 0 {
+      break
+    }
+
+    text.extend(piece)
+    piece.dispose()
+
+    if text.length() > largest {
+      raise TooLarge(largest)
+    }
+  }
+
+  var found = nil
+
+  catch {
+    found = json.decode(text.to_string())
+  } as _broken {
+    found = nil
+  }
+
+  return found
+}
+
+# A JSON object from the body.
+def _object_body(transfer, largest: number) {
+  var found = _json_body(transfer, largest)
+
+  if !is_dict(found) {
+    raise BadRequest('The body must be a JSON object.')
+  }
+
+  return found
+}
+
+# Writes JSON with an `ETag`, so that asking again costs little when nothing
+# changed.
+def _send_tagged(transfer, data: dict, is_public: bool, type: string) {
+  var request = transfer.request
+  var response = transfer.response
+  var body = json.encode(data)
+  var tag = '"' + hash.sha256(body)[0, 32] + '"'
+
+  response.headers.set('ETag', tag)
+  response.headers.set(
+    'Cache-Control',
+    is_public ? 'no-cache' : 'private, no-cache',
+  )
+  response.headers.set('Vary', 'Accept, Authorization')
+
+  if request.header('if-none-match', nil) == tag {
+    response.status = 304
+
+    return
+  }
+
+  response.headers.set('Content-Type', type)
+  response.write(body)
+}
+
+# The package that the address names.
+def _package(transfer, context, least: string) {
+  var request = transfer.request
+
+  return npm_packages.find(
+    context,
+    request.param('scope'),
+    request.param('name'),
+    least,
+  )
+}
+
+/**
+ * The person that a token belongs to.
+ *
+ * @param Transfer transfer
+ */
+def whoami(transfer) {
+  transfer.response.json(
+    _as_sender(transfer, @(context) => npm_packages.whoami(context)),
+  )
+}
+
+/**
+ * Answers `npm ping`.
+ *
+ * @param Transfer transfer
+ */
+def ping(transfer) {
+  _as_sender(transfer, @(_context) => nil)
+  transfer.response.json({})
+}
+
+/**
+ * Packages whose names or descriptions have all the words of `text`.
+ *
+ * @param Transfer transfer
+ */
+def search(transfer) {
+  var request = transfer.request
+  var given = {
+    text: request.query_param('text', ''),
+    size: read_number(
+      request.query_param('size', nil),
+      20,
+    ).max(1).min(npm_packages.MOST_RESULTS),
+    from: read_number(request.query_param('from', nil), 0).max(0).min(10000),
+  }
+
+  transfer.response.json(
+    _as_sender(transfer, @(context) => npm_packages.search(context, given)),
+  )
+}
+
+/**
+ * Signing in on the website from npm isn't offered, so npm asks for a username and
+ * a password instead.
+ *
+ * @param Transfer transfer
+ */
+def web_login(transfer) {
+  raise NotFound(
+    'Sign in with your username and an access token as the password.',
+  )
+}
+
+/**
+ * A person, as `npm owner add` looks them up.
+ *
+ * @param Transfer transfer
+ */
+def person(transfer) {
+  var id = transfer.request.param('user')
+
+  transfer.response.json(
+    _as_sender(transfer, @(context) => npm_packages.person(context, id)),
+  )
+}
+
+/**
+ * Signs in with an access token as the password. The token that npm may already
+ * send is ignored, since it may be the old one.
+ *
+ * @param Transfer transfer
+ */
+def sign_in(transfer) {
+  var id = transfer.request.param('user')
+  var body = _object_body(transfer, _LARGEST_BODY)
+
+  transfer.response.json(
+    transfer.with_context(
+      @(context) => npm_packages.sign_in(context, id, body),
+    ),
+    201,
+  )
+}
+
+/**
+ * Deletes the token that signed in, as `npm logout` does.
+ *
+ * @param Transfer transfer
+ */
+def sign_out(transfer) {
+  var value = transfer.request.param('token')
+
+  _as_sender(transfer, @(context) => npm_packages.sign_out(context, value))
+  transfer.response.json({ ok: true })
+}
+
+/**
+ * The packages of a person.
+ *
+ * @param Transfer transfer
+ */
+def packages_of_person(transfer) {
+  var name = transfer.request.param('user')
+
+  transfer.response.json(
+    _as_sender(
+      transfer,
+      @(context) => npm_packages.packages_of_person(context, name),
+    ),
+  )
+}
+
+/**
+ * The packages of an organization.
+ *
+ * @param Transfer transfer
+ */
+def packages_of_organization(transfer) {
+  var name = transfer.request.param('scope')
+
+  transfer.response.json(
+    _as_sender(transfer, @(context) {
+      return npm_packages.packages_of_organization(context, name)
+    }),
+  )
+}
+
+/**
+ * The packages that a team has a role in.
+ *
+ * @param Transfer transfer
+ */
+def packages_of_team(transfer) {
+  var request = transfer.request
+
+  transfer.response.json(
+    _as_sender(transfer, @(context) {
+      return npm_packages.packages_of_team(
+        context,
+        request.param('scope'),
+        request.param('team'),
+      )
+    }),
+  )
+}
+
+def _team(transfer, is_granted: bool) {
+  var request = transfer.request
+  var body = _object_body(transfer, _LARGEST_BODY)
+
+  _as_sender(transfer, @(context) {
+    npm_packages.set_team(
+      context,
+      request.param('scope'),
+      request.param('team'),
+      body,
+      is_granted,
+    )
+  })
+  transfer.response.json({ ok: true })
+}
+
+/**
+ * Gives a team a role in a package.
+ *
+ * @param Transfer transfer
+ */
+def grant_team(transfer) {
+  _team(transfer, true)
+}
+
+/**
+ * Takes the role of a team in a package away.
+ *
+ * @param Transfer transfer
+ */
+def revoke_team(transfer) {
+  _team(transfer, false)
+}
+
+/**
+ * The account that a token belongs to.
+ *
+ * @param Transfer transfer
+ */
+def profile(transfer) {
+  transfer.response.json(
+    _as_sender(transfer, @(context) => npm_packages.profile(context)),
+  )
+}
+
+/**
+ * Profiles change on the website.
+ *
+ * @param Transfer transfer
+ */
+def change_profile(transfer) {
+  var where = transfer.site.config.url('/settings/profile')
+
+  raise Refusal(403, 'profile_on_website', 'Change your profile at ${where}')
+}
+
+/**
+ * The access tokens of the person that a token belongs to.
+ *
+ * @param Transfer transfer
+ */
+def tokens(transfer) {
+  transfer.response.json(
+    _as_sender(transfer, @(context) => npm_packages.tokens(context)),
+  )
+}
+
+/**
+ * Tokens are made on the website, where their permissions are chosen.
+ *
+ * @param Transfer transfer
+ */
+def create_token(transfer) {
+  var where = transfer.site.config.url('/settings/tokens')
+
+  raise Refusal(
+    403,
+    'tokens_on_website',
+    'Create access tokens at ${where}, where you choose what they can do.',
+  )
+}
+
+/**
+ * Deletes an access token.
+ *
+ * @param Transfer transfer
+ */
+def revoke_token(transfer) {
+  var key = transfer.request.param('key')
+
+  _as_sender(transfer, @(context) => people.revoke(context, key))
+  transfer.response.status = 204
+}
+
+/**
+ * The dist tags of a package.
+ *
+ * @param Transfer transfer
+ */
+def tags(transfer) {
+  transfer.response.json(
+    _as_sender(transfer, @(context) {
+      return npm_packages.tags_of(context, _package(transfer, context, 'read'))
+    }),
+  )
+}
+
+/**
+ * Points a tag at a version. The body is the version as a JSON string.
+ *
+ * @param Transfer transfer
+ */
+def set_tag(transfer) {
+  var tag = transfer.request.param('tag')
+  var number = _json_body(transfer, _LARGEST_BODY)
+
+  transfer.response.json(
+    _as_sender(transfer, @(context) {
+      var package = _package(transfer, context, 'read')
+
+      return npm_packages.set_tag(context, package, tag, number)
+    }),
+  )
+}
+
+/**
+ * Removes a tag.
+ *
+ * @param Transfer transfer
+ */
+def remove_tag(transfer) {
+  var tag = transfer.request.param('tag')
+
+  transfer.response.json(
+    _as_sender(transfer, @(context) {
+      var package = _package(transfer, context, 'read')
+
+      return npm_packages.remove_tag(context, package, tag)
+    }),
+  )
+}
+
+/**
+ * The people who can work on a package.
+ *
+ * @param Transfer transfer
+ */
+def collaborators(transfer) {
+  transfer.response.json(
+    _as_sender(transfer, @(context) {
+      return npm_packages.collaborators_of(
+        context,
+        _package(transfer, context, 'read'),
+      )
+    }),
+  )
+}
+
+/**
+ * Whether everyone can install a package.
+ *
+ * @param Transfer transfer
+ */
+def visibility(transfer) {
+  transfer.response.json(
+    _as_sender(transfer, @(context) {
+      return npm_packages.visibility_of(_package(transfer, context, 'read'))
+    }),
+  )
+}
+
+/**
+ * Makes a package public or private.
+ *
+ * @param Transfer transfer
+ */
+def set_access(transfer) {
+  var body = _object_body(transfer, _LARGEST_BODY)
+
+  _as_sender(transfer, @(context) {
+    npm_packages.set_access(context, _package(transfer, context, 'read'), body)
+  })
+  transfer.response.json({ ok: true })
+}
+
+/**
+ * Packages without a scope aren't kept here.
+ *
+ * @param Transfer transfer
+ */
+def unscoped(transfer) {
+  raise NotFound(npm_packages.unscoped(transfer.site.config))
+}
+
+/**
+ * The document of a package. npm asks for the abbreviated one when it installs.
+ *
+ * @param Transfer transfer
+ */
+def document(transfer) {
+  var accept = transfer.request.header('accept', '')
+  var is_short = accept.contains(npm_packages.ABBREVIATED)
+  var found = _as_sender(transfer, @(context) {
+    var package = _package(transfer, context, 'read')
+
+    return {
+      data: npm_packages.document_of(context, package, is_short),
+      is_public: package.current_visibility() == 'public',
+    }
+  })
+
+  _send_tagged(
+    transfer,
+    found.data,
+    found.is_public,
+    is_short ? npm_packages.ABBREVIATED : 'application/json',
+  )
+}
+
+/**
+ * The manifest of a version, or of the version that a tag points to.
+ *
+ * @param Transfer transfer
+ */
+def manifest(transfer) {
+  var wanted = transfer.request.param('version')
+
+  transfer.response.json(
+    _as_sender(transfer, @(context) {
+      var package = _package(transfer, context, 'read')
+
+      return npm_packages.manifest_of(context, package, wanted)
+    }),
+  )
+}
+
+/**
+ * Publishes a version, or changes a package when the body has no tarball, as
+ * `npm deprecate` sends it.
+ *
+ * @param Transfer transfer
+ */
+def publish(transfer) {
+  var request = transfer.request
+  var scope = request.param('scope')
+  var name = request.param('name')
+
+  # Checks the permission before the body arrives, because that can take a while.
+  # Publishing and the changes that npm sends here both need to publish.
+  _as_sender(transfer, @(context) {
+    npm_packages.check_publish(context, scope, name)
+  })
+
+  var body = _object_body(
+    transfer,
+    npm_packages.largest_body(transfer.site.config),
+  )
+  var attachments = body.get('_attachments', nil)
+
+  if is_dict(attachments) and !attachments.is_empty() {
+    var version = _as_sender(transfer, @(context) {
+      return npm_packages.publish(context, scope, name, body)
+    })
+
+    transfer.response.json({
+      ok: true,
+      id: '${scope}/${name}',
+      version: version.version,
+    }, 201)
+
+    return
+  }
+
+  transfer.response.json(
+    _as_sender(transfer, @(context) {
+      return npm_packages.change(
+        context,
+        _package(transfer, context, 'read'),
+        body,
+        false,
+      )
+    }),
+  )
+}
+
+/**
+ * Changes a package with its revision, as `npm unpublish` and `npm owner` send it.
+ *
+ * @param Transfer transfer
+ */
+def change(transfer) {
+  var body = _object_body(
+    transfer,
+    npm_packages.largest_body(transfer.site.config),
+  )
+
+  transfer.response.json(
+    _as_sender(transfer, @(context) {
+      return npm_packages.change(
+        context,
+        _package(transfer, context, 'read'),
+        body,
+        true,
+      )
+    }),
+  )
+}
+
+/**
+ * Deletes a package with all its versions.
+ *
+ * @param Transfer transfer
+ */
+def delete_package(transfer) {
+  _as_sender(transfer, @(context) {
+    npm_packages.delete_package(context, _package(transfer, context, 'read'))
+  })
+  transfer.response.json({ ok: true })
+}
+
+/**
+ * A tarball, which is counted as a download.
+ *
+ * @param Transfer transfer
+ */
+def tarball(transfer) {
+  var name = transfer.request.param('file')
+  var is_head = transfer.request.method == 'HEAD'
+  var found = _as_sender(transfer, @(context) {
+    var package = _package(transfer, context, 'read')
+    var stored = npm_packages.tarball_of(context, package, name)
+
+    if !is_head {
+      package_versions.count_download(context, stored)
+    }
+
+    return {
+      path: package_versions.path_of(context, stored),
+      is_public: package.current_visibility() == 'public',
+    }
+  })
+  var headers = transfer.response.headers
+
+  headers.set(
+    'Cache-Control',
+    '${found.is_public ? "public" : "private"}, max-age=3600',
+  )
+  headers.set('Content-Type', 'application/octet-stream')
+  transfer.send_file(found.path)
+}
+
+/**
+ * Deletes the version of a tarball.
+ *
+ * @param Transfer transfer
+ */
+def delete_tarball(transfer) {
+  var name = transfer.request.param('file')
+
+  _as_sender(transfer, @(context) {
+    npm_packages.delete_tarball(
+      context,
+      _package(transfer, context, 'read'),
+      name,
+    )
+  })
+  transfer.response.json({ ok: true })
+}
+
+/**
+ * Anything else that npm can ask for, which this registry doesn't have.
+ *
+ * @param Transfer transfer
+ */
+def missing(transfer) {
+  raise NotFound("This registry doesn't answer that request.")
+}

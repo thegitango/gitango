@@ -1,0 +1,487 @@
+/**
+ * @module app.packages.python_files
+ *
+ * The files of Python packages: wheels, which are built, and source archives. Both
+ * say which package and version they are in their names, and again in the core
+ * metadata inside them, which is where pip and the pages read everything else.
+ */
+
+import compress.gzip
+import compress.tar { TarReader }
+import compress.zip { ZipArchive }
+
+import ..errors { BadRequest }
+import .names
+import .python_versions
+
+# The largest metadata in a file, in bytes. It has the README too.
+var _LARGEST_METADATA = 4194304
+
+# How much of a source archive is unpacked to find its metadata, in bytes.
+var _LARGEST_UNPACKED = 1073741824
+
+# How much of a source archive is read at once, in bytes.
+var _PIECE = 16384
+
+# The name, the version, a build number that can be left out, and the tags of the
+# Python versions, the ABI and the platforms.
+var _WHEEL = '/^([A-Za-z0-9_.]+)-([A-Za-z0-9_.!+]+)(?:-(\\d[A-Za-z0-9_.]*))?' +
+    '-([A-Za-z0-9_.]+)-([A-Za-z0-9_.]+)-([A-Za-z0-9_.]+)\\.whl\\z/'
+var _SOURCE = '/^([A-Za-z0-9][A-Za-z0-9_.!+-]*)(?:\\.tar\\.gz|\\.zip)\\z/'
+
+var _SPECIFIER = '/^\\s*(?:===|~=|==|!=|<=|>=|<|>)\\s*[A-Za-z0-9_.*!+-]+\\s*\\z/'
+
+# The name of a package, what it's needed with, and which versions.
+var _REQUIREMENT = '/^\\s*([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\\s*(\\[[^\\]]*\\])?\\s*(.*)\\z/s'
+
+/**
+ * The kind of a file.
+ *
+ * @param string name
+ * @returns ?string: `wheel` or `source`, or `nil` for other files
+ */
+def kind_of(name: string) {
+  if name.ends_with('.whl') {
+    return 'wheel'
+  }
+
+  return name.ends_with('.tar.gz') or name.ends_with('.zip') ? 'source' : nil
+}
+
+/**
+ * Checks that the name of a file is right for a version of a package.
+ *
+ * @param string file_name
+ * @param string name: of the package
+ * @param string version
+ * @throws BadRequest
+ */
+def check_name(file_name: string, name: string, version: string) {
+  if kind_of(file_name) == nil {
+    raise BadRequest(
+      'Upload wheels and source archives, which end with .whl, .tar.gz or .zip.',
+    )
+  }
+
+  if file_name.length() > names.LONGEST {
+    raise BadRequest('File names can have up to ${names.LONGEST} characters.')
+  }
+
+  var key = names.key_of('pypi', name)
+  var version_key = python_versions.key_of(version)
+
+  if kind_of(file_name) == 'wheel' {
+    var parts = file_name.match(_WHEEL)
+
+    if !parts {
+      raise BadRequest("${file_name} isn't a valid name for a wheel.")
+    }
+
+    # Wheels write _ for the - of a version.
+    if names.key_of('pypi', parts[1]) == key and
+        python_versions.key_of(parts[2].replace('_', '-', false)) ==
+            version_key {
+      return
+    }
+  } else {
+    var found = file_name.match(_SOURCE)
+
+    if !found {
+      raise BadRequest("${file_name} isn't a valid name for a source archive.")
+    }
+
+    # Both the name and the version can have -, so each one could be between them.
+    var parts = found[1].split('-')
+
+    iter var i = 1; i < parts.length(); i++ {
+      if names.key_of('pypi', '-'.join(parts[0, i])) == key and
+          python_versions.key_of('-'.join(parts[i,])) == version_key {
+        return
+      }
+    }
+  }
+
+  raise BadRequest(
+    "${file_name} isn't the name of a file of ${name} ${version}.",
+  )
+}
+
+# Adds a piece of the metadata to what was read before.
+def _collect(collected, piece) {
+  if collected.length() + piece.length() > _LARGEST_METADATA {
+    raise BadRequest('The metadata of this package is larger than 4 MB.')
+  }
+
+  collected.extend(piece)
+}
+
+/**
+ * The metadata in a wheel, exactly as it's in there.
+ *
+ * @param string path
+ * @returns bytes
+ * @throws BadRequest
+ */
+def wheel_metadata(path: string) {
+  var collected = bytes(0)
+
+  catch {
+    var found = ZipArchive(path).entries().files.filter(@(item) {
+      return !!item.path.match('/^[^\\/]+\\.dist-info\\/METADATA\\z/')
+    })
+
+    if found.length() != 1 {
+      raise BadRequest('The wheel has no METADATA in its .dist-info folder.')
+    }
+
+    found[0].each(@(piece) {
+      _collect(collected, piece)
+    })
+  } as problem {
+    if instance_of(problem, BadRequest) {
+      raise problem
+    }
+
+    raise BadRequest("The wheel can't be read. Build it again and upload it.")
+  }
+
+  return collected
+}
+
+# The metadata in a source archive that is a zip file.
+def _zipped_metadata(path) {
+  var collected = nil
+
+  for item in ZipArchive(path).entries().files {
+    if item.path.match('/^[^\\/]+\\/PKG-INFO\\z/') {
+      collected = bytes(0)
+      item.each(@(piece) {
+        _collect(collected, piece)
+      })
+
+      return collected
+    }
+  }
+
+  return nil
+}
+
+# The metadata in a source archive that is a gzipped tarball, which is unpacked only
+# as far as needed.
+def _packed_metadata(path) {
+  var collected = nil
+  var is_inside = false
+  var is_found = false
+
+  var reader = TarReader({
+    on_entry: @(header) {
+      is_inside = !is_found and
+          header.typeflag == 0 and
+          !!header.filename.match('/^(?:\\.\\/)?[^\\/]+\\/PKG-INFO\\z/')
+
+      if is_inside {
+        collected = bytes(0)
+      }
+    },
+    on_data: @(piece) {
+      if is_inside {
+        _collect(collected, piece)
+      }
+    },
+    on_end: @(_header) {
+      if is_inside {
+        is_found = true
+        is_inside = false
+      }
+    },
+  })
+
+  var decoder = gzip.GzipDecoder(bytes(0))
+  var source = file(path, 'rb')
+  var unpacked = 0
+
+  source.open()
+
+  catch {
+    while !is_found and !reader.is_done() {
+      var packed = source.read(_PIECE)
+
+      if packed.is_empty() {
+        break
+      }
+
+      var piece = decoder.feed(packed)
+
+      unpacked += piece.length()
+
+      if unpacked > _LARGEST_UNPACKED {
+        raise BadRequest('The source archive unpacks to more than 1 GB.')
+      }
+
+      reader.feed(piece)
+    }
+  } as problem
+
+  source.close()
+
+  if problem != nil {
+    raise problem
+  }
+
+  return is_found ? collected : nil
+}
+
+/**
+ * The metadata in a source archive.
+ *
+ * @param string path
+ * @param string name: of the file
+ * @returns bytes
+ * @throws BadRequest
+ */
+def source_metadata(path: string, name: string) {
+  var found = nil
+
+  catch {
+    found = name.ends_with('.zip')
+        ? _zipped_metadata(path)
+        : _packed_metadata(path)
+  } as problem {
+    if instance_of(problem, BadRequest) {
+      raise problem
+    }
+
+    raise BadRequest(
+      "The source archive can't be read. Build it again and upload it.",
+    )
+  }
+
+  if found == nil {
+    raise BadRequest('The source archive has no PKG-INFO in its folder.')
+  }
+
+  return found
+}
+
+# Takes out the indentation that older tools add to the lines of a description in
+# the header.
+def _unfolded(text) {
+  return text.replace('/\\n {7}\\|/', '\n').replace('/\\n {8}/', '\n')
+}
+
+/**
+ * Reads core metadata, which looks like the headers of an email, with the
+ * description after them.
+ *
+ * @param bytes data
+ * @returns dict: a list of values for each name in lowercase, and `description`
+ * @throws BadRequest
+ */
+def read_fields(data: bytes) {
+  var text = nil
+
+  catch {
+    text = data.to_string().replace('\r\n', '\n', false)
+  } as _broken {
+    raise BadRequest("The metadata of this package isn't valid UTF-8.")
+  }
+
+  var end = text.index_of('\n\n')
+  var fields = {}
+  var last = nil
+
+  for line in (end < 0 ? text : text[0, end]).split('\n') {
+    if last != nil and (line.starts_with(' ') or line.starts_with('\t')) {
+      last.append(last.pop() + '\n' + line)
+
+      continue
+    }
+
+    var colon = line.index_of(':')
+
+    if colon <= 0 {
+      last = nil
+
+      continue
+    }
+
+    var name = line[0, colon].lower()
+
+    if !fields.contains(name) {
+      fields[name] = []
+    }
+
+    last = fields[name]
+    last.append(line[colon + 1,].trim())
+  }
+
+  var inside = fields.get('description', [])
+
+  fields.description = end >= 0 and !text[end,].trim().is_empty()
+      ? text[end,].trim()
+      : inside.is_empty()
+      ? nil
+      : _unfolded(inside[0])
+
+  return fields
+}
+
+# One value of the metadata on one line, or `nil`. Older tools write UNKNOWN for
+# what a package doesn't say.
+def _one(fields, name) {
+  for value in fields.get(name, []) {
+    var text = value.replace('/\\s*\\n\\s*/', ' ').trim()
+
+    if !text.is_empty() and text != 'UNKNOWN' {
+      return text
+    }
+  }
+
+  return nil
+}
+
+# The license as the pages show it: its SPDX expression, or else what the package
+# calls it, unless that's the whole text of the license.
+def _license_of(fields) {
+  var expression = _one(fields, 'license-expression')
+
+  if expression != nil {
+    return expression
+  }
+
+  var name = _one(fields, 'license')
+
+  if name != nil and name.length() <= 100 {
+    return name
+  }
+
+  for classifier in fields.get('classifier', []) {
+    if classifier.starts_with('License ::') {
+      return classifier.split('::').last().trim()
+    }
+  }
+
+  return nil
+}
+
+# The packages that a version always needs, as the pages show them. Those of its
+# extras are left out.
+def _dependencies_of(fields) {
+  var found = []
+
+  for line in fields.get('requires-dist', []) {
+    var text = line.replace('/\\s*\\n\\s*/', ' ')
+    var parts = text.match(_REQUIREMENT)
+
+    if parts and !text.match('/;.*\\bextra\\s*==/') {
+      var range = parts[3].replace('/^\\(([^)]*)\\)/', '$1').trim()
+
+      found.append({
+        name: parts[1] + (parts[2] == nil ? '' : parts[2]),
+        range: range.is_empty() ? nil : range,
+      })
+    }
+  }
+
+  return found
+}
+
+# The addresses that a package gives, with their labels.
+def _links_of(fields) {
+  var found = []
+  var homepage = _one(fields, 'home-page')
+
+  if homepage != nil {
+    found.append({ label: 'Homepage', url: homepage })
+  }
+
+  for line in fields.get('project-url', []) {
+    var comma = line.index_of(',')
+
+    if comma > 0 {
+      found.append({
+        label: line[0, comma].trim(),
+        url: line[comma + 1,].trim(),
+      })
+    }
+  }
+
+  return found.filter(@(link) => !!link.url.match('/^https?:\\/\\/\\S+\\z/i'))
+}
+
+def _keywords_of(fields) {
+  var text = _one(fields, 'keywords')
+
+  if text == nil {
+    return []
+  }
+
+  return text
+      .split(text.contains(',') ? '/\\s*,\\s*/' : '/\\s+/')
+      .map(@(word) => word.trim())
+      .filter(@(word) => !word.is_empty())
+}
+
+/**
+ * What the metadata of a file says about its version.
+ *
+ * @param bytes data
+ * @returns dict: `name`, `version`, `summary`, `readme`, `readme_type`, `markdown`
+ *    or `text`, `license`, `requires_python`, `dependencies`, `links`, `keywords`
+ *    and `author`
+ * @throws BadRequest
+ */
+def read_metadata(data: bytes) {
+  var fields = read_fields(data)
+  var name = _one(fields, 'name')
+  var version = _one(fields, 'version')
+
+  if name == nil or version == nil {
+    raise BadRequest('The metadata of this package has no name or no version.')
+  }
+
+  var problem = names.problem_with('pypi', name)
+
+  if problem != nil {
+    raise BadRequest(problem)
+  }
+
+  if python_versions.parse(version) == nil or version.length() > names.LONGEST {
+    raise BadRequest(
+      "${version} isn't a valid version. Python versions look like 1.2.0, 1.2.0rc1 or 1.2.0.post1.",
+    )
+  }
+
+  var requires_python = _one(fields, 'requires-python')
+
+  if requires_python != nil and
+      !requires_python
+          .replace('/,\\s*$/', '')
+          .split(',')
+          .every(@(part) => !!part.match(_SPECIFIER)) {
+    raise BadRequest(
+      "Requires-Python is ${requires_python}, which isn't valid. Write it like >=3.9.",
+    )
+  }
+
+  var type = _one(fields, 'description-content-type')
+  var author = _one(fields, 'author')
+
+  return {
+    name,
+    version,
+    summary: _one(fields, 'summary'),
+    readme: fields.description == nil or fields.description.trim() == 'UNKNOWN'
+        ? nil
+        : fields.description,
+    readme_type: type != nil and type.lower().starts_with('text/markdown')
+        ? 'markdown'
+        : 'text',
+    license: _license_of(fields),
+    requires_python,
+    dependencies: _dependencies_of(fields),
+    links: _links_of(fields),
+    keywords: _keywords_of(fields),
+    author: author == nil ? _one(fields, 'author-email') : author,
+  }
+}

@@ -1,0 +1,905 @@
+import base64
+import compress.gzip
+import compress.tar { TarWriter }
+import compress.zip { ZipArchive }
+import hash
+import http
+import os
+import test { * }
+import uuid
+
+import ..app.domain.access_tokens
+import ..app.domain.organizations
+import ..app.domain.package_versions
+import ..app.domain.packages
+import ._support.actions { JOB, Workbench }
+import ._support.api { Api }
+import ._support.browser { Browser }
+import ._support.databases { label, servers }
+import ._support.programs { program }
+import ._support.people { PASSWORD }
+
+for each in servers() {
+  var server = each
+
+  describe('Python packages on ${label(server)}', @{
+    var bench = nil
+    var by = nil
+    var base = nil
+    var client = nil
+    var folder = nil
+    var tokens = {}
+
+    # Browsers and API callers to close after the test.
+    var opened = []
+
+    before_all(@{
+      bench = Workbench(server, true)
+      base = bench.serve()
+      client = http.HttpClient(base)
+      folder = os.join_paths(os.temp_dir(), 'gitango_pypi_${uuid.v4()}')
+      os.create_dir(folder, 0c755, true)
+    })
+
+    after_all(@{
+      client.close()
+      bench.close()
+      os.remove_dir(folder, true)
+    })
+
+    before_each(@{
+      bench.reset()
+      by = bench.by
+      tokens = {}
+
+      for name in ['ada', 'ben', 'cy', 'dee'] {
+        tokens[name] = token_for(name, ['package:admin'])
+      }
+    })
+
+    after_each(@{
+      for each in opened {
+        each.close()
+      }
+
+      opened = []
+    })
+
+    def token_for(name, scopes) {
+      return access_tokens.make(by[name], by[name].actor, {
+        name: 'Test',
+        scopes,
+        days: 7,
+      }).token
+    }
+
+    # The metadata of a version. `more` has more lines, and `readme`.
+    def metadata(name, version, more) {
+      var given = more == nil ? {} : more
+
+      return 'Metadata-Version: 2.4\nName: ${name}\nVersion: ${version}\n' +
+          'Summary: ${given.get("summary", "Tools for web pages")}\n' +
+          'License-Expression: MIT\n' +
+          'Requires-Python: ${given.get("python", ">=3.8")}\n' +
+          'Description-Content-Type: text/markdown; charset=UTF-8\n' +
+          given.get('lines', '') +
+          '\n' +
+          given.get('readme', '# ${name}\n\nThe README of **${version}**.\n')
+    }
+
+    # A zip file with the given files.
+    def zipped(files: dict) {
+      var path = os.join_paths(folder, '${uuid.v4()}.zip')
+      var archive = ZipArchive(path)
+
+      for name, text in files {
+        archive.create_file(name, text)
+      }
+
+      archive.save()
+
+      return file(path, 'rb').read()
+    }
+
+    # A gzipped tarball with the given files.
+    def packed(files: dict) {
+      var out = bytes(0)
+      var writer = TarWriter(@(data) {
+        out.extend(data)
+      })
+
+      for name, text in files {
+        var data = text.to_bytes()
+
+        writer.start({ filename: name, size: data.length() })
+        writer.write(data)
+      }
+
+      writer.close()
+
+      return gzip.compress(out)
+    }
+
+    def wheel(name, version, more) {
+      var stem = '${name.replace("/[-.]/", "_")}-${version}'
+      var files = {}
+
+      files['${name.replace("/[-.]/", "_").lower()}/__init__.py'] = "VERSION = '${version}'\n"
+      files['${stem}.dist-info/WHEEL'] = 'Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n'
+      files['${stem}.dist-info/METADATA'] = metadata(name, version, more)
+      files['${stem}.dist-info/RECORD'] = ''
+
+      return { name: '${stem}-py3-none-any.whl', data: zipped(files) }
+    }
+
+    def source(name, version, more) {
+      var stem = '${name}-${version}'
+      var files = {}
+
+      files['${stem}/setup.py'] = 'import setuptools\n'
+      files['${stem}/${name}.egg-info/PKG-INFO'] = 'Name: other\nVersion: 9\n'
+      files['${stem}/PKG-INFO'] = metadata(name, version, more)
+
+      return { name: '${stem}.tar.gz', data: packed(files) }
+    }
+
+    def headers_of(who) {
+      if who == nil {
+        return {}
+      }
+
+      var sent = base64.encode('${who}:${tokens[who]}'.to_bytes())
+
+      return { authorization: 'Basic ${sent}' }
+    }
+
+    def checked(answer) {
+      if answer.status >= 500 {
+        raise Error(
+          bench.server
+              .log()
+              .split('\n')
+              .filter(@(line) => line.contains('ERROR'))
+              .last(),
+        )
+      }
+
+      bench.work()
+
+      return answer
+    }
+
+    # Sends a request to the registry of Ada, or of the owner in `path`.
+    def call(who, path, more) {
+      var headers = headers_of(who)
+
+      if more != nil {
+        headers.extend(more)
+      }
+
+      return checked(
+        client.get(
+          path.starts_with('/') ? path : '/packages/pypi/ada/${path}',
+          { headers },
+        ),
+      )
+    }
+
+    # Uploads a file as twine does. `more` can have `owner`, `name`, `version`, and
+    # `fields` to add or change.
+    def upload(who, made, name, version, more) {
+      var given = more == nil ? {} : more
+      var form = http.MultipartBuilder()
+      var fields = {
+        ':action': 'file_upload',
+        protocol_version: '1',
+        metadata_version: '2.4',
+        name,
+        version,
+        filetype: made.name.ends_with('.whl') ? 'bdist_wheel' : 'sdist',
+        pyversion: made.name.ends_with('.whl') ? 'py3' : 'source',
+        md5_digest: hash.md5(made.data),
+        sha256_digest: hash.sha256(made.data),
+      }
+
+      fields.extend(given.get('fields', {}))
+
+      for key, value in fields {
+        if value != nil {
+          form.add_field(key, value)
+        }
+      }
+
+      form.add_file('content', made.name, made.data, 'application/octet-stream')
+
+      return checked(
+        client.post('/packages/pypi/${given.get("owner", "ada")}/', form, {
+          headers: headers_of(who),
+        }),
+      )
+    }
+
+    def publish(who, name, version, more) {
+      var owner = more == nil ? 'ada' : more.get('owner', 'ada')
+
+      return upload(who, wheel(name, version, more), name, version, { owner })
+    }
+
+    def told(answer) {
+      return [answer.status, answer.as_text().trim()]
+    }
+
+    def package_named(owner, name) {
+      return packages.find(by.ada, 'pypi', by[owner].actor.id, name)
+    }
+
+    var JSON = { accept: 'application/vnd.pypi.simple.v1+json' }
+
+    it('are published, listed and downloaded', @{
+      var built = wheel('web-tools', '1.0.0', {
+        lines:
+            'Project-URL: Documentation, https://example.com/docs\n' +
+            'Keywords: web,tools\nRequires-Dist: requests[socks] (>=2.0)\n' +
+            'Requires-Dist: pytest; extra == "dev"\n',
+      })
+      var packed = source('web-tools', '1.0.0')
+
+      expect(told(upload('ada', built, 'web-tools', '1.0.0')))
+          .to_equal([200, 'Uploaded.'])
+      expect(told(upload('ada', packed, 'web-tools', '1.0.0')))
+          .to_equal([200, 'Uploaded.'])
+
+      var page = call('ada', 'simple/web-tools/')
+
+      expect(page.status).to_be(200)
+      expect(page.headers.get('content-type')).to_be('text/html; charset=utf-8')
+      expect(page.as_text())
+          .to_contain('<meta name="pypi:repository-version" content="1.1">')
+
+      var sha256 = hash.sha256(built.data)
+      var inside = metadata('web-tools', '1.0.0', {
+        lines:
+            'Project-URL: Documentation, https://example.com/docs\n' +
+            'Keywords: web,tools\nRequires-Dist: requests[socks] (>=2.0)\n' +
+            'Requires-Dist: pytest; extra == "dev"\n',
+      })
+      var inside_hash = hash.sha256(inside)
+
+      expect(page.as_text()).to_contain(
+        '<a href="../../files/${sha256}/${built.name}#sha256=${sha256}" data-requires-python="&gt;=3.8" data-core-metadata="sha256=${inside_hash}" data-dist-info-metadata="sha256=${inside_hash}">${built.name}</a>',
+      )
+
+      var listed = call('ada', 'simple/web-tools/', JSON)
+
+      expect(listed.headers.get('content-type'))
+          .to_be('application/vnd.pypi.simple.v1+json')
+
+      var document = listed.as_dict()
+
+      expect([document.meta, document.name, document.versions])
+          .to_equal([
+            { 'api-version': '1.1' },
+            'web-tools',
+            ['1.0.0'],
+          ])
+      expect(document.files.map(@(each) => each.filename))
+          .to_equal([packed.name, built.name])
+
+      var found = document.files[1]
+
+      expect([
+        found.url,
+        found.hashes,
+        found['requires-python'],
+        found['core-metadata'],
+        found.size,
+        found.yanked,
+      ])
+          .to_equal([
+            '../../files/${sha256}/${built.name}',
+            { sha256 },
+            '>=3.8',
+            { sha256: inside_hash },
+            built.data.length(),
+            false,
+          ])
+      expect(document.files[0]['core-metadata']).to_be(false)
+      expect(found['upload-time'])
+          .to_match('/^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\dZ$/')
+
+      var download = call('ada', 'files/${sha256}/${built.name}')
+
+      expect(download.status).to_be(200)
+      expect(download.as_bytes()).to_equal(built.data)
+      expect(call('ada', 'files/${sha256}/${built.name}.metadata').as_bytes())
+          .to_equal(inside.to_bytes())
+
+      # The metadata doesn't count as a download.
+      expect(package_named('ada', 'web-tools').downloads).to_be(1)
+      expect(
+        call(
+          'ada',
+          'files/${hash.sha256(packed.data)}/${packed.name}.metadata',
+        ).status,
+      )
+          .to_be(404)
+      expect(call('ada', 'files/${"0" * 64}/${built.name}').status).to_be(404)
+
+      var package = package_named('ada', 'web-tools')
+      var version = package_versions.find(by.ada, package, '1')
+
+      expect([package.description, package.versions, version.version])
+          .to_equal(['Tools for web pages', 1, '1.0.0'])
+      expect(version.about('dependencies', nil))
+          .to_equal([
+            { name: 'requests[socks]', range: '>=2.0' },
+          ])
+      expect(version.about('license', nil)).to_be('MIT')
+      expect(version.about('links', nil))
+          .to_equal([
+            { label: 'Documentation', url: 'https://example.com/docs' },
+          ])
+      expect(version.about('keywords', nil)).to_equal(['web', 'tools'])
+      expect(version.readme).to_contain('The README of **1.0.0**.')
+    })
+
+    it('have one name and one version for all spellings', @{
+      upload('ada', wheel('Web.Tools', '1.0'), 'Web.Tools', '1.0')
+
+      expect(
+        told(upload('ada', source('web_tools', '1.0.0'), 'web_tools', '1.0.0')),
+      ).to_equal([200, 'Uploaded.'])
+      upload('ada', wheel('web-tools', '1.0rc1'), 'web-tools', 'v1.0-RC.1')
+
+      var document = call('ada', 'simple/WEB_tools/', JSON).as_dict()
+
+      expect([document.name, document.versions])
+          .to_equal([
+            'web-tools',
+            ['1.0rc1', '1.0'],
+          ])
+      expect(document.files.length()).to_be(3)
+      expect(package_named('ada', 'web-tools').name).to_be('Web.Tools')
+      expect(call('ada', 'simple/').as_text())
+          .to_contain('<a href="web-tools/">Web.Tools</a>')
+    })
+
+    it('never change a published file', @{
+      var built = wheel('web-tools', '1.0.0')
+
+      upload('ada', built, 'web-tools', '1.0.0')
+      expect(told(upload('ada', built, 'web-tools', '1.0.0')))
+          .to_equal([200, 'This file is already uploaded.'])
+
+      var other = wheel('web-tools', '1.0.0', { summary: 'Changed' })
+
+      expect(told(upload('ada', other, 'web-tools', '1.0.0'))).to_equal([
+        409,
+        'web_tools-1.0.0-py3-none-any.whl already exists with other content. A published file never changes, so publish a new version.',
+      ])
+      expect(
+        call(
+          'ada',
+          'files/${hash.sha256(built.data)}/${built.name}',
+        ).as_bytes(),
+      )
+          .to_equal(built.data)
+    })
+
+    it('are checked', @{
+      var built = wheel('web-tools', '1.0.0')
+
+      def refused(made, name, version, fields) {
+        var answer = upload('ada', made, name, version, {
+          fields: fields == nil ? {} : fields,
+        })
+
+        expect(answer.status).to_be(400)
+
+        return answer.as_text()
+      }
+
+      expect(refused(built, 'other-tools', '1.0.0')).to_contain(
+        "web_tools-1.0.0-py3-none-any.whl isn't the name of a file of other-tools 1.0.0.",
+      )
+      expect(refused(built, 'web-tools', '1.1.0')).to_contain("isn't the name")
+      expect(refused(built, '-web', '1.0.0')).to_contain('letters, digits')
+      expect(refused(built, 'web-tools', nil)).to_contain('needs content')
+      expect(refused(built, 'web-tools', '1.0.0', { sha256_digest: '0' * 64 }))
+          .to_contain("doesn't match its sha256_digest")
+      expect(refused(built, 'web-tools', '1.0.0', { filetype: 'sdist' }))
+          .to_contain("doesn't have the file type sdist")
+      expect(refused(built, 'web-tools', '1.0.0', { ':action': 'doc_upload' }))
+          .to_contain("doesn't have doc_upload")
+      expect(refused(built, 'web-tools', '1.0.0', { attestations: '[]' }))
+          .to_contain('attestations')
+
+      # The name of the file is right, and what's inside isn't.
+      var inside = wheel('web-tools', '2.0.0')
+
+      expect(
+        refused({ name: built.name, data: inside.data }, 'web-tools', '1.0.0'),
+      ).to_contain('the metadata in the file says web-tools 2.0.0')
+      expect(
+        refused(
+          { name: built.name, data: 'not a zip file'.to_bytes() },
+          'web-tools',
+          '1.0.0',
+        ),
+      )
+          .to_contain("The wheel can't be read")
+      expect(
+        refused(
+          {
+            name: built.name,
+            data: zipped({ 'a.txt': 'a' }),
+          },
+          'web-tools',
+          '1.0.0',
+        ),
+      ).to_contain('no METADATA')
+      expect(
+        refused(
+          {
+            name: 'web-tools-1.0.0.tar.gz',
+            data: packed({ 'web-tools-1.0.0/setup.py': '' }),
+          },
+          'web-tools',
+          '1.0.0',
+        ),
+      ).to_contain('no PKG-INFO')
+      expect(
+        refused(
+          { name: 'web-tools-1.0.0.tar.gz', data: 'broken'.to_bytes() },
+          'web-tools',
+          '1.0.0',
+        ),
+      )
+          .to_contain("can't be read")
+      expect(
+        refused(
+          { name: 'web_tools-1.0.0-py3.egg', data: built.data },
+          'web-tools',
+          '1.0.0',
+        ),
+      )
+          .to_contain('.whl, .tar.gz or .zip')
+      expect(
+        refused(
+          wheel('web-tools', '1.0.0', { python: '3 or 4' }),
+          'web-tools',
+          '1.0.0',
+        ),
+      )
+          .to_contain("Requires-Python is")
+      expect(package_named('ada', 'web-tools')).to_be_nil()
+
+      var plain = checked(
+        client.post('/packages/pypi/ada/', 'x=1', {
+          headers: headers_of('ada'),
+        }),
+      )
+
+      expect(told(plain)).to_equal([
+        400,
+        'Upload files with twine or uv, which send them in a multipart form.',
+      ])
+    })
+
+    it('are listed for browsers and for clients', @{
+      publish('ada', 'web-tools', '1.0.0')
+
+      def type_for(accept) {
+        return call(
+          'ada',
+          'simple/web-tools/',
+          { accept },
+        ).headers.get('content-type')
+      }
+
+      var json_type = 'application/vnd.pypi.simple.v1+json'
+
+      # What a browser, pip and uv send.
+      expect(type_for('text/html,application/xhtml+xml,*/*;q=0.8'))
+          .to_be('text/html; charset=utf-8')
+      expect(
+        type_for(
+          '${json_type}, application/vnd.pypi.simple.v1+html; q=0.1, text/html; q=0.01',
+        ),
+      )
+          .to_be(json_type)
+      expect(
+        type_for(
+          '${json_type}, application/vnd.pypi.simple.v1+html;q=0.2, text/html;q=0.01',
+        ),
+      )
+          .to_be(json_type)
+      expect(type_for('application/vnd.pypi.simple.v1+html'))
+          .to_be('application/vnd.pypi.simple.v1+html; charset=utf-8')
+      expect(type_for('image/png')).to_be('text/html; charset=utf-8')
+
+      var page = call('ada', 'simple/web-tools/', JSON)
+      var again = call('ada', 'simple/web-tools/', {
+        accept: json_type,
+        'if-none-match': page.headers.get('etag'),
+      })
+
+      expect(page.headers.get('vary')).to_contain('Accept')
+      expect(again.status).to_be(304)
+
+      # The links work without the slash at the end too.
+      expect(call('ada', 'simple/web-tools').as_text())
+          .to_contain('href="../files/')
+      expect(call('ada', 'simple').as_text())
+          .to_contain('href="simple/web-tools/"')
+      expect(call('ada', 'simple/', JSON).as_dict().projects)
+          .to_equal([
+            { name: 'web-tools' },
+          ])
+      expect(call('ada', 'nothing/here').status).to_be(404)
+    })
+
+    it('stay hidden from people who may not read them', @{
+      publish('ada', 'web-tools', '1.0.0')
+
+      # pip and uv ask each registry for each package, and stop at a 401.
+      expect(told(call(nil, 'simple/web-tools/'))).to_equal([
+        404,
+        'Package not found. If it is private, use an access token as the password.',
+      ])
+      expect(told(call(nil, 'simple/nothing/')))
+          .to_equal(told(call(nil, 'simple/web-tools/')))
+      expect(told(call('ben', 'simple/web-tools/')))
+          .to_equal([404, 'Package not found.'])
+      expect(call(nil, 'simple/', JSON).as_dict().projects).to_be_empty()
+      expect(call('ben', 'simple/', JSON).as_dict().projects).to_be_empty()
+
+      var found = call('ada', 'simple/web-tools/', JSON).as_dict().files[0]
+      var address = 'files/${found.hashes.sha256}/${found.filename}'
+
+      expect(call(nil, address).status).to_be(404)
+      expect(call('ben', address).status).to_be(404)
+
+      # A user name without a token asks for the token.
+      var asked = call(nil, 'simple/web-tools/', {
+        authorization: 'Basic ${base64.encode("ada:".to_bytes())}',
+      })
+
+      expect(asked.status).to_be(401)
+      expect(asked.headers.get('www-authenticate')).to_contain('Basic')
+
+      packages.edit(by.ada, package_named('ada', 'web-tools'), {
+        visibility: 'public',
+      })
+      expect(call(nil, 'simple/web-tools/').status).to_be(200)
+      expect(call(nil, address).status).to_be(200)
+      expect(call(nil, '/packages/pypi/ben/${address}').status).to_be(404)
+    })
+
+    it('need a token that can publish', @{
+      expect(publish(nil, 'web-tools', '1.0.0').status).to_be(401)
+
+      tokens['reader'] = token_for('ada', ['package:read'])
+      expect(told(publish('reader', 'web-tools', '1.0.0')))
+          .to_equal([403, 'This token needs the permission package:write.'])
+      expect(publish('ben', 'web-tools', '1.0.0').status).to_be(403)
+      expect(publish('ben', 'web-tools', '1.0.0', { owner: 'ben' }).status)
+          .to_be(200)
+      expect(publish('ada', 'web-tools', '1.0.0', { owner: 'nobody' }).status)
+          .to_be(404)
+    })
+
+    it('belong to the repository that they name', @{
+      var linked = {
+        lines:
+            'Project-URL: Homepage, https://example.com\n' +
+            'Project-URL: Source, ${base}/ada/engine\n',
+      }
+
+      publish('ada', 'engine', '1.0.0', linked)
+
+      var package = package_named('ada', 'engine')
+
+      expect([package.repository_id, package.current_visibility()])
+          .to_equal([bench.engine.id, 'public'])
+      expect(call(nil, 'simple/engine/').status).to_be(200)
+
+      linked['owner'] = 'ben'
+      publish('ben', 'engine', '1.0.0', linked)
+      expect(package_named('ben', 'engine').repository_id).to_be_nil()
+    })
+
+    it('are published by workflows', @{
+      bench.workflow(
+        'on: push\npermissions: { contents: read, packages: write }\njobs:\n  build:\n${JOB}',
+      )
+
+      tokens['job'] = bench.ask(bench.runner()).token
+
+      expect(publish('job', 'engine-kit', '1.0.0').status).to_be(200)
+      expect(package_named('ada', 'engine-kit').repository_id)
+          .to_be(bench.engine.id)
+    })
+
+    it('can be yanked and restored', @{
+      publish('ada', 'web-tools', '1.0.0')
+      publish('ada', 'web-tools', '1.1.0', { summary: 'Better tools' })
+
+      var package = package_named('ada', 'web-tools')
+      var version = package_versions.find(by.ada, package, '1.1')
+
+      expect(package.description).to_be('Better tools')
+      package_versions.yank(
+        by.ada,
+        package,
+        version,
+        true,
+        'Deletes "all"\n files',
+      )
+
+      var document = call('ada', 'simple/web-tools/', JSON).as_dict()
+
+      expect(document.files.map(@(each) => each.yanked))
+          .to_equal([false, 'Deletes "all" files'])
+      expect(call('ada', 'simple/web-tools/').as_text())
+          .to_contain('data-yanked="Deletes &quot;all&quot; files"')
+
+      # The package is described by the latest version that isn't yanked.
+      expect(package_named('ada', 'web-tools').description)
+          .to_be('Tools for web pages')
+      expect(
+        told(upload('ada', source('web-tools', '1.1.0'), 'web-tools', '1.1.0')),
+      ).to_equal([400, 'web-tools 1.1.0 is yanked, so it gets no more files.'])
+
+      package_versions.yank(by.ada, package, version, true, nil)
+      expect(call('ada', 'simple/web-tools/').as_text())
+          .to_contain('data-yanked=""')
+      expect(call('ada', 'simple/web-tools/', JSON).as_dict().files[1].yanked)
+          .to_be(true)
+
+      package_versions.yank(by.ada, package, version, false, nil)
+      expect(call('ada', 'simple/web-tools/').as_text()).not
+          .to_contain('data-yanked')
+      expect(package_named('ada', 'web-tools').description)
+          .to_be('Better tools')
+      expect(@{
+        package_versions.yank(by.ben, package, version, true, nil)
+      }).to_raise()
+    })
+
+    it('have pages that show the highest release', @{
+      publish('ada', 'web-tools', '2.0.0')
+      publish('ada', 'web-tools', '1.0.5')
+      publish('ada', 'web-tools', '3.0rc1')
+
+      var ada = Browser(bench.server.url)
+      var dee = Browser(bench.server.url)
+
+      opened = [ada, dee]
+
+      for name, browser in { ada, dee } {
+        browser.open('/sign-in')
+        browser.send('/sign-in', { login: name, password: PASSWORD })
+      }
+
+      expect(ada.open('/ada/packages/pypi/web-tools')).to_be(200)
+      expect(ada.text()).to_contain('The README of 2.0.0.')
+      expect(ada.text()).to_contain(
+        'pip install --index-url ${base}/packages/pypi/ada/simple/ web-tools==2.0.0',
+      )
+
+      var package = package_named('ada', 'web-tools')
+      var home = '/ada/packages/pypi/web-tools/-/versions'
+      var version = package_versions.find(by.ada, package, '2')
+      var path = '${home}/${version.id}'
+
+      expect(ada.open(path)).to_be(200)
+      expect(ada.text()).to_contain('MIT')
+      expect(ada.send('${path}/yank', { reason: 'It deletes files' }))
+          .to_be(200)
+      expect(ada.path).to_be(path)
+      expect(ada.text()).to_contain('Version 2.0.0 is yanked.')
+      expect(ada.text()).to_contain('This version is yanked: It deletes files')
+      expect(ada.open('/ada/packages/pypi/web-tools')).to_be(200)
+      expect(ada.text()).to_contain('The README of 1.0.5.')
+
+      # People who can only read the package can't yank.
+      packages.edit(by.ada, package, { visibility: 'public' })
+      expect(dee.open(path)).to_be(200)
+      expect(dee.document.query_selector('form[action="${path}/restore"]'))
+          .to_be_nil()
+      expect(dee.try_to('${path}/restore')).to_be(403)
+
+      expect(ada.open(path)).to_be(200)
+      expect(ada.send('${path}/restore')).to_be(200)
+      expect(ada.text()).to_contain('Version 2.0.0 is restored.')
+      expect(package_versions.by_id(by.ada, package, version.id).is_yanked())
+          .to_be(false)
+    })
+
+    it('are yanked through the API', @{
+      publish('ada', 'web-tools', '1.0.0')
+
+      var api = Api(bench.server)
+
+      opened = [api]
+      api.tokens['ada'] = token_for('ada', ['package:write'])
+      api.tokens['dee'] = token_for('dee', ['package:write'])
+
+      var address = '/users/ada/packages/pypi/web-tools/versions'
+      var version = api.got('ada', 'GET', address)[0]
+      var here = '${address}/${version.id}'
+      var yanked = api.got('ada', 'PATCH', here, {
+        yanked: true,
+        yank_reason: 'It deletes files',
+      })
+
+      expect([yanked.name, yanked.yanked, yanked.yank_reason])
+          .to_equal(['1.0.0', true, 'It deletes files'])
+      expect(yanked.files.length()).to_be(1)
+      expect(api.got('ada', 'PATCH', here, { yanked: false }).yanked)
+          .to_be(false)
+      api.refused(422, 'ada', 'PATCH', here, {})
+      api.refused(404, 'dee', 'PATCH', here, { yanked: true })
+
+      # The same package as the user's own, and one of an organization.
+      organizations.create(by.ada, by.ada.actor, { name: 'acme' })
+      publish('ada', 'web-tools', '1.0.0', { owner: 'acme' })
+
+      for place in ['/user', '/orgs/acme'] {
+        address = '${place}/packages/pypi/web-tools/versions'
+        version = api.got('ada', 'GET', address)[0]
+        yanked = api.got('ada', 'PATCH', '${address}/${version.id}', {
+          yanked: true,
+          yank_reason: 'It deletes files',
+        })
+        expect([yanked.id, yanked.yanked]).to_equal([version.id, true])
+      }
+    })
+
+    it('read the metadata that older tools write', @{
+      var old = 'Metadata-Version: 1.2\r\nName: old-tools\r\nVersion: 0.9\r\n' +
+          'Summary: Old tools\r\nLicense: UNKNOWN\r\n' +
+          'Classifier: License :: OSI Approved :: BSD License\r\n' +
+          'Keywords: one two\r\nHome-page: https://example.com/old\r\n' +
+          'Description: The first line\r\n        \r\n        And more.\r\n'
+
+      expect(
+        upload(
+          'ada',
+          {
+            name: 'old-tools-0.9.zip',
+            data: zipped({ 'old-tools-0.9/PKG-INFO': old }),
+          },
+          'old-tools',
+          '0.9',
+        ).status,
+      ).to_be(200)
+
+      var version = package_versions.find(
+        by.ada,
+        package_named('ada', 'old-tools'),
+        '0.9',
+      )
+
+      expect([
+        version.readme,
+        version.about('readme_type', nil),
+        version.about('license', nil),
+        version.about('keywords', nil),
+        version.about('links', nil),
+        version.about('requires_python', nil),
+      ])
+          .to_equal([
+            'The first line\n\nAnd more.',
+            'text',
+            'BSD License',
+            ['one', 'two'],
+            [
+              { label: 'Homepage', url: 'https://example.com/old' },
+            ],
+            nil,
+          ])
+    })
+
+    var uv = program('uv')
+    var python = program('python3')
+    var try_uv = uv != nil and python != nil ? it : it_skip
+
+    try_uv('work with uv and pip', @{
+      var home = os.join_paths(folder, uuid.v4())
+      var registry = '${base}/packages/pypi/ada/'
+      var signed_in = registry.replace('://', '://ada:${tokens.ada}@', false)
+
+      os.create_dir(home, 0c755, true)
+
+      def works(where, command, words) {
+        var process = os.spawn(command, words, {
+          cwd: where,
+          env: {
+            HOME: home,
+            UV_CACHE_DIR: os.join_paths(home, 'cache'),
+            UV_NO_CONFIG: '1',
+            UV_PYTHON: python,
+            UV_PYTHON_DOWNLOADS: 'never',
+            UV_NO_PROGRESS: '1',
+            PIP_CONFIG_FILE: os.path_separator == '\\' ? 'nul' : '/dev/null',
+            PIP_DISABLE_PIP_VERSION_CHECK: '1',
+            PIP_NO_INPUT: '1',
+            PIP_CACHE_DIR: os.join_paths(home, 'pip'),
+            NO_COLOR: '1',
+          },
+          stdin: 'null',
+          stdout: 'pipe',
+          stderr: 'pipe',
+        })
+        var code = process.wait()
+        var said = process.read_stdout().to_string() +
+            process.read_stderr().to_string()
+
+        bench.work()
+
+        if code != 0 {
+          raise Error('${command} ${" ".join(words)} failed: ${said}')
+        }
+
+        return said
+      }
+
+      var project = os.join_paths(home, 'engine')
+
+      works(home, uv, ['init', '--lib', '--vcs', 'none', 'engine'])
+      works(project, uv, ['build'])
+      works(project, uv, [
+        'publish',
+        '--publish-url',
+        registry,
+        '--username',
+        'ada',
+        '--password',
+        tokens.ada,
+      ])
+
+      var package = package_named('ada', 'engine')
+      var versions = package_versions.all_of(by.ada, package)
+
+      expect(versions.map(@(version) => version.version)).to_equal(['0.1.0'])
+      expect(
+        package_versions
+            .files_of(by.ada, versions)[versions[0].id]
+            .map(@(each) => each.name),
+      )
+          .to_equal(['engine-0.1.0-py3-none-any.whl', 'engine-0.1.0.tar.gz'])
+
+      # Both clients install it into a folder, and Python can import it.
+      var by_uv = os.join_paths(home, 'by-uv')
+      var by_pip = os.join_paths(home, 'by-pip')
+
+      works(home, uv, [
+        'pip',
+        'install',
+        '--index-url',
+        '${signed_in}simple/',
+        '--target',
+        by_uv,
+        'engine==0.1.0',
+      ])
+      works(home, python, [
+        '-m',
+        'pip',
+        'install',
+        '--index-url',
+        '${signed_in}simple/',
+        '--target',
+        by_pip,
+        'engine',
+      ])
+
+      for place in [by_uv, by_pip] {
+        expect(
+          works(place, python, ['-c', 'import engine; print(engine.hello())']),
+        ).to_contain('Hello from engine!')
+      }
+    })
+  })
+}

@@ -1,0 +1,357 @@
+/**
+ * @module app.packages.maven_files
+ *
+ * What the addresses of Maven's files mean, and what POMs and plugins say about
+ * themselves.
+ *
+ * The files of a version are in a folder, such as `com/example/engine/1.0/`, and
+ * their names start with the artifact and the version: `engine-1.0.jar`,
+ * `engine-1.0-sources.jar` and `engine-1.0.pom`. Every build of a snapshot has files
+ * of its own, named by the time and the number of the build, such as
+ * `engine-1.0-20261219.120000-3.jar` in `com/example/engine/1.0-SNAPSHOT/`.
+ */
+
+import compress.zip { ZipArchive, ZipCorruptedError }
+import html
+
+import ..errors { BadRequest }
+import .maven_versions
+
+/**
+ * The checksums that clients ask for, by adding the name to the address of a file.
+ *
+ * @type list
+ */
+var CHECKSUMS = ['md5', 'sha1', 'sha256', 'sha512']
+
+/**
+ * The name of the files that list the versions of a package.
+ *
+ * @type string
+ */
+var LIST = 'maven-metadata.xml'
+
+/**
+ * The largest POM or plugin description, in bytes.
+ *
+ * @type number
+ */
+var LARGEST = 4194304
+
+# How often values are filled in, since a property can use other properties.
+var _ROUNDS = 10
+
+# What follows the version in the name of a file: a classifier that can be left out,
+# and the extension, which can have the one of a signature after it.
+var _ENDING = '/^(?:-([A-Za-z0-9_.+-]+?))?' +
+    '\\.((?:tar\\.)?[A-Za-z0-9]+(?:\\.(?:asc|sig|sigstore|sigstore\\.json))?)\\z/'
+
+# The time and the number of a build of a snapshot.
+var _BUILD = '/^(\\d{8}\\.\\d{6}-\\d+)(.*)\\z/'
+
+/**
+ * Reads the address of a file.
+ *
+ * @param string path: without the owner
+ * @returns ?dict: `nil` if no file can be there. `kind` is `list` for
+ *    `maven-metadata.xml`, with the `folder` as a list, or `file`, with `group`,
+ *    `artifact`, `version`, `classifier`, `extension` and `build`, such as
+ *    `20261219.120000-3`. Both have `name` and `checksum`, one of `CHECKSUMS` or `nil`
+ */
+def read_address(path: string) {
+  var folder = path.split('/').filter(@(part) => !part.is_empty())
+
+  if folder.is_empty() or
+      folder.some(@(part) => !part.match('/^[A-Za-z0-9_.+-]+\\z/')) or
+      folder.contains('.') or
+      folder.contains('..') {
+    return nil
+  }
+
+  var name = folder.pop()
+  var checksum = nil
+
+  for each in CHECKSUMS {
+    if name.ends_with('.${each}') {
+      checksum = each
+      name = name[0, name.length() - each.length() - 1]
+
+      break
+    }
+  }
+
+  if name == LIST {
+    return { kind: 'list', name, checksum, folder }
+  }
+
+  if folder.length() < 3 {
+    return nil
+  }
+
+  var version = folder.pop()
+  var artifact = folder.pop()
+  var start = '${artifact}-'
+
+  # A dot in a folder would be another address for the same group.
+  if !name.starts_with(start) or folder.some(@(part) => part.contains('.')) {
+    return nil
+  }
+
+  var rest = name[start.length(),]
+  var build = nil
+
+  if rest.starts_with(version) {
+    rest = rest[version.length(),]
+  } else {
+    var base = version[0, version.length() - 'SNAPSHOT'.length()]
+
+    if !maven_versions.is_snapshot(version) or !rest.starts_with(base) {
+      return nil
+    }
+
+    var found = rest[base.length(),].match(_BUILD)
+
+    if !found {
+      return nil
+    }
+
+    build = found[1]
+    rest = found[2]
+  }
+
+  var ending = rest.match(_ENDING)
+
+  if !ending {
+    return nil
+  }
+
+  return {
+    kind: 'file',
+    name,
+    checksum,
+    group: '.'.join(folder),
+    artifact,
+    version,
+    classifier: ending[1],
+    extension: ending[2],
+    build,
+  }
+}
+
+# The elements in an element with a name.
+def _children(node, name) {
+  return node == nil
+      ? []
+      : node.child_elements().filter(@(child) => child.local_name() == name)
+}
+
+def _child(node, name) {
+  var found = _children(node, name)
+
+  return found.is_empty() ? nil : found[0]
+}
+
+# The text of an element in an element, or `nil`.
+def _text(node, name) {
+  var found = _child(node, name)
+  var text = found == nil
+      ? ''
+      : found.text_content().replace('/\\s+/', ' ').trim()
+
+  return text.is_empty() ? nil : text
+}
+
+# Fills in values such as `${project.version}`. A value that isn't known stays as
+# it's written.
+def _filled(text, values) {
+  if text == nil {
+    return nil
+  }
+
+  var filled = text
+
+  iter var i = 0; i < _ROUNDS and filled.contains('\${'); i++ {
+    var before = filled
+
+    for name in filled.matches('/\\$\\{([^}]+)\\}/').get(1, []) {
+      var value = values.get(name, nil)
+
+      if value != nil {
+        filled = filled.replace('\${' + name + '}', value, false)
+      }
+    }
+
+    if filled == before {
+      break
+    }
+  }
+
+  return filled
+}
+
+# The values that a POM can use in others.
+def _values_of(project, above, about) {
+  var values = {}
+  var properties = _child(project, 'properties')
+
+  if properties != nil {
+    for property in properties.child_elements() {
+      values[property.local_name()] = property.text_content().trim()
+    }
+  }
+
+  for name, value in {
+    groupId: about.group,
+    artifactId: about.artifact,
+    version: about.version,
+    name: _text(project, 'name'),
+    url: _text(project, 'url'),
+    packaging: about.packaging,
+    'parent.groupId': _text(above, 'groupId'),
+    'parent.version': _text(above, 'version'),
+  } {
+    if value != nil {
+      values['project.${name}'] = value
+      values['pom.${name}'] = value
+    }
+  }
+
+  return values
+}
+
+# The packages that others get together with this one, as the pages show them.
+def _dependencies_of(project, values) {
+  var found = []
+
+  for each in _children(_child(project, 'dependencies'), 'dependency') {
+    var scope = _text(each, 'scope')
+    var group = _filled(_text(each, 'groupId'), values)
+    var artifact = _filled(_text(each, 'artifactId'), values)
+
+    if group != nil and
+        artifact != nil and
+        (scope == nil or scope == 'compile' or scope == 'runtime') and
+        _text(each, 'optional') != 'true' {
+      found.append({
+        name: '${group}:${artifact}',
+        range: _filled(_text(each, 'version'), values),
+      })
+    }
+  }
+
+  return found
+}
+
+/**
+ * What a POM says about its version.
+ *
+ * @param bytes data
+ * @returns dict: `group`, `artifact`, `version`, `packaging`, `name`, `description`,
+ *    `url`, `license`, `source`, the address of the repository, and `dependencies`
+ * @throws BadRequest
+ */
+def read_pom(data: bytes) {
+  if data.length() > LARGEST {
+    raise BadRequest('This POM is larger than 4 MB.')
+  }
+
+  var project = nil
+
+  catch {
+    project = html.parse(data, { xml: true }).document_element()
+  } as _broken {
+    raise BadRequest("This POM isn't valid XML.")
+  }
+
+  if project == nil or project.local_name() != 'project' {
+    raise BadRequest("This POM has no project in it.")
+  }
+
+  var above = _child(project, 'parent')
+  var group = _text(project, 'groupId')
+  var version = _text(project, 'version')
+  var packaging = _text(project, 'packaging')
+  var about = {
+    group: group == nil ? _text(above, 'groupId') : group,
+    artifact: _text(project, 'artifactId'),
+    version: version == nil ? _text(above, 'version') : version,
+    packaging: packaging == nil ? 'jar' : packaging,
+  }
+
+  if about.group == nil or about.artifact == nil or about.version == nil {
+    raise BadRequest('This POM has no groupId, no artifactId or no version.')
+  }
+
+  var values = _values_of(project, above, about)
+
+  for name in ['group', 'artifact', 'version', 'packaging'] {
+    about[name] = _filled(about[name], values)
+  }
+
+  var licenses = _children(_child(project, 'licenses'), 'license')
+      .map(@(license) => _filled(_text(license, 'name'), values))
+      .filter(@(name) => name != nil)
+  var scm = _child(project, 'scm')
+  var source = _text(scm, 'url')
+
+  if source == nil {
+    source = _text(scm, 'connection')
+  }
+
+  about.extend({
+    name: _filled(_text(project, 'name'), values),
+    description: _filled(_text(project, 'description'), values),
+    url: _filled(_text(project, 'url'), values),
+    license: licenses.is_empty() ? nil : ', '.join(licenses),
+    source: source == nil
+        ? nil
+        : _filled(source, values).replace('/^scm:(?:git:)?/', ''),
+    dependencies: _dependencies_of(project, values),
+  })
+
+  return about
+}
+
+/**
+ * What a JAR says about the Maven plugin in it.
+ *
+ * @param string path
+ * @returns ?dict: the `prefix`, which its goals start with, and the `name`, or `nil`
+ *    if it has no plugin
+ */
+def read_plugin(path: string) {
+  var collected = bytes(0)
+  var plugin = nil
+
+  catch {
+    for item in ZipArchive(path).entries().files {
+      if item.path == 'META-INF/maven/plugin.xml' and item.error.is_empty() {
+        item.each(@(piece) {
+          if collected.length() + piece.length() > LARGEST {
+            raise BadRequest('The description of this plugin is too large.')
+          }
+
+          collected.extend(piece)
+        })
+
+        break
+      }
+    }
+
+    if !collected.is_empty() {
+      plugin = html.parse(collected, { xml: true }).document_element()
+    }
+  } as problem {
+    # Maven accepts any file, so one that can't be read isn't a plugin.
+    if !instance_of(problem, ZipCorruptedError) and
+        !instance_of(problem, html.XmlError) {
+      raise problem
+    }
+
+    return nil
+  }
+
+  var prefix = _text(plugin, 'goalPrefix')
+
+  return prefix == nil ? nil : { prefix, name: _text(plugin, 'name') }
+}

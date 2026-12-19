@@ -18,6 +18,8 @@ import ..models { Package, PackageFile, PackageTag, PackageVersion }
 import ..storage
 import .action_files
 import .audit
+import .package_latest
+import .packages
 
 /**
  * The hashes of a file while it arrives.
@@ -211,35 +213,6 @@ def with_tags(context, versions: list) {
 }
 
 /**
- * The newest version of each package that isn't yanked.
- *
- * @param Context context
- * @param list packages
- * @returns dict: the `PackageVersion` by the ID of the package
- */
-def newest_of(context, packages: list) {
-  var found = {}
-
-  if packages.is_empty() {
-    return found
-  }
-
-  for package in packages {
-    var newest = context.db
-        .model(PackageVersion)
-        .where({ package_id: package.id, yanked_at: nil })
-        .order('id desc')
-        .first()
-
-    if newest != nil {
-      found[package.id] = newest
-    }
-  }
-
-  return found
-}
-
-/**
  * The files of versions.
  *
  * @param Context context
@@ -257,12 +230,15 @@ def files_of(context, versions: list) {
     return found
   }
 
-  for each in context.db
-      .model(PackageFile)
-      .where({ version_id: found.keys() })
-      .order(['name asc'])
-      .all() {
+  for each in context.db.model(PackageFile).where({
+    version_id: found.keys(),
+  }).all() {
     found[each.version_id].append(each)
+  }
+
+  # Sorted here, because databases put characters such as _ in different places.
+  for id, files in found {
+    found[id] = files.sort(@(a, b) => a.name.compare(b.name))
   }
 
   return found
@@ -378,6 +354,42 @@ def add(context, package, given: dict) {
 }
 
 /**
+ * Finds the version that an uploaded file belongs to, or adds it. Several files of a
+ * new version can arrive at the same moment, and only one of them adds the version.
+ *
+ * @param Context context
+ * @param Package package
+ * @param dict given: as for `add()`
+ * @returns dict: `version` and `is_new`
+ * @throws Conflict if another upload is still adding it
+ */
+def find_or_add(context, package, given: dict) {
+  var found = find(context, package, given.version_key)
+
+  if found != nil {
+    return { version: found, is_new: false }
+  }
+
+  catch {
+    return { version: add(context, package, given), is_new: true }
+  } as problem {
+    if !instance_of(problem, Conflict) {
+      raise problem
+    }
+  }
+
+  found = find(context, package, given.version_key)
+
+  if found == nil {
+    raise Conflict(
+      '${package.full_name()} ${given.version} is being added by another upload. Try again.',
+    )
+  }
+
+  return { version: found, is_new: false }
+}
+
+/**
  * Moves an uploaded file into the file storage, before the transaction that adds it
  * to a version. If the transaction fails, `unstore()` deletes it again.
  *
@@ -420,9 +432,10 @@ def unstore(context, key) {
  */
 def add_file(context, version, given: dict) {
   var conn = context.db
+  var exists = Conflict('${given.name} already exists in this version.')
 
   if file_named(context, version, given.name) != nil {
-    raise Conflict('${given.name} already exists in this version.')
+    raise exists
   }
 
   if conn.count('package_files', { version_id: version.id }) >= _MOST_FILES {
@@ -430,21 +443,28 @@ def add_file(context, version, given: dict) {
   }
 
   var sums = given.sums
-  var added = conn.model(PackageFile).create({
-    package_id: version.package_id,
-    version_id: version.id,
-    name: given.name,
-    key: given.key,
-    size: sums.size,
-    md5: sums.md5,
-    sha1: sums.sha1,
-    sha256: sums.sha256,
-    sha512: sums.sha512,
-    content_type: given.get('content_type', 'application/octet-stream'),
-    downloads: 0,
-    metadata: given.get('metadata', nil),
-    created_at: db.now_ms(),
-  })
+  var added = nil
+
+  # Another upload can add the same file at the same moment.
+  catch {
+    added = conn.model(PackageFile).create({
+      package_id: version.package_id,
+      version_id: version.id,
+      name: given.name,
+      key: given.key,
+      size: sums.size,
+      md5: sums.md5,
+      sha1: sums.sha1,
+      sha256: sums.sha256,
+      sha512: sums.sha512,
+      content_type: given.get('content_type', 'application/octet-stream'),
+      downloads: 0,
+      metadata: given.get('metadata', nil),
+      created_at: db.now_ms(),
+    })
+  } as problem {
+    raise instance_of(problem, UniqueViolation) ? exists : problem
+  }
 
   conn.update(
     'package_versions',
@@ -459,6 +479,49 @@ def add_file(context, version, given: dict) {
   version.size += sums.size
 
   return added
+}
+
+/**
+ * Replaces the content of a file of a version. Only files that may change have this,
+ * such as those of a Maven snapshot.
+ *
+ * @param Context context
+ * @param PackageVersion version
+ * @param PackageFile before
+ * @param dict given: as for `add_file()`
+ * @returns PackageFile
+ */
+def replace_file(context, version, before, given: dict) {
+  var conn = context.db
+  var sums = given.sums
+  var more = sums.size - before.size
+  var old = before.key
+
+  db.change(conn, before, {
+    key: given.key,
+    size: sums.size,
+    md5: sums.md5,
+    sha1: sums.sha1,
+    sha256: sums.sha256,
+    sha512: sums.sha512,
+    content_type: given.get('content_type', 'application/octet-stream'),
+    metadata: given.get('metadata', nil),
+    created_at: db.now_ms(),
+  })
+  conn.update(
+    'package_versions',
+    { size: db.added(conn, 'size', more), updated_at: db.now_ms() },
+    { id: version.id },
+  )
+  conn.update(
+    'packages',
+    { size: db.added(conn, 'size', more), updated_at: db.now_ms() },
+    { id: version.package_id },
+  )
+  action_files.remove(conn, [old])
+  version.size += more
+
+  return before
 }
 
 /**
@@ -504,16 +567,34 @@ def untag(context, package, name: string) {
 }
 
 /**
+ * The types whose versions can be yanked. npm deprecates versions instead, and
+ * clients of the other types always ask for a version by its number.
+ *
+ * @type list
+ */
+var YANKABLE = ['pypi', 'zuri']
+
+/**
  * Yanks a version, or restores it. Registries still serve a yanked version to
  * those who ask for it by its number, but don't choose it for a range.
  *
  * @param Context context
+ * @param Package package
  * @param PackageVersion version
  * @param bool is_yanked
  * @param ?string reason
+ * @throws Invalid
+ * @throws Forbidden
  */
-def yank(context, version, is_yanked: bool, reason: ?string) {
-  var text = reason == nil ? '' : reason.trim()
+def yank(context, package, version, is_yanked: bool, reason: ?string) {
+  packages.check(context, package, 'write')
+
+  if !YANKABLE.contains(package.type) {
+    raise Invalid('Only versions of Python and Zuri packages can be yanked.')
+  }
+
+  # On one line, as clients show it.
+  var text = reason == nil ? '' : reason.replace('/\\s+/', ' ').trim()
   var values = {
     yanked_at: is_yanked ? (version.yanked_at or db.now_ms()) : nil,
     yank_reason: is_yanked and !text.is_empty()
@@ -522,7 +603,24 @@ def yank(context, version, is_yanked: bool, reason: ?string) {
     updated_at: db.now_ms(),
   }
 
-  db.change(context.db, version, values)
+  db.write(context.db, @(conn) {
+    var was_yanked = version.is_yanked()
+
+    db.change(conn, version, values)
+
+    if was_yanked == is_yanked {
+      return
+    }
+
+    packages.refresh(conn, package)
+    packages.announce(context, package, version, 'updated')
+    audit.record(
+      context,
+      is_yanked ? 'package.yank_version' : 'package.restore_version',
+      package.owner,
+      { package: package.full_name(), version: version.version },
+    )
+  })
 }
 
 /**
@@ -534,6 +632,20 @@ def yank(context, version, is_yanked: bool, reason: ?string) {
  */
 def remember(context, version, metadata: dict) {
   db.change(context.db, version, { metadata, updated_at: db.now_ms() })
+}
+
+# npm needs the tag `latest`, so it moves to the highest version that's left when the
+# version it pointed to is deleted.
+def _keep_latest(context, package) {
+  if tags_of(context, package).contains('latest') {
+    return
+  }
+
+  var found = package_latest.of(context.db, [package]).get(package.id, nil)
+
+  if found != nil {
+    tag(context, package, 'latest', found)
+  }
 }
 
 /**
@@ -584,6 +696,12 @@ def delete(context, package, versions: list) {
 
     package.versions -= ids.length()
     package.size -= size
+
+    if package.type == 'npm' {
+      _keep_latest(context, package)
+    }
+
+    packages.refresh(conn, package)
   })
 }
 

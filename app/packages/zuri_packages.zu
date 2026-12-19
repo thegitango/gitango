@@ -16,19 +16,22 @@ import zuri.package.manifest { load_manifest, resolve_registry }
 
 import ..db
 import ..domain.access
-import ..domain.access_tokens
 import ..domain.bots
 import ..domain.emails
+import ..domain.package_latest
 import ..domain.package_versions
 import ..domain.packages
 import ..domain.repositories
-import ..errors { Conflict, GitangoError, NotFound, SignInNeeded }
-import ..models { Account, Package, PackageFile, PackageGrant, PackageVersion }
+import ..errors { Conflict, NotFound }
+import ..models { Package, PackageFile, PackageVersion }
 import ..paths
 import ..storage
 import ..words { timestamp }
 import .names
+import .owners as package_owners
+import .people
 import .registry
+import .registry { Refusal }
 
 /**
  * The package that comes with every server. Nobody can publish it.
@@ -73,33 +76,6 @@ var _TANGO_FILES = [
 
 # The ID of the version of `tango` that this isolate has added or found, by folder.
 var _tango_ready = {}
-
-/**
- * A refusal with one of the codes of Zuri's registry protocol, such as
- * `version_exists`. Zuri's commands read the code, and some codes come with
- * details.
- */
-class Refusal < GitangoError {
-
-  /**
-   * More about the refusal, such as the checksum of a version that exists.
-   * @type ?dict
-   */
-  var details
-
-  /**
-   * @param number status
-   * @param string code
-   * @param string message
-   * @param ?dict details
-   */
-  @new(status: number, code: string, message: string, details: ?dict) {
-    parent(message)
-    self.status = status
-    self.code = code
-    self.details = details
-  }
-}
 
 /**
  * The address of the registry, which Zuri's commands take with `--registry`.
@@ -188,26 +164,13 @@ def _ordered(versions: list) {
   return semver.sorted(by_number.keys()).map(@(number) => by_number[number])
 }
 
-/**
- * The number that best describes a package: the highest release that isn't
- * yanked, or else the highest prerelease that isn't.
- *
- * @param list numbers: of version numbers that aren't yanked
- * @returns ?string
- */
-def latest_of(numbers: list) {
-  var releases = numbers.filter(@(number) {
-    return !semver.parse(number).is_prerelease()
-  })
-  var chosen = releases.is_empty() ? numbers : releases
-
-  return chosen.is_empty() ? nil : semver.sorted(chosen).last()
-}
-
-# The version that `latest_of()` chooses.
+# The latest of the versions of a package.
 def _latest(versions: list) {
   var kept = versions.filter(@(version) => !version.is_yanked())
-  var number = latest_of(kept.map(@(version) => version.version))
+  var number = package_latest.highest(
+    'zuri',
+    kept.map(@(version) => version.version),
+  )
 
   for version in kept {
     if version.version == number {
@@ -333,38 +296,7 @@ def archive_of(context, package, number: string) {
  * @returns list: of names
  */
 def owners(context, package) {
-  return packages
-      .publishers_of(context, package)
-      .map(@(account) => account.name)
-}
-
-# Raises an error unless the owners of a package can change.
-def _check_owners_change(context, package) {
-  _check_changeable(package)
-  packages.check(context, package, 'admin')
-
-  if package.follows_repository() {
-    var repository = package.repository
-
-    raise Refusal(
-      409,
-      'follows_repository',
-      '${package.name} has the access of the repository ${repository.owner.name}/${repository.name}, ' +
-          'so the people who can write to it can publish. Change the access there, or stop ' +
-          'following it in the settings of the package.',
-    )
-  }
-}
-
-# A person who can be an owner.
-def _person(context, name: string) {
-  var account = context.db.model(Account).find_by({ lower_name: name.lower() })
-
-  if account == nil or !account.is_person() or account.is_suspended() {
-    raise NotFound("There's no user called ${name} here.")
-  }
-
-  return account
+  return package_owners.names_of(context, package)
 }
 
 /**
@@ -379,15 +311,9 @@ def _person(context, name: string) {
  * @throws NotFound
  */
 def add_owner(context, package, name: string) {
-  _check_owners_change(context, package)
+  _check_changeable(package)
 
-  var account = _person(context, name)
-
-  if !owners(context, package).contains(account.name) {
-    packages.grant_person(context, package, account, 'write')
-  }
-
-  return owners(context, package)
+  return package_owners.add(context, package, name)
 }
 
 /**
@@ -401,33 +327,9 @@ def add_owner(context, package, name: string) {
  * @throws NotFound
  */
 def remove_owner(context, package, name: string) {
-  _check_owners_change(context, package)
+  _check_changeable(package)
 
-  var account = context.db.model(Account).find_by({ lower_name: name.lower() })
-  var publishers = packages.publishers_of(context, package)
-
-  if account == nil or !publishers.some(@(each) => each.id == account.id) {
-    raise NotFound('${name} is not an owner of ${package.name}.')
-  }
-
-  var grant = context.db.model(PackageGrant).include('account').find_by({
-    package_id: package.id,
-    account_id: account.id,
-  })
-
-  if grant == nil {
-    raise Refusal(
-      409,
-      'owns_package',
-      package.owner.is_organization()
-          ? '${account.name} is an owner of ${package.owner.name}, so they can always publish its packages.'
-          : '${account.name} owns ${package.name}, so they can always publish it.',
-    )
-  }
-
-  packages.revoke(context, package, grant)
-
-  return owners(context, package)
+  return package_owners.remove(context, package, name)
 }
 
 # Reads an archive and checks it as Zuri's own registry does.
@@ -669,7 +571,7 @@ def _add(context, owner, given: dict) {
         sums: given.sums,
         content_type: 'application/gzip',
       })
-      _refresh(context, package)
+      packages.refresh(conn, package)
       packages.announce(context, package, version, 'published')
 
       return version
@@ -678,26 +580,6 @@ def _add(context, owner, given: dict) {
     package_versions.unstore(context, key)
 
     raise problem
-  }
-}
-
-# Brings the description and the search text of a package up to date with its
-# latest version.
-def _refresh(context, package) {
-  var latest = _latest(_versions(context, package))
-
-  if latest != nil {
-    var described = latest.about('description', nil)
-
-    packages.describe(
-      context.db,
-      package,
-      described == nil ? package.description : described,
-    )
-  }
-
-  if package.name_key != TANGO {
-    packages.index(context.db, package)
   }
 }
 
@@ -728,11 +610,7 @@ def yank(context, name: string, number: string, is_yanked: bool) {
     raise NotFound('${package.name} has no version ${number}.')
   }
 
-  db.write(context.db, @(conn) {
-    package_versions.yank(context, version, is_yanked, nil)
-    _refresh(context, package)
-    packages.announce(context, package, version, 'updated')
-  })
+  package_versions.yank(context, package, version, is_yanked, nil)
 
   return { name: package.name, version: version.version, yanked: is_yanked }
 }
@@ -834,7 +712,7 @@ def search(context, given: dict) {
       return {
         name: record.name,
         description: record.description == nil ? '' : record.description,
-        latest: latest_of(numbers.get(record.id, [])),
+        latest: package_latest.highest('zuri', numbers.get(record.id, [])),
         downloads: record.downloads,
         updated_at: timestamp(record.updated_at),
       }
@@ -852,7 +730,7 @@ def search(context, given: dict) {
  * @throws SignInNeeded
  */
 def me(context) {
-  _check_person(context)
+  people.check_person(context)
 
   var actor = context.actor
   var token = context.token
@@ -870,34 +748,6 @@ def me(context) {
   }
 }
 
-# Raises an error unless a person sent the request with an access token.
-def _check_person(context) {
-  if context.job != nil {
-    raise Refusal(
-      403,
-      'job_token',
-      'This is the token of a job, and only the tokens of people belong to an account.',
-    )
-  }
-
-  if context.actor == nil or context.token == nil {
-    raise SignInNeeded('Sign in with an access token.')
-  }
-}
-
-# Raises an error unless the token allows a scope.
-def _check_scope(context, scope: string) {
-  _check_person(context)
-
-  if !context.token.allows(scope) {
-    raise Refusal(
-      403,
-      'insufficient_scope',
-      'This token needs the permission ${scope}.',
-    )
-  }
-}
-
 /**
  * The access tokens of the person that a token belongs to, without their secrets.
  *
@@ -906,9 +756,7 @@ def _check_scope(context, scope: string) {
  * @throws Refusal
  */
 def tokens(context) {
-  _check_scope(context, 'account:read')
-
-  return access_tokens.of(context, context.actor).map(@(token) {
+  return people.tokens_of(context).map(@(token) {
     return {
       id: token.id.to_string(),
       name: token.name,
@@ -918,47 +766,6 @@ def tokens(context) {
       last_used_at: token.used_at == nil ? nil : timestamp(token.used_at),
     }
   })
-}
-
-/**
- * Deletes an access token of the person that a token belongs to. `current` is the
- * token itself, which any token can delete, as `zuri account logout` does.
- *
- * @param Context context
- * @param string id
- * @returns string: the ID
- * @throws Refusal
- * @throws NotFound
- */
-def revoke(context, id: string) {
-  _check_person(context)
-
-  var token = context.token
-
-  if id == 'current' {
-    if token.app_id != nil {
-      raise Refusal(
-        403,
-        'app_token',
-        'This token belongs to an app. Revoke its access at ' +
-            '${context.config.url("/settings/applications")}',
-      )
-    }
-
-    access_tokens.remove(context, context.actor, token.id)
-
-    return token.id.to_string()
-  }
-
-  _check_scope(context, 'account:write')
-
-  if !id.match('/^[0-9]{1,15}$/') {
-    raise NotFound('Token not found.')
-  }
-
-  access_tokens.remove(context, context.actor, id.to_number())
-
-  return id
 }
 
 # The folder of the package `tango` in this install.
@@ -1102,7 +909,7 @@ def _add_tango(context, path: string, metadata: dict) {
         sums,
         content_type: 'application/gzip',
       })
-      _refresh(context, package)
+      packages.describe(conn, package, found.description)
 
       return version
     })

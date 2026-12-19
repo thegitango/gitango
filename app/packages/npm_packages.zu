@@ -1,0 +1,1842 @@
+/**
+ * @module app.packages.npm_packages
+ *
+ * The work of the npm registry: the documents that npm reads, publishing,
+ * tags, deprecations, unpublishing, owners, access, accounts and search.
+ * `app.packages.npm` answers the requests of npm with it.
+ *
+ * Every package has the scope of its owner, such as `@ada/engine`. The tables keep
+ * the name without the scope, and the owner.
+ */
+
+import base64
+import compress.gzip
+import compress.tar { TarReader }
+import hash
+import json
+import semver
+
+import ..db
+import ..domain.access_tokens
+import ..domain.emails
+import ..domain.limits
+import ..domain.package_versions
+import ..domain.packages
+import ..domain.teams
+import ..domain.two_factor
+import ..errors { BadRequest, Conflict, NotFound, SignInNeeded, TooLarge }
+import ..models { Collaborator, Package, PackageGrant, PackageVersion }
+import ..storage
+import ..words { timestamp }
+import .names
+import .owners
+import .people
+import .registry
+import .registry { Refusal }
+
+/**
+ * The type that npm asks for when it only needs what installing takes.
+ *
+ * @type string
+ */
+var ABBREVIATED = 'application/vnd.npm.install-v1+json'
+
+/**
+ * The most results that a search returns at once.
+ *
+ * @type number
+ */
+var MOST_RESULTS = 100
+
+# The largest tarball, in bytes. It comes inside a JSON body, which is held in
+# memory with the tarball itself.
+var _LARGEST = 67108864
+
+# Room in a body for the manifest and the README around a tarball, in bytes.
+var _ROOM = 8388608
+
+# The most that a tarball can unpack to, in bytes.
+var _LARGEST_UNPACKED = 1073741824
+
+# The largest package.json in a tarball, in bytes.
+var _LARGEST_MANIFEST = 1048576
+
+# The longest deprecation message, in characters.
+var _LONGEST_MESSAGE = 1024
+
+# What npm writes when a package has no README.
+var _NO_README = 'ERROR: No README data found!'
+
+# The parts of a manifest that the abbreviated document keeps.
+var _SHORT_FIELDS = [
+  'name',
+  'version',
+  'deprecated',
+  'dependencies',
+  'optionalDependencies',
+  'devDependencies',
+  'bundleDependencies',
+  'bundledDependencies',
+  'peerDependencies',
+  'peerDependenciesMeta',
+  'acceptDependencies',
+  'bin',
+  'directories',
+  'dist',
+  'engines',
+  '_hasShrinkwrap',
+  'hasInstallScript',
+  'cpu',
+  'os',
+  'libc',
+  'funding',
+  'license',
+]
+
+# The parts of a package document that come from the manifest of its latest version.
+var _TOP_FIELDS = [
+  'homepage',
+  'repository',
+  'bugs',
+  'license',
+  'keywords',
+  'author',
+  'contributors',
+  'readmeFilename',
+]
+
+# Fields of a published manifest that npm adds for itself and the registry keeps
+# elsewhere or makes again.
+var _KEPT_PRIVATE = ['_nodeVersion', '_npmVersion']
+var _DROPPED = ['readme', 'dist', 'deprecated']
+
+# Scripts that make npm run something when a package is installed.
+var _INSTALL_SCRIPTS = ['preinstall', 'install', 'postinstall']
+
+/**
+ * The address of the registry, which npm takes as the registry of a scope.
+ *
+ * @param Config config
+ * @returns string
+ */
+def address(config) {
+  return config.url('/packages/npm/')
+}
+
+/**
+ * The largest tarball that can be published, in bytes.
+ *
+ * @param Config config
+ * @returns number
+ */
+def largest_tarball(config) {
+  var limit = registry.largest_file(config)
+
+  return limit == nil ? _LARGEST : limit.min(_LARGEST)
+}
+
+/**
+ * The largest body of a request that publishes or changes a package, in bytes.
+ *
+ * @param Config config
+ * @returns number
+ */
+def largest_body(config) {
+  return (largest_tarball(config) * 4 / 3).ceil() + _ROOM
+}
+
+/**
+ * The full name of a package, such as `@ada/engine`.
+ *
+ * @param Account owner
+ * @param string name: without the scope
+ * @returns string
+ */
+def full_name_of(owner, name: string) {
+  return '@${owner.name.lower()}/${name}'
+}
+
+/**
+ * The owner that a scope such as `@ada` names.
+ *
+ * @param Context context
+ * @param string scope
+ * @returns Account
+ * @throws NotFound
+ */
+def owner_of(context, scope: string) {
+  if !scope.starts_with('@') or scope.length() < 2 {
+    raise NotFound(unscoped(context.config))
+  }
+
+  catch {
+    return registry.owner_named(context, scope[1,])
+  } as problem {
+    raise instance_of(problem, NotFound)
+        ? NotFound('Package not found.')
+        : problem
+  }
+}
+
+/**
+ * What a request for a package without a scope is told.
+ *
+ * @param Config config
+ * @returns string
+ */
+def unscoped(config) {
+  return 'Packages here have the scope of the user or organization that owns them, ' +
+      'such as @ada/engine. Install other packages from their own registry. ' +
+      'See ${config.url("/help/guide/packages#npm")}'
+}
+
+/**
+ * Finds a package, and raises an error unless the current user can do something
+ * with it.
+ *
+ * @param Context context
+ * @param string scope: such as `@ada`
+ * @param string name: without the scope
+ * @param string least: `read`, `write` or `admin`
+ * @returns Package: with `role`
+ * @throws NotFound
+ * @throws SignInNeeded
+ * @throws Forbidden
+ */
+def find(context, scope: string, name: string, least: string) {
+  var owner = owner_of(context, scope)
+  var package = registry.package_for(context, owner, 'npm', name, least)
+
+  if package == nil {
+    raise NotFound('Package not found.')
+  }
+
+  return package
+}
+
+# The key of a version: build metadata never makes another version.
+def _key_of(version: string) {
+  var parsed = semver.parse(version)
+
+  parsed.build = []
+
+  return parsed.to_string()
+}
+
+# Every version of a package, lowest first, with who published it.
+def _versions(context, package) {
+  var by_number = {}
+
+  for version in context.db.model(PackageVersion).include('publisher').where({
+    package_id: package.id,
+  }).all() {
+    by_number[version.version] = version
+  }
+
+  return semver
+      .sorted(by_number.keys().filter(@(number) => semver.is_valid(number)))
+      .map(@(number) => by_number[number])
+}
+
+# The highest version that isn't a prerelease, or else the highest.
+def _highest(versions: list) {
+  var releases = versions.filter(@(version) {
+    return !semver.parse(version.version).is_prerelease()
+  })
+
+  return releases.is_empty()
+      ? (versions.is_empty() ? nil : versions.last())
+      : releases.last()
+}
+
+/**
+ * The dist tags of a package, such as `latest`, with the versions they point to.
+ *
+ * @param Context context
+ * @param Package package
+ * @returns dict: the version by the name of the tag
+ */
+def tags_of(context, package) {
+  var tags = package_versions.tags_of(context, package)
+  var numbers = {}
+
+  if !tags.is_empty() {
+    for row in context.db.find(
+      'package_versions',
+      { id: tags.values() },
+      {
+        columns: ['id', 'version'],
+      },
+    ) {
+      numbers[row.id] = row.version
+    }
+  }
+
+  var found = {}
+
+  for name, id in tags {
+    if numbers.contains(id) {
+      found[name] = numbers[id]
+    }
+  }
+
+  return found
+}
+
+/**
+ * The revision of a package document, which npm sends back when it changes the
+ * package. It changes whenever the package does.
+ *
+ * @param Package package
+ * @returns string
+ */
+def revision_of(package) {
+  return '${package.versions.max(1)}-' +
+      hash.md5('${package.id}:${package.updated_at}')
+}
+
+/**
+ * The address of the tarball of a version.
+ *
+ * @param Config config
+ * @param Package package
+ * @param PackageVersion version
+ * @returns string
+ */
+def tarball_url(config, package, version) {
+  return config.url(
+    '/packages/npm/${package.full_name()}/-/${_file_name(package.name, version.version)}',
+  )
+}
+
+def _file_name(name: string, number: string) {
+  return '${name}-${number}.tgz'
+}
+
+# The manifest of a version as npm reads it.
+def _manifest_of(config, package, version) {
+  var found = version.about('manifest', {}).clone()
+
+  found['name'] = package.full_name()
+  found['version'] = version.version
+  found['_id'] = '${package.full_name()}@${version.version}'
+  found['dist'] = {
+    integrity: version.about('integrity', nil),
+    shasum: version.about('shasum', nil),
+    tarball: tarball_url(config, package, version),
+    fileCount: version.about('file_count', nil),
+    unpackedSize: version.about('unpacked_size', nil),
+  }
+  found['_hasShrinkwrap'] = version.about('has_shrinkwrap', false)
+
+  if version.about('has_install_script', false) {
+    found['hasInstallScript'] = true
+  }
+
+  var message = version.deprecation()
+
+  if message != nil {
+    found['deprecated'] = message
+  }
+
+  if version.publisher != nil {
+    found['_npmUser'] = { name: version.publisher.name }
+  }
+
+  return found
+}
+
+# The part of a manifest that installing needs.
+def _short_of(manifest: dict) {
+  var found = {}
+
+  for name in _SHORT_FIELDS {
+    if manifest.contains(name) {
+      found[name] = manifest[name]
+    }
+  }
+
+  return found
+}
+
+# The people who can publish, as npm lists maintainers.
+def _maintainers(context, package) {
+  return packages.publishers_of(context, package).map(@(account) {
+    var shown = emails.shown(context, account)
+
+    return shown == nil
+        ? { name: account.name }
+        : { name: account.name, email: shown }
+  })
+}
+
+/**
+ * The document of a package, as npm reads it. The abbreviated one has only what
+ * installing needs.
+ *
+ * @param Context context
+ * @param Package package
+ * @param bool is_short
+ * @returns dict
+ */
+def document_of(context, package, is_short: bool) {
+  var config = context.config
+  var versions = _versions(context, package)
+  var tags = tags_of(context, package)
+  var by_number = {}
+
+  for version in versions {
+    var manifest = _manifest_of(config, package, version)
+
+    by_number[version.version] = is_short ? _short_of(manifest) : manifest
+  }
+
+  if is_short {
+    return {
+      name: package.full_name(),
+      modified: timestamp(package.updated_at),
+      'dist-tags': tags,
+      versions: by_number,
+    }
+  }
+
+  var times = {
+    created: timestamp(package.created_at),
+    modified: timestamp(package.updated_at),
+  }
+
+  for version in versions {
+    times[version.version] = timestamp(version.created_at)
+  }
+
+  var latest = nil
+
+  for version in versions {
+    if version.version == tags.get('latest', nil) {
+      latest = version
+    }
+  }
+
+  if latest == nil {
+    latest = _highest(versions)
+  }
+
+  var found = {
+    _id: package.full_name(),
+    _rev: revision_of(package),
+    name: package.full_name(),
+    description: package.description == nil ? '' : package.description,
+    'dist-tags': tags,
+    versions: by_number,
+    time: times,
+    maintainers: _maintainers(context, package),
+    readme: latest == nil or latest.readme == nil ? '' : latest.readme,
+  }
+
+  if latest != nil {
+    var manifest = latest.about('manifest', {})
+
+    for name in _TOP_FIELDS {
+      if manifest.contains(name) {
+        found[name] = manifest[name]
+      }
+    }
+  }
+
+  return found
+}
+
+/**
+ * The manifest of one version, chosen by its number or a tag, as
+ * `/@ada/engine/1.0.0` and `/@ada/engine/latest` give it.
+ *
+ * @param Context context
+ * @param Package package
+ * @param string wanted
+ * @returns dict
+ * @throws NotFound
+ */
+def manifest_of(context, package, wanted: string) {
+  var tags = tags_of(context, package)
+  var number = tags.get(wanted, wanted)
+  var version = semver.is_valid(number)
+      ? context.db.model(PackageVersion).include('publisher').find_by({
+          package_id: package.id,
+          version_key: _key_of(number),
+        })
+      : nil
+
+  if version == nil {
+    raise NotFound('${package.full_name()} has no version or tag ${wanted}.')
+  }
+
+  return _manifest_of(context.config, package, version)
+}
+
+/**
+ * The tarball of a version, by its file name.
+ *
+ * @param Context context
+ * @param Package package
+ * @param string name: such as `engine-1.0.0.tgz`
+ * @returns PackageFile
+ * @throws NotFound
+ */
+def tarball_of(context, package, name: string) {
+  var found = package_versions.file_in_package(context, package, name)
+
+  if found == nil {
+    raise NotFound('${package.full_name()} has no file ${name}.')
+  }
+
+  return found
+}
+
+# The tarball of an attachment, decoded.
+def _decoded(attachment, largest: number) {
+  var data = is_dict(attachment) ? attachment.get('data', nil) : nil
+
+  if !is_string(data) {
+    raise BadRequest('The tarball is missing from the body.')
+  }
+
+  if data.length() > (largest * 4 / 3).ceil() + 4 {
+    raise TooLarge(largest)
+  }
+
+  var decoded = nil
+
+  catch {
+    decoded = base64.decode(data)
+  } as _broken {
+    raise BadRequest("The tarball isn't valid base64.")
+  }
+
+  var stated = attachment.get('length', nil)
+
+  if is_number(stated) and stated != decoded.length() {
+    raise BadRequest(
+      'The tarball has ${decoded.length()} bytes, but the body says ${stated}.',
+    )
+  }
+
+  if decoded.length() > largest {
+    raise TooLarge(largest)
+  }
+
+  return decoded
+}
+
+# Raises an error unless a tarball has the hashes that the manifest gives.
+def _check_hashes(manifest: dict, sha512: bytes, sha1: string) {
+  var dist = manifest.get('dist', nil)
+
+  if !is_dict(dist) {
+    return
+  }
+
+  var integrity = dist.get('integrity', nil)
+
+  if is_string(integrity) {
+    var ours = 'sha512-${base64.encode(sha512)}'
+    var given = integrity
+        .split('/\\s+/')
+        .filter(@(part) => part.starts_with('sha512-'))
+
+    if !given.is_empty() and
+        !given.some(@(part) => part.split('?')[0] == ours) {
+      raise BadRequest(
+        "The tarball doesn't match the integrity in its manifest. Pack it again and publish.",
+      )
+    }
+  }
+
+  var shasum = dist.get('shasum', nil)
+
+  if is_string(shasum) and shasum.lower() != sha1 {
+    raise BadRequest(
+      "The tarball doesn't match the shasum in its manifest. Pack it again and publish.",
+    )
+  }
+}
+
+/**
+ * What a tarball holds: the number of files, their size, whether it has a
+ * shrinkwrap, and its `package.json`. Its files are in one folder, usually
+ * `package`.
+ *
+ * @param bytes data
+ * @returns dict: `file_count`, `unpacked_size`, `has_shrinkwrap` and `manifest`
+ * @throws BadRequest
+ */
+def read_tarball(data: bytes) {
+  var found = {
+    file_count: 0,
+    unpacked_size: 0,
+    has_shrinkwrap: false,
+    manifest: nil,
+  }
+  var current = nil
+  var collected = nil
+
+  var reader = TarReader({
+    on_entry: @(header) {
+      current = nil
+
+      # Only regular files count. Folders, links and the rest don't.
+      if header.typeflag != 0 {
+        return
+      }
+
+      var parts = header.filename.split('/').filter(@(part) {
+        return !part.is_empty() and part != '.'
+      })
+
+      found.file_count += 1
+      found.unpacked_size += header.size
+
+      if parts.length() == 2 {
+        if parts[1] == 'npm-shrinkwrap.json' {
+          found.has_shrinkwrap = true
+        }
+
+        if parts[1] == 'package.json' and found.manifest == nil {
+          if header.size > _LARGEST_MANIFEST {
+            raise BadRequest('The package.json in the tarball is too large.')
+          }
+
+          current = 'manifest'
+          collected = bytes(0)
+        }
+      }
+    },
+    on_data: @(piece) {
+      if current != nil {
+        collected.extend(piece)
+      }
+    },
+    on_end: @(_header) {
+      if current != nil {
+        found.manifest = collected.to_string()
+        current = nil
+      }
+    },
+  })
+
+  catch {
+    var decoder = gzip.GzipDecoder(data)
+    var unpacked = 0
+
+    while !reader.is_done() {
+      var piece = decoder.read(65536)
+
+      if piece.length() == 0 {
+        break
+      }
+
+      unpacked += piece.length()
+
+      if unpacked > _LARGEST_UNPACKED {
+        raise BadRequest('The tarball unpacks to more than 1 GB.')
+      }
+
+      reader.feed(piece)
+    }
+
+    reader.close()
+  } as problem {
+    if instance_of(problem, BadRequest) {
+      raise problem
+    }
+
+    raise BadRequest(
+      "The tarball can't be read. Pack it with npm pack and publish again.",
+    )
+  }
+
+  if found.manifest == nil {
+    raise BadRequest('The tarball has no package.json.')
+  }
+
+  var manifest = nil
+
+  catch {
+    manifest = json.decode(found.manifest)
+  } as _broken {
+    manifest = nil
+  }
+
+  if !is_dict(manifest) {
+    raise BadRequest("The package.json in the tarball isn't valid JSON.")
+  }
+
+  found.manifest = manifest
+
+  return found
+}
+
+# The manifest as it's kept: without what npm adds for itself or the registry
+# keeps elsewhere.
+def _kept(manifest: dict) {
+  var found = {}
+
+  for name, value in manifest {
+    var is_private = name.starts_with('_') and !_KEPT_PRIVATE.contains(name)
+
+    if !is_private and !_DROPPED.contains(name) {
+      found[name] = value
+    }
+  }
+
+  return found
+}
+
+# The dependencies as the pages show them.
+def _dependencies_of(manifest: dict) {
+  var given = manifest.get('dependencies', nil)
+
+  if !is_dict(given) {
+    return []
+  }
+
+  var found = []
+
+  for name, range in given {
+    found.append({ name, range: is_string(range) ? range : nil })
+  }
+
+  return found
+}
+
+# The license as the pages show it.
+def _license_of(manifest: dict) {
+  var given = manifest.get('license', nil)
+
+  if is_dict(given) {
+    given = given.get('type', nil)
+  }
+
+  return is_string(given) and !given.trim().is_empty() ? given.trim() : nil
+}
+
+# The address of the repository that a manifest names.
+def _repository_url(manifest: dict) {
+  var given = manifest.get('repository', nil)
+
+  if is_dict(given) {
+    given = given.get('url', nil)
+  }
+
+  return is_string(given) ? given : nil
+}
+
+def _has_install_script(manifest: dict) {
+  var scripts = manifest.get('scripts', nil)
+
+  return is_dict(scripts) and
+      _INSTALL_SCRIPTS.some(@(name) => scripts.contains(name))
+}
+
+# Raises an error unless a name can be a dist tag.
+def _check_tag(name: string) {
+  if !name.match('/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/') {
+    raise BadRequest(
+      'Tags have up to 128 letters, digits and . _ - and start with a letter or digit.',
+    )
+  }
+
+  if semver.is_valid_range(name) {
+    raise BadRequest(
+      "A tag can't look like a version or a range, as ${name} does.",
+    )
+  }
+}
+
+/**
+ * Raises an error unless the current user can publish a package, before its body
+ * arrives.
+ *
+ * @param Context context
+ * @param string scope
+ * @param string name: without the scope
+ * @throws NotFound
+ * @throws BadRequest
+ * @throws Forbidden
+ */
+def check_publish(context, scope: string, name: string) {
+  var owner = owner_of(context, scope)
+  var problem = names.problem_with('npm', name)
+
+  if problem != nil {
+    raise BadRequest(problem)
+  }
+
+  packages.check_publisher(context)
+  registry.check_publish(context, owner, 'npm', name)
+}
+
+/**
+ * Publishes a version, as `npm publish` sends it: a document with the manifest of
+ * the version and its tarball.
+ *
+ * @param Context context
+ * @param string scope
+ * @param string name: without the scope
+ * @param dict body
+ * @returns PackageVersion
+ * @throws BadRequest
+ * @throws Refusal if the version exists
+ * @throws Forbidden
+ */
+def publish(context, scope: string, name: string, body: dict) {
+  check_publish(context, scope, name)
+
+  var owner = owner_of(context, scope)
+  var full = full_name_of(owner, name)
+
+  if body.get('name', full) != full {
+    raise BadRequest(
+      'The body is for ${body.name}, but the address is for ${full}.',
+    )
+  }
+
+  var given = body.get('versions', nil)
+  var attachments = body.get('_attachments', {})
+
+  for each in attachments.keys() {
+    if each.ends_with('.sigstore') {
+      raise BadRequest(
+        "This registry doesn't keep provenance statements. Publish without --provenance.",
+      )
+    }
+  }
+
+  if !is_dict(given) or given.length() != 1 or attachments.length() != 1 {
+    raise BadRequest('Publish one version with its tarball at a time.')
+  }
+
+  var number = given.keys()[0]
+  var manifest = given[number]
+
+  if !is_string(number) or
+      number.length() > names.LONGEST or
+      !semver.is_valid(number) {
+    raise BadRequest("${number} isn't a valid version.")
+  }
+
+  if !is_dict(manifest) or
+      manifest.get('name', nil) != full or
+      manifest.get('version', nil) != number {
+    raise BadRequest(
+      'The manifest of ${number} names another package or version.',
+    )
+  }
+
+  var data = _decoded(attachments.values()[0], largest_tarball(context.config))
+  var sha512 = hash.sha512(data, true)
+  var sha1 = hash.sha1(data)
+
+  _check_hashes(manifest, sha512, sha1)
+
+  var inside = read_tarball(data)
+
+  if inside.manifest.get('name', nil) != full or
+      inside.manifest.get('version', nil) != number {
+    raise BadRequest(
+      'The package.json in the tarball is for another package or version.',
+    )
+  }
+
+  var tags = body.get('dist-tags', {})
+
+  if !is_dict(tags) {
+    raise BadRequest('The dist tags must be an object.')
+  }
+
+  for tag, value in tags {
+    _check_tag(tag)
+
+    if value != number {
+      raise BadRequest('A new version can only be tagged with its own number.')
+    }
+  }
+
+  var level = body.get('access', nil)
+  var readme = manifest.get('readme', nil)
+
+  if !is_string(readme) or
+      readme.trim().is_empty() or
+      readme.trim() == _NO_README {
+    readme = nil
+  }
+
+  var path = storage.open(context.config).scratch_path()
+  var written = file(path, 'wb')
+
+  written.write(data)
+  written.close()
+
+  catch {
+    return _add(context, owner, {
+      name,
+      number,
+      path,
+      sums: package_versions.sums_of(path),
+      tags: tags.keys(),
+      readme,
+      repository: registry.repository_at(context, _repository_url(manifest)),
+      description: manifest.get('description', nil),
+      visibility: level == 'public'
+          ? 'public'
+          : level == 'restricted'
+          ? 'private'
+          : nil,
+      metadata: {
+        manifest: _kept(manifest),
+        description: is_string(manifest.get('description', nil))
+            ? manifest.description
+            : nil,
+        dependencies: _dependencies_of(manifest),
+        license: _license_of(manifest),
+        integrity: 'sha512-${base64.encode(sha512)}',
+        shasum: sha1,
+        file_count: inside.file_count,
+        unpacked_size: inside.unpacked_size,
+        has_shrinkwrap: inside.has_shrinkwrap,
+        has_install_script: _has_install_script(manifest),
+      },
+    })
+  } as problem {
+    if file(path).exists() {
+      file(path).delete()
+    }
+
+    if instance_of(problem, Conflict) {
+      raise _exists(number)
+    }
+
+    raise problem
+  }
+}
+
+# What `npm publish` is told about a version that exists, in its own words.
+def _exists(number: string) {
+  return Refusal(
+    403,
+    'version_exists',
+    'You cannot publish over the previously published versions: ${number}.',
+  )
+}
+
+def _add(context, owner, given: dict) {
+  var key = nil
+
+  catch {
+    return db.write(context.db, @(conn) {
+      var package = registry.package_to_publish(context, owner, {
+        type: 'npm',
+        name: given.name,
+        repository: given.repository,
+        description: given.description,
+        visibility: given.visibility,
+      })
+
+      if package_versions.find(context, package, _key_of(given.number)) != nil {
+        raise _exists(given.number)
+      }
+
+      key = package_versions.store(context, given.path)
+
+      var version = package_versions.add(context, package, {
+        version: given.number,
+        version_key: _key_of(given.number),
+        metadata: given.metadata,
+        readme: given.readme,
+      })
+
+      package_versions.add_file(context, version, {
+        name: _file_name(given.name, given.number),
+        key,
+        sums: given.sums,
+        content_type: 'application/octet-stream',
+      })
+
+      for tag in given.tags {
+        package_versions.tag(context, package, tag, version)
+      }
+
+      if !tags_of(context, package).contains('latest') {
+        package_versions.tag(context, package, 'latest', version)
+      }
+
+      packages.refresh(conn, package)
+      packages.announce(context, package, version, 'published')
+
+      return version
+    })
+  } as problem {
+    package_versions.unstore(context, key)
+
+    raise problem
+  }
+}
+
+# Marks a package as changed, so that its revision and `modified` change.
+def _touch(context, package) {
+  var now = db.now_ms()
+
+  context.db.update('packages', { updated_at: now }, { id: package.id })
+  package.updated_at = now
+}
+
+# The deprecation message that a manifest of an update gives, or `nil`.
+def _message_of(entry) {
+  var given = is_dict(entry) ? entry.get('deprecated', nil) : nil
+
+  if !is_string(given) or given.trim().is_empty() {
+    return nil
+  }
+
+  var text = given.trim()
+
+  return text[0, text.length().min(_LONGEST_MESSAGE)]
+}
+
+/**
+ * Changes a package as npm does it, by sending its document back with changes.
+ * `npm deprecate` changes the `deprecated` messages of versions, `npm owner`
+ * changes the maintainers, and `npm unpublish` leaves out a version. Leaving out
+ * versions only counts with the revision in the address, as npm sends it then.
+ *
+ * @param Context context
+ * @param Package package
+ * @param dict body
+ * @param bool has_revision
+ * @returns dict: what npm is answered
+ * @throws BadRequest
+ * @throws Refusal
+ * @throws Forbidden
+ */
+def change(context, package, body: dict, has_revision: bool) {
+  var versions = _versions(context, package)
+  var messages = []
+  var removed = []
+  var given = body.get('versions', nil)
+
+  if given != nil and !is_dict(given) {
+    raise BadRequest('The versions must be an object.')
+  }
+
+  if given != nil {
+    for version in versions {
+      if given.contains(version.version) {
+        var message = _message_of(given[version.version])
+
+        if message != version.deprecation() {
+          messages.append({ version, message })
+        }
+      } else if has_revision {
+        removed.append(version)
+      }
+    }
+  }
+
+  if !removed.is_empty() and removed.length() == versions.length() {
+    raise BadRequest(
+      'Every version would be gone. Unpublish the whole package with npm unpublish --force.',
+    )
+  }
+
+  var maintainers = body.get('maintainers', nil)
+  var added = []
+  var dropped = []
+
+  if maintainers != nil {
+    if !is_list(maintainers) {
+      raise BadRequest('The maintainers must be a list.')
+    }
+
+    var wanted = maintainers
+        .filter(
+          @(entry) => is_dict(entry) and is_string(entry.get('name', nil)),
+        )
+        .map(@(entry) => entry.name)
+    var current = owners.names_of(context, package)
+    var lower = current.map(@(name) => name.lower())
+
+    added = wanted.filter(@(name) => !lower.contains(name.lower()))
+    dropped = current.filter(@(name) {
+      return !wanted.some(@(other) => other.lower() == name.lower())
+    })
+  }
+
+  # Checks every permission before anything changes.
+  if !messages.is_empty() {
+    packages.check(context, package, 'write')
+  }
+
+  if !removed.is_empty() {
+    packages.check(context, package, 'admin')
+  }
+
+  if !added.is_empty() or !dropped.is_empty() {
+    owners.check_change(context, package)
+
+    for name in added {
+      owners.person_named(context, name)
+    }
+  }
+
+  db.write(context.db, @(conn) {
+    for each in messages {
+      var metadata = each.version.metadata == nil
+          ? {}
+          : each.version.metadata.clone()
+
+      metadata['deprecated'] = each.message
+      package_versions.remember(context, each.version, metadata)
+    }
+
+    package_versions.delete(context, package, removed)
+
+    for name in added {
+      owners.add(context, package, name)
+    }
+
+    for name in dropped {
+      owners.remove(context, package, name)
+    }
+
+    if !messages.is_empty() or !removed.is_empty() {
+      _touch(context, package)
+      packages.refresh(conn, package)
+    }
+
+    if !messages.is_empty() {
+      packages.announce(context, package, messages[0].version, 'updated')
+    }
+  })
+
+  return { ok: true, id: package.full_name(), rev: revision_of(package) }
+}
+
+/**
+ * Deletes a whole package, as `npm unpublish --force` does.
+ *
+ * @param Context context
+ * @param Package package
+ * @throws Forbidden
+ */
+def delete_package(context, package) {
+  packages.delete(context, package)
+}
+
+/**
+ * Deletes the version of a tarball, which `npm unpublish` asks for after it has
+ * left the version out of the document. The only version of a package stays.
+ *
+ * @param Context context
+ * @param Package package
+ * @param string name: the file name of the tarball
+ * @throws NotFound
+ * @throws BadRequest
+ * @throws Forbidden
+ */
+def delete_tarball(context, package, name: string) {
+  packages.check(context, package, 'admin')
+
+  var found = tarball_of(context, package, name)
+
+  if package.versions <= 1 {
+    raise BadRequest(
+      'This is the only version of ${package.full_name()}. Unpublish the whole package with npm unpublish --force.',
+    )
+  }
+
+  var version = package_versions.by_id(context, package, found.version_id)
+
+  package_versions.delete(context, package, [version])
+}
+
+/**
+ * Points a tag at a version, as `npm dist-tag add` does.
+ *
+ * @param Context context
+ * @param Package package
+ * @param string tag
+ * @param any number: the version, from the body
+ * @returns dict: the tags now
+ * @throws BadRequest
+ * @throws NotFound
+ * @throws Forbidden
+ */
+def set_tag(context, package, tag: string, number) {
+  packages.check(context, package, 'write')
+  _check_tag(tag)
+
+  if !is_string(number) or !semver.is_valid(number) {
+    raise BadRequest(
+      'Send the version that the tag points to, as a JSON string.',
+    )
+  }
+
+  var version = package_versions.find(context, package, _key_of(number))
+
+  if version == nil {
+    raise NotFound('${package.full_name()} has no version ${number}.')
+  }
+
+  db.write(context.db, @(conn) {
+    package_versions.tag(context, package, tag, version)
+    _touch(context, package)
+
+    if tag == 'latest' {
+      packages.refresh(conn, package)
+    }
+  })
+
+  return tags_of(context, package)
+}
+
+/**
+ * Removes a tag, as `npm dist-tag rm` does. `latest` always stays.
+ *
+ * @param Context context
+ * @param Package package
+ * @param string tag
+ * @returns dict: the tags now
+ * @throws BadRequest
+ * @throws NotFound
+ * @throws Forbidden
+ */
+def remove_tag(context, package, tag: string) {
+  packages.check(context, package, 'write')
+
+  if tag == 'latest' {
+    raise BadRequest(
+      "The tag latest can't be removed. Point it at another version with npm dist-tag add.",
+    )
+  }
+
+  db.write(context.db, @(_conn) {
+    if !package_versions.untag(context, package, tag) {
+      raise NotFound('${package.full_name()} has no tag ${tag}.')
+    }
+
+    _touch(context, package)
+  })
+
+  return tags_of(context, package)
+}
+
+# How npm names a role.
+def _permission_of(role) {
+  return role == 'write' or role == 'admin' ? 'read-write' : 'read-only'
+}
+
+/**
+ * The packages of an organization that the current user can see, with what they
+ * can do in each, as `npm access list packages @org` shows them.
+ *
+ * @param Context context
+ * @param string name: of the organization
+ * @returns dict: `read-write` or `read-only` by the full name of the package
+ * @throws NotFound if there's no such organization, so that npm asks for a user
+ */
+def packages_of_organization(context, name: string) {
+  var organization = owner_of(context, '@${name}')
+
+  if !organization.is_organization() {
+    raise NotFound('There is no organization called ${name} here.')
+  }
+
+  return _listed(
+    context,
+    _seen(context).where({ owner_id: organization.id }),
+    nil,
+  )
+}
+
+/**
+ * The packages that a person owns or has a role in, that the current user can see,
+ * with what that person can do in each.
+ *
+ * @param Context context
+ * @param string name: of the person
+ * @returns dict: `read-write` or `read-only` by the full name of the package
+ * @throws NotFound
+ */
+def packages_of_person(context, name: string) {
+  var person = owners.person_named(context, name)
+  var granted = context.db
+      .find(
+        'package_access',
+        { account_id: person.id },
+        {
+          columns: ['package_id'],
+        },
+      )
+      .column('package_id')
+  var mine = _seen(context).where({ owner_id: person.id }).all()
+  var others = granted.is_empty()
+      ? []
+      : _seen(context)
+            .where({ id: granted })
+            .where_not({ owner_id: person.id })
+            .all()
+
+  return _listed(context, mine + others, person)
+}
+
+/**
+ * The packages that a team has a role in, that the current user can see, with the
+ * role of the team.
+ *
+ * @param Context context
+ * @param string scope: the name of the organization
+ * @param string slug: the name of the team
+ * @returns dict: `read-write` or `read-only` by the full name of the package
+ * @throws NotFound
+ */
+def packages_of_team(context, scope: string, slug: string) {
+  var organization = owner_of(context, '@${scope}')
+  var team = teams.named(context, organization, slug)
+  var roles = {}
+
+  for grant in context.db.model(PackageGrant).where({
+    team_id: team.id,
+  }).all() {
+    roles[grant.package_id] = grant.role
+  }
+
+  var found = {}
+
+  if roles.is_empty() {
+    return found
+  }
+
+  for package in _seen(context)
+      .where({ id: roles.keys() })
+      .order(['name_key asc'])
+      .all() {
+    package.owner = organization
+    found[package.full_name()] = _permission_of(roles[package.id])
+  }
+
+  return found
+}
+
+# The npm packages that the current user can see.
+def _seen(context) {
+  var seen = packages.visible(context)
+
+  return context.db
+      .model(Package)
+      .include('owner')
+      .where({ type: 'npm' })
+      .where(seen[0], seen[1])
+}
+
+# Packages by their full names, with the role of the current user, or of `person`.
+def _listed(context, found, person) {
+  var records = is_list(found) ? found : found.order(['name_key asc']).all()
+  var by = person == nil ? context : context.acting(person)
+  var result = {}
+
+  for package in packages.with_roles(by, records) {
+    if package.role != nil {
+      result[package.full_name()] = _permission_of(package.role)
+    }
+  }
+
+  return result
+}
+
+/**
+ * The people who can work on a package, as `npm access list collaborators` shows
+ * them: those who can publish, and those who can only read it with a role of their
+ * own.
+ *
+ * @param Context context
+ * @param Package package
+ * @returns dict: `read-write` or `read-only` by name
+ */
+def collaborators_of(context, package) {
+  var found = {}
+
+  for account in packages.publishers_of(context, package) {
+    found[account.name] = 'read-write'
+  }
+
+  var readers = package.follows_repository()
+      ? context.db.model(Collaborator).include('account').where({
+          repository_id: package.repository_id,
+          level: ['read', 'triage'],
+        }).all()
+      : context.db
+            .model(PackageGrant)
+            .include('account')
+            .where({ package_id: package.id, role: 'read' })
+            .where_not({ account_id: nil })
+            .all()
+
+  for each in readers {
+    if each.account != nil and
+        !each.account.is_suspended() and
+        !found.contains(each.account.name) {
+      found[each.account.name] = 'read-only'
+    }
+  }
+
+  return found
+}
+
+/**
+ * Whether everyone can install a package, as `npm access get status` asks.
+ *
+ * @param Package package
+ * @returns dict: `public`
+ */
+def visibility_of(package) {
+  return { public: package.current_visibility() == 'public' }
+}
+
+/**
+ * Makes a package public or private, as `npm access set status` does. Packages that
+ * follow their repository get their visibility from it.
+ *
+ * @param Context context
+ * @param Package package
+ * @param dict body: `access`, `public` or `restricted`
+ * @throws BadRequest
+ * @throws Refusal
+ * @throws Forbidden
+ */
+def set_access(context, package, body: dict) {
+  packages.check(context, package, 'admin')
+
+  if body.contains('publish_requires_tfa') {
+    raise BadRequest(
+      'Two factor authentication is set for each account here, not for each package. ' +
+          'Turn it on at ${context.config.url("/settings/security")}',
+    )
+  }
+
+  var level = body.get('access', nil)
+
+  if level != 'public' and level != 'restricted' {
+    raise BadRequest('Choose public or private.')
+  }
+
+  if package.follows_repository() {
+    var repository = package.repository
+
+    raise Refusal(
+      409,
+      'follows_repository',
+      '${package.full_name()} has the visibility of the repository ' +
+          '${repository.owner.name}/${repository.name}. Change it there, or stop following ' +
+          'it in the settings of the package.',
+    )
+  }
+
+  packages.edit(context, package, {
+    visibility: level == 'public' ? 'public' : 'private',
+  })
+}
+
+/**
+ * Gives a team a role in a package of its organization, as `npm access grant`
+ * does, or takes it away.
+ *
+ * @param Context context
+ * @param string scope: the name of the organization
+ * @param string slug: the name of the team
+ * @param dict body: `package`, the full name, and `permissions`, `read-only` or
+ *    `read-write`
+ * @param bool is_granted: `false` to take the role away
+ * @throws BadRequest
+ * @throws NotFound
+ * @throws Forbidden
+ */
+def set_team(
+  context,
+  scope: string,
+  slug: string,
+  body: dict,
+  is_granted: bool,
+) {
+  var full = body.get('package', nil)
+
+  if !is_string(full) or !full.starts_with('@') or !full.contains('/') {
+    raise BadRequest(
+      'Name the package with its scope, such as @${scope}/engine.',
+    )
+  }
+
+  var parts = full.split('/')
+
+  if parts[0].lower() != '@${scope.lower()}' {
+    raise BadRequest(
+      'Teams of ${scope} only get access to packages of ${scope}.',
+    )
+  }
+
+  var package = find(context, parts[0], '/'.join(parts[1,]), 'admin')
+  var team = teams.named(context, package.owner, slug)
+
+  if !is_granted {
+    var grant = context.db
+        .model(PackageGrant)
+        .include(['account', 'team'])
+        .find_by({ package_id: package.id, team_id: team.id })
+
+    if grant == nil {
+      raise NotFound(
+        '${scope}:${slug} has no access of its own to ${package.full_name()}.',
+      )
+    }
+
+    packages.revoke(context, package, grant)
+
+    return
+  }
+
+  var permissions = body.get('permissions', nil)
+
+  if permissions != 'read-only' and permissions != 'read-write' {
+    raise BadRequest('Choose read-only or read-write.')
+  }
+
+  packages.grant_team(
+    context,
+    package,
+    team,
+    permissions == 'read-write' ? 'write' : 'read',
+  )
+}
+
+/**
+ * The person that a token belongs to, as `npm whoami` shows them.
+ *
+ * @param Context context
+ * @returns dict: `username`
+ */
+def whoami(context) {
+  people.check_person(context)
+
+  return { username: context.actor.name }
+}
+
+# The name in an address such as `org.couchdb.user:ada`.
+def _user_in(id: string) {
+  return id.starts_with('org.couchdb.user:') ? id[17,] : id
+}
+
+/**
+ * A person, as `npm owner add` looks them up.
+ *
+ * @param Context context
+ * @param string id: such as `org.couchdb.user:ada`
+ * @returns dict
+ * @throws NotFound
+ * @throws SignInNeeded
+ */
+def person(context, id: string) {
+  if context.actor == nil and context.job == nil {
+    raise SignInNeeded('Sign in with an access token.')
+  }
+
+  var account = owners.person_named(context, _user_in(id))
+  var shown = emails.shown(context, account)
+  var found = { _id: 'org.couchdb.user:${account.name}', name: account.name }
+
+  if shown != nil {
+    found['email'] = shown
+  }
+
+  return found
+}
+
+/**
+ * Signs in, as `npm login` does when it asks for a username and a password. The
+ * password is an access token, which npm keeps from then on.
+ *
+ * @param Context context
+ * @param string id: such as `org.couchdb.user:ada`
+ * @param dict body: `name` and `password`
+ * @returns dict: what npm is answered, with the token
+ * @throws SignInNeeded
+ * @throws Refusal
+ * @throws TooMany
+ */
+def sign_in(context, id: string, body: dict) {
+  limits.take(context, 'npm sign in from ${context.address}', 60, 3600)
+
+  var name = body.get('name', _user_in(id))
+  var password = body.get('password', nil)
+  var where = context.config.url('/settings/tokens')
+
+  if !is_string(name) or !is_string(password) or password.is_empty() {
+    raise BadRequest('Send a username and an access token as the password.')
+  }
+
+  var found = access_tokens.find(context, password)
+
+  if found == nil {
+    raise SignInNeeded(
+      "Passwords don't work here. Use an access token as the password. " +
+          'Create one with the permission package:write at ${where}',
+    )
+  }
+
+  if found.account.lower_name != name.lower() {
+    raise SignInNeeded(
+      'This token belongs to ${found.account.name}. Sign in as ${found.account.name}, or use a token of your own.',
+    )
+  }
+
+  if !found.token.allows('package:read') {
+    raise Refusal(
+      403,
+      'insufficient_scope',
+      'This token needs the permission package:read, or package:write to publish. Create one at ${where}',
+    )
+  }
+
+  return {
+    ok: true,
+    id: 'org.couchdb.user:${found.account.name}',
+    rev: '1-${hash.md5(found.token.id.to_string())}',
+    token: password,
+  }
+}
+
+/**
+ * Deletes the token that signed in, as `npm logout` does.
+ *
+ * @param Context context
+ * @param string value: the token in the address
+ * @throws NotFound
+ * @throws Refusal
+ */
+def sign_out(context, value: string) {
+  people.check_person(context)
+
+  var found = access_tokens.find(context, value)
+
+  if found == nil or found.account.id != context.actor.id {
+    raise NotFound('Token not found.')
+  }
+
+  if found.token.id != context.token.id {
+    people.check_scope(context, 'account:write')
+  }
+
+  people.revoke(context, found.token.id.to_string())
+}
+
+/**
+ * The access tokens of the person that a token belongs to, as `npm token list`
+ * shows them. Only the end of each token is shown.
+ *
+ * @param Context context
+ * @returns dict: `objects`, `total` and `urls`
+ */
+def tokens(context) {
+  var found = people.tokens_of(context).map(@(token) {
+    return {
+      key: token.id.to_string(),
+      token: token.ending == nil ? '' : token.ending,
+      name: token.name,
+      readonly: !token.allows('package:write'),
+      automation: false,
+      cidr_whitelist: nil,
+      created: timestamp(token.created_at),
+      updated: timestamp(
+        token.used_at == nil ? token.created_at : token.used_at,
+      ),
+    }
+  })
+
+  return { objects: found, total: found.length(), urls: {} }
+}
+
+/**
+ * The account that a token belongs to, as `npm profile get` shows it. The email
+ * address needs a token that can read the account.
+ *
+ * @param Context context
+ * @returns dict
+ */
+def profile(context) {
+  people.check_person(context)
+
+  var actor = context.actor
+  var email = context.token.allows('account:read')
+      ? emails.primary(context, actor)
+      : nil
+
+  return {
+    name: actor.name,
+    email: email == nil ? nil : email.address,
+    email_verified: email != nil and email.is_confirmed(),
+    fullname: actor.display_name,
+    homepage: actor.website,
+    tfa: two_factor.is_on(context, actor)
+        ? { pending: false, mode: 'auth-and-writes' }
+        : false,
+    created: timestamp(actor.created_at),
+    updated: timestamp(actor.updated_at),
+  }
+}
+
+# Escapes a word for `like`.
+def _like(word: string) {
+  return '%${word.replace("!", "!!", false).replace("%", "!%", false).replace("_", "!_", false)}%'
+}
+
+/**
+ * Searches the packages that the current user can see, as `npm search` does. Words
+ * match the name or the description, and `scope:ada` keeps the packages of one
+ * owner. A package with exactly the name searched for comes first, and the others
+ * by downloads.
+ *
+ * @param Context context
+ * @param dict given: `text`, `size` and `from`
+ * @returns dict: `objects`, `total` and `time`
+ */
+def search(context, given: dict) {
+  var scope = nil
+  var words = []
+
+  for word in given.text.lower().split('/\\s+/') {
+    if word.starts_with('scope:') {
+      scope = word[6,].replace('/^@/', '')
+    } else if !word.is_empty() and words.length() < 10 {
+      words.append(word.contains(':') ? word.split(':').last() : word)
+    }
+  }
+
+  var owner = nil
+
+  if scope != nil {
+    catch {
+      owner = owner_of(context, '@${scope}')
+    } as problem {
+      if !instance_of(problem, NotFound) {
+        raise problem
+      }
+
+      return { objects: [], total: 0, time: timestamp(db.now_ms()) }
+    }
+  }
+
+  var matching = @{
+    var found = _seen(context)
+
+    if owner != nil {
+      found = found.where({ owner_id: owner.id })
+    }
+
+    for word in words {
+      var bare = word.replace('/^@[^/]*\\//', '')
+
+      found = found.where(
+        "(name_key like ? escape '!' or lower(description) like ? escape '!')",
+        [_like(bare), _like(word)],
+      )
+    }
+
+    return found
+  }
+
+  var exact = nil
+
+  if words.length() == 1 {
+    var bare = words[0].replace('/^@[^/]*\\//', '')
+
+    exact = matching().where({ name_key: bare }).order([
+      'downloads desc',
+    ]).first()
+  }
+
+  var rest = matching().order(['downloads desc', 'name_key asc'])
+
+  if exact != nil {
+    rest = rest.where_not({ id: exact.id })
+  }
+
+  var size = given.size
+  var start = given.from
+  var records = []
+
+  if exact == nil {
+    records = rest.offset(start).limit(size).all()
+  } else if start == 0 {
+    records = [exact] + rest.limit(size - 1).all()
+  } else {
+    records = rest.offset(start - 1).limit(size).all()
+  }
+
+  var total = matching().count()
+  var most = records.reduce(@(top, record) => top.max(record.downloads), 1)
+
+  return {
+    objects: records.map(@(record) => _result_of(context, record, most)),
+    total,
+    time: timestamp(db.now_ms()),
+  }
+}
+
+# One result of a search.
+def _result_of(context, package, most: number) {
+  var config = context.config
+  var number = tags_of(context, package).get('latest', nil)
+  var latest = number == nil
+      ? nil
+      : context.db.model(PackageVersion).include('publisher').find_by({
+          package_id: package.id,
+          version_key: _key_of(number),
+        })
+  var manifest = latest == nil ? {} : latest.about('manifest', {})
+  var links = { npm: config.url(package.path()) }
+
+  for name in ['homepage', 'bugs', 'repository'] {
+    var value = manifest.get(name, nil)
+
+    if is_dict(value) {
+      value = value.get('url', nil)
+    }
+
+    if is_string(value) {
+      links[name] = value
+    }
+  }
+
+  var keywords = manifest.get('keywords', [])
+  var popularity = package.downloads / most
+
+  return {
+    package: {
+      name: package.full_name(),
+      scope: package.owner.name.lower(),
+      version: number,
+      description: package.description == nil ? '' : package.description,
+      keywords: is_list(keywords) ? keywords : [],
+      date: timestamp(package.updated_at),
+      links,
+      publisher: latest == nil or latest.publisher == nil
+          ? nil
+          : { username: latest.publisher.name },
+      maintainers: packages.publishers_of(context, package).map(@(account) {
+        return { username: account.name }
+      }),
+    },
+    score: {
+      final: popularity,
+      detail: { quality: 1, popularity, maintenance: 1 },
+    },
+    searchScore: popularity,
+  }
+}

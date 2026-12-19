@@ -47,7 +47,7 @@ Under **Settings > Access** of a package, give people and teams one of these rol
 | Role | What it allows |
 | --- | --- |
 | Read | Download and install the package |
-| Write | Also publish new versions and change tags |
+| Write | Also publish new versions, change tags and yank versions |
 | Admin | Also delete versions, and change the settings and the access |
 
 To give a linked package its own access, turn off **Same access as** the repository
@@ -131,6 +131,181 @@ Every server has the package `tango`, for [writing actions](write-an-action.md).
 comes with Gitango, so nobody can publish it, and each update of Gitango adds its new
 version.
 
+## npm
+
+The registry for npm is at `https://git.example.com/packages/npm/`. Every package has
+the scope of the user or organization that owns it, such as `@ada/engine`, and npm
+needs to know which registry each scope uses. Add the scope and a token to `.npmrc`,
+in your project or in your home folder:
+
+```ini
+@ada:registry=https://git.example.com/packages/npm/
+//git.example.com/packages/npm/:_authToken=${TANGO_TOKEN}
+```
+
+npm reads `TANGO_TOKEN` from the environment, so the token stays out of the file. You
+can also sign in with `npm login --scope=@ada --registry=https://git.example.com/packages/npm/`.
+It asks for a username and a password: give your username, and an access token as the
+password. Then publish and install as usual:
+
+```sh
+npm publish
+npm install @ada/engine
+```
+
+A new package is private, unless you publish it with `--access public` or it belongs
+to a repository. When the `repository` of `package.json` is a repository on this
+server that you can write to, and its owner is the owner of the scope, the package is
+linked to it and has its access. Packages without a scope can't be published here, so
+install those from their own registry.
+
+These commands work with the registry too:
+
+| Command | What it does |
+| --- | --- |
+| `npm dist-tag add`, `ls` and `rm` | Changes the tags of versions, which needs the role Write. `latest` always stays |
+| `npm deprecate` | Shows a message to everyone who installs a version. It needs the role Write, and an empty message takes it back |
+| `npm unpublish` | Deletes a version, or the whole package with `--force`. It needs the role Admin |
+| `npm owner ls`, `add` and `rm` | Lists the people who can publish, gives a person the role Write, or takes their role away |
+| `npm access get status` and `set status` | Shows or changes whether a package is public or private |
+| `npm access grant` and `revoke` | Gives a team of the organization that owns the package read only or read and write access, or takes it away |
+| `npm access list packages` and `list collaborators` | Lists the packages of a user, an organization or a team, or the people who can work on a package |
+| `npm search` | Finds packages by their names and descriptions. `scope:ada` keeps the packages of one owner |
+| `npm whoami`, `npm ping` and `npm profile get` | Shows who the token belongs to, and your account |
+| `npm token list`, `npm token revoke` and `npm logout` | Lists and deletes your tokens, which needs a token with `account:read`. `npm logout` deletes the token it signed in with |
+
+For a package with the access of its repository, owners and visibility come from the
+repository, so change them there. Tokens are made in your settings, so `npm token
+create` and `npm profile set` don't work. A tarball can be up to 64 MB, or less if your
+administrator set a lower limit for files. Provenance statements aren't kept, so
+publish without `--provenance`.
+
+## Python packages
+
+Every user and organization has their own registry for Python packages. The one of
+`ada` is at `https://git.example.com/packages/pypi/ada/`. Upload the files in `dist`
+with uv or twine, with your username and an access token as the password:
+
+```sh
+uv publish --publish-url https://git.example.com/packages/pypi/ada/ --username ada --password "$TOKEN"
+twine upload --repository-url https://git.example.com/packages/pypi/ada/ --username ada --password "$TOKEN" dist/*
+```
+
+Install from the address with `simple/` at the end. Public packages don't need the
+username and the token:
+
+```sh
+pip install --index-url "https://ada:$TOKEN@git.example.com/packages/pypi/ada/simple/" engine
+uv add --index "https://ada:$TOKEN@git.example.com/packages/pypi/ada/simple/" engine
+```
+
+Names are the same for all spellings that PyPI treats as one, so `My.Engine` and
+`my-engine` are one package. A version can have a source archive and a wheel for each
+platform. Published files never change: uploading the same file again does nothing, and
+another file with the same name is refused.
+
+A new package is private until you change its visibility. When one of the project's
+URLs in `pyproject.toml` is a repository on this server that you can write to, and the
+registry belongs to the owner of that repository, the package is linked to it and has
+its access:
+
+```toml
+[project.urls]
+Repository = "https://git.example.com/ada/engine"
+```
+
+### Packages with dependencies on PyPI
+
+With `--index-url`, pip only looks in the registry you name. If your package needs
+others from PyPI, add PyPI with `--extra-index-url https://pypi.org/simple/`. pip then
+takes the highest version it finds in either place, so if someone else has a package
+with the same name on PyPI, you could get theirs. uv doesn't do this: it takes a
+package from the first registry that has it.
+
+## Maven
+
+Every user and organization has their own registry for Maven packages. The one of `ada`
+is at `https://git.example.com/packages/maven/ada`. Gradle, sbt and other tools for Java
+use the same address.
+
+Add your username and an access token to `~/.m2/settings.xml`:
+
+```xml
+<settings>
+  <servers>
+    <server>
+      <id>gitango</id>
+      <username>ada</username>
+      <password>YOUR_TOKEN</password>
+    </server>
+  </servers>
+</settings>
+```
+
+Then add the registry to your `pom.xml`, with the same `id`, and run `mvn deploy`:
+
+```xml
+<distributionManagement>
+  <repository>
+    <id>gitango</id>
+    <url>https://git.example.com/packages/maven/ada</url>
+  </repository>
+</distributionManagement>
+```
+
+Projects that use your packages need the address too. Plugins for Maven go under
+`<pluginRepositories>` instead:
+
+```xml
+<repositories>
+  <repository>
+    <id>gitango</id>
+    <url>https://git.example.com/packages/maven/ada</url>
+  </repository>
+</repositories>
+```
+
+With Gradle, add the registry to `build.gradle.kts`, and your username and token as
+`gitangoUsername` and `gitangoPassword` to `~/.gradle/gradle.properties`:
+
+```kotlin
+publishing {
+    repositories {
+        maven {
+            name = "gitango"
+            url = uri("https://git.example.com/packages/maven/ada")
+            credentials(PasswordCredentials::class)
+        }
+    }
+}
+```
+
+The same `maven` block under the project's own `repositories` lets it install your
+packages.
+
+Packages are named by their group and artifact, such as `com.example:engine`. The files
+of a release never change: uploading the same file again does nothing, and another file
+with the same name is refused. A version that ends with `-SNAPSHOT` can be published as
+often as you like. Gitango keeps its 20 newest builds, and Maven installs the newest.
+
+A new package is private until you change its visibility. When the `<scm>` of the POM is
+a repository on this server that you can write to, and the registry belongs to the owner
+of that repository, the package is linked to it and has its access:
+
+```xml
+<scm>
+  <url>https://git.example.com/ada/engine</url>
+</scm>
+```
+
+## Yank a version
+
+If a version of a Python or Zuri package is broken, yank it: open the version and select
+**Yank**. New installs choose another version then, and projects that ask for exactly
+the yanked one still work. You can give a reason, which pip shows when it installs the
+version anyway. Yanking needs the role Write, and **Restore** takes it back. npm has
+`npm deprecate` instead.
+
 ## Publish from a workflow
 
 Jobs publish with their own token, `${{ secrets.TANGO_TOKEN }}`. Give the job the
@@ -172,6 +347,55 @@ A job publishes a Zuri package the same way, with the token in `ZURI_TOKEN`:
       - run: zuri publish --registry "$TANGO_SERVER_URL/packages/zuri"
         env:
           ZURI_TOKEN: ${{ secrets.TANGO_TOKEN }}
+```
+
+A job publishes an npm package with `actions/setup-node`, which writes `.npmrc` for the
+scope. Give it the token in `NODE_AUTH_TOKEN`:
+
+```yaml
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: ${{ tango.server_url }}/packages/npm/
+          scope: "@${{ tango.repository_owner }}"
+      - run: npm ci
+      - run: npm publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.TANGO_TOKEN }}
+```
+
+A job publishes a Python package with uv:
+
+```yaml
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv build
+      - run: uv publish --publish-url "$TANGO_SERVER_URL/packages/pypi/$TANGO_REPOSITORY_OWNER/"
+        env:
+          UV_PUBLISH_USERNAME: ${{ tango.actor }}
+          UV_PUBLISH_PASSWORD: ${{ secrets.TANGO_TOKEN }}
+```
+
+A job publishes a Maven package with `actions/setup-java`, which writes `settings.xml`.
+The `server-id` is the `id` of the registry in your `pom.xml`:
+
+```yaml
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+          server-id: gitango
+          server-username: MAVEN_USERNAME
+          server-password: MAVEN_PASSWORD
+      - run: mvn --batch-mode deploy
+        env:
+          MAVEN_USERNAME: ${{ tango.actor }}
+          MAVEN_PASSWORD: ${{ secrets.TANGO_TOKEN }}
 ```
 
 What a job publishes starts no other workflows.
@@ -224,6 +448,7 @@ The [API](api.md) lists packages and versions, and deletes them, at
 `/users/<name>/packages` and `/orgs/<name>/packages`, the same as on GitHub.
 
 Gitango adds what GitHub's API leaves out. A `PATCH` on a package changes its
-visibility, the repository it's linked to and its cleanup rules. Its
+visibility, the repository it's linked to and its cleanup rules, and a `PATCH` on a
+version yanks or restores it. Its
 `collaborators` and `teams` give people and teams a role. Server administrators
 can list and delete any package at `/admin/packages`.

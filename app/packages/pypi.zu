@@ -1,0 +1,450 @@
+/**
+ * @module app.packages.pypi
+ *
+ * The registries of Python packages. Every owner has one at
+ * `/packages/pypi/<owner>/`, which twine and uv upload to, with the lists that pip
+ * and other clients install from at `/packages/pypi/<owner>/simple/`:
+ *
+ * ```sh
+ * uv publish --publish-url https://git.example.com/packages/pypi/ada/
+ * pip install --index-url https://git.example.com/packages/pypi/ada/simple/ engine
+ * ```
+ *
+ * The lists follow PEP 503 as pages and PEP 691 as JSON. Refusals are plain text,
+ * which twine and uv show.
+ */
+
+import hash
+import http { ProtocolError, TooLargeError }
+import http.multipart
+import http.negotiate
+import json
+import os
+
+import ..domain.package_versions
+import ..domain.packages
+import ..errors {
+  BadRequest,
+  GitangoError,
+  NotFound,
+  SignInNeeded,
+  TooLarge,
+  TooMany,
+}
+import ..storage
+import .names
+import .pypi_packages
+import .python_files
+import .registry
+
+# The largest field of an upload, in bytes. The longest one is the README.
+var _LARGEST_FIELD = 4194304
+
+# Room in an upload for everything around the file, in bytes.
+var _FORM_ROOM = 16777216
+
+# The types of the lists, in the order of preference when a client takes several.
+var _PAGE = 'text/html'
+var _DOCUMENT = 'application/vnd.pypi.simple.v1+json'
+var _TYPES = [_PAGE, 'application/vnd.pypi.simple.v1+html', _DOCUMENT]
+
+/**
+ * @param HttpServer server
+ * @param Site site
+ */
+def register(server, site) {
+  var at = '/packages/pypi/:owner'
+
+  for route in [
+    ['POST', '', upload],
+    ['GET', '/simple', packages_list],
+    ['GET', '/simple/:name', files_list],
+    ['GET', '/files/:sha256/:file', download],
+    ['HEAD', '/files/:sha256/:file', download],
+  ] {
+    server.transfer(route[0], at + route[1], site.transfer(_handler(route[2])))
+  }
+
+  for method in ['GET', 'POST', 'PUT', 'DELETE'] {
+    server.transfer(method, at + '/*rest', site.transfer(_handler(missing)))
+  }
+}
+
+# Answers refusals as text. In a separate function because closures in a loop share
+# the loop variable.
+def _handler(action) {
+  return @(transfer) {
+    catch {
+      if !transfer.site.config.get('packages.enabled') {
+        raise NotFound('Packages are turned off on this server.')
+      }
+
+      action(transfer)
+    } as problem
+
+    if problem != nil {
+      _refuse(transfer, problem)
+    }
+  }
+}
+
+def _refuse(transfer, problem) {
+  if !instance_of(problem, GitangoError) {
+    raise problem
+  }
+
+  var response = transfer.response
+
+  if instance_of(problem, TooMany) {
+    response.headers.set('Retry-After', problem.retry_after.to_string())
+  }
+
+  if instance_of(problem, SignInNeeded) {
+    response.headers.set('WWW-Authenticate', 'Basic realm="Gitango"')
+  }
+
+  response.status = problem.status == nil ? 500 : problem.status
+  response.text(problem.message + '\n')
+}
+
+# Runs `body` with a context for the user who sent the request, and the owner in the
+# address.
+def _as_sender(transfer, body) {
+  return transfer.with_context(@(context) {
+    registry.recognize(transfer, context, nil)
+
+    return body(
+      context,
+      registry.owner_named(context, transfer.request.param('owner')),
+    )
+  })
+}
+
+# Finds a package that the current user can read. Visitors aren't asked to sign in,
+# because pip and uv ask every registry they know for every package, and a refusal
+# from one of them would stop the install of a package from another.
+def _package(context, owner, name) {
+  var package = packages.find(
+    context,
+    'pypi',
+    packages.realm_of('pypi', owner),
+    names.key_of('pypi', name),
+  )
+
+  if package == nil or packages.role_of(context, package) == nil {
+    raise NotFound(
+      context.actor == nil and context.job == nil
+          ? 'Package not found. If it is private, use an access token as the password.'
+          : 'Package not found.',
+    )
+  }
+
+  packages.check(context, package, 'read')
+
+  return package
+}
+
+/**
+ * Receives a file, as twine and uv send it: a form with the file in `content` and the
+ * metadata in other fields.
+ *
+ * @param Transfer transfer
+ */
+def upload(transfer) {
+  var request = transfer.request
+  var config = transfer.site.config
+  var boundary = multipart.boundary_of(request.header('content-type', ''))
+
+  if boundary == nil {
+    raise BadRequest(
+      'Upload files with twine or uv, which send them in a multipart form.',
+    )
+  }
+
+  # Checks the permission before the upload, because that can take a while. The name
+  # of the package is only known after it.
+  _as_sender(transfer, @(context, _owner) {
+    packages.check_publisher(context)
+  })
+
+  var limit = registry.largest_file(config)
+  var stated = request.header('content-length', nil)
+
+  if limit != nil and
+      stated != nil and
+      stated.match('/^\\d{1,18}$/') and
+      stated.to_number() > limit + _FORM_ROOM {
+    raise TooLarge(limit)
+  }
+
+  var form = nil
+  var options = {
+    max_field_size: _LARGEST_FIELD,
+    folder: os.dir_name(storage.open(config).scratch_path()),
+  }
+
+  if limit != nil {
+    options.max_file_size = limit
+  }
+
+  catch {
+    form = multipart.read(transfer, boundary, options)
+  } as problem {
+    if instance_of(problem, TooLargeError) {
+      raise TooLarge(limit)
+    }
+
+    if instance_of(problem, ProtocolError) {
+      raise BadRequest("We couldn't read this form.")
+    }
+
+    raise problem
+  }
+
+  catch {
+    var is_new = _publish(transfer, form)
+
+    transfer.response.text(
+      is_new ? 'Uploaded.\n' : 'This file is already uploaded.\n',
+    )
+  } as problem
+
+  form.discard()
+
+  if problem != nil {
+    raise problem
+  }
+}
+
+# A value of the form, or `nil` if it's missing or empty.
+def _field(form, name) {
+  var value = form.field(name, nil)
+
+  return value == nil or value.trim().is_empty() ? nil : value.trim()
+}
+
+# Publishes the file of a form. Returns whether it's new.
+def _publish(transfer, form) {
+  var action = _field(form, ':action')
+
+  if action != nil and action != 'file_upload' {
+    raise BadRequest(
+      "This registry doesn't have ${action}. Uploading a file registers its package too.",
+    )
+  }
+
+  var sent = form.file('content')
+  var name = _field(form, 'name')
+  var version = _field(form, 'version')
+
+  if sent == nil or sent.path == nil or name == nil or version == nil {
+    raise BadRequest('An upload needs content, name and version.')
+  }
+
+  if _field(form, 'attestations') != nil {
+    raise BadRequest(
+      "This registry doesn't keep attestations. Upload the files without them.",
+    )
+  }
+
+  # The name that was sent, since another one would be refused anyway.
+  var file_name = sent.filename == nil ? '' : sent.filename
+
+  _as_sender(transfer, @(context, owner) {
+    var problem = names.problem_with('pypi', name)
+
+    if problem != nil {
+      raise BadRequest(problem)
+    }
+
+    registry.check_publish(context, owner, 'pypi', name)
+  })
+
+  var about = pypi_packages.inspect(sent.path, {
+    file_name,
+    name,
+    version,
+    file_type: _field(form, 'filetype'),
+  })
+  var sums = package_versions.sums_of(sent.path)
+
+  for each in [
+    ['sha256_digest', 'sha256'],
+    ['md5_digest', 'md5'],
+  ] {
+    var wanted = _field(form, each[0])
+
+    if wanted != nil and wanted.lower() != sums[each[1]] {
+      raise BadRequest(
+        "The file doesn't match its ${each[0]}. Upload it again.",
+      )
+    }
+  }
+
+  return _as_sender(transfer, @(context, owner) {
+    return pypi_packages.publish(context, owner, {
+      file_name,
+      path: sent.path,
+      sums,
+      about,
+    })
+  })
+}
+
+# Sends a list as a page or as JSON, whichever the client prefers. `page` and
+# `document` make them, from the address of the folder that the list is in.
+def _send_list(transfer, page, document) {
+  var request = transfer.request
+  var response = transfer.response
+  var type = negotiate.best_match(request.header('accept', nil), _TYPES)
+
+  # Clients that take neither get the page, as PEP 691 allows.
+  if type == nil {
+    type = _PAGE
+  }
+
+  var text = type == _DOCUMENT ? json.encode(document()) : page()
+  var tag = '"${hash.sha256(type + text)}"'
+
+  response.headers.set('ETag', tag)
+  response.headers.set('Vary', 'Accept')
+  response.headers.set('Cache-Control', 'private, no-cache')
+
+  if request.header('if-none-match', nil) == tag {
+    response.status = 304
+
+    return
+  }
+
+  response.headers.set(
+    'Content-Type',
+    type == _DOCUMENT ? type : '${type}; charset=utf-8',
+  )
+  response.write(text)
+}
+
+# Whether the address of the request ends with a slash, which changes what the links
+# of a list start from.
+def _is_folder(transfer) {
+  return transfer.request.path.ends_with('/')
+}
+
+/**
+ * Lists the packages of the owner.
+ *
+ * @param Transfer transfer
+ */
+def packages_list(transfer) {
+  var found = _as_sender(transfer, @(context, owner) {
+    return { owner, names: pypi_packages.names_of(context, owner) }
+  })
+
+  _send_list(
+    transfer,
+    @{
+      return pypi_packages.names_page(
+        found.owner,
+        found.names,
+        _is_folder(transfer) ? '' : 'simple/',
+      )
+    },
+    @{
+      return pypi_packages.names_document(found.names)
+    },
+  )
+}
+
+/**
+ * Lists the files of a package.
+ *
+ * @param Transfer transfer
+ */
+def files_list(transfer) {
+  var listed = _as_sender(transfer, @(context, owner) {
+    return pypi_packages.files_of(
+      context,
+      _package(context, owner, transfer.request.param('name')),
+    )
+  })
+  var base = _is_folder(transfer) ? '../../files/' : '../files/'
+
+  _send_list(
+    transfer,
+    @{
+      return pypi_packages.files_page(listed, base)
+    },
+    @{
+      return pypi_packages.files_document(listed, base)
+    },
+  )
+}
+
+/**
+ * Sends a file, or the metadata of a wheel when the address ends with `.metadata`.
+ *
+ * @param Transfer transfer
+ */
+def download(transfer) {
+  var request = transfer.request
+  var name = request.param('file')
+  var ending = pypi_packages.METADATA_ENDING
+  var is_metadata = name.ends_with(ending)
+
+  if is_metadata {
+    name = name[0, name.length() - ending.length()]
+  }
+
+  var found = _as_sender(transfer, @(context, owner) {
+    var at = pypi_packages.file_at(
+      context,
+      owner,
+      request.param('sha256').lower(),
+      name,
+    )
+
+    if is_metadata and at.file.about('metadata_sha256', nil) == nil {
+      raise NotFound('File not found.')
+    }
+
+    # Parts of a file count once, with the first part.
+    var range = request.header('range', nil)
+
+    if !is_metadata and
+        request.method == 'GET' and
+        (range == nil or range.match('/^bytes=0-/')) {
+      package_versions.count_download(context, at.file)
+    }
+
+    return {
+      path: package_versions.path_of(context, at.file),
+      type: at.file.content_type,
+      is_public: at.package.current_visibility() == 'public',
+    }
+  })
+  var headers = transfer.response.headers
+
+  # The hash in the address makes sure that it always has the same content.
+  headers.set(
+    'Cache-Control',
+    '${found.is_public ? "public" : "private"}, max-age=31536000, immutable',
+  )
+
+  if is_metadata {
+    headers.set('Content-Type', 'application/octet-stream')
+    transfer.response.write(python_files.wheel_metadata(found.path))
+
+    return
+  }
+
+  headers.set('Content-Type', found.type)
+  transfer.send_file(found.path)
+}
+
+/**
+ * Anything else that a client can ask for, which this registry doesn't have.
+ *
+ * @param Transfer _transfer
+ */
+def missing(_transfer) {
+  raise NotFound("This registry doesn't have this.")
+}

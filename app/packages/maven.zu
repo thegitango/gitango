@@ -1,0 +1,370 @@
+/**
+ * @module app.packages.maven
+ *
+ * The registries of Maven packages. Every owner has one at `/packages/maven/<owner>`,
+ * which Maven, Gradle and other tools publish to and install from:
+ *
+ * ```xml
+ * <repository>
+ *   <id>gitango</id>
+ *   <url>https://git.example.com/packages/maven/ada</url>
+ * </repository>
+ * ```
+ *
+ * The files of a version are at `<group>/<artifact>/<version>/`, with the dots of the
+ * group as slashes. Adding `.sha1`, `.md5`, `.sha256` or `.sha512` to the address of a
+ * file gives its checksum. Refusals are plain text.
+ */
+
+import hash
+
+import ..domain.package_versions
+import ..errors {
+  BadRequest,
+  GitangoError,
+  NotFound,
+  SignInNeeded,
+  TooLarge,
+  TooMany,
+}
+import .maven_files
+import .maven_packages
+import .maven_versions
+import .names
+import .registry
+
+# The largest list of versions or checksum that clients send, in bytes.
+var _LARGEST_LIST = 16777216
+
+# The types of files that aren't just bytes.
+var _TYPES = {
+  ear: 'application/java-archive',
+  jar: 'application/java-archive',
+  module: 'application/json',
+  pom: 'application/xml',
+  'tar.gz': 'application/gzip',
+  war: 'application/java-archive',
+  xml: 'application/xml',
+  zip: 'application/zip',
+}
+
+/**
+ * @param HttpServer server
+ * @param Site site
+ */
+def register(server, site) {
+  for route in [
+    ['GET', download],
+    ['HEAD', download],
+    ['PUT', upload],
+  ] {
+    server.transfer(
+      route[0],
+      '/packages/maven/:owner/*rest',
+      site.transfer(_handler(route[1])),
+    )
+  }
+}
+
+# Answers refusals as text. In a separate function because closures in a loop share
+# the loop variable.
+def _handler(action) {
+  return @(transfer) {
+    catch {
+      if !transfer.site.config.get('packages.enabled') {
+        raise NotFound('Packages are turned off on this server.')
+      }
+
+      action(transfer)
+    } as problem
+
+    if problem != nil {
+      _refuse(transfer, problem)
+    }
+  }
+}
+
+def _refuse(transfer, problem) {
+  if !instance_of(problem, GitangoError) {
+    raise problem
+  }
+
+  var response = transfer.response
+
+  if instance_of(problem, TooMany) {
+    response.headers.set('Retry-After', problem.retry_after.to_string())
+  }
+
+  if instance_of(problem, SignInNeeded) {
+    response.headers.set('WWW-Authenticate', 'Basic realm="Gitango"')
+  }
+
+  response.status = problem.status == nil ? 500 : problem.status
+  response.text(problem.message + '\n')
+}
+
+# Runs `body` with a context for the user who sent the request, and the owner in the
+# address.
+def _as_sender(transfer, body) {
+  return transfer.with_context(@(context) {
+    registry.recognize(transfer, context, nil)
+
+    return body(
+      context,
+      registry.owner_named(context, transfer.request.param('owner')),
+    )
+  })
+}
+
+# Reads the body, of at most `_LARGEST_LIST` bytes.
+def _body_of(transfer) {
+  var body = bytes(0)
+
+  while true {
+    var piece = transfer.read()
+
+    if piece.length() == 0 {
+      return body
+    }
+
+    if body.length() + piece.length() > _LARGEST_LIST {
+      raise TooLarge(_LARGEST_LIST)
+    }
+
+    body.extend(piece)
+  }
+}
+
+/**
+ * Receives a file, its checksum, or a list of versions.
+ *
+ * @param Transfer transfer
+ */
+def upload(transfer) {
+  var address = maven_files.read_address(transfer.request.param('rest'))
+
+  if address == nil {
+    raise BadRequest(
+      'Publish files at <group>/<artifact>/<version>/<artifact>-<version>.<extension>, such as com/example/engine/1.0/engine-1.0.jar.',
+    )
+  }
+
+  if address.kind == 'list' {
+    _receive_list(transfer, address)
+  } else if address.checksum != nil {
+    _receive_checksum(transfer, address)
+  } else {
+    _receive_file(transfer, address)
+  }
+
+  transfer.response.status = 201
+}
+
+# A list of versions isn't kept, since the registry makes its own. It tells that all
+# files of the version have arrived.
+def _receive_list(transfer, address) {
+  _body_of(transfer)
+
+  if address.checksum != nil {
+    return
+  }
+
+  _as_sender(transfer, @(context, owner) {
+    var folder = address.folder
+    var length = folder.length()
+
+    # The folder of a package, or of a snapshot in it. The list of the plugins of a
+    # group has nothing to announce.
+    for cut in [1, 2] {
+      var package = length <= cut
+          ? nil
+          : maven_packages.find(
+              context,
+              owner,
+              '${".".join(folder[0, length - cut])}:${folder[length - cut]}',
+            )
+
+      if package != nil {
+        maven_packages.finish(context, package)
+
+        return
+      }
+    }
+  })
+}
+
+# Compares a checksum with the file that arrived before it.
+def _receive_checksum(transfer, address) {
+  var sent = _body_of(transfer).to_string().trim().split('/\\s+/')[0].lower()
+
+  _as_sender(transfer, @(context, owner) {
+    var found = maven_packages.file_at(context, owner, address).file
+
+    if sent != found.hash_by(address.checksum) {
+      raise BadRequest(
+        "${address.name} doesn't match this ${address.checksum} checksum. Publish it again.",
+      )
+    }
+  })
+}
+
+def _receive_file(transfer, address) {
+  var name = maven_packages.name_of(address)
+  var problem = names.problem_with('maven', name) or
+      names.version_problem(address.version)
+
+  if problem == nil and address.name.length() > names.LONGEST {
+    problem = 'File names can have up to ${names.LONGEST} characters.'
+  }
+
+  if problem != nil {
+    raise BadRequest(problem)
+  }
+
+  # Checks the permission before the upload, because that can take a while.
+  _as_sender(transfer, @(context, owner) {
+    registry.check_publish(context, owner, 'maven', name)
+  })
+
+  var received = registry.receive(transfer)
+
+  catch {
+    var pom = nil
+    var plugin = nil
+
+    if address.classifier == nil and address.extension == 'pom' {
+      # One byte more than allowed is enough to see that it's too large.
+      pom = maven_files.read_pom(
+        file(received.path, 'rb').read(maven_files.LARGEST + 1),
+      )
+      maven_packages.check_pom(address, pom)
+    }
+
+    if address.classifier == nil and address.extension == 'jar' {
+      plugin = maven_files.read_plugin(received.path)
+    }
+
+    _as_sender(transfer, @(context, owner) {
+      maven_packages.publish(context, owner, address, {
+        path: received.path,
+        sums: received.sums,
+        content_type: _TYPES.get(address.extension, 'application/octet-stream'),
+        pom,
+        plugin,
+      })
+    })
+  } as problem
+
+  if file(received.path).exists() {
+    file(received.path).delete()
+  }
+
+  if problem != nil {
+    raise problem
+  }
+}
+
+/**
+ * Sends a file, its checksum, or a list of versions.
+ *
+ * @param Transfer transfer
+ */
+def download(transfer) {
+  var address = maven_files.read_address(transfer.request.param('rest'))
+
+  if address == nil {
+    # Checks the token first, so that a wrong one is never answered as a missing file.
+    _as_sender(transfer, @(_context, _owner) {})
+
+    raise NotFound('File not found.')
+  }
+
+  if address.kind == 'list' {
+    _send_list(transfer, address)
+  } else {
+    _send_file(transfer, address)
+  }
+}
+
+def _send_list(transfer, address) {
+  var text = _as_sender(transfer, @(context, owner) {
+    return maven_packages.list_in(context, owner, address.folder)
+  })
+  var request = transfer.request
+  var response = transfer.response
+  var type = 'application/xml'
+
+  if address.checksum != nil {
+    var hasher = hash.Hasher(address.checksum)
+
+    hasher.update(text)
+    text = hasher.digest()
+    type = 'text/plain'
+  }
+
+  var tag = '"${hash.sha256(text)}"'
+
+  response.headers.set('ETag', tag)
+  response.headers.set('Cache-Control', 'private, no-cache')
+
+  if request.header('if-none-match', nil) == tag {
+    response.status = 304
+
+    return
+  }
+
+  response.headers.set('Content-Type', type)
+  response.write(text)
+}
+
+def _send_file(transfer, address) {
+  var request = transfer.request
+  var found = _as_sender(transfer, @(context, owner) {
+    var at = maven_packages.file_at(context, owner, address)
+
+    if address.checksum == nil and _counts(request, address, at.version) {
+      package_versions.count_download(context, at.file)
+    }
+
+    return {
+      file: at.file,
+      path: package_versions.path_of(context, at.file),
+      is_public: at.package.current_visibility() == 'public',
+    }
+  })
+  var headers = transfer.response.headers
+  var stored = found.file
+
+  # The address of a snapshot without a build has another file after the next build.
+  headers.set(
+    'Cache-Control',
+    address.build == nil and maven_versions.is_snapshot(address.version)
+        ? 'private, no-cache'
+        : '${found.is_public ? "public" : "private"}, max-age=31536000, immutable',
+  )
+
+  if address.checksum != nil {
+    headers.set('Content-Type', 'text/plain')
+    transfer.response.write(stored.hash_by(address.checksum))
+
+    return
+  }
+
+  # Maven takes the checksums from here, without asking for them.
+  headers.set('X-Checksum-Md5', stored.md5)
+  headers.set('X-Checksum-Sha1', stored.sha1)
+  headers.set('X-Checksum-Sha256', stored.sha256)
+  headers.set('Content-Type', stored.content_type)
+  transfer.send_file(found.path)
+}
+
+# Whether a request counts as a download. Maven reads the POM of every version that
+# it considers, so a POM only counts when the version is nothing else.
+def _counts(request, address, version) {
+  var range = request.header('range', nil)
+
+  return request.method == 'GET' and
+      (range == nil or !!range.match('/^bytes=0-/')) and
+      !address.extension.match('/\\.(?:asc|sig|sigstore|sigstore\\.json)$/') and
+      (address.extension != 'pom' or version.about('packaging', nil) == 'pom')
+}
