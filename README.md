@@ -115,6 +115,9 @@ The tests for jobs in containers run if Docker has the images `alpine:latest` an
 `gitango/ubuntu:24.04`. The runner builds the second one for its first job. Set
 `GITANGO_TEST_IMAGE` to use another image with Git, Node.js and Python.
 
+One test pushes and pulls images with Docker. Docker Desktop needs the image
+`node:24-alpine` for it. Without Docker or that image, the test is skipped.
+
 On macOS, the tests for Zuri actions in containers also need Zuri for Linux. Set
 `GITANGO_TEST_ZURI` to a folder with its release archives, such as
 `zuri-0.1.0-aarch64-unknown-linux-gnu.tar.gz` and the one for `musl`. Without them,

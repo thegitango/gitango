@@ -1,0 +1,397 @@
+/**
+ * @module app.domain.container_parts
+ *
+ * What the versions of container images consist of, and which of them belong
+ * together.
+ *
+ * Each manifest is a version. The images in an index are parts of it, so they aren't
+ * listed on their own unless they have a tag. They're deleted with the index, and so
+ * are the signatures and attestations of an image.
+ *
+ * Layers and configurations are blobs. They belong to the name of an image, because
+ * they arrive before the image exists. A blob that no image names is deleted a day
+ * later, so that uploads that rely on it can finish.
+ */
+
+import ..db
+import ..errors { Conflict }
+import ..models {
+  ContainerBlob,
+  ContainerPart,
+  ContainerSubject,
+  ContainerUpload,
+  PackageFile,
+  PackageTag,
+  PackageVersion,
+}
+import .action_files
+
+# How long blobs and uploads that nothing uses are kept, in milliseconds.
+var _PATIENCE = 86400000
+
+# How many blobs are deleted before the job renews its lease.
+var _AT_ONCE = 200
+
+# The versions that aren't listed on their own: the images in an index, and the
+# artifacts about an image that exists.
+var _LISTED = '(id not in (select child_id from container_parts where child_id is not null) ' +
+    'and id not in (select container_subjects.version_id from container_subjects ' +
+    'inner join package_versions subject on subject.package_id = container_subjects.package_id ' +
+    'and subject.version_key = container_subjects.digest ' +
+    'where container_subjects.package_id = ?)) ' +
+    'or id in (select version_id from package_tags where package_id = ?)'
+
+/**
+ * Where uploads are saved until they're complete.
+ *
+ * @param Config config
+ * @param ContainerUpload upload
+ * @returns string
+ */
+def path_for(config, upload) {
+  return config.path('tmp', 'container-${upload.code}')
+}
+
+/**
+ * Narrows a query of the versions of a package to the ones that are listed on their
+ * own.
+ *
+ * @param Query versions
+ * @param number package_id
+ * @returns Query
+ */
+def listed(versions, package_id: number) {
+  return versions.where(_LISTED, [package_id, package_id])
+}
+
+/**
+ * The index that an image is a part of.
+ *
+ * @param Connection conn
+ * @param PackageVersion version
+ * @returns ?PackageVersion: the newest one, or `nil`
+ */
+def index_of(conn, version) {
+  return conn
+      .model(PackageVersion)
+      .where(
+        'id in (select version_id from container_parts where child_id = ?)',
+        [version.id],
+      )
+      .order('id desc')
+      .first()
+}
+
+/**
+ * The versions that an index names.
+ *
+ * @param Connection conn
+ * @param PackageVersion version
+ * @returns list
+ */
+def children_of(conn, version) {
+  return conn
+      .model(PackageVersion)
+      .where(
+        'id in (select child_id from container_parts where version_id = ?)',
+        [version.id],
+      )
+      .order('id')
+      .all()
+}
+
+/**
+ * The versions that are about an image, such as its signatures.
+ *
+ * @param Connection conn
+ * @param number package_id
+ * @param string digest: of the image
+ * @returns list
+ */
+def artifacts_about(conn, package_id: number, digest: string) {
+  return conn
+      .model(PackageVersion)
+      .where(
+        'id in (select version_id from container_subjects where package_id = ? and digest = ?)',
+        [package_id, digest],
+      )
+      .order('id')
+      .all()
+}
+
+# Versions that belong to the given ones, that nothing else uses, and that have no
+# tag.
+def _left_over(conn, package_id, versions, ids) {
+  var parts = conn
+      .model(ContainerPart)
+      .where({ version_id: ids })
+      .where_not({ child_id: nil })
+      .pluck('child_id')
+  var about = conn
+      .model(ContainerSubject)
+      .where({
+        package_id,
+        digest: versions.map(@(version) => version.version_key),
+      })
+      .pluck('version_id')
+  var found = (parts + about).unique().filter(@(id) => !ids.contains(id))
+
+  if found.is_empty() {
+    return []
+  }
+
+  var kept = {}
+
+  for id in conn
+          .model(PackageTag)
+          .where({ version_id: found })
+          .pluck('version_id') +
+      conn
+          .model(ContainerPart)
+          .where({ child_id: found })
+          .where_not({ version_id: ids })
+          .pluck('child_id') {
+    kept[id] = true
+  }
+
+  found = found.filter(@(id) => !kept.contains(id))
+
+  return found.is_empty()
+      ? []
+      : conn.model(PackageVersion).where({ id: found }).all()
+}
+
+/**
+ * The versions that are deleted together with the given ones: the images of an index
+ * and the artifacts about an image, unless something else uses them or they have a
+ * tag.
+ *
+ * @param Connection conn
+ * @param Package package
+ * @param list versions
+ * @returns list: with the given ones
+ * @throws Conflict if one of the versions is a part of an index that stays
+ */
+def with_parts(conn, package, versions: list) {
+  var all = versions.clone()
+  var ids = all.map(@(version) => version.id)
+
+  while true {
+    var more = _left_over(conn, package.id, all, ids)
+
+    if more.is_empty() {
+      break
+    }
+
+    all.extend(more)
+    ids.extend(more.map(@(version) => version.id))
+  }
+
+  var above = conn.model(ContainerPart).where({ child_id: ids }).where_not({
+    version_id: ids,
+  }).first()
+
+  if above != nil {
+    var index = conn.model(PackageVersion).find(above.version_id)
+
+    raise Conflict(
+      'This image is a part of ${index.version}. Delete that version instead.',
+    )
+  }
+
+  return all
+}
+
+/**
+ * Remembers when the blobs of versions were last used. Call this before the versions
+ * are deleted.
+ *
+ * @param Connection conn
+ * @param list ids: of the versions
+ */
+def release(conn, ids: list) {
+  var blobs = conn
+      .model(ContainerPart)
+      .where({ version_id: ids })
+      .where_not({ blob_id: nil })
+      .pluck('blob_id')
+      .unique()
+
+  iter var start = 0; start < blobs.length(); start += _AT_ONCE {
+    conn.update(
+      'container_blobs',
+      { used_at: db.now_ms() },
+      { id: blobs[start, (start + _AT_ONCE).min(blobs.length())] },
+    )
+  }
+}
+
+/**
+ * Remembers when the blobs of a package were last used. Call this before the package
+ * is deleted.
+ *
+ * @param Connection conn
+ * @param Package package
+ */
+def release_all_of(conn, package) {
+  conn.update(
+    'container_blobs',
+    { used_at: db.now_ms() },
+    { owner_id: package.owner_id, name: package.name_key },
+  )
+}
+
+/**
+ * Counts the versions of a package and the size of its files. Blobs that several
+ * versions share count once.
+ *
+ * @param Connection conn
+ * @param Package package
+ */
+def count(conn, package) {
+  package.versions = listed(
+    conn.model(PackageVersion).where({ package_id: package.id }),
+    package.id,
+  ).count()
+  package.size = db.total_size(
+        conn.model(PackageFile).where({ package_id: package.id }),
+      ) +
+      db.total_size(
+        conn.model(ContainerBlob).where(
+          'id in (select container_parts.blob_id from container_parts ' +
+              'inner join package_versions on package_versions.id = container_parts.version_id ' +
+              'where package_versions.package_id = ?)',
+          [package.id],
+        ),
+      )
+
+  conn.update(
+    'packages',
+    { versions: package.versions, size: package.size },
+    { id: package.id },
+  )
+}
+
+/**
+ * Deletes the blobs and the uploads of an account that is about to be deleted.
+ *
+ * @param Connection conn
+ * @param Config config
+ * @param Account account
+ */
+def forget_all_of(conn, config, account) {
+  var keys = conn
+      .model(ContainerBlob)
+      .where({ owner_id: account.id })
+      .pluck('key')
+      .unique()
+
+  # Deleting the rows first makes uploads that want to share a blob wait.
+  conn.delete('container_blobs', { owner_id: account.id })
+
+  iter var start = 0; start < keys.length(); start += _AT_ONCE {
+    var some = keys[start, (start + _AT_ONCE).min(keys.length())]
+    var shared = conn.model(ContainerBlob).where({ key: some }).pluck('key')
+
+    action_files.remove(conn, some.filter(@(key) => !shared.contains(key)))
+  }
+
+  for upload in conn.model(ContainerUpload).where({
+    owner_id: account.id,
+  }).all() {
+    forget_upload(conn, config, upload)
+  }
+}
+
+/**
+ * Deletes an upload and what has arrived of it.
+ *
+ * @param Connection conn
+ * @param Config config
+ * @param ContainerUpload upload
+ */
+def forget_upload(conn, config, upload) {
+  var path = path_for(config, upload)
+
+  conn.delete('container_uploads', { id: upload.id })
+
+  if file(path).exists() {
+    file(path).delete()
+  }
+}
+
+/**
+ * Deletes a blob that no image names and that nothing has used for a while. An upload
+ * that shares it at this moment changes `used_at` first, so one of the two waits for
+ * the other.
+ *
+ * @param Connection conn
+ * @param ContainerBlob blob
+ * @param number before: the latest `used_at`
+ * @returns bool: whether it was deleted
+ */
+def forget_blob(conn, blob, before: number) {
+  var is_gone = conn
+          .model(ContainerBlob)
+          .where({ id: blob.id })
+          .where('used_at < ?', [before])
+          .where(
+            'id not in (select blob_id from container_parts where blob_id is not null)',
+            [],
+          )
+          .delete() >
+      0
+
+  if is_gone and !conn.model(ContainerBlob).where({ key: blob.key }).exists() {
+    action_files.remove(conn, [blob.key])
+  }
+
+  return is_gone
+}
+
+/**
+ * Deletes the uploads that were never completed, and the blobs that no image has used
+ * for a day. This runs once a day.
+ *
+ * @param JobContext context
+ */
+def clean_up(context) {
+  var before = db.now_ms() - _PATIENCE
+
+  for upload in context.db.model(ContainerUpload).where('updated_at < ?', [
+    before,
+  ]).all() {
+    forget_upload(context.db, context.config, upload)
+  }
+
+  var last = 0
+
+  while true {
+    var blobs = context.db
+        .model(ContainerBlob)
+        .where('used_at < ?', [before])
+        .where('id > ?', [last])
+        .where(
+          'id not in (select blob_id from container_parts where blob_id is not null)',
+          [],
+        )
+        .order('id')
+        .limit(_AT_ONCE)
+        .all()
+
+    for each in blobs {
+      var blob = each
+
+      last = blob.id
+      db.write(context.db, @(conn) {
+        forget_blob(conn, blob, before)
+      })
+    }
+
+    if blobs.length() < _AT_ONCE {
+      return
+    }
+
+    context.renew()
+  }
+}

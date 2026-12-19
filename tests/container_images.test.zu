@@ -1,0 +1,1375 @@
+import base64
+import hash
+import http
+import json
+import net
+import os
+import test { * }
+
+import ..app.db
+import ..app.domain.access_tokens
+import ..app.domain.package_versions
+import ..app.domain.packages
+import ..app.domain.webhooks
+import ..app.models { ContainerBlob, ContainerUpload }
+import ..app.storage
+import ..app.version { VERSION }
+import ._support.actions { JOB, Workbench }
+import ._support.api { Api }
+import ._support.browser { Browser }
+import ._support.databases { label, servers }
+import ._support.people { PASSWORD }
+import ._support.programs { program }
+
+var IMAGE = 'application/vnd.oci.image.manifest.v1+json'
+var INDEX = 'application/vnd.oci.image.index.v1+json'
+var DAY = 86400000
+
+def digest_of(data) {
+  return 'sha256:${hash.sha256(data)}'
+}
+
+# Runs a command of Docker, and returns what it writes.
+def docker(words, options) {
+  var process = os.spawn(program('docker'), words, {
+    stdin: options.contains('input') ? 'pipe' : 'null',
+    stdout: 'pipe',
+    stderr: 'pipe',
+    env: options.get('env', {}),
+    cwd: options.get('cwd', os.temp_dir()),
+  })
+
+  if options.contains('input') {
+    process.write_stdin(options.input)
+    process.close_stdin()
+  }
+
+  var code = process.wait()
+  var said = process.read_stdout().to_string()
+  var problem = process.read_stderr().to_string()
+
+  if code != options.get('code', 0) {
+    raise Error('docker ${" ".join(words)} failed: ${said}${problem}')
+  }
+
+  return said + problem
+}
+
+# The image that runs `relay.js` on Docker Desktop.
+var RELAY = 'node:24-alpine'
+
+# The address and the system of Docker on this computer, or `nil` if it isn't running.
+def docker_here() {
+  if program('docker') == nil {
+    return nil
+  }
+
+  catch {
+    var system = docker(['info', '--format', '{{.OperatingSystem}}'], {}).trim()
+    var found = {
+      host: docker(
+        ['context', 'inspect', '--format', '{{.Endpoints.docker.Host}}'],
+        {},
+      ).trim(),
+      is_desktop: system == 'Docker Desktop',
+    }
+
+    if found.is_desktop {
+      docker(['image', 'inspect', '--format', '.', RELAY], {})
+    }
+
+    # Docker looks for its plugins in the folder of its configuration.
+    found['plugins'] = os.dir_name(
+      docker([
+        'info',
+        '--format',
+        '{{range .ClientInfo.Plugins}}{{if eq .Name "buildx"}}{{.Path}}{{end}}{{end}}',
+      ], {})
+          .trim(),
+    )
+    docker(['buildx', 'version'], {})
+
+    return found
+  } as _missing
+
+  return nil
+}
+
+var DOCKER = docker_here()
+
+for each in servers() {
+  var server = each
+
+  describe('Container images on ${label(server)}', @{
+    var bench = nil
+    var by = nil
+    var base = nil
+    var client = nil
+    var receiver = nil
+    var tokens = {}
+
+    # Browsers and API callers to close after the test.
+    var opened = []
+
+    before_all(@{
+      bench = Workbench(server, true)
+      base = bench.serve()
+      client = http.HttpClient(base)
+      receiver = bench.receiver
+    })
+
+    after_all(@{
+      client.close()
+      bench.close()
+    })
+
+    after_each(@{
+      for each in opened {
+        each.close()
+      }
+
+      opened = []
+    })
+
+    before_each(@{
+      bench.reset()
+      by = bench.by
+      tokens = {}
+
+      for name in ['ada', 'ben', 'cy', 'dee'] {
+        tokens[name] = token_for(name, ['package:admin'])
+      }
+    })
+
+    def token_for(name, scopes) {
+      return access_tokens.make(by[name], by[name].actor, {
+        name: 'Test',
+        scopes,
+        days: 7,
+      }).token
+    }
+
+    # Sends a request to the registry. `who` is a name in `tokens`, or `nil` for
+    # visitors who have asked for a token.
+    def call(who, method, path, body, more) {
+      var headers = {
+        authorization: 'Bearer ${who == nil ? "visitor" : tokens[who]}',
+      }
+
+      if more != nil {
+        headers.extend(more)
+      }
+
+      var given = { headers }
+
+      if body != nil {
+        given['body'] = is_string(body) ? body.to_bytes() : body
+      }
+
+      var answer = client.request(method, '/v2/${path}', given)
+
+      if answer.status >= 500 {
+        raise Error(
+          bench.server
+              .log()
+              .split('\n')
+              .filter(@(line) => line.contains('ERROR'))
+              .last(),
+        )
+      }
+
+      bench.work()
+
+      return answer
+    }
+
+    # The status, the code and the message of a refusal.
+    def refused(answer) {
+      var problem = json.decode(answer.as_text()).errors[0]
+
+      return [answer.status, problem.code, problem.message]
+    }
+
+    # Uploads a layer as Docker does, and returns its digest.
+    def blob(who, name, data) {
+      var started = call(who, 'POST', '${name}/blobs/uploads/')
+
+      expect(started.status).to_be(202)
+
+      var place = started.headers.get('location').replace('/v2/', '', false)
+      var digest = digest_of(data)
+
+      expect(call(who, 'PUT', '${place}?digest=${digest}', data).status)
+          .to_be(201)
+
+      return digest
+    }
+
+    def part(type, data) {
+      return { mediaType: type, digest: digest_of(data), size: data.length() }
+    }
+
+    # The manifest of an image with one layer.
+    def manifest(layer, config, more) {
+      var found = {
+        schemaVersion: 2,
+        mediaType: IMAGE,
+        config: part('application/vnd.oci.image.config.v1+json', config),
+        layers: [part('application/vnd.oci.image.layer.v1.tar+gzip', layer)],
+      }
+
+      if more != nil {
+        found.extend(more)
+      }
+
+      return json.encode(found)
+    }
+
+    # Pushes an image with one layer, and returns its digest.
+    def push(who, name, reference, layer, given) {
+      var about = given == nil ? {} : given
+      var config = json.encode({
+        os: 'linux',
+        architecture: about.get('arch', 'amd64'),
+        config: {
+          Labels: about.get('labels', {}),
+          Cmd: ['/engine'],
+        },
+      })
+
+      blob(who, name, layer)
+      blob(who, name, config)
+
+      var text = manifest(layer, config, about.get('more', nil))
+      var answer = call(
+        who,
+        'PUT',
+        '${name}/manifests/${reference == nil ? digest_of(text) : reference}',
+        text,
+        { 'content-type': IMAGE },
+      )
+
+      expect([answer.status, answer.as_text()]).to_equal([201, ''])
+      expect(answer.headers.get('docker-content-digest')).to_be(digest_of(text))
+
+      return digest_of(text)
+    }
+
+    # Pushes an index of images, and returns its digest.
+    def push_index(who, name, reference, images) {
+      var text = json.encode({
+        schemaVersion: 2,
+        mediaType: INDEX,
+        manifests: images.map(@(image) {
+          return {
+            mediaType: IMAGE,
+            digest: image[1],
+            size: call(
+              who,
+              'GET',
+              '${name}/manifests/${image[1]}',
+            ).as_text().length(),
+            platform: { os: 'linux', architecture: image[0] },
+          }
+        }),
+      })
+      var answer = call(who, 'PUT', '${name}/manifests/${reference}', text, {
+        'content-type': INDEX,
+      })
+
+      expect([answer.status, answer.as_text()]).to_equal([201, ''])
+
+      return digest_of(text)
+    }
+
+    def package_named(owner, name) {
+      return packages.find(by.ada, 'container', by[owner].actor.id, name)
+    }
+
+    def listed(name) {
+      return package_versions
+          .listed(by.ada, package_named('ada', name), {})
+          .records
+          .map(@(version) => version.version)
+    }
+
+    it('are pushed by people who sign in', @{
+      var asked = client.request('GET', '/v2/', {})
+
+      expect(asked.status).to_be(401)
+      expect(asked.headers.get('docker-distribution-api-version'))
+          .to_be('registry/2.0')
+      expect(asked.headers.get('www-authenticate')).to_be(
+        'Bearer realm="${base}/v2/token",service="${base.replace("http://", "", false)}"',
+      )
+
+      def sign_in(name, password) {
+        return client.request('GET', '/v2/token?service=x&scope=y', {
+          headers: {
+            authorization:
+                'Basic ' + base64.encode('${name}:${password}'.to_bytes()),
+          },
+        })
+      }
+
+      var given = sign_in('ada', tokens.ada)
+
+      expect(given.status).to_be(200)
+
+      var token = json.decode(given.as_text())
+
+      expect([token.token, token.access_token, token.expires_in])
+          .to_equal([tokens.ada, tokens.ada, 300])
+      expect(call('ada', 'GET', '').status).to_be(200)
+      expect(refused(sign_in('ada', 'a password'))[0, 2])
+          .to_equal([401, 'UNAUTHORIZED'])
+
+      # Some clients send a form.
+      var form = client.request('POST', '/v2/token', {
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: 'grant_type=password&username=ada&password=${tokens.ada}',
+      })
+
+      expect(json.decode(form.as_text()).access_token).to_be(tokens.ada)
+
+      # Visitors get a token too, which only shows public images.
+      var visitor = client.request('GET', '/v2/token', {})
+
+      expect(json.decode(visitor.as_text()).token).to_be('visitor')
+      expect(call(nil, 'GET', '').status).to_be(200)
+    })
+
+    it('are pushed and pulled', @{
+      var layer = 'The layer of the engine'
+      var digest = push('ada', 'ada/engine', 'latest', layer, {
+        labels: {
+          'org.opencontainers.image.description': 'Runs things',
+          'org.opencontainers.image.licenses': 'MIT',
+        },
+      })
+
+      for reference in ['latest', digest] {
+        var found = call('ada', 'GET', 'ada/engine/manifests/${reference}')
+
+        expect([
+          found.status,
+          found.headers.get('content-type'),
+          found.headers.get('docker-content-digest'),
+          digest_of(found.as_text()),
+        ])
+            .to_equal([200, IMAGE, digest, digest])
+        expect(call('ada', 'HEAD', 'ada/engine/manifests/${reference}').status)
+            .to_be(200)
+      }
+
+      var path = 'ada/engine/blobs/${digest_of(layer)}'
+      var got = call('ada', 'GET', path)
+
+      expect([
+        got.status,
+        got.as_text(),
+        got.headers.get('docker-content-digest'),
+        got.headers.get('cache-control'),
+      ])
+          .to_equal([
+            200,
+            layer,
+            digest_of(layer),
+            'private, max-age=31536000, immutable',
+          ])
+
+      var rest = call('ada', 'GET', path, nil, { range: 'bytes=4-8' })
+
+      expect([rest.status, rest.as_text(), rest.headers.get('content-range')])
+          .to_equal([206, 'layer', 'bytes 4-8/${layer.length()}'])
+      expect(call('ada', 'HEAD', path).headers.get('content-length'))
+          .to_be(layer.length().to_string())
+
+      var package = package_named('ada', 'engine')
+      var version = package_versions.find(by.ada, package, digest)
+
+      # Only reading the manifest counts, and not asking if it's there.
+      expect([package.description, package.versions, package.downloads])
+          .to_equal(['Runs things', 1, 2])
+      expect([
+        version.about('platform', nil),
+        version.about('command', nil),
+        version.about('license', nil),
+      ])
+          .to_equal(['linux/amd64', '/engine', 'MIT'])
+      expect(version.size).to_be(package.size)
+
+      expect(refused(call('ada', 'GET', 'ada/engine/manifests/v2')))
+          .to_equal([404, 'MANIFEST_UNKNOWN', 'engine has no image v2.'])
+      expect(
+        refused(
+          call('ada', 'GET', 'ada/engine/blobs/${digest_of("other")}'),
+        )[0, 2],
+      )
+          .to_equal([404, 'BLOB_UNKNOWN'])
+    })
+
+    it('are uploaded in parts', @{
+      var started = call('ada', 'POST', 'ada/engine/blobs/uploads/')
+      var place = started.headers.get('location').replace('/v2/', '', false)
+
+      expect(started.headers.get('range')).to_be('0-0')
+
+      var part = call('ada', 'PATCH', place, 'one ', { 'content-range': '0-3' })
+
+      expect([part.status, part.headers.get('range')]).to_equal([202, '0-3'])
+
+      # A part that doesn't continue the upload.
+      expect(
+        refused(call('ada', 'PATCH', place, 'x', { 'content-range': '9-9' })),
+      ).to_equal([416, 'BLOB_UPLOAD_INVALID', 'This upload continues at 4.'])
+      expect(call('ada', 'PATCH', place, 'two ').headers.get('range'))
+          .to_be('0-7')
+
+      var progress = call('ada', 'GET', place)
+
+      expect([progress.status, progress.headers.get('range')])
+          .to_equal([204, '0-7'])
+
+      # Nobody else can continue it, and not under another name.
+      expect(call('ben', 'PATCH', place, 'x').status).to_be(403)
+      expect(
+        refused(
+          call('ada', 'PATCH', place.replace('engine', 'other'), 'x'),
+        )[0, 2],
+      )
+          .to_equal([404, 'BLOB_UPLOAD_UNKNOWN'])
+
+      var digest = digest_of('one two three')
+      var done = call('ada', 'PUT', '${place}?digest=${digest}', 'three')
+
+      expect([done.status, done.headers.get('location')])
+          .to_equal([201, '/v2/ada/engine/blobs/${digest}'])
+      expect(call('ada', 'GET', place).status).to_be(404)
+
+      # In one request.
+      digest = digest_of('All of it')
+
+      expect(
+        call(
+          'ada',
+          'POST',
+          'ada/engine/blobs/uploads/?digest=${digest}',
+          'All of it',
+        ).status,
+      )
+          .to_be(201)
+
+      # An empty layer, and one with SHA-512.
+      expect(
+        call(
+          'ada',
+          'POST',
+          'ada/engine/blobs/uploads/?digest=${digest_of("")}',
+          '',
+        ).status,
+      )
+          .to_be(201)
+      expect(
+        call(
+          'ada',
+          'POST',
+          'ada/engine/blobs/uploads/?digest=sha512:${hash.sha512("x")}',
+          'x',
+        ).status,
+      )
+          .to_be(201)
+
+      # With the wrong digest, the upload is over.
+      place = call(
+        'ada',
+        'POST',
+        'ada/engine/blobs/uploads/',
+      ).headers.get('location').replace('/v2/', '', false)
+      expect(
+        refused(call('ada', 'PUT', '${place}?digest=${digest}', 'Else'))[0, 2],
+      ).to_equal([400, 'DIGEST_INVALID'])
+      expect(call('ada', 'GET', place).status).to_be(404)
+
+      # Clients can stop.
+      place = call(
+        'ada',
+        'POST',
+        'ada/engine/blobs/uploads/',
+      ).headers.get('location').replace('/v2/', '', false)
+      expect(call('ada', 'DELETE', place).status).to_be(204)
+      expect(call('ada', 'GET', place).status).to_be(404)
+      expect(bench.conn.model(ContainerUpload).count()).to_be(0)
+    })
+
+    it('are written by one request at a time', @{
+      var place = call(
+        'ada',
+        'POST',
+        'ada/engine/blobs/uploads/',
+      ).headers.get('location')
+      var path = place.replace('/v2/', '', false)
+      var slow = net.TcpStream()
+
+      opened = [slow]
+      slow.connect('127.0.0.1:${base.split(":").last()}')
+      slow.write(
+        'PATCH ${place} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n' +
+            'Authorization: Bearer ${tokens.ada}\r\nContent-Length: 8\r\n\r\nslow',
+      )
+
+      # Waits until the server has the first bytes.
+      var folder = bench.settings.path('tmp')
+      var until = time() + 10
+
+      while time() < until and
+          os
+              .read_dir(folder)
+              .filter(@(name) => name.match('/^container-.{36}-.{36}$/'))
+              .is_empty() {
+        os.sleep(0.02)
+      }
+
+      var busy = [
+        409,
+        'BLOB_UPLOAD_INVALID',
+        'Another part of this upload is arriving.',
+      ]
+      var digest = digest_of('slow one')
+
+      expect(refused(call('ada', 'PATCH', path, 'fast one'))).to_equal(busy)
+      expect(refused(call('ada', 'PUT', '${path}?digest=${digest}', '')))
+          .to_equal(busy)
+
+      slow.write(' one')
+      expect(slow.read(65536).to_string()).to_start_with('HTTP/1.1 202')
+      expect(call('ada', 'GET', path).headers.get('range')).to_be('0-7')
+      expect(call('ada', 'PUT', '${path}?digest=${digest}', '').status)
+          .to_be(201)
+
+      # A part that was cut short is sent again.
+      path = call(
+        'ada',
+        'POST',
+        'ada/engine/blobs/uploads/',
+      ).headers.get('location').replace('/v2/', '', false)
+
+      var cut = net.TcpStream()
+
+      cut.connect('127.0.0.1:${base.split(":").last()}')
+      cut.write(
+        'PATCH /v2/${path} HTTP/1.1\r\nHost: localhost\r\n' +
+            'Authorization: Bearer ${tokens.ada}\r\nContent-Length: 8\r\n\r\nlost',
+      )
+      cut.close()
+
+      var status = 409
+
+      until = time() + 10
+
+      while status == 409 and time() < until {
+        status = call('ada', 'PATCH', path, 'whole').status
+      }
+
+      expect(status).to_be(202)
+      expect(
+        call('ada', 'PUT', '${path}?digest=${digest_of("whole")}', '').status,
+      ).to_be(201)
+    })
+
+    it('are checked', @{
+      var layer = 'A layer'
+      var config = '{}'
+
+      blob('ada', 'ada/engine', config)
+
+      def put(reference, text, type) {
+        return refused(
+          call('ada', 'PUT', 'ada/engine/manifests/${reference}', text, {
+            'content-type': type == nil ? IMAGE : type,
+          }),
+        )
+      }
+
+      expect(put('latest', manifest(layer, config))).to_equal([
+        400,
+        'MANIFEST_BLOB_UNKNOWN',
+        'Upload the layer ${digest_of(layer)} before the manifest.',
+      ])
+      blob('ada', 'ada/engine', layer)
+      expect(
+        put('latest', 'x'),
+      ).to_equal([400, 'MANIFEST_INVALID', "This manifest isn't valid JSON."])
+      expect(put('latest', '{"schemaVersion":1}')[0, 2])
+          .to_equal([400, 'MANIFEST_INVALID'])
+      expect(put('latest', manifest(layer, config), INDEX)[0, 2])
+          .to_equal([400, 'MANIFEST_INVALID'])
+      expect(put(digest_of('x'), manifest(layer, config))[0, 2])
+          .to_equal([400, 'DIGEST_INVALID'])
+      expect(put('-tag', manifest(layer, config))[0, 2])
+          .to_equal([400, 'TAG_INVALID'])
+      expect(
+        put(
+          'latest',
+          manifest(layer, config).replace('"size":7', '"size":8', false),
+        )[0, 2],
+      )
+          .to_equal([400, 'MANIFEST_INVALID'])
+      expect(put('latest', ' ' * 4194305)).to_equal([
+        400,
+        'MANIFEST_INVALID',
+        'This manifest is larger than 4 MB.',
+      ])
+      expect(
+        put(
+          'latest',
+          json.encode({
+            schemaVersion: 2,
+            mediaType: INDEX,
+            manifests: [part(IMAGE, 'x')],
+          }),
+          INDEX,
+        )[0, 2],
+      ).to_equal([400, 'MANIFEST_BLOB_UNKNOWN'])
+      expect(refused(call('ada', 'POST', 'engine/blobs/uploads/'))).to_equal([
+        400,
+        'NAME_INVALID',
+        'Image names start with their owner, such as ada/engine.',
+      ])
+      expect(refused(call('ada', 'POST', 'ada/Engine/blobs/uploads/'))[0, 2])
+          .to_equal([400, 'NAME_INVALID'])
+
+      # Nothing that was refused has made a package.
+      expect(package_named('ada', 'engine')).to_be_nil()
+    })
+
+    it('have tags', @{
+      var one = push('ada', 'ada/engine', 'v1', 'One')
+      var two = push('ada', 'ada/engine', 'v2', 'Two')
+
+      # Upper and lower case are different, as with Docker.
+      push('ada', 'ada/engine', 'V1', 'Two')
+      push('ada', 'ada/engine', 'latest', 'Two')
+
+      var tags = call('ada', 'GET', 'ada/engine/tags/list')
+
+      expect(json.decode(tags.as_text()))
+          .to_equal({
+            name: 'ada/engine',
+            tags: ['V1', 'latest', 'v1', 'v2'],
+          })
+
+      var page = call('ada', 'GET', 'ada/engine/tags/list?n=2')
+
+      expect(json.decode(page.as_text()).tags).to_equal(['V1', 'latest'])
+      expect(page.headers.get('link'))
+          .to_be('</v2/ada/engine/tags/list?n=2&last=latest>; rel="next"')
+      page = call('ada', 'GET', 'ada/engine/tags/list?n=2&last=latest')
+      expect(json.decode(page.as_text()).tags).to_equal(['v1', 'v2'])
+      expect(page.headers.get('link')).to_be_nil()
+
+      expect(
+        call(
+          'ada',
+          'HEAD',
+          'ada/engine/manifests/v1',
+        ).headers.get('docker-content-digest'),
+      )
+          .to_be(one)
+      expect(
+        call(
+          'ada',
+          'HEAD',
+          'ada/engine/manifests/V1',
+        ).headers.get('docker-content-digest'),
+      )
+          .to_be(two)
+
+      # Deleting a tag keeps the image.
+      expect(call('ada', 'DELETE', 'ada/engine/manifests/v1').status).to_be(202)
+      expect(call('ada', 'GET', 'ada/engine/manifests/v1').status).to_be(404)
+      expect(call('ada', 'GET', 'ada/engine/manifests/${one}').status)
+          .to_be(200)
+      expect(call('ada', 'DELETE', 'ada/engine/manifests/${one}').status)
+          .to_be(202)
+      expect(call('ada', 'GET', 'ada/engine/manifests/${one}').status)
+          .to_be(404)
+      expect(listed('engine')).to_equal([two])
+
+      expect(json.decode(call('ada', 'GET', '_catalog').as_text()).repositories)
+          .to_equal(['ada/engine'])
+      expect(json.decode(call('ben', 'GET', '_catalog').as_text()).repositories)
+          .to_equal([])
+    })
+
+    it('are built for several platforms', @{
+      var arm = push('ada', 'ada/engine', nil, 'For ARM', { arch: 'arm64' })
+      var intel = push('ada', 'ada/engine', nil, 'For Intel', {
+        labels: { 'org.opencontainers.image.description': 'Runs things' },
+      })
+
+      expect(listed('engine')).to_equal([intel, arm])
+
+      var index = push_index('ada', 'ada/engine', 'latest', [
+        ['arm64', arm],
+        ['amd64', intel],
+      ])
+
+      # The images in the index aren't listed on their own.
+      expect(listed('engine')).to_equal([index])
+
+      var package = package_named('ada', 'engine')
+      var version = package_versions.find(by.ada, package, index)
+
+      expect([package.versions, package.description])
+          .to_equal([1, 'Runs things'])
+      expect(version.about('platforms', nil))
+          .to_equal([
+            { platform: 'linux/arm64', digest: arm },
+            { platform: 'linux/amd64', digest: intel },
+          ])
+
+      # Clients ask for the index and then for their platform, which is one pull.
+      var before = package.downloads
+
+      call('ada', 'GET', 'ada/engine/manifests/latest')
+      call('ada', 'GET', 'ada/engine/manifests/${arm}')
+      expect(package_named('ada', 'engine').downloads).to_be(before + 1)
+
+      var refusal = refused(
+        call('ada', 'DELETE', 'ada/engine/manifests/${arm}'),
+      )
+
+      expect(refusal).to_equal([
+        409,
+        'DENIED',
+        'This image is a part of ${index}. Delete that version instead.',
+      ])
+
+      # One of them has a tag of its own, so it stays.
+      var text = call('ada', 'GET', 'ada/engine/manifests/${intel}').as_text()
+
+      call('ada', 'PUT', 'ada/engine/manifests/intel', text, {
+        'content-type': IMAGE,
+      })
+      expect(listed('engine')).to_equal([index, intel])
+      expect(call('ada', 'DELETE', 'ada/engine/manifests/${index}').status)
+          .to_be(202)
+      expect(listed('engine')).to_equal([intel])
+      expect(call('ada', 'GET', 'ada/engine/manifests/${arm}').status)
+          .to_be(404)
+    })
+
+    it('have signatures', @{
+      var digest = push('ada', 'ada/engine', 'latest', 'A layer')
+      var subject = { mediaType: IMAGE, digest, size: 5 }
+
+      def sign(type, word) {
+        var config = '{}'
+
+        blob('ada', 'ada/engine', config)
+        blob('ada', 'ada/engine', word)
+
+        var text = manifest(word, config, {
+          artifactType: type,
+          subject,
+          annotations: { word },
+        })
+        var answer = call(
+          'ada',
+          'PUT',
+          'ada/engine/manifests/${digest_of(text)}',
+          text,
+          { 'content-type': IMAGE },
+        )
+
+        expect([answer.status, answer.headers.get('oci-subject')])
+            .to_equal([201, digest])
+
+        return digest_of(text)
+      }
+
+      var signature = sign('application/vnd.example.signature', 'Signed')
+      var list = sign('application/vnd.example.sbom', 'Parts')
+      var about = call('ada', 'GET', 'ada/engine/referrers/${digest}')
+
+      expect(about.headers.get('content-type')).to_be(INDEX)
+      expect(
+        json
+            .decode(about.as_text())
+            .manifests
+            .map(
+              @(found) => [found.digest, found.artifactType, found.annotations],
+            ),
+      )
+          .to_equal([
+            [
+              signature,
+              'application/vnd.example.signature',
+              { word: 'Signed' },
+            ],
+            [
+              list,
+              'application/vnd.example.sbom',
+              { word: 'Parts' },
+            ],
+          ])
+
+      about = call(
+        'ada',
+        'GET',
+        'ada/engine/referrers/${digest}?artifactType=application/vnd.example.sbom',
+      )
+      expect([
+        about.headers.get('oci-filters-applied'),
+        json.decode(about.as_text()).manifests.length(),
+      ])
+          .to_equal(['artifactType', 1])
+      expect(
+        json
+            .decode(
+              call(
+                'ada',
+                'GET',
+                'ada/engine/referrers/${digest_of("no")}',
+              ).as_text(),
+            )
+            .manifests,
+      )
+          .to_be_empty()
+
+      # They aren't listed on their own, and go with the image.
+      expect(listed('engine')).to_equal([digest])
+      call('ada', 'DELETE', 'ada/engine/manifests/${digest}')
+      expect(call('ada', 'GET', 'ada/engine/manifests/${signature}').status)
+          .to_be(404)
+      expect(listed('engine')).to_be_empty()
+    })
+
+    it('share layers', @{
+      var layer = 'A large layer'
+      var digest = digest_of(layer)
+      var files = storage.open(bench.settings)
+
+      push('ada', 'ada/engine', 'latest', layer)
+
+      # From an image that they can pull.
+      var taken = call(
+        'ada',
+        'POST',
+        'ada/tools/blobs/uploads/?mount=${digest}&from=ada/engine',
+      )
+
+      expect([taken.status, taken.headers.get('location')])
+          .to_equal([201, '/v2/ada/tools/blobs/${digest}'])
+
+      # Others have to upload it.
+      expect(
+        call(
+          'ben',
+          'POST',
+          'ben/engine/blobs/uploads/?mount=${digest}&from=ada/engine',
+        ).status,
+      )
+          .to_be(202)
+      push('ben', 'ben/engine', 'latest', layer)
+
+      def keys() {
+        return bench.conn
+            .model(ContainerBlob)
+            .where({ digest })
+            .order('id')
+            .pluck('key')
+      }
+
+      # All three use the same file.
+      expect(keys().length()).to_be(3)
+      expect(keys().unique().length()).to_be(1)
+
+      var key = keys()[0]
+
+      def a_day_later() {
+        bench.conn.update('container_blobs', {
+          used_at: db.now_ms() - 2 * DAY,
+        }, {})
+        bench.run_job('packages.clean_up')
+      }
+
+      # Nothing has used the layer of the tools, so it goes. The images stay whole.
+      a_day_later()
+      expect(keys().length()).to_be(2)
+      expect(files.exists(key)).to_be(true)
+
+      call(
+        'ada',
+        'DELETE',
+        'ada/engine/manifests/${call("ada", "HEAD", "ada/engine/manifests/latest").headers.get("docker-content-digest")}',
+      )
+
+      # Uploads that rely on it can still finish today.
+      bench.run_job('packages.clean_up')
+      expect(keys().length()).to_be(2)
+      a_day_later()
+      expect(keys().length()).to_be(1)
+      expect(files.exists(key)).to_be(true)
+      packages.delete(by.ben, package_named('ben', 'engine'))
+      a_day_later()
+      expect(keys()).to_be_empty()
+      expect(files.exists(key)).to_be(false)
+    })
+
+    it('forget uploads that were never completed', @{
+      call('ada', 'POST', 'ada/engine/blobs/uploads/')
+      bench.run_job('packages.clean_up')
+      expect(bench.conn.model(ContainerUpload).count()).to_be(1)
+      bench.conn.update('container_uploads', {
+        updated_at: db.now_ms() - 2 * DAY,
+      }, {})
+      bench.run_job('packages.clean_up')
+      expect(bench.conn.model(ContainerUpload).count()).to_be(0)
+    })
+
+    it('are deleted when they are old', @{
+      var arm = push('ada', 'ada/engine', nil, 'For ARM', { arch: 'arm64' })
+      var old = push_index('ada', 'ada/engine', 'latest', [
+        ['arm64', arm],
+      ])
+      var middle = push('ada', 'ada/engine', 'latest', 'Middle')
+      var new = push('ada', 'ada/engine', 'latest', 'New')
+
+      packages.edit(by.ada, package_named('ada', 'engine'), {
+        cleanup: { keep: 2 },
+      })
+      expect(listed('engine')).to_equal([new, middle, old])
+      bench.run_job('packages.clean_up')
+      expect(listed('engine')).to_equal([new, middle])
+      expect(call('ada', 'GET', 'ada/engine/manifests/${arm}').status)
+          .to_be(404)
+    })
+
+    it('stay hidden from people who may not see them', @{
+      push('ada', 'ada/engine', 'latest', 'A layer')
+
+      var path = 'ada/engine/manifests/latest'
+      var asked = call(nil, 'GET', path)
+
+      expect(asked.status).to_be(401)
+      expect(asked.headers.get('www-authenticate'))
+          .to_contain(',scope="repository:ada/engine:pull"')
+      expect(refused(call('ben', 'GET', path))[0, 2])
+          .to_equal([404, 'NAME_UNKNOWN'])
+      expect(
+        call('ben', 'GET', 'ada/engine/blobs/${digest_of("A layer")}').status,
+      ).to_be(404)
+
+      packages.edit(by.ada, package_named('ada', 'engine'), {
+        visibility: 'public',
+      })
+      expect(call(nil, 'GET', path).status).to_be(200)
+      expect(
+        call(nil, 'GET', 'ada/engine/blobs/${digest_of("A layer")}').as_text(),
+      ).to_be('A layer')
+
+      # Visitors and others still can't push.
+      asked = call(nil, 'POST', 'ada/engine/blobs/uploads/')
+      expect(asked.status).to_be(401)
+      expect(asked.headers.get('www-authenticate'))
+          .to_contain(',scope="repository:ada/engine:pull,push"')
+      expect(refused(call('ben', 'POST', 'ada/engine/blobs/uploads/')))
+          .to_equal([
+            403,
+            'DENIED',
+            "You don't have permission to publish to this package.",
+          ])
+      tokens['reader'] = token_for('ada', ['package:read'])
+      expect(refused(call('reader', 'POST', 'ada/engine/blobs/uploads/')))
+          .to_equal([
+            403,
+            'DENIED',
+            'This token needs the permission package:write.',
+          ])
+    })
+
+    it('belong to the repository that their label names', @{
+      var labels = { 'org.opencontainers.image.source': '${base}/ada/engine' }
+
+      push('ada', 'ada/engine', 'latest', 'A layer', { labels })
+
+      var package = package_named('ada', 'engine')
+
+      expect([package.repository_id, package.current_visibility()])
+          .to_equal([bench.engine.id, 'public'])
+
+      # An index has the labels of its images.
+      var image = push('ada', 'ada/tools', nil, 'Tools')
+      var other = push('ada', 'ada/tools', nil, 'More tools', { labels })
+
+      push_index('ada', 'ada/tools', 'latest', [
+        ['arm64', image],
+        ['amd64', other],
+      ])
+      expect(package_named('ada', 'tools').repository_id).to_be(bench.engine.id)
+    })
+
+    it('are pushed by workflows', @{
+      bench.workflow(
+        'on: push\npermissions: { contents: read, packages: write }\njobs:\n  build:\n${JOB}',
+      )
+
+      tokens['job'] = bench.ask(bench.runner()).token
+      push('job', 'ada/engine', 'latest', 'A layer')
+      expect(package_named('ada', 'engine').repository_id)
+          .to_be(bench.engine.id)
+    })
+
+    it('have pages', @{
+      var page = Browser(bench.server.url)
+
+      opened = [page]
+      page.open('/sign-in')
+      page.send('/sign-in', { login: 'ada', password: PASSWORD })
+
+      var arm = push('ada', 'ada/engine', nil, 'For ARM', { arch: 'arm64' })
+      var index = push_index('ada', 'ada/engine', 'v1', [
+        ['arm64', arm],
+      ])
+      var host = base.replace('http://', '', false)
+      var home = '/ada/packages/container/engine'
+
+      expect(page.open(home)).to_be(200)
+      expect(page.text()).to_contain('docker pull ${host}/ada/engine:v1')
+      expect(page.text()).to_contain('linux/arm64')
+      expect(page.text()).to_contain('No README')
+
+      expect(page.open('${home}/-/versions')).to_be(200)
+      expect(page.text()).to_contain('1 version')
+
+      def version_page(digest) {
+        var version = package_versions.find(
+          by.ada,
+          package_named('ada', 'engine'),
+          digest,
+        )
+
+        expect(page.open('${home}/-/versions/${version.id}')).to_be(200)
+
+        return page.text()
+      }
+
+      var shown = version_page(index)
+
+      expect(shown).to_contain(index[0, 19])
+      expect(shown).to_contain('linux/arm64')
+      expect(shown).not.to_contain('Layers')
+      expect(page.read('.rail-end')).to_contain('Gitango ${VERSION}')
+
+      shown = version_page(arm)
+      expect(shown).to_contain('This image is a part of ${index[0,19]}')
+      expect(shown).to_contain('docker pull ${host}/ada/engine@${arm}')
+      expect(shown).to_contain('/engine')
+      expect(shown).to_contain('Layers 1')
+      expect(shown).not.to_contain('Delete version')
+
+      # With a repository, its README describes the image.
+      bench.commit('ada', 'main', { 'README.md': '# The engine\n' })
+      packages.link(by.ada, package_named('ada', 'engine'), bench.engine)
+      page.open(home)
+      expect(page.read('#readme h1')).to_contain('The engine')
+
+      var tool = push('ada', 'ada/engine', 'v2', 'Tool', {
+        labels: { 'org.example.word': 'Loom' },
+      })
+
+      shown = version_page(tool)
+      expect(shown).to_contain('org.example.word')
+      expect(shown).to_contain('Loom')
+
+      var version = package_versions.find(
+        by.ada,
+        package_named('ada', 'engine'),
+        index,
+      )
+
+      page.open('${home}/-/versions/${version.id}')
+      expect(page.send('${home}/-/versions/${version.id}/delete', {}))
+          .to_be(200)
+      expect(listed('engine')).to_equal([tool])
+    })
+
+    it('are in the API', @{
+      var api = Api(bench.server)
+
+      opened = [api]
+      api.tokens['ada'] = tokens.ada
+
+      var arm = push('ada', 'ada/engine', nil, 'For ARM', { arch: 'arm64' })
+
+      push_index('ada', 'ada/engine', 'v1', [
+        ['arm64', arm],
+      ])
+
+      var found = api.got(
+        'ada',
+        'GET',
+        '/user/packages/container/engine/versions',
+      )
+
+      expect(found.length()).to_be(1)
+      expect(found[0].metadata)
+          .to_equal({
+            package_type: 'container',
+            tags: ['v1'],
+            container: {
+              tags: ['v1'],
+              media_type: INDEX,
+              artifact_type: nil,
+              platforms: ['linux/arm64'],
+            },
+          })
+    })
+
+    var try_docker = DOCKER != nil and server == servers()[0] ? it : it_skip
+
+    try_docker('work with Docker', @{
+      var folder = os.join_paths(bench.database.folder(), 'docker')
+      var config = os.join_paths(folder, 'config')
+      var port = base.split(':').last()
+      var host = '127.0.0.1:${port}'
+      var name = 'gitango-test-relay-${port}'
+      var made = []
+
+      os.create_dir(config, 0c700, true)
+
+      # A folder of its own, so that the logins of this computer stay as they are.
+      # Without a login in the file, Docker would pick the keychain of the system.
+      file(
+        os.join_paths(config, 'config.json'),
+        'w',
+      ).write(
+        json.encode({
+          auths: { 'registry.invalid': {} },
+          cliPluginsExtraDirs: [DOCKER.plugins],
+        }),
+      )
+
+      var env = { DOCKER_CONFIG: config, DOCKER_HOST: DOCKER.host }
+
+      def run(words, more) {
+        var options = { env, cwd: folder }
+
+        if more != nil {
+          options.extend(more)
+        }
+
+        var said = docker(words, options)
+
+        bench.work()
+
+        return said
+      }
+
+      catch {
+        # On Docker Desktop, Docker runs in a virtual machine, whose localhost isn't
+        # the one of this computer.
+        if DOCKER.is_desktop {
+          docker([
+            'run',
+            '--pull',
+            'never',
+            '--detach',
+            '--rm',
+            '--network',
+            'host',
+            '--name',
+            name,
+            RELAY,
+            'node',
+            '--eval',
+            file(os.join_paths(os.dir_name(__file__), '_support', 'relay.js'))
+                .read(),
+            port,
+          ], {})
+
+          var until = time() + 30
+
+          while !docker(['logs', name], {}).contains('ready') {
+            if time() > until {
+              raise Error('The relay did not start.')
+            }
+
+            os.sleep(0.1)
+          }
+        }
+
+        expect(
+          run(
+            ['login', '--username', 'ada', '--password-stdin', host],
+            { input: 'wrong', code: 1 },
+          ),
+        )
+            .to_contain('unauthorized')
+        expect(
+          run(
+            ['login', '--username', 'ada', '--password-stdin', host],
+            { input: tokens.ada },
+          ),
+        )
+            .to_contain('Login Succeeded')
+        expect(
+          json
+              .decode(file(os.join_paths(config, 'config.json')).read())
+              .auths
+              .contains(host),
+        )
+            .to_be(true)
+
+        file(
+          os.join_paths(folder, 'engine.txt'),
+          'w',
+        ).write('The engine of ${name}')
+        file(os.join_paths(folder, 'Dockerfile'), 'w').write(
+          'FROM scratch\nLABEL org.opencontainers.image.description="Runs things"\n' +
+              'COPY engine.txt /engine.txt\nCMD ["/engine"]\n',
+        )
+
+        var image = '${host}/ada/engine:latest'
+
+        made.append(image)
+        run([
+          'buildx',
+          'build',
+          '--platform',
+          'linux/amd64,linux/arm64',
+          '--tag',
+          image,
+          '--push',
+          '.',
+        ])
+
+        var package = package_named('ada', 'engine')
+        var version = package_versions.listed(by.ada, package, {}).records[0]
+
+        expect([package.description, package.versions, version.tags])
+            .to_equal([
+              'Runs things',
+              1,
+              ['latest'],
+            ])
+        expect(
+          version.about('platforms', []).map(@(found) => found.platform).sort(),
+        ).to_equal(['linux/amd64', 'linux/arm64'])
+
+        # Pulls it again, and pushes it under another name.
+        run(['image', 'rm', '--force', image], { code: 0 })
+        run(['pull', '--platform', 'linux/arm64', image])
+        expect(
+          run([
+            'image',
+            'inspect',
+            '--format',
+            '{{index .Config.Labels "org.opencontainers.image.description"}}',
+            image,
+          ])
+              .trim(),
+        )
+            .to_be('Runs things')
+
+        var other = '${host}/ada/tools:v1'
+
+        made.append(other)
+        run(['tag', image, other])
+        run(['push', '--platform', 'linux/arm64', other])
+        expect(
+          package_versions
+              .listed(by.ada, package_named('ada', 'tools'), {})
+              .records
+              .map(@(found) => found.about('platform', nil)),
+        )
+            .to_equal(['linux/arm64'])
+
+        # Ben can't see them.
+        run(
+          ['login', '--username', 'ben', '--password-stdin', host],
+          { input: tokens.ben },
+        )
+        expect(run(['pull', image], { code: 1 })).to_contain('not found')
+      } as problem
+
+      for each in made {
+        catch {
+          docker(['image', 'rm', '--force', each], {})
+        } as _gone
+      }
+
+      if DOCKER.is_desktop {
+        catch {
+          docker(['rm', '--force', name], {})
+        } as _gone
+      }
+
+      if problem != nil {
+        raise problem
+      }
+    })
+
+    it('are announced when they have a tag', @{
+      webhooks.create(by.ada, bench.engine, {
+        url: receiver.url + '/hook',
+        events: ['registry_package'],
+      })
+
+      var labels = { 'org.opencontainers.image.source': '${base}/ada/engine' }
+
+      def heard() {
+        var found = receiver.received().map(@(request) {
+          var body = json.decode(request.body)
+          var version = body.registry_package.package_version
+          var about = version.container_metadata
+
+          return [
+            body.action,
+            about.tag.name,
+            about.tag.digest,
+            version.installation_command,
+          ]
+        })
+
+        receiver.clear()
+
+        return found
+      }
+
+      var host = base.replace('http://', '', false)
+
+      bench.work()
+      receiver.clear()
+
+      var digest = push('ada', 'ada/engine', nil, 'One', { labels })
+
+      expect(heard()).to_be_empty()
+
+      var text = call('ada', 'GET', 'ada/engine/manifests/${digest}').as_text()
+
+      def tag(name) {
+        call('ada', 'PUT', 'ada/engine/manifests/${name}', text, {
+          'content-type': IMAGE,
+        })
+      }
+
+      tag('v1')
+      expect(heard())
+          .to_equal([
+            ['published', 'v1', digest, 'docker pull ${host}/ada/engine:v1'],
+          ])
+
+      # The same tag again changes nothing.
+      tag('v1')
+      expect(heard()).to_be_empty()
+      tag('a')
+      expect(heard())
+          .to_equal([
+            ['updated', 'a', digest, 'docker pull ${host}/ada/engine:a'],
+          ])
+    })
+  })
+}

@@ -1,0 +1,793 @@
+/**
+ * @module app.packages.containers
+ *
+ * The container registry: version 2 of Docker's protocol, which is the OCI
+ * distribution specification. Docker, Podman, Buildah, Helm and other tools push to
+ * it and pull from it. The names of images start with their owner, such as
+ * `git.example.com/ada/engine`.
+ *
+ * Clients ask for a token at `/v2/token` first, with a username and an access token
+ * as the password. The answer is the same access token, so it works for as long as it
+ * isn't revoked, and each request checks what it allows. Clients without one get a
+ * token for visitors, who can pull public images.
+ */
+
+import hash
+import json
+import url
+
+import ..db
+import ..errors {
+  BadRequest,
+  Conflict,
+  Forbidden,
+  GitangoError,
+  NotFound,
+  SignInNeeded,
+  TooLarge,
+  TooMany,
+}
+import ..domain.container_parts
+import ..domain.package_versions
+import ..storage
+import ..words { timestamp }
+import ..web.credentials
+import .container_files
+import .container_images
+import .names
+import .registry
+import .registry { Refusal }
+import .usage
+
+# The token that visitors get. Clients send one with every request once they have
+# asked for it.
+var _VISITOR = 'visitor'
+
+# How long clients keep a token before they ask again, in seconds.
+var _KEPT_FOR = 300
+
+# The most names on a page of tags or images.
+var _MOST_NAMES = 1000
+
+# The largest form that asks for a token, in bytes.
+var _LARGEST_FORM = 65536
+
+/**
+ * @param HttpServer server
+ * @param Site site
+ */
+def register(server, site) {
+  for route in [
+    ['GET', '/v2', welcome],
+    ['GET', '/v2/token', give_token],
+    ['POST', '/v2/token', give_token],
+    ['GET', '/v2/_catalog', list_images],
+    ['GET', '/v2/*rest', read],
+    ['HEAD', '/v2/*rest', read],
+    ['POST', '/v2/*rest', start],
+    ['PATCH', '/v2/*rest', receive],
+    ['PUT', '/v2/*rest', publish],
+    ['DELETE', '/v2/*rest', remove],
+  ] {
+    server.transfer(route[0], route[1], site.transfer(_handler(route[2])))
+  }
+}
+
+# Answers refusals in the format of the protocol. In a separate function because
+# closures in a loop share the loop variable.
+def _handler(action) {
+  return @(transfer) {
+    transfer.response.headers.set(
+      'Docker-Distribution-Api-Version',
+      'registry/2.0',
+    )
+
+    catch {
+      if !transfer.site.config.get('packages.enabled') {
+        raise NotFound('Packages are turned off on this server.')
+      }
+
+      action(transfer)
+    } as problem
+
+    if problem != nil {
+      _refuse(transfer, problem)
+    }
+  }
+}
+
+# The codes of the protocol for errors that don't have one of their own.
+def _code_of(problem) {
+  if instance_of(problem, Refusal) {
+    return problem.code
+  }
+
+  for kind, code in {
+    UNAUTHORIZED: SignInNeeded,
+    DENIED: Forbidden,
+    NAME_UNKNOWN: NotFound,
+    SIZE_INVALID: TooLarge,
+    TOOMANYREQUESTS: TooMany,
+    UNSUPPORTED: BadRequest,
+  } {
+    if instance_of(problem, code) {
+      return kind
+    }
+  }
+
+  return instance_of(problem, Conflict) ? 'DENIED' : 'UNKNOWN'
+}
+
+def _refuse(transfer, problem) {
+  if !instance_of(problem, GitangoError) {
+    raise problem
+  }
+
+  var response = transfer.response
+
+  if instance_of(problem, TooMany) {
+    response.headers.set('Retry-After', problem.retry_after.to_string())
+  }
+
+  if instance_of(problem, SignInNeeded) {
+    response.headers.set('WWW-Authenticate', _challenge(transfer))
+  }
+
+  var shown = { code: _code_of(problem), message: problem.message }
+
+  if instance_of(problem, Refusal) and problem.details != nil {
+    shown['detail'] = problem.details
+  }
+
+  response.json({
+    errors: [shown],
+  }, problem.status == nil ? 500 : problem.status)
+}
+
+# Tells clients where to get a token, and what it's for.
+def _challenge(transfer) {
+  var config = transfer.site.config
+  var request = transfer.request
+  var found = container_files.read_address(request.param('rest', ''))
+  var text = 'Bearer realm="${config.url("/v2/token")}",service="${usage.host_of(config)}"'
+
+  if found == nil {
+    return text
+  }
+
+  var rights = {
+    GET: 'pull',
+    HEAD: 'pull',
+    DELETE: 'delete',
+  }.get(request.method, 'pull,push')
+
+  return '${text},scope="repository:${found.name}:${rights}"'
+}
+
+# Runs `body` with a context for whoever sent the request.
+def _as_sender(transfer, body) {
+  return transfer.with_context(@(context) {
+    var sent = credentials.token_in(transfer.request)
+
+    if sent != nil and sent != _VISITOR {
+      registry.recognize(transfer, context, sent)
+    }
+
+    return body(context, sent)
+  })
+}
+
+# The owner and the name of an image, from a name such as `ada/engine`.
+def _image_in(text) {
+  var at = text.index_of('/')
+
+  if at < 1 {
+    raise Refusal(
+      400,
+      'NAME_INVALID',
+      'Image names start with their owner, such as ada/${text}.',
+    )
+  }
+
+  var name = text[at + 1,]
+  var problem = names.problem_with('container', name)
+
+  if problem != nil {
+    raise Refusal(400, 'NAME_INVALID', problem)
+  }
+
+  return { owner: text[0, at], name }
+}
+
+# What the address of a request points to, with the owner and the name of the image.
+def _address_of(transfer, kinds) {
+  var found = container_files.read_address(transfer.request.param('rest'))
+
+  if found == nil or !kinds.contains(found.kind) {
+    raise Refusal(
+      found == nil ? 404 : 405,
+      'UNSUPPORTED',
+      'This registry has nothing at this address.',
+    )
+  }
+
+  found.extend(_image_in(found.name))
+
+  if ['blob', 'referrers'].contains(found.kind) or
+      (found.kind == 'manifest' and found.item.contains(':')) {
+    _check_digest(found.item)
+  } else if found.kind == 'manifest' and !container_files.is_tag(found.item) {
+    raise Refusal(
+      400,
+      'TAG_INVALID',
+      'Tags have letters, digits and . _ - and up to 128 characters.',
+    )
+  }
+
+  return found
+}
+
+def _check_digest(text) {
+  if !container_files.is_digest(text) {
+    raise Refusal(
+      400,
+      'DIGEST_INVALID',
+      'Digests are sha256: or sha512: and the hash in lowercase hexadecimal.',
+    )
+  }
+}
+
+# Runs `body` with a context for whoever sent the request, and the owner of the image.
+def _with_owner(transfer, address, body) {
+  return _as_sender(transfer, @(context, _sent) {
+    return body(context, registry.owner_named(context, address.owner))
+  })
+}
+
+# The path of an image in this registry.
+def _path_of(address) {
+  return '/v2/${address.owner}/${address.name}'
+}
+
+/**
+ * Tells clients that they have signed in. Those without a token learn where to get
+ * one.
+ *
+ * @param Transfer transfer
+ */
+def welcome(transfer) {
+  _as_sender(transfer, @(_context, sent) {
+    if sent == nil {
+      raise SignInNeeded('Sign in with an access token.')
+    }
+  })
+
+  transfer.response.json({})
+}
+
+# Reads a form, which is how some clients ask for a token.
+def _form_of(transfer) {
+  var body = bytes(0)
+
+  while true {
+    var piece = transfer.read()
+
+    if piece.is_empty() {
+      break
+    }
+
+    if body.length() + piece.length() > _LARGEST_FORM {
+      raise TooLarge(_LARGEST_FORM)
+    }
+
+    body.extend(piece)
+  }
+
+  return url.parse_query(body.to_string())
+}
+
+/**
+ * Gives clients a token: the access token that they sent as the password, after
+ * checking it, or the one for visitors.
+ *
+ * @param Transfer transfer
+ */
+def give_token(transfer) {
+  var sent = credentials.token_in(transfer.request)
+
+  if transfer.request.method == 'POST' {
+    var form = _form_of(transfer)
+    for name in ['password', 'refresh_token'] {
+      if form.contains(name) {
+        sent = form[name][0]
+
+        break
+      }
+    }
+  }
+
+  if sent == nil {
+    sent = _VISITOR
+  }
+
+  if sent != _VISITOR {
+    transfer.with_context(@(context) {
+      registry.recognize(transfer, context, sent)
+    })
+  }
+
+  transfer.response.headers.set('Cache-Control', 'no-store')
+  transfer.response.json({
+    token: sent,
+    access_token: sent,
+    expires_in: _KEPT_FOR,
+    issued_at: timestamp(db.now_ms()),
+  })
+}
+
+# The page of names that a client asked for, with `n` and `last`.
+def _send_names(transfer, key, shown, find) {
+  var request = transfer.request
+  var wanted = request.query_param('n', nil)
+
+  if wanted != nil and !wanted.match('/^\\d{1,9}$/') {
+    raise Refusal(400, 'PAGINATION_NUMBER_INVALID', 'n has to be a number.')
+  }
+
+  var most = wanted == nil ? _MOST_NAMES : wanted.to_number().min(_MOST_NAMES)
+  var page = find(most, request.query_param('last', nil))
+
+  if page.has_more and !page.names.is_empty() {
+    transfer.response.headers.set(
+      'Link',
+      '<${request.path}?n=${most}&last=${url.encode(page.names.last())}>; rel="next"',
+    )
+  }
+
+  shown[key] = page.names
+  transfer.response.json(shown)
+}
+
+/**
+ * Lists the images that the user can pull.
+ *
+ * @param Transfer transfer
+ */
+def list_images(transfer) {
+  _send_names(transfer, 'repositories', {}, @(most, last) {
+    return _as_sender(transfer, @(context, sent) {
+      if sent == nil {
+        raise SignInNeeded('Sign in with an access token.')
+      }
+
+      return container_images.catalog(context, most, last)
+    })
+  })
+}
+
+/**
+ * Sends a manifest, a layer, the tags of an image, what is about an image, or how far
+ * an upload is.
+ *
+ * @param Transfer transfer
+ */
+def read(transfer) {
+  var address = _address_of(transfer, [
+    'manifest',
+    'blob',
+    'tags',
+    'referrers',
+    'upload',
+  ])
+
+  using address.kind {
+    when 'manifest' {
+      _send_manifest(transfer, address)
+    }
+
+    when 'blob' {
+      _send_blob(transfer, address)
+    }
+
+    when 'tags' {
+      _send_names(
+        transfer,
+        'tags',
+        { name: '${address.owner}/${address.name}' },
+        @(most, last) {
+          return _with_owner(transfer, address, @(context, owner) {
+            return container_images.tags_of(
+              context,
+              container_images.find(context, owner, address.name),
+              most,
+              last,
+            )
+          })
+        },
+      )
+    }
+
+    when 'referrers' {
+      _send_referrers(transfer, address)
+    }
+
+    default {
+      var upload = _upload_for(transfer, address)
+
+      _tell_progress(transfer, address, upload)
+      transfer.response.status = 204
+    }
+  }
+}
+
+# Sends a file that never changes. `found` has its `path`, `digest` and `type`.
+def _send_file(transfer, found) {
+  var headers = transfer.response.headers
+  var tag = '"${found.digest}"'
+
+  headers.set('Docker-Content-Digest', found.digest)
+  headers.set('ETag', tag)
+  headers.set('Content-Type', found.type)
+
+  if transfer.request.header('if-none-match', nil) == tag {
+    transfer.response.status = 304
+
+    return
+  }
+
+  transfer.send_file(found.path)
+}
+
+def _send_manifest(transfer, address) {
+  _send_file(
+    transfer,
+    _with_owner(transfer, address, @(context, owner) {
+      var package = container_images.find(context, owner, address.name)
+      var version = container_images.version(context, package, address.item)
+      var found = container_images.manifest_of(context, version)
+
+      if transfer.request.method == 'GET' {
+        container_images.count_pull(context, version, found)
+      }
+
+      return {
+        path: package_versions.path_of(context, found),
+        digest: version.version,
+        type: found.content_type,
+      }
+    }),
+  )
+}
+
+def _send_blob(transfer, address) {
+  transfer.response.headers.set(
+    'Cache-Control',
+    'private, max-age=31536000, immutable',
+  )
+  _send_file(
+    transfer,
+    _with_owner(transfer, address, @(context, owner) {
+      var found = container_images.blob(
+        context,
+        owner,
+        address.name,
+        address.item,
+      )
+
+      return {
+        path: storage.open(context.config).path_of(found.key),
+        digest: found.digest,
+        type: 'application/octet-stream',
+      }
+    }),
+  )
+}
+
+def _send_referrers(transfer, address) {
+  var type = transfer.request.query_param('artifactType', nil)
+  var found = _with_owner(transfer, address, @(context, owner) {
+    return container_images.referrers(
+      context,
+      container_images.find(context, owner, address.name),
+      address.item,
+      type,
+    )
+  })
+
+  if type != nil {
+    transfer.response.headers.set('OCI-Filters-Applied', 'artifactType')
+  }
+
+  transfer.response.headers.set('Content-Type', found.mediaType)
+  transfer.response.write(json.encode(found))
+}
+
+def _upload_for(transfer, address) {
+  return _with_owner(
+    transfer,
+    address,
+    @(context, owner) => container_images.upload(
+      context,
+      owner,
+      address.name,
+      address.item,
+    ),
+  )
+}
+
+# Tells the client where to continue an upload, and how much has arrived.
+def _tell_progress(transfer, address, upload) {
+  var headers = transfer.response.headers
+
+  headers.set('Location', '${_path_of(address)}/blobs/uploads/${upload.code}')
+  headers.set('Docker-Upload-UUID', upload.code)
+  headers.set('Range', '0-${(upload.size - 1).max(0)}')
+}
+
+# Answers that the registry has a blob or a manifest now.
+def _tell_stored(transfer, address, kind, digest) {
+  transfer.response.headers.set(
+    'Location',
+    '${_path_of(address)}/${kind}/${digest}',
+  )
+  transfer.response.headers.set('Docker-Content-Digest', digest)
+  transfer.response.status = 201
+}
+
+# Runs `body` with the path of the file of an upload, which no other request can use
+# until then.
+def _with_file(transfer, upload, body) {
+  var taken = transfer.with_context(
+    @(context) => container_images.take(context, upload),
+  )
+
+  catch {
+    body(taken)
+  } as problem
+
+  transfer.with_context(@(context) {
+    container_images.give_back(context, upload, taken)
+  })
+
+  if problem != nil {
+    raise problem
+  }
+}
+
+# Adds the body of the request to the file of an upload.
+def _add_part(transfer, upload, taken) {
+  var config = transfer.site.config
+  var request = transfer.request
+  var range = request.header('content-range', nil)
+
+  if range != nil {
+    var found = range.match('/^(?:bytes )?(\\d{1,15})-\\d{1,15}(?:\\/.*)?$/')
+
+    if !found or found[1].to_number() != upload.size {
+      raise Refusal(
+        416,
+        'BLOB_UPLOAD_INVALID',
+        'This upload continues at ${upload.size}.',
+      )
+    }
+  }
+
+  var limit = registry.largest_file(config)
+  var stated = request.header('content-length', nil)
+
+  if limit != nil and
+      stated != nil and
+      stated.match('/^\\d{1,18}$/') and
+      upload.size + stated.to_number() > limit {
+    raise TooLarge(limit)
+  }
+
+  var hasher = upload.size == 0 ? hash.Hasher('sha256') : nil
+  var length = transfer.append(
+    taken,
+    upload.size,
+    limit,
+    hasher == nil
+        ? nil
+        : @(piece) {
+            hasher.update(piece)
+          },
+  )
+
+  transfer.with_context(@(context) {
+    container_images.advance(
+      context,
+      upload,
+      length,
+      hasher == nil ? nil : 'sha256:${hasher.digest()}',
+    )
+  })
+}
+
+# Completes an upload, if it has the digest that the client says.
+def _complete(transfer, address, upload, taken, digest) {
+  var algorithm = digest.split(':')[0]
+  var found = algorithm == 'sha256' and upload.digest != nil
+      ? upload.digest
+      : container_images.digest_of(taken, algorithm)
+
+  if found != digest {
+    transfer.with_context(@(context) {
+      container_images.cancel(context, upload)
+    })
+
+    raise Refusal(
+      400,
+      'DIGEST_INVALID',
+      "The upload has the digest ${found}, and not ${digest}. Push it again.",
+    )
+  }
+
+  _with_owner(transfer, address, @(context, owner) {
+    container_images.finish(context, owner, address.name, upload, taken, digest)
+  })
+  _tell_stored(transfer, address, 'blobs', digest)
+}
+
+/**
+ * Starts an upload. With `mount` and `from`, it uses a layer of another image
+ * instead, and with `digest`, the body is the whole layer.
+ *
+ * @param Transfer transfer
+ */
+def start(transfer) {
+  var address = _address_of(transfer, ['uploads'])
+  var request = transfer.request
+  var digest = request.query_param('digest', nil)
+  var wanted = request.query_param('mount', nil)
+  var from = request.query_param('from', nil)
+
+  if digest != nil {
+    _check_digest(digest)
+  }
+
+  if wanted != nil {
+    _check_digest(wanted)
+
+    if from != nil and
+        _with_owner(transfer, address, @(context, owner) {
+          return container_images.mount(
+            context,
+            owner,
+            address.name,
+            _image_in(from),
+            wanted,
+          )
+        }) {
+      _tell_stored(transfer, address, 'blobs', wanted)
+
+      return
+    }
+  }
+
+  var upload = _with_owner(
+    transfer,
+    address,
+    @(context, owner) => container_images.start(context, owner, address.name),
+  )
+
+  if digest != nil {
+    _with_file(transfer, upload, @(taken) {
+      _add_part(transfer, upload, taken)
+      _complete(transfer, address, upload, taken, digest)
+    })
+
+    return
+  }
+
+  _tell_progress(transfer, address, upload)
+  transfer.response.status = 202
+}
+
+/**
+ * Receives a part of a layer.
+ *
+ * @param Transfer transfer
+ */
+def receive(transfer) {
+  var address = _address_of(transfer, ['upload'])
+  var upload = _upload_for(transfer, address)
+
+  _with_file(transfer, upload, @(taken) {
+    _add_part(transfer, upload, taken)
+  })
+  _tell_progress(transfer, address, upload)
+  transfer.response.status = 202
+}
+
+/**
+ * Receives the last part of a layer, or a manifest.
+ *
+ * @param Transfer transfer
+ */
+def publish(transfer) {
+  var address = _address_of(transfer, ['upload', 'manifest'])
+
+  if address.kind == 'upload' {
+    var digest = transfer.request.query_param('digest', '')
+
+    _check_digest(digest)
+
+    var upload = _upload_for(transfer, address)
+
+    _with_file(transfer, upload, @(taken) {
+      _add_part(transfer, upload, taken)
+      _complete(transfer, address, upload, taken, digest)
+    })
+
+    return
+  }
+
+  # Checks the permission before the manifest arrives.
+  _with_owner(transfer, address, @(context, owner) {
+    registry.check_publish(context, owner, 'container', address.name)
+  })
+
+  var data = bytes(0)
+
+  # One byte more than allowed is enough to see that it's too large.
+  while data.length() <= container_files.LARGEST_MANIFEST {
+    var piece = transfer.read()
+
+    if piece.is_empty() {
+      break
+    }
+
+    data.extend(piece)
+  }
+
+  var found = _with_owner(transfer, address, @(context, owner) {
+    return container_images.publish(
+      context,
+      owner,
+      address.name,
+      address.item,
+      data,
+      transfer.request.header('content-type', nil),
+    )
+  })
+
+  _tell_stored(transfer, address, 'manifests', found.digest)
+
+  if found.subject != nil {
+    transfer.response.headers.set('OCI-Subject', found.subject)
+  }
+}
+
+/**
+ * Deletes an image, a tag, a layer that no image uses, or an upload.
+ *
+ * @param Transfer transfer
+ */
+def remove(transfer) {
+  var address = _address_of(transfer, ['manifest', 'blob', 'upload'])
+
+  if address.kind == 'upload' {
+    var upload = _upload_for(transfer, address)
+
+    transfer.with_context(@(context) {
+      container_images.cancel(context, upload)
+    })
+    transfer.response.status = 204
+
+    return
+  }
+
+  _with_owner(transfer, address, @(context, owner) {
+    if address.kind == 'blob' {
+      container_images.delete_blob(context, owner, address.name, address.item)
+    } else {
+      container_images.delete(
+        context,
+        container_images.find(context, owner, address.name),
+        address.item,
+      )
+    }
+  })
+  transfer.response.status = 202
+}

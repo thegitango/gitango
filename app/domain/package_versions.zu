@@ -18,6 +18,7 @@ import ..models { Package, PackageFile, PackageTag, PackageVersion }
 import ..storage
 import .action_files
 import .audit
+import .container_parts
 import .package_latest
 import .packages
 
@@ -156,7 +157,8 @@ def all_of(context, package) {
 }
 
 /**
- * One page of the versions of a package, newest first, with their tags.
+ * One page of the versions of a package, newest first, with their tags. The images
+ * in an index and the signatures of an image aren't listed on their own.
  *
  * @param Context context
  * @param Package package
@@ -171,6 +173,8 @@ def listed(context, package, given: dict) {
 
   if given.get('tagged', false) {
     found = found.where({ id: tags_of(context, package).values() })
+  } else if package.type == 'container' {
+    found = container_parts.listed(found, package.id)
   }
 
   var result = found
@@ -650,20 +654,35 @@ def _keep_latest(context, package) {
 
 /**
  * Deletes versions with their files and tags. The files are removed from the
- * storage after the transaction.
+ * storage after the transaction. The images in an index go with it, and so do the
+ * signatures of an image.
  *
  * @param Context context
  * @param Package package
  * @param list versions
+ * @throws Conflict if an image is a part of an index that stays
  */
 def delete(context, package, versions: list) {
   if versions.is_empty() {
     return
   }
 
-  var ids = versions.map(@(version) => version.id)
+  var is_container = package.type == 'container'
 
   db.write(context.db, @(conn) {
+    var all = versions
+
+    if is_container {
+      db.lock(conn, 'packages', package.id)
+      all = container_parts.with_parts(conn, package, versions)
+    }
+
+    var ids = all.map(@(version) => version.id)
+
+    if is_container {
+      container_parts.release(conn, ids)
+    }
+
     var keys = conn
         .find(
           'package_files',
@@ -673,7 +692,7 @@ def delete(context, package, versions: list) {
           },
         )
         .column('key')
-    var size = versions.reduce(@(total, version) => total + version.size, 0)
+    var size = all.reduce(@(total, version) => total + version.size, 0)
 
     conn.delete('package_versions', { id: ids })
     conn.update(
@@ -699,6 +718,10 @@ def delete(context, package, versions: list) {
 
     if package.type == 'npm' {
       _keep_latest(context, package)
+    }
+
+    if is_container {
+      container_parts.count(conn, package)
     }
 
     packages.refresh(conn, package)
@@ -738,22 +761,21 @@ def delete_file(context, package, version, found) {
 }
 
 /**
- * Deletes the old versions that the cleanup rules of packages allow. This runs once
- * a day. Versions that a tag points to stay.
+ * Deletes the old versions that the cleanup rules of packages allow, and the layers
+ * that no image uses anymore. This runs once a day. Versions that a tag points to
+ * stay.
  *
  * @param JobContext context
  * @param dict _payload
  */
 def clean_up(context, _payload: dict) {
   var day = 86400000
-  var found = context.db
+  for package in context.db
       .model(Package)
       .include(['owner', 'repository.owner'])
       .where_not({ cleanup: nil })
       .order('id')
-      .all()
-
-  for package in found {
+      .all() {
     var rules = package.cleanup
 
     if !is_dict(rules) {
@@ -768,11 +790,15 @@ def clean_up(context, _payload: dict) {
       tagged[id] = true
     }
 
-    var versions = context.db
-        .model(PackageVersion)
-        .where({ package_id: package.id })
-        .order(['created_at desc', 'id desc'])
-        .all()
+    var found = context.db.model(PackageVersion).where({
+      package_id: package.id,
+    })
+
+    if package.type == 'container' {
+      found = container_parts.listed(found, package.id)
+    }
+
+    var versions = found.order(['created_at desc', 'id desc']).all()
     var before = days == nil ? nil : db.now_ms() - days * day
     var kept = keep == nil ? 0 : keep.min(versions.length())
     var old = []
@@ -794,16 +820,22 @@ def clean_up(context, _payload: dict) {
       context.renew()
     }
   }
+
+  container_parts.clean_up(context)
 }
 
 /**
  * Deletes the files of all packages of an account that is about to be deleted. Its
  * packages go with the account.
  *
- * @param Connection conn
+ * @param Context context
  * @param Account account
  */
-def forget_all_of(conn, account) {
+def forget_all_of(context, account) {
+  var conn = context.db
+
+  container_parts.forget_all_of(conn, context.config, account)
+
   var ids = conn
       .find(
         'packages',

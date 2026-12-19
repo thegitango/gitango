@@ -1,0 +1,996 @@
+/**
+ * @module app.packages.container_images
+ *
+ * Publishing and reading container images.
+ *
+ * A client uploads the layers and the configuration of an image first, and then the
+ * manifest that names them, under its digest or a tag. Each manifest is a version of
+ * the package, and its digest is the number of the version.
+ */
+
+import hash
+import os
+import uuid
+
+import ..db
+import ..domain.container_parts
+import ..domain.package_versions
+import ..domain.packages
+import ..errors { BadRequest, GitangoError }
+import ..models { ContainerBlob, ContainerUpload, Package, PackageTag }
+import ..storage
+import .container_files
+import .registry
+import .registry { Refusal }
+
+# The name of the file with the manifest of a version.
+var _MANIFEST = 'manifest.json'
+
+# The labels and annotations that describe an image.
+var _DESCRIPTION = 'org.opencontainers.image.description'
+var _LICENSES = 'org.opencontainers.image.licenses'
+var _SOURCE = 'org.opencontainers.image.source'
+
+# The links of an image.
+var _LINKS = {
+  'org.opencontainers.image.url': 'Homepage',
+  'org.opencontainers.image.documentation': 'Documentation',
+}
+
+# How many labels are kept, and how long they can be.
+var _MOST_LABELS = 200
+var _LONGEST_LABEL = 2000
+
+/**
+ * The hash of a file on disk.
+ *
+ * @param string path
+ * @param string algorithm: `sha256` or `sha512`
+ * @returns string: the digest, such as `sha256:9f86d0...`
+ */
+def digest_of(path: string, algorithm: string) {
+  var hasher = hash.Hasher(algorithm)
+  var source = file(path, 'rb')
+
+  source.open()
+
+  catch {
+    while true {
+      var piece = source.read(1048576)
+
+      if piece.is_empty() {
+        break
+      }
+
+      hasher.update(piece)
+      piece.dispose()
+    }
+  } as problem
+
+  source.close()
+
+  if problem != nil {
+    raise problem
+  }
+
+  return '${algorithm}:${hasher.digest()}'
+}
+
+/**
+ * Finds an image that the current user can pull.
+ *
+ * @param Context context
+ * @param Account owner
+ * @param string name
+ * @returns Package
+ * @throws NotFound
+ * @throws SignInNeeded
+ */
+def find(context, owner, name: string) {
+  return registry.package_for(context, owner, 'container', name, 'read')
+}
+
+# A blob that images with this name can use.
+def _blob_at(conn, owner, name, digest) {
+  return conn.model(ContainerBlob).find_by({
+    owner_id: owner.id,
+    name: name.lower(),
+    digest,
+  })
+}
+
+/**
+ * Finds a layer or a configuration that the current user can pull.
+ *
+ * @param Context context
+ * @param Account owner
+ * @param string name
+ * @param string digest
+ * @returns ContainerBlob
+ * @throws Refusal
+ */
+def blob(context, owner, name: string, digest: string) {
+  find(context, owner, name)
+
+  var found = _blob_at(context.db, owner, name, digest)
+
+  if found == nil {
+    raise Refusal(404, 'BLOB_UNKNOWN', 'This layer is not here.')
+  }
+
+  return found
+}
+
+# Marks a blob as used now and reads it again. Whoever deletes unused blobs looks at
+# the time again, so a blob that's still here after this stays.
+def _used(conn, found) {
+  if found == nil {
+    return nil
+  }
+
+  conn.update('container_blobs', { used_at: db.now_ms() }, { id: found.id })
+
+  return conn.model(ContainerBlob).find_by({ id: found.id })
+}
+
+# Adds a blob to the ones that images with a name can use. `key` is where an upload
+# was stored. If the same content is stored already, that file is used instead.
+# Returns whether the file of the upload is used, or `nil` if there's no file.
+def _add_blob(conn, owner, name, digest, size, key) {
+  if _used(conn, _blob_at(conn, owner, name, digest)) != nil {
+    return false
+  }
+
+  var same = _used(
+    conn,
+    conn.model(ContainerBlob).where({ digest }).order('id desc').first(),
+  )
+
+  if same == nil and key == nil {
+    return nil
+  }
+
+  var now = db.now_ms()
+  var is_added = db.add_if_missing(conn, 'container_blobs', {
+    owner_id: owner.id,
+    name: name.lower(),
+    digest,
+    key: same == nil ? key : same.key,
+    size,
+    used_at: now,
+    created_at: now,
+  })
+
+  return is_added and same == nil
+}
+
+/**
+ * Starts an upload.
+ *
+ * @param Context context
+ * @param Account owner
+ * @param string name
+ * @returns ContainerUpload
+ * @throws SignInNeeded
+ * @throws Forbidden
+ */
+def start(context, owner, name: string) {
+  registry.check_publish(context, owner, 'container', name)
+
+  var now = db.now_ms()
+  var added = context.db.model(ContainerUpload).create({
+    code: uuid.v4(),
+    owner_id: owner.id,
+    name: name.lower(),
+    size: 0,
+    created_at: now,
+    updated_at: now,
+  })
+  var target = file(container_parts.path_for(context.config, added), 'wb')
+
+  target.write('')
+  target.close()
+
+  return added
+}
+
+/**
+ * Finds an upload that the current user can continue.
+ *
+ * @param Context context
+ * @param Account owner
+ * @param string name
+ * @param string code
+ * @returns ContainerUpload
+ * @throws Refusal
+ */
+def upload(context, owner, name: string, code: string) {
+  registry.check_publish(context, owner, 'container', name)
+
+  var found = context.db.model(ContainerUpload).find_by({
+    code,
+    owner_id: owner.id,
+    name: name.lower(),
+  })
+
+  if found == nil {
+    raise Refusal(
+      404,
+      'BLOB_UPLOAD_UNKNOWN',
+      'This upload is complete or has expired. Start a new one.',
+    )
+  }
+
+  return found
+}
+
+/**
+ * Takes the file of an upload, so that only one request at a time can write to it or
+ * store it. Give it back with `give_back()`.
+ *
+ * The file gets another name, which only one request can do. Without this, a slow
+ * request could still change a layer after its digest was checked.
+ *
+ * @param Context context
+ * @param ContainerUpload upload: gets the size and the digest of what's in the file
+ * @returns string: the path of the file
+ * @throws Refusal if another request has it, or if the upload is over
+ */
+def take(context, upload) {
+  var path = container_parts.path_for(context.config, upload)
+  var taken = '${path}-${uuid.v4()}'
+
+  catch {
+    os.rename(path, taken)
+  } as problem {
+    if file(path).exists() {
+      raise problem
+    }
+
+    raise Refusal(
+      409,
+      'BLOB_UPLOAD_INVALID',
+      'Another part of this upload is arriving.',
+    )
+  }
+
+  # Another request may have added a part since the upload was read.
+  var now = context.db.model(ContainerUpload).find_by({ id: upload.id })
+
+  if now == nil {
+    file(taken).delete()
+
+    raise Refusal(
+      404,
+      'BLOB_UPLOAD_UNKNOWN',
+      'This upload is complete or has expired. Start a new one.',
+    )
+  }
+
+  upload.size = now.size
+  upload.digest = now.digest
+
+  return taken
+}
+
+/**
+ * Gives the file of an upload back, for the next part. If the upload is over, the
+ * file is deleted.
+ *
+ * @param Context context
+ * @param ContainerUpload upload
+ * @param string taken: the path that `take()` returned
+ */
+def give_back(context, upload, taken: string) {
+  if !file(taken).exists() {
+    return
+  }
+
+  if context.db.model(ContainerUpload).where({ id: upload.id }).exists() {
+    os.rename(taken, container_parts.path_for(context.config, upload))
+  } else {
+    file(taken).delete()
+  }
+}
+
+/**
+ * Remembers that more of an upload has arrived.
+ *
+ * @param Context context
+ * @param ContainerUpload upload
+ * @param number length: of the new part, in bytes
+ * @param ?string digest: of the whole upload, if this was its first part
+ * @throws Refusal if the upload was canceled
+ */
+def advance(context, upload, length: number, digest: ?string) {
+  if length == 0 {
+    return
+  }
+
+  var size = upload.size + length
+  var changed = context.db.update(
+    'container_uploads',
+    { size, digest, updated_at: db.now_ms() },
+    { id: upload.id, size: upload.size },
+  )
+
+  if changed == 0 {
+    raise Refusal(404, 'BLOB_UPLOAD_UNKNOWN', 'This upload was canceled.')
+  }
+
+  upload.size = size
+  upload.digest = digest
+}
+
+/**
+ * Deletes an upload.
+ *
+ * @param Context context
+ * @param ContainerUpload upload
+ */
+def cancel(context, upload) {
+  container_parts.forget_upload(context.db, context.config, upload)
+}
+
+/**
+ * Finishes an upload whose digest was checked, so that images can use the blob.
+ *
+ * @param Context context
+ * @param Account owner
+ * @param string name
+ * @param ContainerUpload upload
+ * @param string taken: the path that `take()` returned
+ * @param string digest
+ */
+def finish(
+  context,
+  owner,
+  name: string,
+  upload,
+  taken: string,
+  digest: string,
+) {
+  var files = storage.open(context.config)
+  var id = uuid.v4().replace('-', '', false)
+  var key = 'containers/${id[0, 2]}/${id}'
+  var is_used = false
+
+  files.adopt(key, taken)
+
+  catch {
+    is_used = db.write(context.db, @(conn) {
+      conn.delete('container_uploads', { id: upload.id })
+
+      return _add_blob(conn, owner, name, digest, upload.size, key)
+    })
+  } as problem
+
+  if problem != nil or !is_used {
+    files.delete(key)
+  }
+
+  if problem != nil {
+    raise problem
+  }
+}
+
+/**
+ * Uses a blob of another image, so that it doesn't have to be uploaded again.
+ *
+ * @param Context context
+ * @param Account owner
+ * @param string name
+ * @param dict from: `owner` and `name` of the other image
+ * @param string digest
+ * @returns bool: `false` if the current user can't pull the other image, or if it
+ *    doesn't have the blob
+ * @throws SignInNeeded
+ * @throws Forbidden
+ */
+def mount(context, owner, name: string, from: dict, digest: string) {
+  registry.check_publish(context, owner, 'container', name)
+
+  var found = nil
+
+  catch {
+    found = blob(
+      context,
+      registry.owner_named(context, from.owner),
+      from.name,
+      digest,
+    )
+  } as problem {
+    if !instance_of(problem, GitangoError) {
+      raise problem
+    }
+
+    return false
+  }
+
+  return db.write(
+    context.db,
+    @(conn) => _add_blob(conn, owner, name, digest, found.size, nil) != nil,
+  )
+}
+
+/**
+ * Deletes a blob that no image uses.
+ *
+ * @param Context context
+ * @param Account owner
+ * @param string name
+ * @param string digest
+ * @throws Refusal
+ */
+def delete_blob(context, owner, name: string, digest: string) {
+  var found = blob(context, owner, name, digest)
+
+  registry.package_for(context, owner, 'container', name, 'admin')
+
+  var is_gone = db.write(
+    context.db,
+    @(conn) => container_parts.forget_blob(conn, found, db.now_ms() + 1),
+  )
+
+  if !is_gone {
+    raise Refusal(
+      405,
+      'UNSUPPORTED',
+      'An image uses this layer. Delete the image first.',
+    )
+  }
+}
+
+/**
+ * Finds a version by its digest or a tag.
+ *
+ * @param Context context
+ * @param Package package
+ * @param string reference
+ * @returns PackageVersion
+ * @throws Refusal
+ */
+def version(context, package, reference: string) {
+  var found = nil
+
+  if container_files.is_digest(reference) {
+    found = package_versions.find(context, package, reference)
+  } else {
+    var tag = context.db.model(PackageTag).find_by({
+      package_id: package.id,
+      name: reference,
+    })
+
+    if tag != nil {
+      found = package_versions.by_id(context, package, tag.version_id)
+    }
+  }
+
+  if found == nil {
+    raise Refusal(
+      404,
+      'MANIFEST_UNKNOWN',
+      '${package.name} has no image ${reference}.',
+    )
+  }
+
+  return found
+}
+
+/**
+ * The file with the manifest of a version.
+ *
+ * @param Context context
+ * @param PackageVersion version
+ * @returns PackageFile
+ */
+def manifest_of(context, version) {
+  return package_versions.file_named(context, version, _MANIFEST)
+}
+
+# Reads the configuration that a manifest names, or returns `nil` if it isn't here or
+# is too large to be one of an image.
+def _config_of(context, owner, name, manifest) {
+  var found = _blob_at(context.db, owner, name, manifest.config.digest)
+
+  return found == nil or found.size > container_files.LARGEST_CONFIG
+      ? nil
+      : container_files.read_config(
+          storage.open(context.config).read(found.key),
+        )
+}
+
+# The labels that are kept, without very long ones.
+def _labels_in(found) {
+  var kept = {}
+
+  for key, value in found {
+    if kept.length() < _MOST_LABELS and
+        key.length() <= 255 and
+        value.length() <= _LONGEST_LABEL {
+      kept[key] = value
+    }
+  }
+
+  return kept
+}
+
+# What the pages and lists need to know about an image. `children` are the versions
+# in an index, whose labels describe it if it has no annotations itself.
+def _metadata_of(manifest, config, children) {
+  var labels = config == nil ? {} : config.labels.clone()
+
+  if manifest.is_index {
+    for child in children {
+      for key, value in child.about('labels', {}) {
+        if !labels.contains(key) {
+          labels[key] = value
+        }
+      }
+    }
+  }
+
+  labels.extend(manifest.annotations)
+  labels = _labels_in(labels)
+
+  var found = {
+    media_type: manifest.media_type,
+    artifact_type: manifest.artifact_type,
+    labels,
+    description: labels.get(_DESCRIPTION, nil),
+    license: labels.get(_LICENSES, nil),
+    links: [],
+  }
+
+  for label, title in _LINKS {
+    var address = labels.get(label, nil)
+
+    if address != nil and address.match('/^https?:\\/\\//i') {
+      found.links.append({ label: title, url: address })
+    }
+  }
+
+  if manifest.is_index {
+    found['platforms'] = manifest.children
+        .filter(@(child) => child.platform != nil)
+        .map(@(child) => ({ platform: child.platform, digest: child.digest }))
+  } else if manifest.artifact_type == nil and config != nil {
+    for key in ['platform', 'created', 'command', 'ports', 'user'] {
+      found[key] = config[key]
+    }
+  }
+
+  return found
+}
+
+# Marks the blobs of a manifest as used, and returns their rows.
+def _blobs_for(conn, owner, name, manifest) {
+  if manifest.is_index {
+    return []
+  }
+
+  var wanted = {}
+
+  for part in [manifest.config] + manifest.layers {
+    if !part.get('is_elsewhere', false) {
+      wanted[part.digest] = part.size
+    }
+  }
+
+  var place = { owner_id: owner.id, name: name.lower(), digest: wanted.keys() }
+
+  conn.update('container_blobs', { used_at: db.now_ms() }, place)
+
+  var found = conn.model(ContainerBlob).where(place).all()
+  var sizes = {}
+
+  for each in found {
+    sizes[each.digest] = each.size
+  }
+
+  for digest, size in wanted {
+    if !sizes.contains(digest) {
+      raise Refusal(
+        400,
+        'MANIFEST_BLOB_UNKNOWN',
+        'Upload the layer ${digest} before the manifest.',
+        { digest },
+      )
+    }
+
+    if sizes[digest] != size {
+      raise Refusal(
+        400,
+        'MANIFEST_INVALID',
+        'The manifest says that ${digest} has ${size} bytes, and it has ${sizes[digest]}.',
+      )
+    }
+  }
+
+  return found
+}
+
+# The versions that an index names.
+def _children_for(context, package, manifest) {
+  return manifest.children.map(@(child) => child.digest).unique().map(
+    @(digest) {
+      var found = package_versions.find(context, package, digest)
+
+      if found == nil {
+        raise Refusal(
+          400,
+          'MANIFEST_BLOB_UNKNOWN',
+          'Push the image ${digest} before the index that names it.',
+          { digest },
+        )
+      }
+
+      return found
+    },
+  )
+}
+
+# The repository that an image says it comes from.
+def _source_of(context, manifest, config, children) {
+  var places = [manifest.annotations]
+
+  if config != nil {
+    places.append(config.labels)
+  }
+
+  for child in children {
+    places.append(child.about('labels', {}))
+  }
+
+  for labels in places {
+    var found = registry.repository_at(context, labels.get(_SOURCE, nil))
+
+    if found != nil {
+      return found
+    }
+  }
+
+  return nil
+}
+
+# Adds the version of a manifest, with what it names.
+def _add_version(conn, context, package, given) {
+  var manifest = given.manifest
+  var digest = given.digest
+  var blobs = _blobs_for(conn, package.owner, package.name, manifest)
+  var children = _children_for(context, package, manifest)
+  var version = package_versions.add(context, package, {
+    version: digest,
+    version_key: digest,
+    metadata: _metadata_of(manifest, given.config, children),
+  })
+
+  package_versions.add_file(context, version, {
+    name: _MANIFEST,
+    key: given.key,
+    sums: given.sums,
+    content_type: manifest.media_type,
+  })
+
+  for each in blobs {
+    conn.insert('container_parts', { version_id: version.id, blob_id: each.id })
+  }
+
+  for child in children {
+    conn.insert('container_parts', {
+      version_id: version.id,
+      child_id: child.id,
+    })
+  }
+
+  if manifest.subject != nil {
+    conn.insert('container_subjects', {
+      version_id: version.id,
+      package_id: package.id,
+      digest: manifest.subject,
+    })
+  }
+
+  version.size = (blobs + children).reduce(
+    @(total, each) => total + each.size,
+    given.sums.size,
+  )
+  conn.update('package_versions', { size: version.size }, { id: version.id })
+
+  return version
+}
+
+# Points a tag at a version, and announces the image. The images in an index arrive
+# first and without a tag, so only images with a tag are announced.
+def _tag(conn, context, package, name, version) {
+  var before = conn.model(PackageTag).find_by({ package_id: package.id, name })
+
+  if before != nil and before.version_id == version.id {
+    return
+  }
+
+  package_versions.tag(context, package, name, version)
+
+  var is_known = version.about('is_announced', false)
+  var metadata = version.metadata.clone()
+
+  metadata['is_announced'] = true
+  package_versions.remember(context, version, metadata)
+  conn.update('packages', { updated_at: db.now_ms() }, { id: package.id })
+  packages.announce(
+    context,
+    package,
+    version,
+    is_known ? 'updated' : 'published',
+  )
+}
+
+/**
+ * Publishes a manifest.
+ *
+ * @param Context context
+ * @param Account owner
+ * @param string name
+ * @param string reference: a tag, or the digest of the manifest
+ * @param bytes data
+ * @param ?string type: the `Content-Type` that the client sent
+ * @returns dict: the `digest` and the `subject`, the digest of the image that it's
+ *    about, or `nil`
+ * @throws Refusal
+ * @throws SignInNeeded
+ * @throws Forbidden
+ */
+def publish(
+  context,
+  owner,
+  name: string,
+  reference: string,
+  data: bytes,
+  type: ?string,
+) {
+  registry.check_publish(context, owner, 'container', name)
+
+  var manifest = nil
+
+  catch {
+    manifest = container_files.read_manifest(data, type)
+  } as problem {
+    raise instance_of(problem, BadRequest)
+        ? Refusal(400, 'MANIFEST_INVALID', problem.message)
+        : problem
+  }
+
+  var sums = package_versions.Sums()
+
+  sums.update(data)
+  sums = sums.done()
+
+  var tag = container_files.is_digest(reference) ? nil : reference
+  var algorithm = tag == nil ? reference.split(':')[0] : 'sha256'
+  var digest = '${algorithm}:${sums[algorithm]}'
+
+  if tag == nil and digest != reference {
+    raise Refusal(
+      400,
+      'DIGEST_INVALID',
+      'The manifest has the digest ${digest}, and not ${reference}.',
+    )
+  }
+
+  var config = manifest.is_index
+      ? nil
+      : _config_of(context, owner, name, manifest)
+  var path = storage.open(context.config).scratch_path()
+  var target = file(path, 'wb')
+
+  target.write(data)
+  target.close()
+
+  var key = package_versions.store(context, path)
+  var is_kept = false
+
+  catch {
+    is_kept = db.write(context.db, @(conn) {
+      var package = registry.package_to_publish(context, owner, {
+        type: 'container',
+        name,
+        repository: _source_of(context, manifest, config, []),
+      })
+
+      # One manifest at a time, so that none of its parts are deleted meanwhile.
+      db.lock(conn, 'packages', package.id)
+
+      var found = package_versions.find(context, package, digest)
+      var is_new = found == nil
+
+      if is_new {
+        found = _add_version(conn, context, package, {
+          manifest,
+          config,
+          digest,
+          key,
+          sums,
+        })
+        packages.link_on_publish(
+          context,
+          package,
+          _source_of(
+            context,
+            manifest,
+            config,
+            container_parts.children_of(conn, found),
+          ),
+        )
+      }
+
+      if tag != nil {
+        _tag(conn, context, package, tag, found)
+      }
+
+      container_parts.count(conn, package)
+      packages.refresh(conn, package)
+
+      return is_new
+    })
+  } as problem
+
+  if problem != nil or !is_kept {
+    package_versions.unstore(context, key)
+  }
+
+  if problem != nil {
+    raise problem
+  }
+
+  return { digest, subject: manifest.subject }
+}
+
+/**
+ * What a version consists of, for its page and its webhooks.
+ *
+ * @param Context context
+ * @param PackageVersion version
+ * @returns dict: `config` and `layers`, each with `digest`, `size` and `media_type`,
+ *    which are `nil` and empty for an index
+ */
+def contents_of(context, version) {
+  var found = manifest_of(context, version)
+  var manifest = container_files.read_manifest(
+    storage.open(context.config).read(found.key),
+    found.content_type,
+  )
+
+  return { config: manifest.config, layers: manifest.layers }
+}
+
+/**
+ * Deletes a tag, or a version with what belongs to it.
+ *
+ * @param Context context
+ * @param Package package
+ * @param string reference: a tag or a digest
+ * @throws Refusal
+ * @throws Forbidden
+ * @throws Conflict if the image is a part of another one
+ */
+def delete(context, package, reference: string) {
+  var found = version(context, package, reference)
+
+  if container_files.is_digest(reference) {
+    packages.check(context, package, 'admin')
+    package_versions.delete(context, package, [found])
+
+    return
+  }
+
+  packages.check(context, package, 'write')
+  db.write(context.db, @(conn) {
+    package_versions.untag(context, package, reference)
+    container_parts.count(conn, package)
+    packages.refresh(conn, package)
+  })
+}
+
+/**
+ * Counts a pull. A client that pulls an image for one of several platforms asks for
+ * the index first, so the images in it don't count.
+ *
+ * @param Context context
+ * @param PackageVersion version
+ * @param PackageFile found
+ */
+def count_pull(context, version, found) {
+  if container_parts.index_of(context.db, version) == nil {
+    package_versions.count_download(context, found)
+  }
+}
+
+# One page of sorted names: the ones after `last`, and whether there are more.
+def _page_of(names, most, last) {
+  var sorted = names.sort()
+
+  if last != nil {
+    sorted = sorted.filter(@(name) => name.compare(last) > 0)
+  }
+
+  return most == nil or sorted.length() <= most
+      ? { names: sorted, has_more: false }
+      : { names: sorted[0, most], has_more: true }
+}
+
+/**
+ * The tags of an image.
+ *
+ * @param Context context
+ * @param Package package
+ * @param ?number most
+ * @param ?string last: the last tag of the page before
+ * @returns dict: the `names`, sorted, and `has_more`
+ */
+def tags_of(context, package, most: ?number, last: ?string) {
+  return _page_of(package_versions.tags_of(context, package).keys(), most, last)
+}
+
+/**
+ * The names of all images that the current user can pull.
+ *
+ * @param Context context
+ * @param ?number most
+ * @param ?string last: the last name of the page before
+ * @returns dict: the `names`, such as `ada/engine`, sorted, and `has_more`
+ */
+def catalog(context, most: ?number, last: ?string) {
+  var seen = packages.visible(context)
+
+  return _page_of(
+    context.db
+        .model(Package)
+        .include('owner')
+        .where({ type: 'container' })
+        .where(seen[0], seen[1])
+        .all()
+        .map(@(package) => '${package.owner.name.lower()}/${package.name}'),
+    most,
+    last,
+  )
+}
+
+/**
+ * The manifests that are about an image, such as its signatures.
+ *
+ * @param Context context
+ * @param Package package
+ * @param string digest: of the image, which doesn't have to exist
+ * @param ?string type: the only type of artifact to return
+ * @returns dict: an index
+ */
+def referrers(context, package, digest: string, type: ?string) {
+  var found = container_parts.artifacts_about(context.db, package.id, digest)
+  var files = package_versions.files_of(context, found)
+  var manifests = []
+
+  for each in found {
+    var kind = each.about('artifact_type', nil)
+
+    if type == nil or type == kind {
+      var shown = {
+        mediaType: each.about('media_type', nil),
+        digest: each.version,
+        size: files[each.id][0].size,
+        annotations: each.about('labels', {}),
+      }
+
+      if kind != nil {
+        shown['artifactType'] = kind
+      }
+
+      manifests.append(shown)
+    }
+  }
+
+  return {
+    schemaVersion: 2,
+    mediaType: container_files.INDEX_TYPES[0],
+    manifests,
+  }
+}

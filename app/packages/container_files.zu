@@ -1,0 +1,344 @@
+/**
+ * @module app.packages.container_files
+ *
+ * What the addresses of container registries mean, and what manifests and the
+ * configurations of images say.
+ *
+ * A manifest lists the layers of an image and its configuration, by their digests. An
+ * index is a manifest that lists the images for several platforms. Signatures and
+ * other artifacts are manifests too, and their `subject` is the image that they're
+ * about.
+ */
+
+import json
+
+import ..errors { BadRequest }
+
+/**
+ * The largest manifest, in bytes.
+ *
+ * @type number
+ */
+var LARGEST_MANIFEST = 4194304
+
+/**
+ * The largest configuration of an image that's read, in bytes.
+ *
+ * @type number
+ */
+var LARGEST_CONFIG = 8388608
+
+/**
+ * The media types of an image, newest first.
+ *
+ * @type list
+ */
+var IMAGE_TYPES = [
+  'application/vnd.oci.image.manifest.v1+json',
+  'application/vnd.docker.distribution.manifest.v2+json',
+]
+
+/**
+ * The media types of an index of images for several platforms, newest first.
+ *
+ * @type list
+ */
+var INDEX_TYPES = [
+  'application/vnd.oci.image.index.v1+json',
+  'application/vnd.docker.distribution.manifest.list.v2+json',
+]
+
+# Layers that registries don't have, because their license doesn't allow it.
+var _ELSEWHERE = '/foreign|nondistributable/'
+
+var _DIGEST = '/^(?:sha256:[a-f0-9]{64}|sha512:[a-f0-9]{128})\\z/'
+var _TAG = '/^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}\\z/'
+
+# The most layers or platforms in a manifest.
+var _MOST_PARTS = 1000
+
+/**
+ * If a text is a digest that the registry can check, with SHA-256 or SHA-512.
+ *
+ * @param any text
+ * @returns bool
+ */
+def is_digest(text) {
+  return is_string(text) and !!text.match(_DIGEST)
+}
+
+/**
+ * If a text can be a tag.
+ *
+ * @param string text
+ * @returns bool
+ */
+def is_tag(text: string) {
+  return !!text.match(_TAG)
+}
+
+/**
+ * Reads the address of a request, without `/v2/`.
+ *
+ * @param string path
+ * @returns ?dict: `nil` if there's nothing at this address. `kind` is `manifest`,
+ *    `blob`, `uploads`, `upload`, `tags` or `referrers`, `name` is the whole name,
+ *    such as `ada/engine`, and `item` is the tag, the digest or the code of the
+ *    upload
+ */
+def read_address(path: string) {
+  for kind, pattern in {
+    manifest: '/^(.+)\\/manifests\\/([^\\/]+)\\z/',
+    upload: '/^(.+)\\/blobs\\/uploads\\/([^\\/]+)\\z/',
+    uploads: '/^(.+)\\/blobs\\/uploads\\/?\\z/',
+    blob: '/^(.+)\\/blobs\\/([^\\/]+)\\z/',
+    tags: '/^(.+)\\/tags\\/list\\z/',
+    referrers: '/^(.+)\\/referrers\\/([^\\/]+)\\z/',
+  } {
+    var found = path.match(pattern)
+
+    if found {
+      return { kind, name: found[1], item: found.get(2, nil) }
+    }
+  }
+
+  return nil
+}
+
+# A list or dictionary in a value, or an empty one.
+def _list_in(value, name) {
+  var found = is_dict(value) ? value.get(name, nil) : nil
+
+  return is_list(found) ? found : []
+}
+
+def _dict_in(value, name) {
+  var found = is_dict(value) ? value.get(name, nil) : nil
+
+  return is_dict(found) ? found : {}
+}
+
+def _text_in(value, name) {
+  var found = is_dict(value) ? value.get(name, nil) : nil
+
+  return is_string(found) and !found.is_empty() ? found : nil
+}
+
+# The texts in a dictionary, such as annotations and labels.
+def _texts_in(value, name) {
+  var found = {}
+
+  for key, each in _dict_in(value, name) {
+    if is_string(each) {
+      found[key] = each
+    }
+  }
+
+  return found
+}
+
+# What a manifest says about something that it names.
+def _described(value, what) {
+  var digest = is_dict(value) ? value.get('digest', nil) : nil
+  var size = is_dict(value) ? value.get('size', nil) : nil
+  var type = _text_in(value, 'mediaType')
+
+  if !is_digest(digest) or
+      !is_number(size) or
+      size < 0 or
+      size != size.floor() or
+      type == nil {
+    raise BadRequest(
+      "The manifest doesn't give a media type, a digest and a size for ${what}.",
+    )
+  }
+
+  return {
+    digest,
+    size,
+    media_type: type,
+    annotations: _texts_in(value, 'annotations'),
+  }
+}
+
+# The platform of an image in an index, such as `linux/arm64/v8`, or `nil`.
+def _platform_of(value) {
+  var platform = _dict_in(value, 'platform')
+  var parts = [
+    _text_in(platform, 'os'),
+    _text_in(platform, 'architecture'),
+    _text_in(platform, 'variant'),
+  ].compact()
+
+  # Attestations are in the index as images for an unknown platform.
+  return parts.is_empty() or parts[0] == 'unknown' ? nil : '/'.join(parts)
+}
+
+/**
+ * Reads a manifest.
+ *
+ * @param bytes data
+ * @param ?string type: the `Content-Type` that the client sent
+ * @returns dict: `media_type`, `is_index`, `artifact_type`, `config`, `layers` and
+ *    `children`, each with `digest`, `size`, `media_type` and `annotations`, and
+ *    `subject`, a digest. Layers have `is_elsewhere` if registries don't have them,
+ *    and children have a `platform`
+ * @throws BadRequest
+ */
+def read_manifest(data: bytes, type: ?string) {
+  if data.length() > LARGEST_MANIFEST {
+    raise BadRequest('This manifest is larger than 4 MB.')
+  }
+
+  var manifest = nil
+
+  catch {
+    manifest = json.decode(data.to_string())
+  } as _broken {
+    raise BadRequest("This manifest isn't valid JSON.")
+  }
+
+  if !is_dict(manifest) or manifest.get('schemaVersion', nil) != 2 {
+    raise BadRequest(
+      'This manifest has an old format. Push the image with a newer version of Docker.',
+    )
+  }
+
+  var sent = type == nil ? nil : type.replace('/;.*\\z/s', '').trim().lower()
+  var stated = _text_in(manifest, 'mediaType')
+  var is_index = manifest.contains('manifests')
+
+  if sent == 'application/json' or sent == 'application/octet-stream' {
+    sent = nil
+  }
+
+  if sent != nil and stated != nil and sent != stated {
+    raise BadRequest(
+      "The manifest says that it's ${stated}, and the request says ${sent}.",
+    )
+  }
+
+  var media_type = stated != nil
+      ? stated
+      : sent != nil and !sent.is_empty()
+      ? sent
+      : (is_index ? INDEX_TYPES : IMAGE_TYPES)[0]
+
+  if !(is_index ? INDEX_TYPES : IMAGE_TYPES).contains(media_type) {
+    raise BadRequest("Manifests of the type ${media_type} aren't supported.")
+  }
+
+  # A manifest that could be read as both isn't one that clients agree about.
+  if is_index and (manifest.contains('layers') or manifest.contains('config')) {
+    raise BadRequest('A manifest has either layers or a list of manifests.')
+  }
+
+  var found = {
+    media_type,
+    is_index,
+    artifact_type: _text_in(manifest, 'artifactType'),
+    annotations: _texts_in(manifest, 'annotations'),
+    config: nil,
+    layers: [],
+    children: [],
+    subject: nil,
+  }
+
+  if manifest.get('subject', nil) != nil {
+    found.subject = _described(manifest.subject, 'the subject').digest
+  }
+
+  if is_index {
+    for value in _list_in(manifest, 'manifests') {
+      var child = _described(value, 'each image')
+
+      child['platform'] = _platform_of(value)
+      found.children.append(child)
+    }
+  } else {
+    found.config = _described(manifest.get('config', nil), 'the configuration')
+
+    for value in _list_in(manifest, 'layers') {
+      var layer = _described(value, 'each layer')
+
+      layer['is_elsewhere'] = !!layer.media_type.match(_ELSEWHERE)
+      found.layers.append(layer)
+    }
+
+    if found.artifact_type == nil and
+        !found.config.media_type.match('/\\.image\\.(?:v1|config)/') {
+      found.artifact_type = found.config.media_type
+    }
+  }
+
+  if found.layers.length() > _MOST_PARTS or
+      found.children.length() > _MOST_PARTS {
+    raise BadRequest('A manifest can name up to ${_MOST_PARTS} parts.')
+  }
+
+  return found
+}
+
+/**
+ * Reads the configuration of an image.
+ *
+ * @param bytes data
+ * @returns dict: `platform`, such as `linux/amd64`, `created`, `labels`, `command`,
+ *    `ports` and `user`, which are `nil` or empty if it doesn't say
+ */
+def read_config(data: bytes) {
+  var config = nil
+
+  # The configurations of artifacts can be anything.
+  catch {
+    config = json.decode(data.to_string())
+  } as _other
+
+  var about = _dict_in(config, 'config')
+  var parts = [
+    _text_in(config, 'os'),
+    _text_in(config, 'architecture'),
+    _text_in(config, 'variant'),
+  ].compact()
+  var words = (_list_in(about, 'Entrypoint') + _list_in(about, 'Cmd')).filter(
+    @(word) => is_string(word),
+  )
+
+  return {
+    platform: parts.length() < 2 or parts[0] == 'unknown'
+        ? nil
+        : '/'.join(parts),
+    created: _text_in(config, 'created'),
+    labels: _texts_in(about, 'Labels'),
+    command: words.is_empty() ? nil : ' '.join(words),
+    ports: _dict_in(about, 'ExposedPorts').keys(),
+    user: _text_in(about, 'User'),
+  }
+}
+
+# Words in the types of artifacts, and what people call these artifacts.
+var _KINDS = [
+  ['/sbom|spdx|cyclonedx/', 'Bill of materials'],
+  ['/attestation|in-toto|provenance/', 'Attestation'],
+  ['/cosign|sigstore|signature|notary/', 'Signature'],
+]
+
+/**
+ * What people call an artifact about an image.
+ *
+ * @param ?string type: its media type
+ * @returns string: the type itself if it isn't a common one
+ */
+def kind_of(type: ?string) {
+  if type == nil {
+    return 'Image'
+  }
+
+  for each in _KINDS {
+    if type.match(each[0]) {
+      return each[1]
+    }
+  }
+
+  return type
+}

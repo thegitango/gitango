@@ -298,6 +298,80 @@ of that repository, the package is linked to it and has its access:
 </scm>
 ```
 
+## Container images
+
+Push Docker and OCI images to the registry of this server. The name of an image starts
+with the address of the server and the owner, such as `git.example.com/ada/engine`.
+Podman, Buildah and Helm use the same addresses.
+
+Sign in with your username, and an access token as the password:
+
+```shell
+docker login git.example.com
+```
+
+Then tag an image and push it:
+
+```shell
+docker build --tag git.example.com/ada/engine:v1.4.0 .
+docker push git.example.com/ada/engine:v1.4.0
+```
+
+Others pull it by its tag, or by its digest to always get the same image:
+
+```shell
+docker pull git.example.com/ada/engine:v1.4.0
+```
+
+Names of images are lowercase, also when the name of the owner isn't. A new image is
+private until you change its visibility.
+
+Every image you push is a version of the package, named by its digest. A tag moves to
+the image that was pushed with it last. Images that lose their only tag stay, and you can
+[delete them automatically](#delete-old-versions).
+
+### Images for several platforms
+
+Build and push an image for several platforms at once:
+
+```shell
+docker buildx build --platform linux/amd64,linux/arm64 \
+  --tag git.example.com/ada/engine:v1.4.0 --push .
+```
+
+The package lists it as one version, and its page shows the image for each platform.
+They are deleted together.
+
+### Signatures
+
+Signatures and other files that belong to an image, such as the ones of `cosign` and
+`oras attach`, are listed on the page of the image and are deleted with it.
+
+### Link an image to its repository
+
+Add this label to your `Dockerfile` to link the image to a repository on this server:
+
+```dockerfile
+LABEL org.opencontainers.image.source="https://git.example.com/ada/engine"
+```
+
+The repository needs the same owner as the image, and you need write access to it. The
+image then has the access of the repository, and its page shows the README. The labels
+`org.opencontainers.image.description` and `org.opencontainers.image.licenses` are
+shown too.
+
+### Servers without HTTPS
+
+Docker only uses registries with HTTPS, except on `localhost`. For a server without it, add
+its address to `/etc/docker/daemon.json` on every machine that pulls images, and restart
+Docker:
+
+```json
+{
+  "insecure-registries": ["git.example.com:3000"]
+}
+```
+
 ## Yank a version
 
 If a version of a Python or Zuri package is broken, yank it: open the version and select
@@ -398,6 +472,24 @@ The `server-id` is the `id` of the registry in your `pom.xml`:
           MAVEN_PASSWORD: ${{ secrets.TANGO_TOKEN }}
 ```
 
+A job pushes a container image with the actions of Docker. The runner has to
+[let jobs use Docker](runners.md#use-docker-in-jobs):
+
+```yaml
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: git.example.com
+          username: ${{ tango.actor }}
+          password: ${{ secrets.TANGO_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: git.example.com/ada/engine:${{ tango.ref_name }}
+```
+
 What a job publishes starts no other workflows.
 
 ## Link a package to a repository
@@ -422,11 +514,15 @@ Open a version and select **Delete version**. The last version can't be deleted 
 its own: delete the package instead, under **Settings > Danger zone**. When a package
 is deleted, its name is free again.
 
+Container images share their layers. Gitango frees the space of a layer a day after the
+last image that uses it is deleted.
+
 ## Webhooks and workflows
 
 When a version is published or gets new files or tags, Gitango sends the
 `registry_package` [event](webhooks.md#events) to the webhooks of the linked
-repository, and to those of the organization that owns the package. Workflows of the
+repository, and to those of the organization that owns the package. Container images are
+only announced when they have a tag. Workflows of the
 linked repository can start on it:
 
 ```yaml
