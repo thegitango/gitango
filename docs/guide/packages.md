@@ -93,6 +93,44 @@ Names of packages and versions have letters, digits, `.`, `_` and `-`, and start
 with a letter or a digit. Versions can also have `+` and `~`. Names of files can
 have `@` and `=` as well.
 
+## Zuri packages
+
+The registry for Zuri is at `https://git.example.com/packages/zuri`, and all of Zuri's
+commands for registries work with it. Names of Zuri packages are the same for the whole
+server, so a name belongs to the first package that takes it.
+
+Sign in with an access token. Accounts and tokens are made on the website, so
+`zuri account create` and signing in with a password don't work:
+
+```sh
+echo "$TOKEN" | zuri account login --token-stdin --registry https://git.example.com/packages/zuri
+zuri publish --registry https://git.example.com/packages/zuri
+```
+
+`zuri account logout` deletes the token, and `zuri account tokens` lists your tokens if
+the token has the permission `account:read`. In scripts, set `ZURI_TOKEN` instead of
+signing in.
+
+A new package belongs to the owner of the repository in the `repository` of its
+`project.toml`, if that repository is on this server, you can write to it, and you can
+create packages for its owner. The package is then linked to it. Otherwise the package
+is yours, and private until you change its visibility. Installing a private package
+needs a token with `package:read`.
+
+`zuri owner list` shows the people who can publish a package. Teams aren't listed.
+`zuri owner add` gives a person the role Write, and `zuri owner remove` takes their role
+away. For a package with the access of its
+repository, give people write access to the repository instead. `zuri yank` needs the
+role Write.
+
+Dependencies of a package have to be published on this server too, or name the
+registry they come from. An archive can be up to 64 MB, or less if your administrator
+set a lower limit for files.
+
+Every server has the package `tango`, for [writing actions](write-an-action.md). It
+comes with Gitango, so nobody can publish it, and each update of Gitango adds its new
+version.
+
 ## Publish from a workflow
 
 Jobs publish with their own token, `${{ secrets.TANGO_TOKEN }}`. Give the job the
@@ -124,6 +162,17 @@ A job can publish packages for the owner of its repository, and the packages it
 creates are linked to that repository. With `packages: write`, it can also delete
 versions of the packages that are linked to its repository, which tools that clean up
 old versions need.
+
+A job publishes a Zuri package the same way, with the token in `ZURI_TOKEN`:
+
+```yaml
+    steps:
+      - uses: actions/checkout@v4
+      - uses: gitango/setup-zuri@v1
+      - run: zuri publish --registry "$TANGO_SERVER_URL/packages/zuri"
+        env:
+          ZURI_TOKEN: ${{ secrets.TANGO_TOKEN }}
+```
 
 What a job publishes starts no other workflows.
 

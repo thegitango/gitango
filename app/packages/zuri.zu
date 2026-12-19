@@ -1,0 +1,586 @@
+/**
+ * @module app.packages.zuri
+ *
+ * The registry that Zuri's commands use, at `/packages/zuri`. It speaks version 1
+ * of Zuri's registry protocol, so `zuri publish`, `zuri install`, `zuri search` and
+ * the others work with it:
+ *
+ * ```sh
+ * echo $TOKEN | zuri account login --token-stdin --registry https://git.example.com/packages/zuri
+ * zuri publish --registry https://git.example.com/packages/zuri
+ * ```
+ *
+ * Every answer is JSON, except an archive. A refusal is
+ * `{ "error": { "code", "message" } }`, with a code that Zuri's commands read.
+ */
+
+import hash
+import http.errors { ProtocolError, TooLargeError }
+import http.multipart
+import json
+import os
+
+import ..domain.packages
+import ..errors { BadRequest, GitangoError, SignInNeeded, TooLarge, TooMany }
+import ..storage
+import ..words { read_number }
+import .registry
+import .zuri_packages
+import .zuri_packages { Refusal }
+
+# The version of the protocol.
+var _API = 1
+
+# The largest JSON body, in bytes.
+var _LARGEST_BODY = 65536
+
+# Room for the metadata and the boundaries around an archive, in bytes.
+var _FORM_ROOM = 1048576
+
+/**
+ * @param HttpServer server
+ * @param Site site
+ */
+def register(server, site) {
+  var at = '/packages/zuri/api/v1'
+
+  for route in [
+    ['GET', '/config', config],
+    ['GET', '/index/:name', index],
+    ['GET', '/packages/:name', package],
+    ['GET', '/packages/:name/:version/archive', archive],
+    ['GET', '/search', search],
+    ['PUT', '/packages', publish],
+    ['POST', '/packages/:name/:version/yank', yank],
+    ['DELETE', '/packages/:name/:version/yank', restore],
+    ['GET', '/packages/:name/owners', owners],
+    ['PUT', '/packages/:name/owners', add_owner],
+    ['DELETE', '/packages/:name/owners/:username', remove_owner],
+    ['POST', '/accounts', create_account],
+    ['POST', '/tokens', create_token],
+    ['GET', '/tokens', tokens],
+    ['DELETE', '/tokens/:id', revoke],
+    ['GET', '/me', me],
+  ] {
+    server.transfer(route[0], at + route[1], site.transfer(_handler(route[2])))
+  }
+}
+
+# Answers refusals in the shape of the protocol. In a separate function because
+# closures in a loop share the loop variable.
+def _handler(action) {
+  return @(transfer) {
+    catch {
+      if !transfer.site.config.get('packages.enabled') {
+        raise Refusal(
+          404,
+          'not_found',
+          'Packages are turned off on this server.',
+        )
+      }
+
+      action(transfer)
+    } as problem
+
+    if problem != nil {
+      _refuse(transfer, problem)
+    }
+  }
+}
+
+def _refuse(transfer, problem) {
+  if !instance_of(problem, GitangoError) {
+    raise problem
+  }
+
+  var response = transfer.response
+  var status = problem.status == nil ? 500 : problem.status
+  var found = { code: _code_of(problem, status), message: problem.message }
+
+  if instance_of(problem, Refusal) and problem.details != nil {
+    for name, value in problem.details {
+      found[name] = value
+    }
+  }
+
+  if status == 401 {
+    response.headers.set('WWW-Authenticate', 'Bearer realm="Gitango"')
+  }
+
+  if instance_of(problem, TooMany) {
+    response.headers.set('Retry-After', problem.retry_after.to_string())
+  }
+
+  response.json({ error: found }, status)
+}
+
+# The codes that Zuri uses for the errors of Gitango that mean the same.
+def _code_of(problem, status) {
+  if instance_of(problem, Refusal) {
+    return problem.code
+  }
+
+  using status {
+    when 401 {
+      return 'unauthenticated'
+    }
+
+    when 413 {
+      return 'too_large'
+    }
+  }
+
+  return problem.code
+}
+
+# Runs `body` with a context for the user who sent the request.
+def _as_sender(transfer, body) {
+  return transfer.with_context(@(context) {
+    registry.recognize(transfer, context, nil)
+
+    return body(context)
+  })
+}
+
+# Reads a small JSON object from the body.
+def _json_body(transfer) {
+  var text = bytes(0)
+
+  while true {
+    var piece = transfer.read()
+
+    if piece.length() == 0 {
+      break
+    }
+
+    text.extend(piece)
+    piece.dispose()
+
+    if text.length() > _LARGEST_BODY {
+      raise BadRequest('The body is too large.')
+    }
+  }
+
+  var found = nil
+
+  catch {
+    found = json.decode(text.to_string())
+  } as _broken {
+    found = nil
+  }
+
+  if !is_dict(found) {
+    raise Refusal(400, 'bad_request', 'The body must be a JSON object.')
+  }
+
+  return found
+}
+
+# A positive whole number from the query, or `otherwise`.
+def _number(transfer, name: string, otherwise: number) {
+  var found = read_number(transfer.request.query_param(name, nil), otherwise)
+
+  return found < 1 ? otherwise : found
+}
+
+/**
+ * What the registry is and accepts.
+ *
+ * @param Transfer transfer
+ */
+def config(transfer) {
+  var settings = transfer.site.config
+
+  transfer.response.json({
+    api: _API,
+    name: settings.get('name'),
+    public_url: zuri_packages.address(settings),
+    max_archive_size: zuri_packages.largest_archive(settings),
+    signup: 'closed',
+    read_only: false,
+  })
+}
+
+/**
+ * Every version of a package, which `zuri install` reads. The answer has an `ETag`,
+ * so asking again costs little when nothing changed.
+ *
+ * @param Transfer transfer
+ */
+def index(transfer) {
+  var request = transfer.request
+  var found = _as_sender(transfer, @(context) {
+    var package = zuri_packages.find(context, request.param('name'), 'read')
+
+    return {
+      body: json.encode(zuri_packages.index_of(context, package)),
+      is_public: package.current_visibility() == 'public',
+    }
+  })
+  var response = transfer.response
+  var tag = '"' + hash.sha256(found.body)[0, 32] + '"'
+
+  response.headers.set('ETag', tag)
+  response.headers.set(
+    'Cache-Control',
+    found.is_public ? 'no-cache' : 'private, no-cache',
+  )
+
+  if request.header('if-none-match', nil) == tag {
+    response.status = 304
+
+    return
+  }
+
+  response.headers.set('Content-Type', 'application/json')
+  response.write(found.body)
+}
+
+/**
+ * A package as `zuri info` shows it. With `readme=1`, it includes the README of the
+ * latest version.
+ *
+ * @param Transfer transfer
+ */
+def package(transfer) {
+  var request = transfer.request
+
+  transfer.response.json(
+    _as_sender(transfer, @(context) {
+      var package = zuri_packages.find(context, request.param('name'), 'read')
+
+      return zuri_packages.about(
+        context,
+        package,
+        request.query_param('readme', nil) == '1',
+      )
+    }),
+  )
+}
+
+/**
+ * The archive of a version.
+ *
+ * @param Transfer transfer
+ */
+def archive(transfer) {
+  var request = transfer.request
+  var found = _as_sender(transfer, @(context) {
+    var package = zuri_packages.find(context, request.param('name'), 'read')
+    var stored = zuri_packages.archive_of(
+      context,
+      package,
+      request.param('version'),
+    )
+
+    stored.is_public = package.current_visibility() == 'public'
+
+    return stored
+  })
+  var headers = transfer.response.headers
+
+  headers.set('X-Checksum', found.checksum)
+
+  # A published version never changes.
+  headers.set(
+    'Cache-Control',
+    '${found.is_public ? "public" : "private"}, max-age=31536000, immutable',
+  )
+  headers.set('Content-Type', 'application/gzip')
+  transfer.send_file(found.path)
+}
+
+/**
+ * Packages whose names or descriptions have all the words of `q`.
+ *
+ * @param Transfer transfer
+ */
+def search(transfer) {
+  var request = transfer.request
+  var sort = request.query_param('sort', 'relevance')
+
+  if !['relevance', 'downloads', 'updated', 'name'].contains(sort) {
+    raise Refusal(
+      400,
+      'bad_sort',
+      'Sort by relevance, downloads, updated or name.',
+    )
+  }
+
+  var given = {
+    query: request.query_param('q', ''),
+    sort,
+    page: _number(transfer, 'page', 1).min(zuri_packages.LAST_PAGE),
+    per_page: _number(
+      transfer,
+      'per_page',
+      zuri_packages.PER_PAGE,
+    ).min(zuri_packages.MOST_PER_PAGE),
+  }
+
+  transfer.response.json(
+    _as_sender(transfer, @(context) {
+      return zuri_packages.search(context, given)
+    }),
+  )
+}
+
+/**
+ * Publishes a version. The body is a form with the archive in `archive` and its
+ * name, version and checksum in `metadata`, as JSON.
+ *
+ * @param Transfer transfer
+ */
+def publish(transfer) {
+  var request = transfer.request
+  var settings = transfer.site.config
+  var boundary = multipart.boundary_of(request.header('content-type', ''))
+
+  if boundary == nil {
+    raise Refusal(
+      400,
+      'bad_request',
+      'Send the archive as archive and its details as metadata, in a multipart form.',
+    )
+  }
+
+  # Checks the permission before the upload, because that can take a while.
+  _as_sender(transfer, @(context) {
+    packages.check_publisher(context)
+  })
+
+  var largest = zuri_packages.largest_archive(settings)
+  var stated = request.header('content-length', nil)
+
+  if stated != nil and
+      stated.match('/^\\d{1,18}$/') and
+      stated.to_number() > largest + _FORM_ROOM {
+    raise TooLarge(largest)
+  }
+
+  var form = nil
+
+  catch {
+    form = multipart.read(transfer, boundary, {
+      max_parts: 10,
+      max_file_size: largest,
+      max_field_size: _LARGEST_BODY,
+      folder: os.dir_name(storage.open(settings).scratch_path()),
+    })
+  } as problem {
+    if instance_of(problem, TooLargeError) {
+      raise TooLarge(largest)
+    }
+
+    if instance_of(problem, ProtocolError) {
+      raise BadRequest("We couldn't read this form.")
+    }
+
+    raise problem
+  }
+
+  catch {
+    var upload = form.file('archive')
+    var sent = form.field('metadata', nil)
+
+    if upload == nil or upload.path == nil or sent == nil {
+      raise Refusal(
+        400,
+        'bad_request',
+        'Send the archive as archive and its details as metadata.',
+      )
+    }
+
+    var metadata = nil
+
+    catch {
+      metadata = json.decode(sent)
+    } as _broken {
+      metadata = nil
+    }
+
+    if !is_dict(metadata) {
+      raise Refusal(400, 'bad_request', 'The metadata must be a JSON object.')
+    }
+
+    var published = _as_sender(transfer, @(context) {
+      return zuri_packages.publish(context, upload.path, metadata)
+    })
+
+    transfer.response.json(published, 201)
+  } as problem
+
+  form.discard()
+
+  if problem != nil {
+    raise problem
+  }
+}
+
+def _yank(transfer, is_yanked: bool) {
+  var request = transfer.request
+
+  transfer.response.json(
+    _as_sender(transfer, @(context) {
+      return zuri_packages.yank(
+        context,
+        request.param('name'),
+        request.param('version'),
+        is_yanked,
+      )
+    }),
+  )
+}
+
+/**
+ * Yanks a version, so that ranges don't choose it.
+ *
+ * @param Transfer transfer
+ */
+def yank(transfer) {
+  _yank(transfer, true)
+}
+
+/**
+ * Restores a yanked version.
+ *
+ * @param Transfer transfer
+ */
+def restore(transfer) {
+  _yank(transfer, false)
+}
+
+/**
+ * The people who can publish a package.
+ *
+ * @param Transfer transfer
+ */
+def owners(transfer) {
+  var request = transfer.request
+
+  transfer.response.json({
+    owners: _as_sender(transfer, @(context) {
+      var package = zuri_packages.find(context, request.param('name'), 'read')
+
+      return zuri_packages.owners(context, package)
+    }),
+  })
+}
+
+/**
+ * Lets a person publish a package. The body has their name in `username`.
+ *
+ * @param Transfer transfer
+ */
+def add_owner(transfer) {
+  var request = transfer.request
+  var body = _json_body(transfer)
+  var name = body.get('username', '').to_string()
+
+  transfer.response.json({
+    owners: _as_sender(transfer, @(context) {
+      var package = zuri_packages.find(context, request.param('name'), 'read')
+
+      return zuri_packages.add_owner(context, package, name)
+    }),
+  })
+}
+
+/**
+ * Takes away a person's role in a package.
+ *
+ * @param Transfer transfer
+ */
+def remove_owner(transfer) {
+  var request = transfer.request
+
+  transfer.response.json({
+    owners: _as_sender(transfer, @(context) {
+      var package = zuri_packages.find(context, request.param('name'), 'read')
+
+      return zuri_packages.remove_owner(
+        context,
+        package,
+        request.param('username'),
+      )
+    }),
+  })
+}
+
+/**
+ * Accounts are made on the website, so this only says where.
+ *
+ * @param Transfer transfer
+ */
+def create_account(transfer) {
+  raise Refusal(
+    403,
+    'signup_closed',
+    'Accounts are made on the website at ${transfer.site.config.url("/")}. Then create ' +
+        'an access token and sign in with zuri account login --token-stdin.',
+  )
+}
+
+/**
+ * Tokens are made on the website, so this only says where. Signing in with a
+ * password is refused the same way.
+ *
+ * @param Transfer transfer
+ */
+def create_token(transfer) {
+  var body = _json_body(transfer)
+  var page = transfer.site.config.url('/settings/tokens')
+
+  raise Refusal(
+    403,
+    'tokens_on_website',
+    body.contains('password')
+        ? "Passwords don't work with this registry. Create an access token with the " +
+              'permission package:write at ${page}, and sign in with zuri account login ' +
+              '--token-stdin.'
+        : 'Access tokens are made on the website at ${page}.',
+  )
+}
+
+/**
+ * The access tokens of the person whose token sent the request.
+ *
+ * @param Transfer transfer
+ */
+def tokens(transfer) {
+  transfer.response.json({
+    tokens: _as_sender(transfer, @(context) => zuri_packages.tokens(context)),
+  })
+}
+
+/**
+ * Deletes an access token. `current` is the token that sent the request.
+ *
+ * @param Transfer transfer
+ */
+def revoke(transfer) {
+  var id = transfer.request.param('id')
+
+  transfer.response.json({
+    revoked: _as_sender(transfer, @(context) {
+      return zuri_packages.revoke(context, id)
+    }),
+  })
+}
+
+/**
+ * The person whose token sent the request.
+ *
+ * @param Transfer transfer
+ */
+def me(transfer) {
+  transfer.response.json(
+    _as_sender(transfer, @(context) {
+      if context.actor == nil and context.job == nil {
+        raise SignInNeeded('Sign in with an access token.')
+      }
+
+      return zuri_packages.me(context)
+    }),
+  )
+}

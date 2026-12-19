@@ -1,0 +1,819 @@
+import http
+import json
+import os
+import test { * }
+import uuid
+import zuri.package.archive
+import zuri.package.manifest { load_manifest }
+
+import ..app.domain.access_tokens
+import ..app.domain.package_versions
+import ..app.domain.packages
+import ..app.domain.repositories
+import ..app.packages.zuri_packages
+import ..app.paths
+import ._support.actions { JOB, Workbench }
+import ._support.databases { label, servers }
+
+# The version of `tango` in this install.
+def tango_version() {
+  return load_manifest(
+    os.join_paths(paths.root(), '.zuri', 'libs', 'tango', 'project.toml'),
+  ).version()
+}
+
+for each in servers() {
+  var server = each
+
+  describe('Zuri packages on ${label(server)}', @{
+    var bench = nil
+    var by = nil
+    var base = nil
+    var client = nil
+    var folder = nil
+    var tokens = {}
+
+    before_all(@{
+      bench = Workbench(server, true)
+      base = bench.serve()
+      client = http.HttpClient(base)
+      folder = os.join_paths(os.temp_dir(), 'gitango_zuri_${uuid.v4()}')
+      os.create_dir(folder, 0c755, true)
+    })
+
+    after_all(@{
+      client.close()
+      bench.close()
+      os.remove_dir(folder, true)
+    })
+
+    before_each(@{
+      bench.reset()
+      by = bench.by
+      tokens = {}
+
+      for name in ['ada', 'ben', 'cy', 'dee'] {
+        tokens[name] = token_for(name, ['package:admin'])
+      }
+    })
+
+    def token_for(name, scopes) {
+      return access_tokens.make(by[name], by[name].actor, {
+        name: 'Test',
+        scopes,
+        days: 7,
+      }).token
+    }
+
+    # Writes a project and packs it as `zuri publish` does. `lines` are added to
+    # `project.toml`, and `dependencies` are lines under `[dependencies]`.
+    def pack(name, version, more) {
+      var given = more == nil ? {} : more
+      var root = os.join_paths(folder, uuid.v4())
+
+      os.create_dir(root, 0c755, true)
+
+      var manifest = '[project]\nname = "${name}"\nversion = "${version}"\n' +
+          'description = "${given.get("description", "Helpers for web pages")}"\n' +
+          'license = "MIT"\n${given.get("lines", "")}\n[dependencies]\n' +
+          given.get('dependencies', '')
+
+      file(os.join_paths(root, 'project.toml'), 'w').write(manifest)
+      file(
+        os.join_paths(root, 'index.zu'),
+        'w',
+      ).write("/**\n * Says hello.\n */\ndef hello() {\n  return 'hello'\n}\n")
+      file(
+        os.join_paths(root, 'README.md'),
+        'w',
+      ).write('# ${name}\n\nThe README of ${version}.\n')
+
+      var path = root + '.tar.gz'
+      var packed = archive.pack(root, [
+        'README.md',
+        'index.zu',
+        'project.toml',
+      ], path)
+
+      return { name, version, path, checksum: packed.checksum, root }
+    }
+
+    def headers_of(who) {
+      return who == nil ? {} : { authorization: 'Bearer ${tokens[who]}' }
+    }
+
+    # Sends a request to the registry, and fails the test on a server error.
+    def call(who, method, path, body) {
+      var sent = { headers: headers_of(who) }
+
+      if body != nil {
+        sent['json'] = body
+      }
+
+      return checked(
+        client.request(method, '/packages/zuri/api/v1' + path, sent),
+      )
+    }
+
+    def checked(answer) {
+      if answer.status >= 500 {
+        raise Error(
+          bench.server
+              .log()
+              .split('\n')
+              .filter(@(line) => line.contains('ERROR'))
+              .last(),
+        )
+      }
+
+      bench.work()
+
+      return answer
+    }
+
+    def publish(who, packed, metadata) {
+      var form = http.MultipartBuilder()
+
+      form.add_field(
+        'metadata',
+        json.encode(
+          metadata == nil
+              ? {
+                  name: packed.name,
+                  version: packed.version,
+                  checksum: packed.checksum,
+                }
+              : metadata,
+        ),
+      )
+      form.add_file(
+        'archive',
+        os.base_name(packed.path),
+        file(packed.path, 'rb').read(),
+        'application/gzip',
+      )
+
+      return checked(
+        client.request('PUT', '/packages/zuri/api/v1/packages', {
+          headers: headers_of(who),
+          multipart: form,
+        }),
+      )
+    }
+
+    def code_of(answer) {
+      return [answer.status, answer.as_dict().error.code]
+    }
+
+    def package_named(name) {
+      return packages.find(by.zoe, 'zuri', 0, name)
+    }
+
+    it('say what the registry is', @{
+      var found = call(nil, 'GET', '/config').as_dict()
+
+      expect([found.api, found.public_url, found.signup, found.read_only])
+          .to_equal([1, '${base}/packages/zuri', 'closed', false])
+      expect(found.max_archive_size).to_be(67108864)
+    })
+
+    it('are published and downloaded', @{
+      var packed = pack('web-tools', '1.0.0')
+      var made = publish('ada', packed)
+
+      expect(made.status).to_be(201)
+      expect(made.as_dict()).to_equal({
+        name: 'web-tools',
+        version: '1.0.0',
+        checksum: packed.checksum,
+      })
+
+      var package = package_named('web_tools')
+
+      expect([
+        package.owner.name,
+        package.visibility,
+        package.repository_id,
+        package.description,
+      ])
+          .to_equal(['ada', 'private', nil, 'Helpers for web pages'])
+
+      var answer = call('ada', 'GET', '/index/web-tools')
+      var index = answer.as_dict()
+
+      expect(index.name).to_be('web-tools')
+      expect(index.versions.length()).to_be(1)
+
+      var version = index.versions[0]
+
+      expect([
+        version.version,
+        version.checksum,
+        version.dependencies,
+        version.zuri,
+        version.yanked,
+      ])
+          .to_equal(['1.0.0', packed.checksum, [], nil, false])
+      expect(version.size).to_be(file(packed.path, 'rb').read().length())
+
+      # Asking again with the tag costs nothing.
+      var tag = answer.headers.get('etag', nil)
+      var again = checked(
+        client.request('GET', '/packages/zuri/api/v1/index/web-tools', {
+          headers: {
+            authorization: 'Bearer ${tokens.ada}',
+            'if-none-match': tag,
+          },
+        }),
+      )
+
+      expect(again.status).to_be(304)
+
+      var download = call('ada', 'GET', '/packages/web-tools/1.0.0/archive')
+
+      expect(download.status).to_be(200)
+      expect(archive.checksum(download.as_bytes())).to_be(packed.checksum)
+      expect(download.headers.get('x-checksum', nil)).to_be(packed.checksum)
+      expect(package_named('web_tools').downloads).to_be(1)
+
+      var about = call('ada', 'GET', '/packages/web-tools?readme=1').as_dict()
+
+      expect([about.latest, about.owners, about.license, about.readme])
+          .to_equal([
+            '1.0.0',
+            ['ada'],
+            'MIT',
+            '# web-tools\n\nThe README of 1.0.0.\n',
+          ])
+
+      # It's private, so visitors are asked for a token and others don't see it.
+      expect(code_of(call(nil, 'GET', '/index/web-tools')))
+          .to_equal([401, 'unauthenticated'])
+      expect(call('ben', 'GET', '/index/web-tools').status).to_be(404)
+      expect(call('ada', 'GET', '/index/nothing-here').status).to_be(404)
+    })
+
+    it('never change a published version', @{
+      var packed = pack('web-tools', '1.0.0')
+
+      publish('ada', packed)
+
+      var again = publish(
+        'ada',
+        pack('web-tools', '1.0.0', { description: 'Other files' }),
+      )
+
+      expect(code_of(again)).to_equal([409, 'version_exists'])
+      expect(again.as_dict().error.checksum).to_be(packed.checksum)
+
+      # Build metadata doesn't make another version.
+      expect(code_of(publish('ada', pack('web-tools', '1.0.0+build.2'))))
+          .to_equal([409, 'version_exists'])
+      expect(code_of(publish('ada', pack('web_tools', '2.0.0'))))
+          .to_equal([409, 'name_taken'])
+
+      var other = pack('web-tools', '1.1.0')
+
+      expect(
+        code_of(
+          publish('ada', other, {
+            name: 'web-tools',
+            version: '1.1.0',
+            checksum: packed.checksum,
+          }),
+        ),
+      )
+          .to_equal([400, 'checksum_mismatch'])
+      expect(
+        code_of(
+          publish('ada', other, {
+            name: 'web-tools',
+            version: '1.2.0',
+            checksum: other.checksum,
+          }),
+        ),
+      )
+          .to_equal([422, 'metadata_mismatch'])
+      expect(
+        package_versions
+            .all_of(by.zoe, package_named('web_tools'))
+            .map(@(version) => version.version),
+      )
+          .to_equal(['1.0.0'])
+    })
+
+    it('need a token that can publish', @{
+      var packed = pack('web-tools', '1.0.0')
+
+      expect(code_of(publish(nil, packed))).to_equal([401, 'unauthenticated'])
+
+      tokens['reader'] = token_for('ada', ['package:read'])
+      expect(code_of(publish('reader', packed))).to_equal([403, 'forbidden'])
+      expect(publish('reader', packed).as_dict().error.message)
+          .to_be('This token needs the permission package:write.')
+
+      publish('ada', packed)
+
+      # Ben can't see the package, but has to know that its name is taken.
+      expect(code_of(publish('ben', pack('web-tools', '1.1.0'))))
+          .to_equal([403, 'not_owner'])
+
+      packages.edit(by.ada, package_named('web_tools'), {
+        visibility: 'public',
+      })
+      expect(code_of(publish('ben', pack('web-tools', '1.1.0'))))
+          .to_equal([403, 'forbidden'])
+      expect(call(nil, 'GET', '/index/web-tools').status).to_be(200)
+    })
+
+    it('name where their dependencies come from', @{
+      publish('ada', pack('web-tools', '1.0.0'))
+
+      var made = publish(
+        'ada',
+        pack('site-kit', '0.3.0', {
+          dependencies:
+              'web-tools = "^1.0"\n' +
+              'tango = "^0.1"\n' +
+              'yaml-extra = { version = "^2", registry = "https://pub.zurilang.org" }\n' +
+              'own = { version = "^1", registry = "${base}/packages/zuri" }\n',
+        }),
+      )
+
+      expect(code_of(made)).to_equal([422, 'unknown_dependency'])
+      expect(made.as_dict().error.message).to_be(
+        "own isn't published here. Publish it first, or name the registry it comes from.",
+      )
+
+      publish('ada', pack('own', '1.0.0'))
+      expect(
+        publish(
+          'ada',
+          pack('site-kit', '0.3.0', {
+            dependencies:
+                'web-tools = "^1.0"\n' +
+                'tango = "^0.1"\n' +
+                'yaml-extra = { version = "^2", registry = "https://pub.zurilang.org" }\n' +
+                'own = { version = "^1", registry = "${base}/packages/zuri" }\n',
+          }),
+        )
+            .status,
+      )
+          .to_be(201)
+      expect(
+        call(
+          'ada',
+          'GET',
+          '/index/site-kit',
+        ).as_dict().versions[0].dependencies,
+      )
+          .to_equal([
+            { name: 'web-tools', range: '^1.0' },
+            { name: 'tango', range: '^0.1' },
+            {
+              name: 'yaml-extra',
+              range: '^2',
+              registry: 'https://pub.zurilang.org',
+            },
+            { name: 'own', range: '^1' },
+          ])
+      expect(
+        code_of(
+          publish(
+            'ada',
+            pack('broken', '1.0.0', {
+              dependencies: 'other = { version = "^1", registry = "company" }\n',
+            }),
+          ),
+        ),
+      )
+          .to_equal([422, 'unknown_registry'])
+    })
+
+    it('belong to the repository that they name', @{
+      var lines = 'repository = "${base}/ada/engine"\n'
+
+      expect(publish('ada', pack('engine-kit', '1.0.0', { lines })).status)
+          .to_be(201)
+
+      var package = package_named('engine_kit')
+
+      expect([
+        package.owner.name,
+        package.repository_id,
+        package.current_visibility(),
+      ])
+          .to_equal(['ada', bench.engine.id, 'public'])
+      expect(call(nil, 'GET', '/index/engine-kit').status).to_be(200)
+      expect(call(nil, 'GET', '/packages/engine-kit').as_dict().repository)
+          .to_be('${base}/ada/engine')
+
+      # Ben can write to the repository, but can't create packages for Ada, so
+      # the package is his own.
+      publish('ben', pack('ben-kit', '1.0.0', { lines }))
+      expect([
+        package_named('ben_kit').owner.name,
+        package_named('ben_kit').repository_id,
+      ])
+          .to_equal(['ben', nil])
+    })
+
+    it('are published by workflows', @{
+      bench.workflow(
+        'on: push\npermissions: { contents: read, packages: write }\njobs:\n  build:\n${JOB}',
+      )
+
+      tokens['job'] = bench.ask(bench.runner()).token
+
+      expect(publish('job', pack('engine-kit', '1.0.0')).status).to_be(201)
+
+      var package = package_named('engine_kit')
+
+      expect([package.owner.name, package.repository_id])
+          .to_equal(['ada', bench.engine.id])
+      expect(code_of(call('job', 'GET', '/me'))).to_equal([403, 'job_token'])
+    })
+
+    it('are yanked and restored', @{
+      publish('ada', pack('web-tools', '1.0.0'))
+      publish('ada', pack('web-tools', '1.1.0'))
+      publish('ada', pack('web-tools', '2.0.0-beta.1'))
+
+      var yanked = call('ada', 'POST', '/packages/web-tools/1.1.0/yank')
+
+      expect(yanked.as_dict())
+          .to_equal({ name: 'web-tools', version: '1.1.0', yanked: true })
+      expect(
+        call('ada', 'GET', '/index/web-tools').as_dict().versions.map(
+          @(version) {
+            return [version.version, version.yanked]
+          },
+        ),
+      ).to_equal([
+        ['1.0.0', false],
+        ['1.1.0', true],
+        ['2.0.0-beta.1', false],
+      ])
+      expect(call('ada', 'GET', '/packages/web-tools').as_dict().latest)
+          .to_be('1.0.0')
+
+      # A yanked version still downloads for the lock files that name it.
+      expect(call('ada', 'GET', '/packages/web-tools/1.1.0/archive').status)
+          .to_be(200)
+
+      call('ada', 'DELETE', '/packages/web-tools/1.1.0/yank')
+      expect(call('ada', 'GET', '/packages/web-tools').as_dict().latest)
+          .to_be('1.1.0')
+      expect(code_of(call('ada', 'POST', '/packages/web-tools/3.0.0/yank')))
+          .to_equal([404, 'not_found'])
+      expect(code_of(call('ada', 'POST', '/packages/web-tools/one/yank')))
+          .to_equal([400, 'bad_version'])
+
+      packages.grant_person(
+        by.ada,
+        package_named('web_tools'),
+        by.dee.actor,
+        'read',
+      )
+      expect(code_of(call('dee', 'POST', '/packages/web-tools/1.0.0/yank')))
+          .to_equal([403, 'forbidden'])
+    })
+
+    it('have owners who can publish', @{
+      publish('ada', pack('web-tools', '1.0.0'))
+
+      expect(call('ada', 'GET', '/packages/web-tools/owners').as_dict().owners)
+          .to_equal(['ada'])
+      expect(
+        call(
+          'ada',
+          'PUT',
+          '/packages/web-tools/owners',
+          { username: 'ben' },
+        ).as_dict().owners,
+      )
+          .to_equal(['ada', 'ben'])
+      expect(publish('ben', pack('web-tools', '1.1.0')).status).to_be(201)
+
+      # Only admins of the package change its owners.
+      expect(
+        code_of(
+          call('ben', 'PUT', '/packages/web-tools/owners', { username: 'cy' }),
+        ),
+      )
+          .to_equal([403, 'forbidden'])
+      expect(
+        code_of(
+          call('ada', 'PUT', '/packages/web-tools/owners', {
+            username: 'nobody',
+          }),
+        ),
+      )
+          .to_equal([404, 'not_found'])
+      expect(
+        call(
+          'ada',
+          'DELETE',
+          '/packages/web-tools/owners/ben',
+        ).as_dict().owners,
+      )
+          .to_equal(['ada'])
+      expect(code_of(publish('ben', pack('web-tools', '1.2.0'))))
+          .to_equal([403, 'not_owner'])
+      expect(code_of(call('ada', 'DELETE', '/packages/web-tools/owners/ada')))
+          .to_equal([409, 'owns_package'])
+      expect(code_of(call('ada', 'DELETE', '/packages/web-tools/owners/cy')))
+          .to_equal([404, 'not_found'])
+
+      # A package that follows its repository has the people who can write to it.
+      var linked = 'repository = "${base}/ada/engine"\n'
+
+      publish('ada', pack('engine-kit', '1.0.0', { lines: linked }))
+      expect(call(nil, 'GET', '/packages/engine-kit/owners').as_dict().owners)
+          .to_equal(['ada', 'ben'])
+      expect(
+        code_of(
+          call('ada', 'PUT', '/packages/engine-kit/owners', { username: 'cy' }),
+        ),
+      )
+          .to_equal([409, 'follows_repository'])
+    })
+
+    it('are found by search', @{
+      publish('ada', pack('web-tools', '1.0.0'))
+      publish(
+        'ada',
+        pack('web', '0.1.0', { description: 'A small web server' }),
+      )
+      publish(
+        'ada',
+        pack('forms', '2.0.0', { description: 'Forms for the web' }),
+      )
+      publish('ada', pack('mail-kit', '1.0.0', { description: 'Sending mail' }))
+
+      for name in ['web_tools', 'web', 'forms', 'mail_kit'] {
+        packages.edit(by.ada, package_named(name), { visibility: 'public' })
+      }
+
+      publish('ada', pack('web-secret', '1.0.0'))
+      call('ada', 'GET', '/packages/forms/2.0.0/archive')
+
+      def names(query) {
+        return call(nil, 'GET', '/search?' + query).as_dict().packages.map(
+          @(found) {
+            return found.name
+          },
+        )
+      }
+
+      # The exact name first, then the most downloaded.
+      expect(names('q=web')).to_equal(['web', 'forms', 'web-tools'])
+      expect(names('q=web&sort=name')).to_equal(['forms', 'web', 'web-tools'])
+      expect(names('q=web-tools')).to_equal(['web-tools'])
+      expect(names('q=small+server')).to_equal(['web'])
+      expect(names('q=web&per_page=2&page=2')).to_equal(['web-tools'])
+
+      var found = call(nil, 'GET', '/search?q=forms').as_dict()
+
+      expect([found.total, found.page, found.per_page]).to_equal([1, 1, 20])
+      expect(found.packages[0].latest).to_be('2.0.0')
+      expect(found.packages[0].description).to_be('Forms for the web')
+
+      # Only Ada sees her private package.
+      expect(call('ada', 'GET', '/search?q=secret').as_dict().packages.length())
+          .to_be(1)
+      expect(names('q=secret')).to_equal([])
+      expect(code_of(call(nil, 'GET', '/search?q=web&sort=stars')))
+          .to_equal([400, 'bad_sort'])
+    })
+
+    it('come with tango', @{
+      var number = tango_version()
+      var index = call(nil, 'GET', '/index/tango').as_dict()
+
+      expect(index.versions.map(@(version) => version.version))
+          .to_equal([number])
+
+      var download = call(nil, 'GET', '/packages/tango/${number}/archive')
+
+      expect(archive.checksum(download.as_bytes()))
+          .to_be(index.versions[0].checksum)
+      expect(call(nil, 'GET', '/packages/tango').as_dict().owners)
+          .to_equal(['gitango[bot]'])
+      expect(code_of(publish('ada', pack('tango', '9.0.0'))))
+          .to_equal([403, 'reserved_name'])
+      expect(code_of(call('ada', 'POST', '/packages/tango/${number}/yank')))
+          .to_equal([403, 'reserved_name'])
+      expect(
+        code_of(
+          call('ada', 'PUT', '/packages/tango/owners', { username: 'ada' }),
+        ),
+      )
+          .to_equal([403, 'reserved_name'])
+
+      # It has no pages, so the API points to the registry and the guide.
+      tokens['zoe'] = token_for('zoe', ['server:admin'])
+
+      var listed = json.decode(
+        checked(
+          client.request('GET', '/api/v1/admin/packages', {
+            headers: headers_of('zoe'),
+          }),
+        )
+            .as_text(),
+      )
+
+      expect([listed[0].name, listed[0].url, listed[0].html_url]).to_equal([
+        'tango',
+        '${base}/packages/zuri/api/v1/packages/tango',
+        '${base}/help/guide/packages#zuri-packages',
+      ])
+
+      # Deleted by an administrator, it comes back with the next request.
+      packages.delete_any(by.zoe, package_named('tango').id)
+      expect(call(nil, 'GET', '/index/tango').status).to_be(200)
+      expect(call(nil, 'GET', '/search?q=tango').as_dict().packages[0].name)
+          .to_be('tango')
+    })
+
+    it('tell who a token belongs to', @{
+      var me = call('ada', 'GET', '/me').as_dict()
+
+      expect([me.username, me.email, me.role, me.token.scopes])
+          .to_equal([
+            'ada',
+            nil,
+            'publisher',
+            ['package:admin'],
+          ])
+
+      tokens['account'] = token_for('ada', ['account:write', 'package:write'])
+      expect(call('account', 'GET', '/me').as_dict().email)
+          .to_be('ada@example.com')
+      expect(code_of(call('ada', 'GET', '/tokens')))
+          .to_equal([403, 'insufficient_scope'])
+      expect(
+        call('account', 'GET', '/tokens').as_dict().tokens.map(@(token) {
+          return token.scopes
+        }),
+      ).to_equal([
+        ['account:write', 'package:write'],
+        ['package:admin'],
+      ])
+      expect(code_of(call(nil, 'GET', '/me')))
+          .to_equal([401, 'unauthenticated'])
+
+      # Signing out deletes the token.
+      expect(call('ada', 'DELETE', '/tokens/current').status).to_be(200)
+      expect(call('ada', 'GET', '/me').status).to_be(401)
+      expect(code_of(call('account', 'POST', '/tokens', { name: 'More' })))
+          .to_equal([403, 'tokens_on_website'])
+      expect(
+        call(
+          nil,
+          'POST',
+          '/tokens',
+          { username: 'ada', password: 'secret' },
+        ).as_dict().error.message,
+      )
+          .to_contain("Passwords don't work with this registry.")
+      expect(
+        code_of(
+          call(nil, 'POST', '/accounts', {
+            username: 'eve',
+            email: 'eve@example.com',
+            password: 'secret',
+          }),
+        ),
+      )
+          .to_equal([403, 'signup_closed'])
+    })
+
+    it('show how to install them', @{
+      publish('ada', pack('web-tools', '1.0.0'))
+      packages.edit(by.ada, package_named('web_tools'), {
+        visibility: 'public',
+      })
+
+      var page = checked(
+        client.request('GET', '/ada/packages/zuri/web-tools', {}),
+      ).as_text()
+
+      expect(page).to_contain(
+        'zuri install web-tools@=1.0.0 --registry ${base}/packages/zuri',
+      )
+      expect(page).to_contain('The README of 1.0.0.')
+    })
+
+    it('work with the commands of Zuri', @{
+      var home = os.join_paths(folder, uuid.v4())
+      var address = '${base}/packages/zuri'
+
+      os.create_dir(home, 0c755, true)
+
+      def zuri(where, token, ...words) {
+        var process = os.spawn(os.exe_path, words, {
+          cwd: where,
+          env: {
+            ZURI_HOME: home,
+            ZURI_TOKEN: token == nil ? '' : token,
+            ZURI_REGISTRY: '',
+            NO_COLOR: '1',
+          },
+          stdin: 'null',
+          stdout: 'pipe',
+          stderr: 'pipe',
+        })
+        var code = process.wait()
+
+        return {
+          code,
+          said:
+              process.read_stdout().to_string() +
+              process.read_stderr().to_string(),
+        }
+      }
+
+      var packed = pack('web-tools', '1.0.0')
+      var published = zuri(
+        packed.root,
+        tokens.ada,
+        'publish',
+        '--registry',
+        address,
+      )
+
+      expect(published.said).to_contain('Published web-tools 1.0.0')
+      expect(published.code).to_be(0)
+      expect(
+        zuri(packed.root, tokens.ada, 'publish', '--registry', address).said,
+      ).to_contain('already published with exactly these files')
+
+      var app = os.join_paths(folder, uuid.v4())
+
+      os.create_dir(app, 0c755, true)
+      file(
+        os.join_paths(app, 'project.toml'),
+        'w',
+      ).write('[project]\nname = "site"\nversion = "0.1.0"\n\n[dependencies]\n')
+
+      # It's private, so the install needs the token.
+      expect(
+        zuri(app, nil, 'install', 'web-tools', '--registry', address).code,
+      ).not.to_be(0)
+
+      var installed = zuri(
+        app,
+        tokens.ada,
+        'install',
+        'web-tools',
+        'tango',
+        '--registry',
+        address,
+      )
+
+      expect(installed.code).to_be(0)
+      expect(
+        file(os.join_paths(app, '.zuri', 'libs', 'web_tools', 'index.zu'))
+                .exists() or
+            file(os.join_paths(app, '.zuri', 'libs', 'web-tools', 'index.zu'))
+                .exists(),
+      )
+          .to_be(true)
+      expect(file(os.join_paths(app, 'project.lock')).read()).to_contain(
+        call('ada', 'GET', '/index/web-tools').as_dict().versions[0].checksum,
+      )
+      expect(zuri(app, tokens.ada, 'search', 'web', '--registry', address).said)
+          .to_contain('web-tools')
+      expect(
+        zuri(
+          app,
+          tokens.ada,
+          'owner',
+          'list',
+          'web-tools',
+          '--registry',
+          address,
+        ).said,
+      )
+          .to_contain('web-tools is owned by ada.')
+      expect(
+        zuri(
+          app,
+          tokens.ada,
+          'yank',
+          'web-tools@1.0.0',
+          '--registry',
+          address,
+        ).code,
+      )
+          .to_be(0)
+      expect(
+        package_versions
+            .find(by.zoe, package_named('web_tools'), '1.0.0')
+            .is_yanked(),
+      )
+          .to_be(true)
+    })
+  })
+}

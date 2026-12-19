@@ -164,6 +164,13 @@ tango.start(@{
 
 ## Test it
 
+Jobs bring their own copy of `tango`. To run the tests on your machine, install it from
+the [registry of your server](packages.md#zuri-packages) as a development dependency:
+
+```sh
+zuri install tango --dev --registry https://git.example.com/packages/zuri
+```
+
 `tango.testing` runs the action the way a runner does:
 
 ```zuri
