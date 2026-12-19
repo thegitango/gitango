@@ -76,6 +76,7 @@ commits) and `reopened` if you don't set `types`. Other events start for all typ
 | `gollum` | Pages of the [wiki](wikis.md) are created, edited or deleted | |
 | `registry_package` | A version of a [package](packages.md) linked to the repository is published, or gets new files or tags | `types` |
 | `fork` | Someone forks the repository | |
+| `watch` | Someone [stars](repositories.md#stars) the repository | `types` |
 | `public` | The repository becomes public | |
 
 The [webhook guide](webhooks.md#events) lists the types of each event.

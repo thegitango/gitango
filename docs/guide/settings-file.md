@@ -106,6 +106,7 @@ A fork also has the file, but it isn't applied there. To use it in the fork, go 
 | --- | --- |
 | `description` | Text, up to 350 characters |
 | `website` | URL |
+| `topics` | List of up to 20 [topics](repositories.md#topics) |
 | `features.issues` | `true` or `false` |
 | `features.discussions` | `true` or `false` |
 | `features.wiki` | `true` or `false` |
@@ -114,6 +115,7 @@ A fork also has the file, but it isn't applied there. To use it in the fork, go 
 ```yaml
 description: Freight tracking for small carriers
 website: https://freight.example.com
+topics: [logistics, zuri]
 features:
   issues: true
   discussions: true

@@ -152,6 +152,8 @@ payload if the order matters.
 | `package` | The same as `registry_package`, for tools that still use the older event |
 | `gollum` | None. Sent when pages of the wiki change. `pages` lists them, each with the `action` `created`, `edited` or `deleted`. |
 | `fork` | None |
+| `star` | `created`, `deleted` |
+| `watch` | `started`. Sent when someone stars the repository, for tools that still use the older event. |
 | `label` | `created`, `edited`, `deleted` |
 | `milestone` | `created`, `edited`, `closed`, `opened`, `deleted` |
 | `repository` | `created`, `edited`, `renamed`, `transferred`, `archived`, `unarchived`, `publicized`, `privatized`, `deleted` |

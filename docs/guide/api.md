@@ -268,7 +268,7 @@ curl "https://git.example.com/api/v1/repos/ada/engine/releases/12/assets?name=en
 | `org:write` | Invite people, and manage members and teams |
 | `org:admin` | Full access to your organizations, including settings, rules, webhooks and deletion |
 | `repo:read` | View and clone your private repositories and internal ones, read issues, watch repositories and manage your notifications |
-| `repo:write` | Push to repositories, change files, branches, issues and releases, open, review and merge pull requests, report status checks, write comments, and create new repositories |
+| `repo:write` | Push to repositories, change files, branches, issues and releases, open, review and merge pull requests, report status checks, write comments, star repositories, and create new ones |
 | `repo:admin` | Full access, including settings, rules, webhooks, collaborators, deploy keys and deletion |
 | `package:read` | Download and install packages that you can see |
 | `package:write` | Publish packages, and change their tags |

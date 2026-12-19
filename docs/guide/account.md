@@ -8,6 +8,13 @@ Your profile shows your name, picture, bio and public keys to anyone who can
 access the server. All fields are optional. Your email address is private
 unless you choose to show it in **Settings > Emails**.
 
+To show a README on your profile, create a public repository with the same name as
+your username and add a `README.md`.
+
+Select **Pin repositories** on your profile to choose up to six repositories that it
+shows first. These can be your own repositories or others that you can push to. People
+only see the ones that they have access to.
+
 You can change your username in **Settings > Account**. Links to your old
 username redirect to the new one.
 

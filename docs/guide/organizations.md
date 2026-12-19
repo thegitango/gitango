@@ -18,6 +18,9 @@ To show a README on the profile of the organization, create a public repository
 named `.tango` and add the file `profile/README.md`. For your own profile,
 create a public repository with the same name as your username.
 
+To show the most important repositories first, select **Pin repositories** on the
+profile. Only owners can do this.
+
 ## Roles
 
 | Role | Allows |

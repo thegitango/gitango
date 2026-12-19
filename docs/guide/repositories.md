@@ -45,6 +45,26 @@ of its organization always have admin access.
 To leave a repository that was shared with you, go to **Settings >
 Repositories** in your account.
 
+## Topics
+
+Topics say what a repository is about, such as `zuri` or `web-server`. Select a topic
+to see all repositories that have it, or open `/topics` on your server for the whole
+list.
+
+Add them in **Settings > General**, with commas or spaces between them. A repository can
+have up to 20 topics with up to 50 lowercase letters, numbers and hyphens. You need
+maintain access. The topics of a private repository are only shown to people who have
+access to it.
+
+## Stars
+
+Select **Star** on the main page of a repository to show that you like it, or to find it
+again later. **Stars** in the sidebar has all repositories that you starred. Your profile
+shows them too, but others only see the ones they have access to.
+
+A star doesn't turn on notifications. To get them, [watch](notifications.md) the
+repository.
+
 ## Forks
 
 A fork is your own copy of a repository. Use one to propose changes to a

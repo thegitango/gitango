@@ -1,0 +1,250 @@
+/**
+ * @module app.domain.stars
+ *
+ * Stars, which people give the repositories they like or want to find again.
+ */
+
+import sql { Raw }
+
+import ..db
+import ..errors { Forbidden, SignInNeeded }
+import ..models { Repository, Star }
+import .access
+import .blocks
+import .events
+import .limits
+
+# How many stars someone can give or take in an hour.
+var _PER_HOUR = 1000
+
+/**
+ * The orders of a list of starred repositories.
+ *
+ * @type dict
+ */
+var ORDERS = {
+  starred: 'Recently starred',
+  updated: 'Recently updated',
+  stars: 'Most stars',
+}
+
+/**
+ * Adds a star of the current user to a repository, or removes it. Does nothing if
+ * it's like that already.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param bool is_on
+ */
+def set(context, repository, is_on: bool) {
+  if context.actor == nil {
+    raise SignInNeeded()
+  }
+
+  access.check_visible(context, repository)
+
+  var key = { account_id: context.actor.id, repository_id: repository.id }
+
+  if is_on and
+      blocks.has_blocked(context, [repository.owner_id], context.actor.id) {
+    raise Forbidden("You can't star this repository.")
+  }
+
+  limits.take(context, 'stars by ${context.actor.id}', _PER_HOUR, 3600)
+
+  db.write(context.db, @(conn) {
+    var now = db.now_ms()
+
+    if is_on {
+      var row = key.clone()
+
+      row['created_at'] = now
+
+      if !db.add_if_missing(conn, 'stars', row) {
+        return
+      }
+    } else if conn.delete('stars', key) == 0 {
+      return
+    }
+
+    conn.update(
+      'repositories',
+      { stars: db.added(conn, 'stars', is_on ? 1 : -1) },
+      { id: repository.id },
+    )
+    events.announce(
+      context,
+      'star',
+      is_on ? 'created' : 'deleted',
+      repository,
+      { starred_at: is_on ? now : nil },
+    )
+
+    # GitHub had stars before people could watch repositories, so the older event has
+    # this name.
+    if is_on {
+      events.announce(context, 'watch', 'started', repository)
+    }
+  })
+}
+
+/**
+ * The repositories in a list that the current user has starred.
+ *
+ * @param Context context
+ * @param list ids: the IDs of repositories
+ * @returns list: the IDs of the ones with a star
+ */
+def starred(context, ids: list) {
+  return context.actor == nil or ids.is_empty()
+      ? []
+      : context.db
+            .find(
+              'stars',
+              { account_id: context.actor.id, repository_id: ids },
+              {
+                columns: ['repository_id'],
+              },
+            )
+            .column('repository_id')
+}
+
+/**
+ * The people who starred a repository, with the latest first.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param number page
+ * @param ?number size
+ * @returns dict: `records`, a list of `Star` with `account`, `page`, `pages` and
+ *    `total`
+ */
+def stargazers(context, repository, page: number, size: ?number) {
+  return context.db
+      .model(Star)
+      .include('account')
+      .where({ repository_id: repository.id })
+      .where(
+        'account_id in (select id from accounts where suspended_at is null)',
+      )
+      .order('id desc')
+      .page(page, size == nil ? 50 : size)
+}
+
+# The repositories that someone starred, and that the current user can see.
+def _of(context, account) {
+  var seen = access.visible(context)
+
+  return context.db
+      .model(Repository)
+      .include('owner')
+      .where({ deleted_at: nil })
+      .where(seen[0], seen[1])
+      .where('id in (select repository_id from stars where account_id = ?)', [
+        account.id,
+      ])
+}
+
+/**
+ * Lists the repositories that someone starred, and that the current user can see.
+ *
+ * @param Context context
+ * @param Account account
+ * @param dict given: `words`, `order`, one of `ORDERS`, `is_reversed`, `page` and
+ *    `size`
+ * @returns dict: `records`, a list of `Repository`, `page`, `pages` and `total`
+ */
+def of(context, account, given: dict) {
+  var found = _of(context, account)
+  var words = given.get('words', '').trim().lower()
+  var direction = given.get('is_reversed', false) ? 'asc' : 'desc'
+
+  if !words.is_empty() {
+    var part = '%' + words.replace('/([%_!])/', '!$1') + '%'
+
+    found = found.where(
+      "lower_name like ? escape '!' or lower(description) like ? escape '!'",
+      [part, part],
+    )
+  }
+
+  using given.get('order', 'starred') {
+    when 'updated' {
+      found = found.order(['updated_at ${direction}', 'id ${direction}'])
+    }
+    when 'stars' {
+      found = found.order(['stars ${direction}', 'id ${direction}'])
+    }
+    default {
+      found = found.order(
+        Raw(
+          '(select stars.id from stars where stars.repository_id = repositories.id ' +
+              'and stars.account_id = ${account.id}) ${direction}',
+        ),
+      )
+    }
+  }
+
+  return found.page(given.get('page', 1), given.get('size', 30))
+}
+
+/**
+ * When someone starred the repositories in a list.
+ *
+ * @param Context context
+ * @param Account account
+ * @param list found: of `Repository`
+ * @returns list: the moments in the same order, or `nil` without a star
+ */
+def dates(context, account, found: list) {
+  var dates = {}
+
+  if !found.is_empty() {
+    for star in context.db.model(Star).where({
+      account_id: account.id,
+      repository_id: found.map(@(repository) => repository.id),
+    }).all() {
+      dates[star.repository_id] = star.created_at
+    }
+  }
+
+  return found.map(@(repository) => dates.get(repository.id, nil))
+}
+
+/**
+ * The number of repositories that someone starred, and that the current user can see.
+ *
+ * @param Context context
+ * @param Account account
+ * @returns number
+ */
+def count_of(context, account) {
+  return _of(context, account).count()
+}
+
+/**
+ * Corrects the counts of the repositories that someone starred. Call this before the
+ * account is deleted.
+ *
+ * @param Connection conn
+ * @param Account account
+ */
+def forget_all_of(conn, account) {
+  var ids = conn
+      .find(
+        'stars',
+        { account_id: account.id },
+        {
+          columns: ['repository_id'],
+        },
+      )
+      .column('repository_id')
+
+  if !ids.is_empty() {
+    conn.update(
+      'repositories',
+      { stars: db.added(conn, 'stars', -1) },
+      { id: ids },
+    )
+  }
+}
