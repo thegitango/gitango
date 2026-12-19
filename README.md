@@ -61,6 +61,7 @@ For users:
 * [Organizations](docs/guide/organizations.md)
 * [Browse and edit code](docs/guide/code.md)
 * [Commits, branches and tags](docs/guide/history.md)
+* [Insights](docs/guide/insights.md)
 * [Releases](docs/guide/releases.md)
 * [Wikis](docs/guide/wikis.md)
 * [Snippets](docs/guide/snippets.md)

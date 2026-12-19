@@ -1,0 +1,416 @@
+/**
+ * @module app.api.insights
+ *
+ * Endpoints for the activity in a repository, with the addresses and the numbers that
+ * GitHub has for them.
+ */
+
+import ..domain.commit_records
+import ..domain.insights
+import ..errors { Invalid }
+import ..words { either }
+import .endpoint { Endpoint }
+import .repositories { repository_in }
+import .shapes
+
+# How many weeks a year has.
+var _WEEKS = 52
+
+# How many contributors the statistics have.
+var _MOST = 100
+
+var _NOT_READY = 'Returns the status 202 without a body while the history is read for the first time. Try again after a moment.'
+
+def _start_of(week) {
+  return commit_records.start_of(week) * 86400
+}
+
+def _weeks(first, last) {
+  return (first..(last + 1)).to_list()
+}
+
+# The last 52 weeks.
+def _year() {
+  var last = commit_records.week_of(insights.today())
+
+  return _weeks(last - _WEEKS + 1, last)
+}
+
+var _SUMMARY = shapes.Shape(
+  'RepositorySummary',
+  {
+    since: ['date-time', 'Start of the period'],
+    commits: ['integer', 'Commits on the default branch without merge commits'],
+    commits_on_other_branches: [
+      'integer',
+      'Commits that are only on other branches',
+    ],
+    contributors: ['integer', 'People who made the commits'],
+    changed_files: ['integer', 'Files that the commits changed'],
+    additions: ['integer', 'Added lines'],
+    deletions: ['integer', 'Deleted lines'],
+    releases: ['integer', 'Published releases'],
+    merged_pull_requests: ['integer', 'Merged pull requests'],
+    opened_pull_requests: ['integer', 'Opened pull requests'],
+    closed_issues: [
+      'integer?',
+      'Closed issues, or null if issues are turned off',
+    ],
+    opened_issues: [
+      'integer?',
+      'Opened issues, or null if issues are turned off',
+    ],
+  },
+  @(_call, found) {
+    return {
+      since: shapes.moment(found.since),
+      commits: found.commits.commits,
+      commits_on_other_branches: found.commits.other_branches,
+      contributors: found.commits.people.length(),
+      changed_files: found.commits.files,
+      additions: found.commits.additions,
+      deletions: found.commits.deletions,
+      releases: found.releases.length(),
+      merged_pull_requests: found.merged.total,
+      opened_pull_requests: found.proposed.total,
+      closed_issues: found.closed == nil ? nil : found.closed.total,
+      opened_issues: found.opened == nil ? nil : found.opened.total,
+    }
+  },
+)
+
+var _WEEK = shapes.Shape('ContributorWeek', {
+  w: ['integer', 'Start of the week as a Unix timestamp'],
+  a: ['integer', 'Added lines'],
+  d: ['integer', 'Deleted lines'],
+  c: ['integer', 'Commits'],
+}, @(_call, week) => week)
+
+var _CONTRIBUTOR = shapes.Shape(
+  'ContributorActivity',
+  {
+    author: [
+      { optional: shapes.PERSON_BRIEF },
+      'The user, or null if the email address of the commits belongs to nobody',
+    ],
+    name: ['string', 'Name of the user, or the one in the commits'],
+    total: ['integer', 'Number of commits'],
+    weeks: [
+      [_WEEK],
+      'Each week since the first commit of the repository',
+    ],
+  },
+  @(call, person) {
+    return {
+      author: person.account == nil
+          ? nil
+          : shapes.PERSON_BRIEF.of(call, person.account),
+      name: person.name,
+      total: person.commits,
+      weeks: person.weeks.map(@(week) => _WEEK.of(call, week)),
+    }
+  },
+)
+
+var _PERSON = shapes.PERSON_BRIEF.fields.clone()
+
+for name, field in _PERSON {
+  _PERSON[name] = [field[0], field[1], true]
+}
+
+_PERSON.extend({
+  type: [
+    'string',
+    'User, Bot or Organization, or Anonymous without an account',
+  ],
+  name: ['string', 'Name in the commits, without an account', true],
+  email: ['string', 'Email address in the commits, without an account', true],
+  contributions: ['integer', 'Number of commits'],
+})
+
+var _CONTRIBUTIONS = shapes.Shape('Contributor', _PERSON, @(call, person) {
+  var shown = person.account == nil
+      ? { type: 'Anonymous', name: person.name, email: person.emails[0] }
+      : shapes.PERSON_BRIEF.of(call, person.account)
+
+  shown['contributions'] = person.commits
+
+  return shown
+})
+
+var _ACTIVITY = shapes.Shape('CommitActivity', {
+  week: ['integer', 'Start of the week as a Unix timestamp'],
+  total: ['integer', 'Commits in this week'],
+  days: [
+    ['integer'],
+    'Commits of each day, from Sunday to Saturday',
+  ],
+}, @(_call, week) => week)
+
+var _LINES = shapes.Shape('CodeFrequency', [
+  ['integer', 'Start of the week as a Unix timestamp'],
+  ['integer', 'Added lines'],
+  ['integer', 'Deleted lines, as a negative number'],
+], @(_call, week) => week)
+
+var _PARTICIPATION = shapes.Shape('Participation', {
+  all: [
+    ['integer'],
+    'Commits of everyone in each of the last 52 weeks, from the oldest to the latest',
+  ],
+  owner: [
+    ['integer'],
+    'Commits of the owner of the repository',
+  ],
+}, @(_call, found) => found)
+
+var _HOUR = shapes.Shape('CommitsByHour', [
+  ['integer', 'Day of the week from 0 for Sunday to 6 for Saturday'],
+  ['integer', 'Hour from 0 to 23'],
+  ['integer', 'Number of commits'],
+], @(_call, hour) => hour)
+
+# Answers with numbers from the commits as soon as they were counted.
+def _when_ready(call, find) {
+  var repository = repository_in(call)
+  var state = insights.state_of(call.context(), repository)
+
+  if state == 'reading' {
+    call.give_nothing(202)
+  } else {
+    find(call.context(), repository)
+  }
+}
+
+def _give_contributors(call, context, repository) {
+  var range = insights.range_of(context, repository)
+
+  if range == nil {
+    call.give([])
+
+    return
+  }
+
+  var people = insights.contributors(context, repository, range[0])
+  var first = commit_records.week_of(range[0])
+  var last = commit_records.week_of(range[1].max(insights.today()))
+
+  if people.length() > _MOST {
+    people = people[,_MOST]
+  }
+
+  insights.add_totals(context, repository, people, range[0], 'week')
+
+  for person in people {
+    person['weeks'] = _weeks(first, last).map(@(week) {
+      var sums = person.totals.get(week, nil)
+
+      return {
+        w: _start_of(week),
+        a: sums == nil ? 0 : sums.additions,
+        d: sums == nil ? 0 : sums.deletions,
+        c: sums == nil ? 0 : sums.commits,
+      }
+    })
+  }
+
+  call.give(people)
+}
+
+def _give_activity(call, context, repository) {
+  var weeks = _year()
+  var days = insights.by_day(
+    context,
+    repository,
+    commit_records.start_of(weeks[0]),
+    insights.today() + 1,
+  )
+
+  call.give(
+    weeks.map(@(week) {
+      var start = commit_records.start_of(week)
+      var counts = (0..7).to_list().map(@(day) => days.get(start + day, 0))
+
+      return {
+        week: _start_of(week),
+        total: counts.reduce(@(sum, count) => sum + count, 0),
+        days: counts,
+      }
+    }),
+  )
+}
+
+def _give_lines(call, context, repository) {
+  var range = insights.range_of(context, repository)
+
+  if range == nil {
+    call.give([])
+
+    return
+  }
+
+  var totals = insights.totals(context, repository, range[0], 'week')
+  var first = commit_records.week_of(range[0])
+  var last = commit_records.week_of(range[1].max(insights.today()))
+
+  call.give(
+    _weeks(first, last).map(@(week) {
+      var sums = totals.get(week, nil)
+
+      return [
+        _start_of(week),
+        sums == nil ? 0 : sums.additions,
+        sums == nil ? 0 : 0 - sums.deletions,
+      ]
+    }),
+  )
+}
+
+def _give_participation(call, context, repository) {
+  var weeks = _year()
+  var first = commit_records.start_of(weeks[0])
+  var counts = @(author) {
+    var found = [0] * _WEEKS
+    var days = insights.by_day(
+      context,
+      repository,
+      first,
+      first + _WEEKS * 7 - 1,
+      author,
+    )
+
+    for day, count in days {
+      found[(day - first) // 7] += count
+    }
+
+    return found
+  }
+
+  call.give({ all: counts(nil), owner: counts(repository.owner) })
+}
+
+def _give_hours(call, context, repository) {
+  var found = []
+
+  for day, hours in insights.by_hour(context, repository) {
+    for hour, count in hours {
+      found.append([day, hour, count])
+    }
+  }
+
+  call.give(found)
+}
+
+def _give_people(call, context, repository) {
+  var people = insights.contributors(context, repository, 0)
+
+  if !['1', 'true'].contains(call.query('anon')) {
+    people = people.filter(@(person) => person.account != nil)
+  }
+
+  call.give_part_of(people)
+}
+
+/**
+ * @type list
+ */
+var ENDPOINTS = [
+  Endpoint('GET', '/repos/:owner/:repo/contributors', {
+    about: 'List the contributors of a repository. ${_NOT_READY}',
+    is_open: true,
+    query: {
+      anon: '1 or true to include people without an account on this server.',
+    },
+    gives: _CONTRIBUTIONS,
+    is_list: true,
+    is_paged: true,
+    or_status: 202,
+    run: @(call) => _when_ready(
+      call,
+      @(context, repository) => _give_people(call, context, repository),
+    ),
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/stats/summary', {
+    about: 'Get a summary of the last days. ${_NOT_READY}',
+    is_open: true,
+    query: {
+      period: '${either(insights.SPANS.keys())}. Defaults to week. A month has 30 days.',
+    },
+    gives: _SUMMARY,
+    or_status: 202,
+    run: @(call) => _when_ready(call, @(context, repository) {
+      var span = call.query('period')
+
+      if span.is_empty() {
+        span = 'week'
+      } else if !insights.SPANS.contains(span) {
+        raise Invalid(
+          'period must be ${either(insights.SPANS.keys())}.',
+          'period',
+        )
+      }
+
+      call.give(insights.summary(context, repository, span))
+    }),
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/stats/contributors', {
+    about: 'Get the commits and lines of each contributor by week. Lists up to ${_MOST} people with the most commits. ${_NOT_READY}',
+    is_open: true,
+    gives: _CONTRIBUTOR,
+    is_list: true,
+    or_status: 202,
+    run: @(call) => _when_ready(
+      call,
+      @(context, repository) => _give_contributors(call, context, repository),
+    ),
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/stats/commit_activity', {
+    about: 'Get the commits of the last year by week. ${_NOT_READY}',
+    is_open: true,
+    gives: _ACTIVITY,
+    is_list: true,
+    or_status: 202,
+    run: @(call) => _when_ready(
+      call,
+      @(context, repository) => _give_activity(call, context, repository),
+    ),
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/stats/code_frequency', {
+    about: 'Get the added and deleted lines of each week. ${_NOT_READY}',
+    is_open: true,
+    gives: _LINES,
+    is_list: true,
+    or_status: 202,
+    run: @(call) => _when_ready(
+      call,
+      @(context, repository) => _give_lines(call, context, repository),
+    ),
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/stats/participation', {
+    about: 'Get the weekly commits of the owner and of everyone. ${_NOT_READY}',
+    is_open: true,
+    gives: _PARTICIPATION,
+    or_status: 202,
+    run: @(call) => _when_ready(
+      call,
+      @(context, repository) => _give_participation(call, context, repository),
+    ),
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/stats/punch_card', {
+    about: 'Get the commits by hour of the week. The hours are in the time zones of the authors. ${_NOT_READY}',
+    is_open: true,
+    gives: _HOUR,
+    is_list: true,
+    or_status: 202,
+    run: @(call) => _when_ready(
+      call,
+      @(context, repository) => _give_hours(call, context, repository),
+    ),
+  }),
+]

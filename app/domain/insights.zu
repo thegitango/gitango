@@ -1,0 +1,539 @@
+/**
+ * @module app.domain.insights
+ *
+ * What happened in a repository: who changed it, when, and how much.
+ *
+ * The numbers come from the commits of the default branch, see
+ * `app.domain.commit_records`. Merge commits aren't counted, because their changes
+ * already count in the commits that they merge.
+ */
+
+import ..db
+import ..git
+import ..git.diffs
+import ..git.refs
+import ..git.store
+import ..models { CommitRecord, Issue, Release }
+import .commit_records
+import .emails
+
+/**
+ * The periods that a chart can show, with their days. `nil` is everything.
+ *
+ * @type dict
+ */
+var PERIODS = { all: nil, '2y': 730, '1y': 365, '6m': 182, '3m': 91, '1m': 30 }
+
+/**
+ * The periods of a summary, with their days.
+ *
+ * @type dict
+ */
+var SPANS = { day: 1, week: 7, month: 30 }
+
+/**
+ * What contributors can be sorted by.
+ *
+ * @type list
+ */
+var MEASURES = ['commits', 'additions', 'deletions']
+
+# How many addresses a query can ask for.
+var _AT_ONCE = 1000
+
+# How many entries each list of a summary has, and how many people it names.
+var _MOST = 30
+var _MOST_PEOPLE = 10
+
+var _COUNTED = 'repository_id = ? and is_merge = false'
+
+var _SUMS = 'count(*) as commits, sum(additions) as additions, sum(deletions) as deletions'
+
+/**
+ * Today, in days since 1970. Some people are already a day ahead.
+ *
+ * @returns number
+ */
+def today() {
+  return db.now_ms() // 86400000
+}
+
+# Reads the sums in a row. Lines that weren't counted are `nil` in the database.
+def _sums_of(row) {
+  var number = @(value) => value == nil ? 0 : db.number_of(value)
+
+  return {
+    commits: number(row.commits),
+    additions: number(row.additions),
+    deletions: number(row.deletions),
+  }
+}
+
+def _rows(context, query, values) {
+  return context.db.fetch_all(query, values)
+}
+
+/**
+ * Makes sure that the commits are up to date, or will be soon.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns string: `ready`, `updating` if new commits are missing, `reading` if no
+ *    commits were counted so far, and `empty` without commits
+ */
+def state_of(context, repository) {
+  if commit_records.is_current(context, repository) {
+    return repository.recorded_commit == nil ? 'empty' : 'ready'
+  }
+
+  commit_records.update_later(context, repository, true)
+
+  return repository.recorded_commit == nil ? 'reading' : 'updating'
+}
+
+/**
+ * The first and the last day with commits.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns ?list: in days since 1970, or `nil` without commits
+ */
+def range_of(context, repository) {
+  var row = context.db.fetch_one(
+    'select min(day) as earliest, max(day) as latest from commits where ${_COUNTED}',
+    [repository.id],
+  )
+
+  return row == nil or row.earliest == nil ? nil : [row.earliest, row.latest]
+}
+
+/**
+ * The commits and the changed lines of each week or day.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param number since: the first day, since 1970
+ * @param string unit: `day` for days, and weeks otherwise
+ * @returns dict: `commits`, `additions` and `deletions` by week or day. The ones
+ *    without commits are missing.
+ */
+def totals(context, repository, since: number, unit: string) {
+  var found = {}
+  var column = unit == 'day' ? 'day' : 'week'
+
+  for row in _rows(
+    context,
+    'select ${column} as place, ${_SUMS} from commits ' +
+        'where ${_COUNTED} and position = 0 and day >= ? group by ${column}',
+    [repository.id, since],
+  ) {
+    found[row.place] = _sums_of(row)
+  }
+
+  return found
+}
+
+/**
+ * Whether the lines of all commits were counted. They aren't if the history was very
+ * long when it was read for the first time.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns bool
+ */
+def has_all_lines(context, repository) {
+  return context.db.model(CommitRecord).find_by({
+        repository_id: repository.id,
+        is_merge: false,
+        additions: nil,
+      }) ==
+      nil
+}
+
+/**
+ * The number of commits of each day.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param number start: the first day
+ * @param number end: the last day
+ * @param ?Account author: only count the commits of this person
+ * @returns dict: by day
+ */
+def by_day(context, repository, start: number, end: number, author) {
+  var found = {}
+  var addresses = author == nil ? [] : emails.counted_for(context, author)
+  var rows = author == nil
+      ? _rows(
+          context,
+          'select day, count(*) as commits from commits where ${_COUNTED} ' +
+              'and position = 0 and day >= ? and day <= ? group by day',
+          [repository.id, start, end],
+        )
+      : _rows(
+          context,
+          'select day, count(distinct hash) as commits from commits ' +
+              'where ${_COUNTED} and day >= ? and day <= ? ' +
+              'and email in (${_marks(addresses)}) group by day',
+          [repository.id, start, end] + addresses,
+        )
+
+  for row in rows {
+    found[row.day] = db.number_of(row.commits)
+  }
+
+  return found
+}
+
+def _marks(values) {
+  return ', '.join(['?'] * values.length())
+}
+
+/**
+ * The number of commits at each hour of the week, in the time zones of the authors.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns list: for each weekday from Sunday, the number of commits for each of the
+ *    24 hours
+ */
+def by_hour(context, repository) {
+  var found = (0..7).to_list().map(@(_day) => [0] * 24)
+
+  for row in _rows(
+    context,
+    'select day - week * 7 as weekday, hour, count(*) as commits from commits ' +
+        'where ${_COUNTED} and position = 0 group by day - week * 7, hour',
+    [repository.id],
+  ) {
+    # A week starts 4 days before a day that can be divided by 7.
+    found[row.weekday + 4][row.hour] = db.number_of(row.commits)
+  }
+
+  return found
+}
+
+# The accounts of many addresses.
+def _owners_of(context, addresses) {
+  var owners = {}
+
+  iter var start = 0; start < addresses.length(); start += _AT_ONCE {
+    owners.extend(
+      emails.owners_of(
+        context,
+        addresses[start, addresses.length().min(start + _AT_ONCE)],
+      ),
+    )
+  }
+
+  return owners
+}
+
+/**
+ * Who contributed, with authors and co-authors. All addresses of an account count for
+ * one person. Others are known by their address.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param number since: the first day
+ * @param ?string measure: what to sort by, one of `MEASURES`
+ * @returns list: `account`, or `nil`, `name`, `emails`, and the `commits`, `additions`
+ *    and `deletions`, with the largest first
+ */
+def contributors(context, repository, since: number, measure: ?string) {
+  var rows = _rows(
+    context,
+    'select email, max(name) as name, ${_SUMS} from commits ' +
+        'where ${_COUNTED} and day >= ? group by email',
+    [repository.id, since],
+  )
+  var owners = _owners_of(context, rows.map(@(row) => row.email))
+  var people = {}
+
+  for row in rows {
+    var account = owners.get(row.email, nil)
+    var key = account == nil ? row.email : account.id
+    var sums = _sums_of(row)
+
+    if people.contains(key) {
+      var person = people[key]
+
+      person.emails.append(row.email)
+
+      for name in MEASURES {
+        person[name] += sums[name]
+      }
+
+      continue
+    }
+
+    sums.extend({
+      account,
+      name: account == nil ? row.name : account.title(),
+      emails: [row.email],
+    })
+    people[key] = sums
+  }
+
+  var by = measure == nil ? MEASURES[0] : measure
+
+  return people.values().sort(@(one, other) {
+    return one[by] == other[by]
+        ? one.name.lower().compare(other.name.lower())
+        : other[by] - one[by]
+  })
+}
+
+/**
+ * Adds what some contributors did in each week or day.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param list people: from `contributors()`. Each gets `totals`, as from `totals()`.
+ * @param number since: the first day
+ * @param string unit: as in `totals()`
+ */
+def add_totals(context, repository, people: list, since: number, unit: string) {
+  var person_with = {}
+  var column = unit == 'day' ? 'day' : 'week'
+
+  for person in people {
+    person['totals'] = {}
+
+    for email in person.emails {
+      person_with[email] = person
+    }
+  }
+
+  var addresses = person_with.keys()
+
+  iter var start = 0; start < addresses.length(); start += _AT_ONCE {
+    var some = addresses[start, addresses.length().min(start + _AT_ONCE)]
+
+    for row in _rows(
+      context,
+      'select email, ${column} as place, ${_SUMS} from commits ' +
+          'where ${_COUNTED} and day >= ? and email in (${_marks(some)}) ' +
+          'group by email, ${column}',
+      [repository.id, since] + some,
+    ) {
+      var totals = person_with[row.email].totals
+      var sums = _sums_of(row)
+      var known = totals.get(row.place, nil)
+
+      if known != nil {
+        for name in MEASURES {
+          sums[name] += known[name]
+        }
+      }
+
+      totals[row.place] = sums
+    }
+  }
+}
+
+# How many files differ between now and a moment in the past.
+def _changed_files(folder, tip, since) {
+  var before = git
+      .text(
+        [
+          'rev-list',
+          '-1',
+          '--before=${since // 1000}',
+          '--first-parent',
+          tip,
+          '--',
+        ],
+        { folder },
+      )
+      .trim()
+  var count = 0
+
+  git.each_part(
+    [
+      'diff-tree',
+      '-r',
+      '-z',
+      '--name-only',
+      '--no-renames',
+      before.is_empty() ? diffs.EMPTY : before,
+      tip,
+      '--',
+    ],
+    { folder },
+    @(text) {
+      count += text.count('\0')
+    },
+    0,
+  )
+
+  return count
+}
+
+# The issues or pull requests that match, and the newest of them.
+def _list(context, repository, kind, condition, values, order) {
+  var all = context.db
+      .model(Issue)
+      .where({ repository_id: repository.id, kind })
+      .where(condition, values)
+
+  return {
+    total: all.count(),
+    records: all.include('author').order(order).limit(_MOST).all(),
+  }
+}
+
+/**
+ * What happened recently.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string span: one of `SPANS`
+ * @returns dict: `since` in milliseconds since 1970, the `commits` with their
+ *    `people`, the `most_active` of them, `additions`, `deletions`, `files` and the
+ *    number on `other_branches`, the `releases`, and lists with `total` and `records`:
+ *    `merged`, `proposed`, `closed`, `opened` and `discussed`. Without issues, `closed`
+ *    and `opened` are `nil`.
+ */
+def summary(context, repository, span: string) {
+  var since = db.now_ms() - SPANS[span] * 86400000
+  var folder = store.path_of(context.config, repository.id)
+  var branch = refs.branch(folder, repository.default_branch)
+  var sums = _sums_of(
+    context.db.fetch_one(
+      'select ${_SUMS} from commits where ${_COUNTED} and position = 0 and committed_at >= ?',
+      [repository.id, since],
+    ),
+  )
+  var people = []
+
+  if sums.commits > 0 {
+    people = _people_since(context, repository, since)
+  }
+
+  sums.extend({
+    people,
+    most_active: people.length() > _MOST_PEOPLE
+        ? people[,_MOST_PEOPLE]
+        : people,
+    files: sums.commits == 0 or branch == nil
+        ? 0
+        : _changed_files(folder, branch.commit, since),
+    other_branches: branch == nil
+        ? 0
+        : git
+              .text(
+                [
+                  'rev-list',
+                  '--count',
+                  '--no-merges',
+                  '--since=${since // 1000}',
+                  '--branches',
+                  '^' + branch.commit,
+                  '--',
+                ],
+                { folder },
+              )
+              .to_number(),
+  })
+
+  var active = @(kind) => _list(
+    context,
+    repository,
+    kind,
+    "state = 'open' and created_at < ? and id in " +
+        '(select issue_id from comments where created_at >= ?)',
+    [since, since],
+    ['updated_at desc', 'id desc'],
+  )
+  var found = {
+    since,
+    commits: sums,
+    releases: context.db
+        .model(Release)
+        .include('author')
+        .where({ repository_id: repository.id, is_draft: false })
+        .where('published_at >= ?', [since])
+        .order(['published_at desc', 'id desc'])
+        .limit(_MOST)
+        .all(),
+    merged: _list(
+      context,
+      repository,
+      'pull',
+      'id in (select issue_id from pulls where merged_at >= ?)',
+      [since],
+      ['closed_at desc', 'id desc'],
+    ),
+    proposed: _list(
+      context,
+      repository,
+      'pull',
+      'created_at >= ?',
+      [since],
+      ['created_at desc', 'id desc'],
+    ),
+    discussed: active('pull'),
+    closed: nil,
+    opened: nil,
+  }
+
+  if repository.has_issues {
+    found.closed = _list(
+      context,
+      repository,
+      'issue',
+      "state = 'closed' and closed_at >= ?",
+      [since],
+      ['closed_at desc', 'id desc'],
+    )
+    found.opened = _list(
+      context,
+      repository,
+      'issue',
+      'created_at >= ?',
+      [since],
+      ['created_at desc', 'id desc'],
+    )
+
+    var talked = active('issue')
+
+    found.discussed.total += talked.total
+    found.discussed.records.extend(talked.records)
+    found.discussed.records.sort(
+      @(one, other) => other.updated_at - one.updated_at,
+    )
+  }
+
+  return found
+}
+
+# Who committed since a moment, with the most active first.
+def _people_since(context, repository, since) {
+  var rows = _rows(
+    context,
+    'select email, max(name) as name, count(*) as commits from commits ' +
+        'where ${_COUNTED} and committed_at >= ? group by email',
+    [repository.id, since],
+  )
+  var owners = _owners_of(context, rows.map(@(row) => row.email))
+  var people = {}
+
+  for row in rows {
+    var account = owners.get(row.email, nil)
+    var key = account == nil ? row.email : account.id
+    var person = people.get(key, nil)
+
+    if person == nil {
+      people[key] = {
+        account,
+        name: account == nil ? row.name : account.title(),
+        commits: db.number_of(row.commits),
+      }
+    } else {
+      person.commits += db.number_of(row.commits)
+    }
+  }
+
+  return people.values().sort(@(one, other) => other.commits - one.commits)
+}

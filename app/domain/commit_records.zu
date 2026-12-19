@@ -1,0 +1,403 @@
+/**
+ * @module app.domain.commit_records
+ *
+ * Copies the commits of default branches from Git to the database, where the insights
+ * of a repository and the contributions of people are counted.
+ *
+ * The history of a fork is mostly the one of the original. It's only copied when
+ * someone opens the insights of the fork.
+ */
+
+import ..db
+import ..git
+import ..git.commits
+import ..git.refs
+import ..git.store
+import ..jobs.queue
+import ..models { Repository }
+import ..words
+import .emails
+
+# How many commits are saved at once.
+var _AT_ONCE = 500
+
+# With more commits at once, their lines aren't counted. Git needs about a millisecond
+# for each, because it has to compare all files.
+var _MOST_WITH_LINES = 50000
+
+# How much of a message is kept, in characters.
+var _MESSAGE = 4000
+
+# The longest name and address that are kept.
+var _LONGEST = 255
+
+# How many co-authors of a commit count.
+var _MOST_AUTHORS = 50
+
+# The latest day that counts, in the year 2200. Some commits have impossible dates.
+var _LAST_DAY = 84006
+
+# The parts of a commit in the output of Git, and the co-authors in one of them.
+var _PART = '\x1f'
+var _AUTHOR = '\x1e'
+var _FORMAT = '%x00' +
+    '%x1f'.join([
+      '%H',
+      '%P',
+      '%ad',
+      '%ct',
+      '%an',
+      '%ae',
+      '%(trailers:key=Co-authored-by,valueonly,unfold,separator=%x1e)',
+      '%B',
+    ]) +
+    '%x1f'
+
+/**
+ * The day, the week and the hour of a moment in the time zone of someone.
+ *
+ * @param number seconds: since 1970
+ * @param string zone: such as `+0530`
+ * @returns dict: `day`, the days since 1970, `week`, the weeks since the Sunday before
+ *    1970, and `hour`
+ */
+def moment_in(seconds: number, zone: string) {
+  var parts = zone.match('/^([+-])(\\d\\d)(\\d\\d)$/')
+  var offset = parts
+      ? (parts[2].to_number() * 60 + parts[3].to_number()) * 60
+      : 0
+  var local = (seconds + (parts and parts[1] == '-' ? -offset : offset)).max(0)
+  var day = (local // 86400).min(_LAST_DAY)
+
+  return { day, week: week_of(day), hour: local % 86400 // 3600 }
+}
+
+/**
+ * The week of a day. Weeks start on Sunday.
+ *
+ * @param number day: since 1970, which started with a Thursday
+ * @returns number
+ */
+def week_of(day: number) {
+  return (day + 4) // 7
+}
+
+/**
+ * The first day of a week.
+ *
+ * @param number week: from `week_of()`
+ * @returns number
+ */
+def start_of(week: number) {
+  return week * 7 - 4
+}
+
+# The start of a text or a list.
+def _cut(value, most) {
+  return value.length() > most ? value[,most] : value
+}
+
+# Reads `Ada <ada@example.com>`.
+def _person_in(text) {
+  var found = text.trim().match('/^(.*?)\\s*<([^<>]+)>$/')
+
+  return found ? { name: found[1], email: found[2] } : nil
+}
+
+# The rows of a commit in the output of Git.
+def _rows_of(config, text) {
+  var parts = text.split(_PART)
+
+  if parts.length() < 9 {
+    return []
+  }
+
+  # Git leaves out dates that it can't read.
+  var date = parts[2].match('/^(\\d+) (\\S+)$/')
+  var seconds = date ? date[1].to_number() : 0
+  var lines = parts.last()
+  var count = @(pattern) {
+    var found = lines.match(pattern)
+
+    return found ? found[1].to_number() : 0
+  }
+  var row = moment_in(seconds, date ? date[2] : '')
+  var milliseconds = @(value) => (value.max(0) * 1000).min(_LAST_DAY * 86400000)
+
+  row.extend({
+    hash: parts[0],
+    authored_at: milliseconds(seconds),
+    committed_at: milliseconds(words.read_number(parts[3], 0)),
+    additions: count('/(\\d+) insertion/'),
+    deletions: count('/(\\d+) deletion/'),
+    is_merge: parts[1].contains(' '),
+  })
+
+  var people = [
+        { name: parts[4], email: parts[5] },
+      ] +
+      parts[6].split(_AUTHOR).map(_person_in).compact()
+  var known = {}
+  var rows = []
+
+  for person in _cut(people, _MOST_AUTHORS) {
+    var email = _cut(emails.steady(config, person.email.trim()), _LONGEST)
+
+    if known.contains(email) {
+      continue
+    }
+
+    var each = row.clone()
+
+    known[email] = true
+    each.extend({
+      position: rows.length(),
+      email,
+      name: _cut(person.name.trim(), _LONGEST),
+      message: rows.is_empty()
+          ? _cut(_PART.join(parts[7, parts.length() - 1]).trim(), _MESSAGE)
+          : nil,
+    })
+    rows.append(each)
+  }
+
+  return rows
+}
+
+# Saves the rows of commits that aren't there yet. The lock keeps another job from
+# adding the same ones.
+def _save(context, repository_id, rows) {
+  db.write(context.db, @(conn) {
+    var known = {}
+
+    db.lock(conn, 'repositories', repository_id)
+
+    for hash in conn
+        .find(
+          'commits',
+          {
+            repository_id,
+            position: 0,
+            hash: rows
+                .filter(@(row) => row.position == 0)
+                .map(@(row) => row.hash),
+          },
+          {
+            columns: ['hash'],
+          },
+        )
+        .column('hash') {
+      known[hash] = true
+    }
+
+    conn.insert_many(
+      'commits',
+      rows.filter(@(row) => !known.contains(row.hash)).map(@(row) {
+        row['repository_id'] = repository_id
+
+        return row
+      }),
+    )
+  })
+}
+
+# Adds the commits that a tip has and another one doesn't.
+def _add(context, folder, repository, tip, last) {
+  var range = [tip] + (last == nil ? [] : ['^' + last])
+  var has_lines = commits.count(
+        folder,
+        [tip],
+        last == nil
+            ? nil
+            : {
+                'not': [last],
+              },
+      ) <=
+      _MOST_WITH_LINES
+  var waiting = []
+  var flush = @() {
+    if !waiting.is_empty() {
+      _save(context, repository.id, waiting)
+      waiting = []
+      context.renew()
+    }
+  }
+
+  git.each_part(
+    ['log', '--format=${_FORMAT}', '--date=raw'] +
+        (has_lines ? ['--shortstat', '--no-ext-diff', '--no-textconv'] : []) +
+        range +
+        ['--'],
+    { folder },
+    @(text) {
+      for part in text.split('\0') {
+        for row in _rows_of(context.config, part) {
+          if !has_lines {
+            row.additions = nil
+            row.deletions = nil
+          }
+
+          waiting.append(row)
+        }
+
+        if waiting.length() >= _AT_ONCE {
+          flush()
+        }
+      }
+    },
+    0,
+  )
+  flush()
+}
+
+# Removes the commits that a tip has and another one doesn't.
+def _remove(context, folder, repository, tip, other) {
+  var gone = git.lines(['rev-list', tip, '^' + other, '--'], { folder })
+  var at = 0
+
+  while at < gone.length() {
+    context.db.delete('commits', {
+      repository_id: repository.id,
+      hash: gone[at, (at + _AT_ONCE).min(gone.length())],
+    })
+    context.renew()
+    at += _AT_ONCE
+  }
+}
+
+/**
+ * Whether the commits in the database are the ones of the default branch.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns bool
+ */
+def is_current(context, repository) {
+  return repository.recorded_commit == _tip_of(context, repository)
+}
+
+def _tip_of(context, repository) {
+  if repository.state != 'ready' {
+    return nil
+  }
+
+  var branch = refs.branch(
+    store.path_of(context.config, repository.id),
+    repository.default_branch,
+  )
+
+  return branch == nil ? nil : branch.commit
+}
+
+/**
+ * Queues the job that brings the commits of a repository up to date.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param ?bool is_wanted: whether someone wants to see them, which also counts for
+ *    forks that nobody looked at before
+ */
+def update_later(context, repository, is_wanted: ?bool) {
+  if repository.origin_id != nil and
+      repository.recorded_commit == nil and
+      !is_wanted {
+    return
+  }
+
+  queue.enqueue(
+    context.db,
+    'insights.commits',
+    { repository: repository.id },
+    { key: 'insights.commits:${repository.id}', priority: is_wanted ? 4 : 8 },
+  )
+}
+
+/**
+ * The job that brings the commits of a repository up to date.
+ *
+ * @param JobContext context
+ * @param dict payload: the ID of the `repository`
+ */
+def update(context, payload: dict) {
+  var repository = context.db.model(Repository).find_by({
+    id: payload.repository,
+    deleted_at: nil,
+  })
+
+  # It may have been deleted.
+  if repository == nil {
+    return
+  }
+
+  var folder = store.path_of(context.config, repository.id)
+  var tip = _tip_of(context, repository)
+  var last = repository.recorded_commit
+
+  if tip == last {
+    return
+  }
+
+  # The earlier commits can be gone after someone has rewritten the history.
+  var is_known = last != nil and refs.full_ids(folder, [last])[0] != nil
+
+  if tip == nil or !is_known {
+    context.db.delete('commits', { repository_id: repository.id })
+  } else {
+    _remove(context, folder, repository, last, tip)
+  }
+
+  if tip != nil {
+    _add(context, folder, repository, tip, is_known ? last : nil)
+  }
+
+  # Another job has changed the same commits meanwhile, so nobody knows which ones are
+  # there. The next job reads all of them again.
+  if context.db.update(
+        'repositories',
+        { recorded_commit: tip },
+        { id: repository.id, recorded_commit: last },
+      ) ==
+      0 {
+    context.db.update(
+      'repositories',
+      { recorded_commit: nil },
+      { id: repository.id },
+    )
+    update_later(context, repository, true)
+  }
+}
+
+/**
+ * The scheduled job that finds repositories whose commits were never copied, such as
+ * the ones from before an update of Gitango.
+ *
+ * @param JobContext context
+ */
+def look_for_missing(context, _payload) {
+  var last = 0
+
+  while true {
+    var found = context.db
+        .model(Repository)
+        .where({
+          deleted_at: nil,
+          origin_id: nil,
+          recorded_commit: nil,
+          state: 'ready',
+        })
+        .where_not({ pushed_at: nil })
+        .where('id > ?', [last])
+        .order('id')
+        .limit(_AT_ONCE)
+        .all()
+
+    for repository in found {
+      update_later(context, repository)
+      last = repository.id
+    }
+
+    if found.length() < _AT_ONCE {
+      return
+    }
+  }
+}
