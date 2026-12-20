@@ -19,6 +19,7 @@ Files and repositories:
 | `.github/ISSUE_TEMPLATE` | `.tango/ISSUE_TEMPLATE` |
 | `.github/PULL_REQUEST_TEMPLATE.md` | `.tango/PULL_REQUEST_TEMPLATE.md` |
 | `.github/PULL_REQUEST_TEMPLATE` | `.tango/PULL_REQUEST_TEMPLATE` |
+| `paths-ignore` in `.github/secret_scanning.yml` | `-tango-secrets` in [`.gitattributes`](secrets.md#leave-out-files) |
 | A repository named `.github` | A repository named `.tango` |
 
 Attributes in `.gitattributes`:

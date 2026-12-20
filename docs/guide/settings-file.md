@@ -84,7 +84,7 @@ without `description` has no description.
 
 These settings can't be in the file: the name, visibility and default branch of the
 repository, who has access, secrets and variables, webhooks, deploy keys, and the
-settings of Actions.
+settings of Actions and [security](secrets.md#settings).
 
 ### Quotes
 

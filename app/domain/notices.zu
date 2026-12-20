@@ -22,6 +22,7 @@ import ..models {
   Review,
   ReviewComment,
   ReviewThread,
+  SecretAlert,
   SnippetComment,
   SnippetSubscription,
 }
@@ -56,6 +57,7 @@ var _REASONS = [
   'subscribed',
   'approval',
   'run_failed',
+  'security',
 ]
 
 # Changes that only people who follow the pull request are told about, and not
@@ -890,6 +892,108 @@ def send_settings(context, payload: dict) {
   })
 }
 
+/**
+ * Queues the messages about secrets that were found. Call this in the same `db.write()`.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param list alerts: the new ones
+ */
+def secrets_later(context, repository, alerts: list) {
+  if !alerts.is_empty() {
+    queue.enqueue(
+      context.db,
+      'notices.secrets',
+      {
+        once: uuid.v4(),
+        repository: repository.id,
+        count: alerts.length(),
+        alerts: alerts.take(_LINES).map(@(alert) => alert.id),
+      },
+      { priority: 2 },
+    )
+  }
+}
+
+/**
+ * The job that tells administrators about secrets that were found, and the people who added them.
+ *
+ * @param JobContext context
+ * @param dict payload: from `secrets_later()`
+ */
+def send_secrets(context, payload: dict) {
+  import .secret_alerts
+  import .settings_files
+
+  var repository = repositories.by_id(context, payload.repository)
+  var alerts = context.db
+      .model(SecretAlert)
+      .where({ id: payload.alerts, state: 'open' })
+      .order('id')
+      .all()
+
+  if repository == nil or alerts.is_empty() {
+    return
+  }
+
+  var found = {}
+  var ignoring = _watchers(context, repository, 'security').ignoring
+
+  _put(
+    found,
+    settings_files
+        .administrators(context, repository)
+        .filter(@(id) => !ignoring.contains(id)),
+    'security',
+  )
+  _put(found, secret_alerts.authors_of(context, repository, alerts), 'security')
+
+  var path = '/${repository.path()}/security/secrets' +
+      (payload.count == 1 ? '/${alerts[0].number}' : '')
+  var places = secret_alerts.first_places(context, alerts)
+  var lines = alerts.map(@(alert) {
+    var place = places.get(alert.id, nil)
+
+    return '- ${alert.title}' +
+        (place == nil ? '' : ' in ${secret_alerts.place_text(place)}')
+  })
+
+  if payload.count > alerts.length() {
+    lines.append('- ${payload.count - alerts.length()} more')
+  }
+
+  _deliver(
+    context,
+    payload.once,
+    _allowed(context, repository, nil, found.keys()),
+    {
+      actor: nil,
+      repository,
+      subject: 'secrets:${repository.id}',
+      reasons: found,
+      columns: {},
+      subscribe: nil,
+      write: @{
+        return messages.conversation(context.config, {
+          repository,
+          title: payload.count == 1
+              ? 'A secret was found'
+              : '${payload.count} secrets were found',
+          path,
+          text: '\n'.join(lines),
+          html: _rendered(context, repository, '\n'.join(lines)),
+          line: 'Revoke what was found where it comes from, because others may have seen it already.',
+          sender: nil,
+          id: '<${payload.once}@${context.config.host()}>',
+          thread: nil,
+          can_reply: false,
+        })
+      },
+      token: ['security', repository.id],
+    },
+  )
+}
+
 # `describe` returns the sentence for the email.
 def _send_run(context, run, found, once, describe) {
   var repository = repositories.by_id(context, run.repository_id)
@@ -1086,6 +1190,8 @@ def _wants_mail(choices, reason, is_own) {
 
   return reason == 'subscribed'
       ? choices.mail_watching
+      : reason == 'security'
+      ? choices.mail_security
       : ['run_failed', 'approval', 'settings'].contains(reason)
       ? choices.mail_runs
       : choices.mail_participating

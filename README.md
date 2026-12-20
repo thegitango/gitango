@@ -73,6 +73,7 @@ For users:
 * [Pull requests](docs/guide/pull-requests.md)
 * [Reviews](docs/guide/reviews.md)
 * [Rules](docs/guide/rules.md)
+* [Secrets in repositories](docs/guide/secrets.md)
 * [Settings file](docs/guide/settings-file.md)
 * [Actions](docs/guide/actions.md)
 * [Workflow syntax](docs/guide/workflow-syntax.md)

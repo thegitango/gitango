@@ -74,6 +74,7 @@ email:
 | Repositories you watch | New issues, pull requests, discussions, comments and releases, and changes of the wiki if you selected them |
 | Your own activity | A copy of what you write yourself |
 | Workflow runs and approvals | A workflow run that you started fails, a deployment is waiting for your review, or a [settings file](settings-file.md#who-can-apply-changes) is waiting for you to apply it |
+| Security alerts | A [secret](secrets.md#alerts) was found in a repository that you administer, or you added one yourself |
 
 Emails about the same page belong to one conversation, so email apps show them
 together. Each email has a link to unsubscribe.
