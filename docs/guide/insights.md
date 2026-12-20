@@ -1,7 +1,8 @@
 # Insights
 
 Open **Insights** in the sidebar of a repository to see what happened in it and who
-worked on it. Everyone who can see the repository can open these pages.
+worked on it. Everyone who can see the repository can open these pages. Only **Traffic**
+needs write access.
 
 | Page | Shows |
 | --- | --- |
@@ -10,6 +11,7 @@ worked on it. Everyone who can see the repository can open these pages.
 | Commits | Commits of the last 12 months by week and by day, and the time of day |
 | Changed lines | Lines that were added and deleted |
 | Forks | The forks that you can see |
+| Traffic | Visits, clones, popular pages and the sites that people came from |
 
 Point at a column to see its number. With a keyboard, move to the chart and use the arrow
 keys. Select **Show as a table** below a chart to get the numbers as text, for example to
@@ -39,8 +41,8 @@ an account count for the same person, also the one for people who
 [hide their address](account.md#email-addresses). Commits with any other address appear
 under the name in the commit.
 
-If your commits are missing, add the address that you use in Git in **Settings > Email
-addresses** and confirm it. You don't need to push them again.
+If your commits are missing, add the address that you use in Git in **Settings >
+Emails** and confirm it. You don't need to push them again.
 
 Co-authors count too. Name them at the end of the commit message:
 
@@ -49,6 +51,24 @@ Make the brakes react faster
 
 Co-authored-by: Ben <ben@example.com>
 ```
+
+## Traffic
+
+The page has the numbers of the last 14 days, with days in UTC. New visits appear after a
+few seconds.
+
+A visit counts if someone opens a page of the repository in a browser. Visits to its
+settings and insights don't count, and neither do search engines and other programs. A
+clone counts if someone gets the repository for the first time over HTTP or SSH. Later
+fetches don't count, and neither do the jobs of [Gitango Actions](actions.md).
+
+Everyone counts once a day, even if they come back several times. Someone who comes back
+on another day counts again, because Gitango doesn't keep who they were. To recognize
+visitors during the day, it stores a hash that can't be traced back to them, and deletes
+it when the day is over.
+
+**Referring sites** are the websites with a link that someone followed. Only the name of
+the site is kept.
 
 ## In the API
 

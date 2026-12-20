@@ -1,0 +1,360 @@
+/**
+ * @module app.domain.traffic
+ *
+ * How often the pages of a repository were opened, from where, and how often it was
+ * cloned.
+ *
+ * `app.counter` collects the visits and saves them every few seconds. To count each
+ * person only once a day, the database has a hash of who they are. It's made with a
+ * secret that is deleted together with the hashes when the day is over.
+ */
+
+import hash
+
+import ..db
+import ..models { Repository, Traffic, TrafficSalt, TrafficVisitor }
+import ..secrets
+
+/**
+ * How many days are kept, with today.
+ *
+ * @type number
+ */
+var DAYS = 14
+
+/**
+ * How many pages and sites a list has.
+ *
+ * @type number
+ */
+var MOST = 10
+
+var _DAY = 86400000
+
+# The longest name of a page and the longest title.
+var _LONGEST = 255
+
+# How many pages and sites are counted for a repository on one day. Anyone can make up
+# addresses, so there has to be a limit.
+var _MOST_NAMES = 500
+
+# How many rows are saved, and how many hashes are looked up, at once.
+var _AT_ONCE = 50
+var _MOST_HASHES = 500
+
+# How long the hashes are kept after midnight, in milliseconds. The last visits of a
+# day are saved a moment later.
+var _LEFT_FOR = 600000
+
+/**
+ * Today, in days since 1970 in UTC.
+ *
+ * @returns number
+ */
+def today() {
+  return db.now_ms() // _DAY
+}
+
+/**
+ * Says who the current user is, to count them once a day.
+ *
+ * @param Context context
+ * @param ?string agent: the browser, to tell visitors with the same address apart
+ * @returns ?string: `nil` for programs that aren't counted: jobs, bots and apps
+ */
+def visitor_of(context, agent: ?string) {
+  if context.job != nil {
+    return nil
+  }
+
+  if context.actor != nil {
+    return context.actor.is_bot() ? nil : 'account ${context.actor.id}'
+  }
+
+  return context.deploy_key != nil
+      ? 'key ${context.deploy_key.id}'
+      : 'address ${context.address} ${agent == nil ? "" : agent}'
+}
+
+/**
+ * Describes a clone by the current user, for `app.counter`.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param ?string agent: the client
+ * @returns ?dict: as in `save()`, or `nil` if it isn't counted
+ */
+def clone_by(context, repository, agent: ?string) {
+  var visitor = visitor_of(context, agent)
+
+  return visitor == nil
+      ? nil
+      : { kind: 'clone', repository_id: repository.id, day: today(), visitor }
+}
+
+# What a visit counts for: the kind, the name and the title of each row.
+def _parts_of(visit) {
+  var parts = [
+    [visit.kind, '', ''],
+  ]
+  var page = visit.get('page', nil)
+  var referrer = visit.get('referrer', nil)
+
+  # The address of a page that isn't complete would lead nowhere.
+  if page != nil and page.length() <= _LONGEST {
+    var title = visit.get('title', '')
+
+    parts.append([
+      'page',
+      page,
+      title.length() > _LONGEST ? title[,_LONGEST] : title,
+    ])
+  }
+
+  if referrer != nil and referrer.length() <= _LONGEST {
+    parts.append(['referrer', referrer, ''])
+  }
+
+  return parts
+}
+
+# The secret of a day. All servers of an installation use the same one.
+def _salt_of(conn, day) {
+  var find = @() => conn.model(TrafficSalt).find_by({ day })
+  var found = find()
+
+  if found == nil {
+    db.add_if_missing(conn, 'traffic_salts', { day, salt: secrets.token() })
+    found = find()
+  }
+
+  return found.salt
+}
+
+# Adds up visits. Each entry has a list of hashes without doubles.
+def _sorted(conn, visits) {
+  var entries = {}
+  var salts = {}
+
+  for visit in visits {
+    if !salts.contains(visit.day) {
+      salts[visit.day] = _salt_of(conn, visit.day)
+    }
+
+    # A person has another hash in each repository.
+    var visitor = hash.sha256(
+      '${salts[visit.day]} ${visit.repository_id} ${visit.visitor}',
+    )[,32]
+
+    for part in _parts_of(visit) {
+      var key = '${visit.repository_id} ${part[0]} ${visit.day} ${part[1]}'
+      var entry = entries.get(key, nil)
+
+      if entry == nil {
+        entry = {
+          repository_id: visit.repository_id,
+          kind: part[0],
+          day: visit.day,
+          name: part[1],
+          total: 0,
+          visitors: {},
+        }
+        entries[key] = entry
+      }
+
+      entry.total++
+      entry['title'] = part[2]
+      entry.visitors[visitor] = true
+    }
+  }
+
+  # Servers that save at the same time lock the rows in the same order.
+  return entries.keys().sort().map(@(key) => entries[key])
+}
+
+# How many of the hashes are new for a row.
+def _add_visitors(conn, record, visitors) {
+  var added = 0
+
+  iter var at = 0; at < visitors.length(); at += _MOST_HASHES {
+    var some = visitors[at, (at + _MOST_HASHES).min(visitors.length())]
+    var known = conn
+        .model(TrafficVisitor)
+        .where({ traffic_id: record.id, visitor: some })
+        .pluck('visitor')
+
+    for visitor in some {
+      if !known.contains(visitor) and
+          db.add_if_missing(conn, 'traffic_visitors', {
+            traffic_id: record.id,
+            visitor,
+            day: record.day,
+          }) {
+        added++
+      }
+    }
+  }
+
+  return added
+}
+
+def _add(conn, entry) {
+  var key = {
+    repository_id: entry.repository_id,
+    kind: entry.kind,
+    day: entry.day,
+    name: entry.name,
+  }
+  var find = @() => conn.model(Traffic).find_by(key)
+  var record = find()
+
+  if record == nil {
+    if !entry.name.is_empty() {
+      var names = conn.model(Traffic).where({
+        repository_id: entry.repository_id,
+        kind: entry.kind,
+        day: entry.day,
+      }).count()
+
+      if names >= _MOST_NAMES {
+        return
+      }
+    }
+
+    var values = { title: entry.title, total: 0, visitors: 0 }
+
+    values.extend(key)
+    db.add_if_missing(conn, 'traffic', values)
+    record = find()
+  }
+
+  conn.update(
+    'traffic',
+    {
+      title: entry.title,
+      total: db.added(conn, 'total', entry.total),
+      visitors: db.added(
+        conn,
+        'visitors',
+        _add_visitors(conn, record, entry.visitors.keys()),
+      ),
+    },
+    { id: record.id },
+  )
+}
+
+/**
+ * Saves visits.
+ *
+ * @param Connection conn
+ * @param list visits: each has the `kind`, `view` or `clone`, `repository_id`, the
+ *    `day` since 1970 and the `visitor`, from `visitor_of()`. A view also has the
+ *    `page`, the part of its address after the repository, its `title`, and the
+ *    `referrer`, the site with the link, or `nil`.
+ */
+def save(conn, visits: list) {
+  var entries = _sorted(conn, visits)
+
+  iter var at = 0; at < entries.length(); at += _AT_ONCE {
+    var some = entries[at, (at + _AT_ONCE).min(entries.length())]
+
+    db.write(conn, @(conn) {
+      # A repository can be deleted before its last visits are saved.
+      var known = conn
+          .model(Repository)
+          .where({ id: some.map(@(entry) => entry.repository_id) })
+          .pluck('id')
+
+      for entry in some {
+        if known.contains(entry.repository_id) {
+          _add(conn, entry)
+        }
+      }
+    })
+  }
+}
+
+/**
+ * How often a repository was visited or cloned on each day.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string kind: `view` or `clone`
+ * @returns dict: `total`, `visitors`, the sum of the people of each day, and `days`,
+ *    with the `total` and the `visitors` by day since 1970. Days without any are
+ *    missing.
+ */
+def by_day(context, repository, kind: string) {
+  var found = { total: 0, visitors: 0, days: {} }
+
+  for record in context.db
+      .model(Traffic)
+      .where({ repository_id: repository.id, kind })
+      .where('day > ?', [today() - DAYS])
+      .all() {
+    found.total += record.total
+    found.visitors += record.visitors
+    found.days[record.day] = { total: record.total, visitors: record.visitors }
+  }
+
+  return found
+}
+
+/**
+ * The pages that were opened most, or the sites that most people came from.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string kind: `page` or `referrer`
+ * @returns list: up to `MOST` dicts with `name`, `title`, `total` and `visitors`
+ */
+def most_popular(context, repository, kind: string) {
+  var first = today() - DAYS + 1
+  var rows = context.db.fetch_all(
+    'select name, sum(total) as all_visits, sum(visitors) as all_visitors ' +
+        'from traffic where repository_id = ? and kind = ? and day >= ? ' +
+        'group by name order by all_visits desc, all_visitors desc, name ' +
+        'limit ${MOST}',
+    [repository.id, kind, first],
+  )
+  var titles = {}
+
+  # The latest title of each page.
+  if kind == 'page' and !rows.is_empty() {
+    for record in context.db
+        .model(Traffic)
+        .where({
+          repository_id: repository.id,
+          kind,
+          name: rows.map(@(row) => row.name),
+        })
+        .where('day >= ?', [first])
+        .order('day')
+        .all() {
+      titles[record.name] = record.title
+    }
+  }
+
+  return rows.map(@(row) {
+    return {
+      name: row.name,
+      title: titles.get(row.name, ''),
+      total: db.number_of(row.all_visits),
+      visitors: db.number_of(row.all_visitors),
+    }
+  })
+}
+
+/**
+ * The scheduled job that deletes the hashes of earlier days, and the numbers that are
+ * too old.
+ *
+ * @param JobContext context
+ */
+def forget(context, _payload) {
+  var day = (db.now_ms() - _LEFT_FOR) // _DAY
+
+  context.db.model(TrafficVisitor).where('day < ?', [day]).delete()
+  context.db.model(TrafficSalt).where('day < ?', [day]).delete()
+  context.db.model(Traffic).where('day <= ?', [day - DAYS]).delete()
+}

@@ -1,0 +1,492 @@
+import http
+import os
+import test { * }
+
+import ..app.db
+import ..app.domain.access_tokens
+import ..app.domain.deploy_keys
+import ..app.domain.repositories
+import ..app.domain.ssh_keys
+import ..app.domain.traffic
+import ..app.git.fetch_request { FetchRequest }
+import ..app.models { Traffic, TrafficSalt, TrafficVisitor }
+import ._support.actions { Workbench }
+import ._support.browser { Browser }
+import ._support.databases { empty, label, servers }
+import ._support.git { Client }
+import ._support.gitango { free_port }
+import ._support.history { noon, write }
+import ._support.people { PASSWORD }
+
+var _BROWSER = 'Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0'
+
+describe('Requests to fetch', @{
+
+  # Reads a request in parts of a few bytes.
+  def is_clone(text, size) {
+    var asked = FetchRequest()
+    var data = text.to_bytes()
+
+    iter var at = 0; at < data.length(); at += size {
+      asked.read(data[at, (at + size).min(data.length())])
+    }
+
+    return asked.is_clone()
+  }
+
+  var commit = 'a' * 40
+  var start = '0011command=fetch0001000fno-progress'
+
+  it('recognizes a clone', @{
+    for size in [1, 3, 50, 1000] {
+      expect(is_clone('${start}0032want ${commit}\n0009done\n0000', size))
+          .to_be_true()
+    }
+
+    # An older version of the protocol.
+    expect(
+      is_clone(
+        '00a0want ${commit} multi_ack_detailed no-done\n00000009done\n',
+        20,
+      ),
+    )
+        .to_be_true()
+  })
+
+  it('tells it apart from other requests', @{
+    for text in [
+      '${start}0032want ${commit}\n0032have ${commit}\n0009done\n0000',
+      '${start}0032want ${commit}\n0035shallow ${commit}\n0009done\n0000',
+
+      # The client asks for more first.
+      '${start}0032want ${commit}\n0000',
+      '0014command=ls-refs\n00010009peel\n001bref-prefix refs/heads/done\n0000',
+      '0000',
+    ] {
+      for size in [1, 50, 1000] {
+        expect(is_clone(text, size)).to_be_false()
+      }
+    }
+  })
+})
+
+for each in servers() {
+  var server = each
+
+  describe('Traffic on ${label(server)}', @{
+    var bench = nil
+    var by = nil
+    var conn = nil
+    var engine = nil
+    var today = 0
+
+    before_all(@{
+      bench = Workbench(server)
+      conn = bench.conn
+    })
+
+    after_all(@{
+      bench.close()
+    })
+
+    before_each(@{
+      empty(conn, ['traffic_salts'])
+      bench.reset({ readme: false })
+      by = bench.by
+      engine = bench.engine
+      today = traffic.today()
+    })
+
+    def view(visitor, page, given) {
+      var visit = {
+        kind: 'view',
+        repository_id: engine.id,
+        day: today,
+        visitor,
+        page,
+        title: page,
+        referrer: nil,
+      }
+
+      visit.extend(given == nil ? {} : given)
+
+      return visit
+    }
+
+    def clone(visitor, days) {
+      return {
+        kind: 'clone',
+        repository_id: engine.id,
+        day: today - days,
+        visitor,
+      }
+    }
+
+    it('counts everyone once a day', @{
+      traffic.save(conn, [
+        view('account 1', ''),
+        view('account 1', '/issues'),
+        view('account 2', ''),
+      ])
+      traffic.save(conn, [
+        view('account 1', ''),
+        view('account 3', ''),
+        view('account 1', '', { day: today - 1 }),
+        clone('account 1', 0),
+      ])
+
+      var views = traffic.by_day(by.ada, engine, 'view')
+
+      expect(views.total).to_be(6)
+      expect(views.visitors).to_be(4)
+      expect(views.days[today]).to_equal({ total: 5, visitors: 3 })
+      expect(views.days[today - 1]).to_equal({ total: 1, visitors: 1 })
+      expect(traffic.by_day(by.ada, engine, 'clone').days[today])
+          .to_equal({ total: 1, visitors: 1 })
+    })
+
+    it('lists popular pages and sites', @{
+      traffic.save(conn, [
+        view('account 1', '/issues', { title: 'Old title' }),
+        view('account 1', '/issues', { day: today - 1, title: 'Older title' }),
+        view('account 2', '/pulls', { referrer: 'example.com' }),
+        view('account 3', '/issues', {
+          title: 'Issues',
+          referrer: 'news.example.org',
+        }),
+        view('account 4', '/issues', {
+          title: 'Issues',
+          referrer: 'example.com',
+        }),
+      ])
+
+      expect(traffic.most_popular(by.ada, engine, 'page'))
+          .to_equal([
+            { name: '/issues', title: 'Issues', total: 4, visitors: 4 },
+            { name: '/pulls', title: '/pulls', total: 1, visitors: 1 },
+          ])
+      expect(traffic.most_popular(by.ada, engine, 'referrer'))
+          .to_equal([
+            { name: 'example.com', title: '', total: 2, visitors: 2 },
+            { name: 'news.example.org', title: '', total: 1, visitors: 1 },
+          ])
+    })
+
+    it('shortens lists and leaves out addresses that are too long', @{
+      traffic.save(
+        conn,
+        (0..(traffic.MOST + 5)).to_list().map(
+              @(place) => view('account 1', '/blob/main/${place}'),
+            ) +
+            [
+              view('account 1', '/' + 'x' * 300, { title: 'y' * 300 }),
+            ] +
+            [
+              view('account 1', '/blob/main/A', { title: 'é' * 300 }),
+            ] +
+            [view('account 1', '/blob/main/a')] * 2,
+      )
+
+      expect(traffic.by_day(by.ada, engine, 'view').total).to_be(19)
+
+      var pages = traffic.most_popular(by.ada, engine, 'page')
+
+      expect(pages).to_have_length(traffic.MOST)
+      expect(pages[0].name).to_be('/blob/main/a')
+      expect(
+        conn.model(Traffic).find_by({
+          repository_id: engine.id,
+          name: '/blob/main/A',
+        }).title,
+      )
+          .to_be('é' * 255)
+    })
+
+    it('counts a limited number of pages a day', @{
+      traffic.save(
+        conn,
+        (0..510).to_list().map(@(place) => view('account 1', '/blob/${place}')),
+      )
+
+      expect(conn.model(Traffic).where({ kind: 'page' }).count()).to_be(500)
+      expect(traffic.by_day(by.ada, engine, 'view').total).to_be(510)
+
+      # The ones that it already has still count.
+      traffic.save(conn, [view('account 2', '/blob/1')])
+      expect(traffic.most_popular(by.ada, engine, 'page')[0].total).to_be(2)
+    })
+
+    it('ignores repositories that were deleted', @{
+      var other = repositories.create(by.ada, { name: 'other' })
+
+      conn.delete('repositories', { id: other.id })
+      traffic.save(conn, [
+        view('account 1', '', { repository_id: other.id }),
+        view('account 1', ''),
+      ])
+      expect(conn.model(Traffic).count()).to_be(2)
+    })
+
+    it("doesn't keep who visited a repository", @{
+      var other = repositories.create(by.ada, { name: 'other' })
+
+      traffic.save(conn, [
+        view('address 10.1.2.3 Firefox', ''),
+        view('address 10.1.2.3 Firefox', '', { repository_id: other.id }),
+        view('address 10.1.2.3 Firefox', '', { day: today - 1 }),
+        view('address 10.1.2.3 Firefox', '', { day: today - 14 }),
+      ])
+
+      # The same person can't be found on another day or in another repository.
+      expect(conn.model(TrafficVisitor).pluck('visitor').unique())
+          .to_have_length(4)
+
+      traffic.forget(by.ada, {})
+
+      var late = db.now_ms() % 86400000 < 600000 ? 1 : 0
+
+      expect(conn.model(TrafficVisitor).pluck('day').unique().sort())
+          .to_equal(late == 1 ? [today - 1, today] : [today])
+      expect(conn.model(TrafficSalt).count()).to_be(1 + late)
+      expect(conn.model(Traffic).where('day < ?', [today - 13 - late]).count())
+          .to_be(0)
+
+      # The numbers stay.
+      expect(traffic.by_day(by.ada, engine, 'view').visitors).to_be(2)
+    })
+
+    it('says who a user is', @{
+      var job = bench.by.visitor.acting(by.ada.actor)
+
+      expect(traffic.visitor_of(by.ada, _BROWSER))
+          .to_be('account ${by.ada.actor.id}')
+      expect(traffic.visitor_of(by.visitor, 'one')).not
+          .to_be(traffic.visitor_of(by.visitor, 'two'))
+
+      job.job = { id: 1 }
+      expect(traffic.visitor_of(job, _BROWSER)).to_be_nil()
+      expect(traffic.clone_by(job, engine, _BROWSER)).to_be_nil()
+    })
+  })
+
+  describe('Visits on ${label(server)}', @{
+    var bench = nil
+    var by = nil
+    var engine = nil
+    var page = nil
+    var ssh_port = 0
+
+    before_all(@{
+      ssh_port = free_port()
+      bench = Workbench(server)
+      bench.serve({ 'ssh.port': '${ssh_port}', 'ssh.workers': '2' })
+    })
+
+    after_all(@{
+      bench.close()
+    })
+
+    before_each(@{
+      empty(bench.conn, ['sessions', 'traffic_salts'])
+      bench.reset({ readme: true })
+      by = bench.by
+      engine = bench.engine
+      page = Browser(bench.server.url)
+    })
+
+    after_each(@{
+      page.close()
+    })
+
+    # Opens an address like a browser does, or with other headers.
+    def open(path, headers) {
+      var given = { accept: 'text/html,*/*;q=0.8', 'user-agent': _BROWSER }
+
+      given.extend(headers == nil ? {} : headers)
+
+      var client = http.HttpClient(bench.server.url, {
+        follow_redirects: false,
+        headers: given,
+      })
+      var status = client.get(path).status
+
+      client.close()
+
+      return status
+    }
+
+    # Waits until everything was saved.
+    def wait_for(kind, total) {
+      var give_up_at = time() + 15
+
+      while traffic.by_day(by.ada, engine, kind).total < total {
+        if time() > give_up_at {
+          raise Error(
+            'only ${traffic.by_day(by.ada, engine, kind)}:\n${bench.server.log()}',
+          )
+        }
+
+        os.sleep(0.05)
+      }
+
+      return traffic.by_day(by.ada, engine, kind)
+    }
+
+    it('counts pages that someone opens', @{
+      # None of these count.
+      expect(open('/ada/engine', { 'user-agent': 'curl/8.1' })).to_be(200)
+      expect(
+        open('/ada/engine', {
+          'user-agent': 'Mozilla/5.0 (compatible; Examplebot/2.1)',
+        }),
+      )
+          .to_be(200)
+      expect(open('/ada/engine', { accept: '*/*' })).to_be(200)
+      expect(open('/ada/engine', { 'sec-purpose': 'prefetch;prerender' }))
+          .to_be(200)
+      expect(open('/ada/engine/insights')).to_be(200)
+      expect(open('/ada/engine/blob/main/missing')).to_be(404)
+      expect(open('/ADA/engine')).to_be(303)
+
+      # These do.
+      open('/ada/engine')
+      open('/ada/engine/', { referer: 'https://www.Example.com/list?page=2' })
+      open('/ada/engine/blob/main/README.md', {
+        referer: '${bench.server.url}/ada/engine',
+        'user-agent': _BROWSER + ' Other',
+      })
+
+      var found = wait_for('view', 3)
+
+      expect(found.total).to_be(3)
+      expect(found.visitors).to_be(2)
+      expect(traffic.most_popular(by.ada, engine, 'page')).to_equal([
+        { name: '', title: 'ada/engine', total: 2, visitors: 1 },
+        {
+          name: '/blob/main/README.md',
+          title: 'README.md at main',
+          total: 1,
+          visitors: 1,
+        },
+      ])
+      expect(traffic.most_popular(by.ada, engine, 'referrer'))
+          .to_equal([
+            { name: 'example.com', title: '', total: 1, visitors: 1 },
+          ])
+    })
+
+    it('counts clones over HTTP and SSH', @{
+      var client = Client()
+      var token = access_tokens.make(by.ada, by.ada.actor, {
+        name: 'test',
+        scopes: ['repo:read'],
+        days: 7,
+      }).token
+      var web = '${bench.server.url}/ada/engine.git'
+      var shell = 'ssh://git@localhost:${ssh_port}/ada/engine.git'
+
+      ssh_keys.add(by.ben, by.ben.actor, {
+        title: 'laptop',
+        content: client.use_key(),
+      })
+
+      client.must(['ls-remote', web])
+      client.must(['ls-remote', shell])
+
+      for version in ['0', '2'] {
+        var way = ['-c', 'protocol.version=${version}']
+
+        client.must(way + ['clone', '--quiet', web, 'web${version}'])
+        client.must(
+          way +
+              [
+                'clone',
+                '--quiet',
+                web.replace('://', '://x:${token}@'),
+                'ada${version}',
+              ],
+        )
+        client.must(way + ['clone', '--quiet', shell, 'ssh${version}'])
+      }
+
+      # Fetches of new commits don't count.
+      write(by.ada, engine, [
+        {
+          author: 'Ada <ada@example.com>',
+          at: noon(1),
+          files: { a: '1\n' },
+        },
+      ])
+
+      for version in ['0', '2'] {
+        for place in ['web${version}', 'ssh${version}'] {
+          client.must([
+            '-c',
+            'protocol.version=${version}',
+            'pull',
+            '--quiet',
+          ], place)
+          expect(client.read('${place}/a')).to_be('1\n')
+        }
+      }
+
+      client.must(['clone', '--quiet', web, 'last'])
+      client.remove()
+
+      var found = wait_for('clone', 7)
+
+      expect(found.total).to_be(7)
+
+      # Git only sends the token if the server asks for it, so the clones over HTTP are
+      # from one visitor.
+      expect(found.visitors).to_be(2)
+      expect(traffic.by_day(by.ada, engine, 'view').total).to_be(0)
+    })
+
+    it('shows the numbers to people with write access', @{
+      var views = []
+
+      for place in 0..12 {
+        views.append({
+          kind: 'view',
+          repository_id: engine.id,
+          day: traffic.today() - place,
+          visitor: 'account ${place % 3}',
+          page: '/issues',
+          title: 'A <b>title</b>',
+          referrer: 'example.com',
+        })
+      }
+
+      traffic.save(bench.conn, views)
+
+      expect(page.open('/ada/engine/insights/traffic')).to_be(200)
+      expect(page.path).to_contain('/sign-in')
+
+      page.open('/sign-in')
+      page.send('/sign-in', { login: 'dee', password: PASSWORD })
+      page.open('/ada/engine/insights')
+      expect(page.text()).not.to_contain('Traffic')
+      expect(page.open('/ada/engine/insights/traffic')).to_be(404)
+      page.close()
+
+      page = Browser(bench.server.url)
+      page.open('/sign-in')
+      page.send('/sign-in', { login: 'ada', password: PASSWORD })
+      expect(page.open('/ada/engine/insights/traffic')).to_be(200)
+
+      var headings = page.document
+          .query_selector_all('.traffic h3')
+          .map(@(found) => found.text_content().trim())
+
+      expect(headings)
+          .to_equal(['Views 12', 'Visitors 12', 'Clones 0', 'People 0'])
+
+      var link = page.document.query_selector('.traffic-page a')
+
+      expect(link.text_content()).to_be('A <b>title</b>')
+      expect(link.get_attribute('href')).to_be('/ada/engine/issues')
+      expect(page.text()).to_contain('example.com')
+    })
+  })
+}
