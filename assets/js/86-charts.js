@@ -54,6 +54,9 @@
     }
 
     const columns = [...plot.querySelectorAll('.chart-column')];
+
+    // In a year of days, each column is a week.
+    const rows = Number(plot.dataset.rows ?? 1);
     let here = -1;
 
     const read = (position) => {
@@ -66,11 +69,16 @@
 
     plot.addEventListener('keydown', (event) => {
       const moves = {
-        ArrowLeft: here < 0 ? columns.length - 1 : here - 1,
-        ArrowRight: here + 1,
+        ArrowLeft: here < 0 ? columns.length - 1 : here - rows,
+        ArrowRight: here + rows,
         Home: 0,
         End: columns.length - 1,
       };
+
+      if (rows > 1) {
+        moves.ArrowUp = here < 0 ? columns.length - 1 : here - 1;
+        moves.ArrowDown = here + 1;
+      }
 
       if (event.key in moves) {
         event.preventDefault();

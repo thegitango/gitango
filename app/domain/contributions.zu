@@ -1,0 +1,279 @@
+/**
+ * @module app.domain.contributions
+ *
+ * What a person contributed to repositories: commits, issues, pull requests,
+ * discussions, reviews and new repositories.
+ *
+ * Commits count if they are on the default branch of a repository that isn't a fork.
+ * They're found by the email addresses of the person, see `emails.counted_for()`, and
+ * have the date of their author. The days of everything else are in UTC.
+ */
+
+import date
+
+import ..db
+import ..models { Repository }
+import .access
+import .emails
+
+/**
+ * What counts, with the words for one and for several.
+ *
+ * @type dict
+ */
+var KINDS = {
+  commits: ['commit', 'commits'],
+  pulls: ['pull request', 'pull requests'],
+  reviews: ['review', 'reviews'],
+  issues: ['issue', 'issues'],
+  discussions: ['discussion', 'discussions'],
+  repositories: ['new repository', 'new repositories'],
+}
+
+var _DAY = 86400000
+
+# The kinds of the rows in `issues`.
+var _ISSUES = { issue: 'issues', pull: 'pulls', discussion: 'discussions' }
+
+# How many repositories are looked up at once, and how many years can be chosen.
+var _AT_ONCE = 500
+var _MOST_YEARS = 20
+
+/**
+ * Today, in days since 1970 in UTC.
+ *
+ * @returns number
+ */
+def today() {
+  return db.now_ms() // _DAY
+}
+
+# The year of a day.
+def _year_of(day) {
+  return date.from_time(day * 86400).to_offset(0).year
+}
+
+# The first day of a year.
+def _first_of(year) {
+  return date.parse('${year}-01-01T00:00:00Z').to_time() // 86400
+}
+
+/**
+ * The first and the last day of a year, or of the last 12 months.
+ *
+ * @param ?number year
+ * @returns list: in days since 1970. Days in the future are left out.
+ */
+def range_of(year: ?number) {
+  if year == nil {
+    return [today() - 364, today()]
+  }
+
+  return [_first_of(year), (_first_of(year + 1) - 1).min(today())]
+}
+
+def _marks(values) {
+  return ', '.join(['?'] * values.length())
+}
+
+# The repositories by ID, and which of them the user can see.
+def _repositories_of(context, ids) {
+  var found = {}
+  var condition = access.visible(context)
+
+  iter var at = 0; at < ids.length(); at += _AT_ONCE {
+    var some = ids[at, (at + _AT_ONCE).min(ids.length())]
+    var wanted = @() => context.db.model(Repository).where({
+      id: some,
+      deleted_at: nil,
+    })
+
+    for repository in wanted().include('owner').all() {
+      found[repository.id] = { repository, is_visible: false }
+    }
+
+    for id in wanted().where(condition[0], condition[1]).pluck('id') {
+      found[id].is_visible = true
+    }
+  }
+
+  return found
+}
+
+# Whether work in a repository is part of what the user learns about a person.
+def _counts(person, kind, place) {
+  return place != nil and
+      (kind != 'commits' or place.repository.origin_id == nil) and
+      (place.is_visible or person.shows_private_work)
+}
+
+/**
+ * The years with contributions that can be chosen, from the latest. Work that the
+ * user can't see doesn't add a year, unless the person allows it.
+ *
+ * @param Context context
+ * @param Account person
+ * @returns list
+ */
+def years_of(context, person) {
+  var addresses = emails.counted_for(context, person)
+  var rows = context.db.fetch_all(
+    'select repository_id, min(day) as first from commits ' +
+        'where email in (${_marks(addresses)}) and day > 0 group by repository_id',
+    addresses,
+  )
+  var places = _repositories_of(context, rows.map(@(row) => row.repository_id))
+  var first = person.created_at // _DAY
+
+  for row in rows {
+    if _counts(person, 'commits', places.get(row.repository_id, nil)) {
+      first = first.min(row.first)
+    }
+  }
+
+  var last = _year_of(today())
+  var start = _year_of(first).max(last - _MOST_YEARS + 1).min(last)
+
+  return (start..(last + 1)).to_list().reverse()
+}
+
+# Everything in a period, also in repositories that the user can't see: the kind, the
+# ID of the repository, the day and the number.
+def _all_of(context, person, start, end) {
+  var conn = context.db
+  var addresses = emails.counted_for(context, person)
+  var found = []
+  var moments = [start * _DAY, (end + 1) * _DAY]
+  var add = @(kind, id, moment) {
+    found.append([kind, id, moment // _DAY, 1])
+  }
+
+  for row in conn.fetch_all(
+    'select repository_id, day, count(distinct hash) as total from commits ' +
+        'where email in (${_marks(addresses)}) and is_merge = false ' +
+        'and day >= ? and day <= ? group by repository_id, day',
+    addresses + [start, end],
+  ) {
+    found.append([
+      'commits',
+      row.repository_id,
+      row.day,
+      db.number_of(row.total),
+    ])
+  }
+
+  for row in conn.fetch_all(
+    'select repository_id, kind, created_at from issues ' +
+        'where author_id = ? and created_at >= ? and created_at < ?',
+    [person.id] + moments,
+  ) {
+    add(_ISSUES[row.kind], row.repository_id, row.created_at)
+  }
+
+  for row in conn.fetch_all(
+    'select issues.repository_id, reviews.submitted_at from reviews ' +
+        'join issues on issues.id = reviews.issue_id ' +
+        'where reviews.author_id = ? ' +
+        'and reviews.submitted_at >= ? and reviews.submitted_at < ?',
+    [person.id] + moments,
+  ) {
+    add('reviews', row.repository_id, row.submitted_at)
+  }
+
+  for repository in conn
+      .model(Repository)
+      .where({ owner_id: person.id, origin_id: nil, state: 'ready' })
+      .where('created_at >= ? and created_at < ?', moments)
+      .all() {
+    add('repositories', repository.id, repository.created_at)
+  }
+
+  return found
+}
+
+/**
+ * The contributions of a person in a period.
+ *
+ * The current user only learns about work in repositories that they can see. If the
+ * person allows it, the rest is added to the numbers of the days, but not where it was.
+ *
+ * @param Context context
+ * @param Account person
+ * @param number start: the first day, since 1970
+ * @param number end: the last day
+ * @returns dict: `total`, `days`, the number by day, `hidden`, how many of them are in
+ *    repositories that the user can't see, `not_public`, how many of the others are in
+ *    repositories that not everyone can see, and `parts`, for `places_in()`
+ */
+def of(context, person, start: number, end: number) {
+  var all = _all_of(context, person, start, end)
+  var places = _repositories_of(context, all.map(@(part) => part[1]).unique())
+  var found = { total: 0, hidden: 0, not_public: 0, days: {}, parts: [] }
+
+  for part in all {
+    var place = places.get(part[1], nil)
+
+    if !_counts(person, part[0], place) {
+      continue
+    }
+
+    if !place.is_visible {
+      found.hidden += part[3]
+    } else {
+      found.parts.append({
+        kind: part[0],
+        repository: place.repository,
+        day: part[2],
+        total: part[3],
+      })
+
+      if place.repository.visibility != 'public' {
+        found.not_public += part[3]
+      }
+    }
+
+    found.total += part[3]
+    found.days[part[2]] = found.days.get(part[2], 0) + part[3]
+  }
+
+  return found
+}
+
+/**
+ * Where the contributions were made.
+ *
+ * @param dict found: from `of()`
+ * @param ?number day: only the ones of this day
+ * @returns list: the `repository`, the `total` and the number of each of `KINDS`, from
+ *    the repository with the most contributions
+ */
+def places_in(found: dict, day: ?number) {
+  var places = {}
+
+  for part in found.parts {
+    if day != nil and part.day != day {
+      continue
+    }
+
+    var place = places.get(part.repository.id, nil)
+
+    if place == nil {
+      place = { repository: part.repository, total: 0 }
+
+      for kind in KINDS.keys() {
+        place[kind] = 0
+      }
+
+      places[part.repository.id] = place
+    }
+
+    place.total += part.total
+    place[part.kind] += part.total
+  }
+
+  return places.values().sort(@(one, other) {
+    return one.total == other.total
+        ? one.repository.id - other.repository.id
+        : other.total - one.total
+  })
+}

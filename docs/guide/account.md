@@ -15,6 +15,24 @@ Select **Pin repositories** on your profile to choose up to six repositories tha
 shows first. These can be your own repositories or others that you can push to. People
 only see the ones that they have access to.
 
+### Contributions
+
+Your profile shows how much you contributed on each day of the last 12 months. Choose an
+earlier year above the calendar, or select a day to see where you contributed. These
+count:
+
+* Commits on the default branch of a repository that isn't a fork, if you are their author
+  or a co-author. Merge commits don't count. Gitango recognizes your commits by your
+  confirmed [email addresses](#email-addresses), and they have the date that you made
+  them.
+* Issues, pull requests and discussions that you opened, and reviews that you submitted
+* Repositories that you created, except for forks
+
+People only see contributions in repositories that they have access to. To include the
+others, turn on **Count contributions in private repositories** in **Settings >
+Profile**. People without access then see the number for each day. They never see where
+you contributed.
+
 You can change your username in **Settings > Account**. Links to your old
 username redirect to the new one.
 
