@@ -1,0 +1,1856 @@
+/**
+ * @module app.domain.repo_advisories
+ *
+ * Advisories of repositories: problems in what a repository makes. People report them privately,
+ * or administrators start a draft. The administrators and the people they add work on it, and
+ * then publish it. Published advisories of public and internal repositories join the list of the
+ * server, so repositories that use the packages get alerts.
+ */
+
+import crypto
+import json
+
+import ..db
+import ..dependencies.ecosystems
+import ..dependencies.versions
+import ..errors {
+  Conflict,
+  Forbidden,
+  Invalid,
+  NotFound,
+  SignInNeeded,
+  TooMany,
+}
+import ..models {
+  Account,
+  Advisory,
+  AdvisoryPackage,
+  RepoAdvisory,
+  RepoAdvisoryComment,
+  RepoAdvisoryCredit,
+  RepoAdvisoryPackage,
+  RepoAdvisoryPerson,
+}
+import ..security.cvss
+import ..security.weaknesses
+import .access
+import .accounts
+import .advisories
+import .audit
+import .events
+import .security_settings
+
+/**
+ * The states, with the titles that pages show.
+ *
+ * @type dict
+ */
+var STATES = {
+  triage: 'Reported',
+  draft: 'Draft',
+  published: 'Published',
+  closed: 'Closed',
+  withdrawn: 'Withdrawn',
+}
+
+/**
+ * What someone can be credited for.
+ *
+ * @type dict
+ */
+var CREDITS = {
+  finder: 'Found it',
+  reporter: 'Reported it',
+  analyst: 'Analyzed it',
+  coordinator: 'Coordinated the work',
+  remediation_developer: 'Wrote the fix',
+  remediation_reviewer: 'Reviewed the fix',
+  remediation_verifier: 'Checked the fix',
+  tool: 'Made the tool that found it',
+  sponsor: 'Sponsored the work',
+  other: 'Helped in another way',
+}
+
+/**
+ * How severe a problem can be.
+ *
+ * @type dict
+ */
+var SEVERITIES = advisories.SEVERITIES
+
+/**
+ * Limits of what an advisory can have.
+ *
+ * @type dict
+ */
+var LIMITS = {
+  summary: 500,
+  description: 60000,
+  packages: 50,
+  functions: 20,
+  weaknesses: 20,
+  credits: 50,
+  people: 100,
+  comment: 65536,
+}
+
+var _EVENT = 'repository_advisory'
+
+# The letters in codes, as in the ones of GitHub. Without vowels, so they can't contain words.
+var _LETTERS = '23456789cfghjmpqrvwx'
+
+var _CODE = '/^tango-([23456789cfghjmpqrvwx]{4})-([23456789cfghjmpqrvwx]{4})-([23456789cfghjmpqrvwx]{4})\\z/i'
+
+var _CVE = '/^CVE-\\d{4}-\\d{4,19}\\z/i'
+
+# How many reports someone can send in an hour.
+var _MOST_REPORTS = 10
+
+var _HOUR = 3600000
+
+# The longest name of a package and a function.
+var _LONGEST_NAME = 255
+
+def _new_code() {
+  var letters = ''
+
+  # Skips bytes above 239, which would make some letters more likely than others.
+  while letters.length() < 12 {
+    for byte in crypto.random_bytes(12) {
+      if byte < 240 and letters.length() < 12 {
+        letters += _LETTERS[byte % 20]
+      }
+    }
+  }
+
+  return 'TANGO-${letters[0, 4]}-${letters[4, 8]}-${letters[8, 12]}'
+}
+
+/**
+ * Whether people can report problems in a repository privately.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns bool
+ */
+def takes_reports(context, repository) {
+  return !repository.is_archived() and
+      security_settings.of(context, repository).takes_reports
+}
+
+/**
+ * What the current user can do with an advisory that isn't published yet.
+ *
+ * @param Context context
+ * @param RepoAdvisory advisory: with its `repository`
+ * @returns ?string: `admin` for administrators of the repository, `collaborator` for the author
+ *    and the people and teams on it, or `nil`
+ */
+def role_of(context, advisory) {
+  var actor = context.actor
+  var repository = advisory.repository
+
+  if actor == nil or context.job != nil or actor.is_suspended() {
+    return nil
+  }
+
+  if access.can(context, repository, 'admin') {
+    return 'admin'
+  }
+
+  if !access.can(context, repository, 'read') {
+    return nil
+  }
+
+  if advisory.author_id == actor.id {
+    return 'collaborator'
+  }
+
+  return _people_including(context, advisory.id).count() > 0
+      ? 'collaborator'
+      : nil
+}
+
+# The rows of an advisory with the current user, or one of their teams.
+/**
+ * Whether the current user can change an advisory: the author and the people on it until it's
+ * published, and administrators also after that.
+ *
+ * @param Context context
+ * @param RepoAdvisory advisory: with its `repository`
+ * @returns bool
+ */
+def can_change(context, advisory) {
+  var role = role_of(context, advisory)
+
+  return !advisory.repository.is_archived() and
+      ((role != nil and ['triage', 'draft'].contains(advisory.state)) or
+          (role == 'admin' and advisory.state == 'published'))
+}
+
+def _people_including(context, id) {
+  var teams = access.teams_of(context)
+  var condition = teams.is_empty()
+      ? 'account_id = ?'
+      : '(account_id = ? or team_id in (${", ".join(teams.map(@(_id) => "?"))}))'
+
+  return context.db
+      .model(RepoAdvisoryPerson)
+      .where({ repo_advisory_id: id })
+      .where(condition, [context.actor.id] + teams)
+}
+
+def _check_role(context, advisory, roles: list) {
+  var role = role_of(context, advisory)
+
+  if role == nil and !advisory.is_published() {
+    raise NotFound()
+  }
+
+  if !roles.contains(role) {
+    raise Forbidden(
+      roles == ['admin']
+          ? 'Only administrators of the repository can do this.'
+          : "You aren't working on this advisory.",
+    )
+  }
+
+  return role
+}
+
+def _check_not_archived(repository) {
+  if repository.is_archived() {
+    raise Conflict(
+      '${repository.path()} is archived. Unarchive it to make changes.',
+    )
+  }
+}
+
+def _check_admin(context, repository) {
+  access.check_visible(context, repository)
+
+  if context.job != nil or !access.can(context, repository, 'admin') {
+    raise Forbidden('Only administrators of the repository can do this.')
+  }
+
+  _check_not_archived(repository)
+}
+
+/**
+ * An advisory of a repository.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string code: such as `TANGO-4x2c-9hvq-m3fw`, in any case
+ * @returns RepoAdvisory: with its `repository`, `author` and `publisher`
+ * @throws NotFound if it doesn't exist or the user can't see it
+ */
+def find(context, repository, code: string) {
+  access.check_visible(context, repository)
+
+  var parts = code.trim().match(_CODE)
+  var found = !parts
+      ? nil
+      : context.db
+            .model(RepoAdvisory)
+            .include('author')
+            .include('publisher')
+            .find_by({
+              repository_id: repository.id,
+              code: 'TANGO-${parts[1].lower()}-${parts[2].lower()}-${parts[3].lower()}',
+            })
+
+  if found == nil {
+    raise NotFound("This advisory doesn't exist.")
+  }
+
+  found.repository = repository
+
+  if !found.is_published() and role_of(context, found) == nil {
+    raise NotFound("This advisory doesn't exist.")
+  }
+
+  return found
+}
+
+/**
+ * Finds an advisory by its ID, for jobs.
+ *
+ * @param Context context
+ * @param number id
+ * @returns ?RepoAdvisory: with its `repository` and its `owner`
+ */
+def by_id(context, id: number) {
+  import .repositories
+
+  var found = context.db.model(RepoAdvisory).find_by({ id })
+
+  if found == nil {
+    return nil
+  }
+
+  found.repository = repositories.by_id(context, found.repository_id)
+
+  return found.repository == nil ? nil : found
+}
+
+/**
+ * The advisory of a repository that an advisory on the list of the server comes from.
+ *
+ * @param Context context
+ * @param Advisory advisory
+ * @returns ?RepoAdvisory: with its `repository`, or `nil` if it's from OSV or the user can't see
+ *    the repository
+ */
+def source_of(context, advisory) {
+  if advisory.repo_advisory_id == nil {
+    return nil
+  }
+
+  var found = by_id(context, advisory.repo_advisory_id)
+
+  return found == nil or !access.can(context, found.repository, 'read')
+      ? nil
+      : found
+}
+
+# The advisories of a repository that the current user can see.
+def _seen_in(context, repository) {
+  var found = context.db.model(RepoAdvisory).where({
+    repository_id: repository.id,
+  })
+
+  if context.actor != nil and
+      context.job == nil and
+      access.can(context, repository, 'admin') {
+    return found
+  }
+
+  var published = "state in ('published', 'withdrawn')"
+
+  if context.actor == nil or context.job != nil {
+    return found.where(published)
+  }
+
+  var teams = access.teams_of(context)
+  var of_teams = teams.is_empty()
+      ? ''
+      : ' or team_id in (${", ".join(teams.map(@(_id) => "?"))})'
+
+  return found.where(
+    '(${published} or author_id = ? or id in (select repo_advisory_id from ' +
+        'repo_advisory_people where account_id = ?${of_teams}))',
+    [context.actor.id, context.actor.id] + teams,
+  )
+}
+
+/**
+ * Lists the advisories of a repository that the current user can see.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param dict given: `states`, a list of `STATES`, `sort`, `created`, `updated` or `published`,
+ *    `is_ascending`, `page` and `size`
+ * @returns dict: `records`, `total`, `page`, `size` and `pages`, with the `author` of each
+ */
+def listed(context, repository, given: dict) {
+  access.check_visible(context, repository)
+
+  var found = _seen_in(context, repository)
+  var states = given.get('states', nil)
+
+  if states != nil {
+    if states.some(@(state) => !STATES.contains(state)) {
+      raise Invalid(
+        'The state has to be triage, draft, published, closed or withdrawn.',
+        'state',
+      )
+    }
+
+    found = found.where({ state: states })
+  }
+
+  var sort = given.get('sort', 'created')
+
+  if !['created', 'updated', 'published'].contains(sort) {
+    raise Invalid('Sort by created, updated or published.', 'sort')
+  }
+
+  var direction = given.get('is_ascending', false) ? 'asc' : 'desc'
+  var page = found
+      .include('author')
+      .order(['${sort}_at ${direction}', 'id ${direction}'])
+      .page(given.get('page', 1), given.get('size', 30))
+
+  for advisory in page.records {
+    advisory.repository = repository
+  }
+
+  return page
+}
+
+/**
+ * How many advisories of a repository the current user sees in each state.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns dict: a number for each of `STATES`
+ */
+def counts(context, repository) {
+  var found = {}
+
+  for state in STATES.keys() {
+    found[state] = _seen_in(context, repository).where({ state }).count()
+  }
+
+  return found
+}
+
+/**
+ * How many reports wait for the administrators of a repository, for the sidebar.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns number: 0 for people who aren't administrators
+ */
+def count_waiting(context, repository) {
+  if context.actor == nil or !access.can(context, repository, 'admin') {
+    return 0
+  }
+
+  return context.db.count('repo_advisories', {
+    repository_id: repository.id,
+    state: 'triage',
+  })
+}
+
+/**
+ * Lists the advisories of all repositories of an organization, for its owners.
+ *
+ * @param Context context
+ * @param Account organization
+ * @param dict given: as for `listed()`
+ * @returns dict: `records`, `total`, `page`, `size` and `pages`, with the `repository` and the
+ *    `author` of each
+ */
+def listed_in(context, organization, given: dict) {
+  access.check_owner(context, organization)
+
+  var found = context.db.model(RepoAdvisory).where(
+    'repository_id in (select id from repositories where owner_id = ? and deleted_at is null)',
+    [organization.id],
+  )
+  var states = given.get('states', nil)
+
+  if states != nil {
+    if states.some(@(state) => !STATES.contains(state)) {
+      raise Invalid(
+        'The state has to be triage, draft, published, closed or withdrawn.',
+        'state',
+      )
+    }
+
+    found = found.where({ state: states })
+  }
+
+  var sort = given.get('sort', 'created')
+
+  if !['created', 'updated', 'published'].contains(sort) {
+    raise Invalid('Sort by created, updated or published.', 'sort')
+  }
+
+  var direction = given.get('is_ascending', false) ? 'asc' : 'desc'
+  var page = found
+      .include('repository.owner')
+      .include('author')
+      .order(['${sort}_at ${direction}', 'id ${direction}'])
+      .page(given.get('page', 1), given.get('size', 30))
+
+  return page
+}
+
+/**
+ * Reads the versions of a package that an advisory is about.
+ *
+ * @param string ecosystem: one of `app.dependencies.ecosystems.ALL`
+ * @param string affected: such as `< 1.2.3`, `>= 1.0.0, < 1.2.3`, `<= 1.2.2` or `= 1.2.0`
+ * @param ?string patched: the first version with a fix
+ * @returns dict: a range as `app.dependencies.versions.is_affected()` expects it
+ * @throws Invalid
+ */
+def range_of(ecosystem: string, affected: string, patched: ?string) {
+  var title = ecosystems.ALL[ecosystem].title
+  var parts = affected
+      .split(',')
+      .map(@(part) => part.trim())
+      .filter(@(part) => !part.is_empty())
+  var range = {}
+
+  if parts.is_empty() or parts.length() > 2 {
+    raise Invalid(
+      'Write the affected versions as one or two conditions, such as >= 1.0.0, < 1.2.3.',
+      'packages',
+    )
+  }
+
+  for part in parts {
+    var found = part.match('/^(>=|<=|<|>|=)?\\s*(\\S+)\\z/')
+
+    if !found {
+      raise Invalid("${part} isn't a condition, such as < 1.2.3.", 'packages')
+    }
+
+    var sign = found.get(1, nil) == nil or found[1].is_empty() ? '=' : found[1]
+    var version = found[2]
+
+    if sign == '>' {
+      raise Invalid(
+        'Use >= with the first version that has the problem.',
+        'packages',
+      )
+    }
+
+    if !versions.is_version(ecosystem, version) {
+      raise Invalid("${version} isn't a version of ${title}.", 'packages')
+    }
+
+    var name = { '>=': 'from', '<': 'before', '<=': 'upto' }.get(sign, nil)
+
+    if sign == '=' {
+      if parts.length() > 1 {
+        raise Invalid(
+          'Write a single version without another condition.',
+          'packages',
+        )
+      }
+
+      range = { from: version, upto: version }
+    } else if range.contains(name) or
+        (name != 'from' and
+            (range.contains('before') or range.contains('upto'))) {
+      raise Invalid(
+        'Write one condition for the first version and one for the last.',
+        'packages',
+      )
+    } else {
+      range[name] = version
+    }
+  }
+
+  var last = range.get('before', range.get('upto', nil))
+
+  if range.contains('from') and last != nil {
+    var order = versions.compare(ecosystem, range.from, last)
+
+    if order > 0 or (order == 0 and range.contains('before')) {
+      raise Invalid(
+        'The first affected version has to come before the last one.',
+        'packages',
+      )
+    }
+  }
+
+  if patched != nil {
+    if !versions.is_version(ecosystem, patched) {
+      raise Invalid("${patched} isn't a version of ${title}.", 'packages')
+    }
+
+    if versions.is_affected(ecosystem, patched, [range], []) {
+      raise Invalid(
+        'The patched version ${patched} is one of the affected versions.',
+        'packages',
+      )
+    }
+
+    if !range.contains('before') {
+      range['fix'] = patched
+    }
+  }
+
+  return range
+}
+
+def _text(given, name) {
+  var value = given.get(name, nil)
+
+  return value == nil ? nil : '${value}'.trim()
+}
+
+def _packages_from(list) {
+  if !is_list(list) {
+    raise Invalid('List the packages.', 'packages')
+  }
+
+  if list.length() > LIMITS.packages {
+    raise Invalid(
+      "An advisory can't have more than ${LIMITS.packages} packages.",
+      'packages',
+    )
+  }
+
+  var found = []
+
+  for position, package in list {
+    var ecosystem = _text(package, 'ecosystem')
+    var name = _text(package, 'name')
+    var affected = _text(package, 'affected')
+    var patched = _text(package, 'patched')
+    var functions = package.get('functions', [])
+
+    if !ecosystems.ALL.contains(ecosystem) {
+      raise Invalid(
+        'Select where package ${position + 1} comes from.',
+        'packages',
+      )
+    }
+
+    if name == nil or name.is_empty() or name.length() > _LONGEST_NAME {
+      raise Invalid('Give the name of package ${position + 1}.', 'packages')
+    }
+
+    if affected == nil or affected.is_empty() {
+      raise Invalid(
+        'Give the affected versions of ${name}, such as < 1.2.3.',
+        'packages',
+      )
+    }
+
+    if !is_list(functions) or
+        functions.length() > LIMITS.functions or
+        functions.some(
+          @(each) => !is_string(each) or
+              each.trim().is_empty() or
+              each.length() > _LONGEST_NAME,
+        ) {
+      raise Invalid(
+        'List up to ${LIMITS.functions} functions of ${name}, each with up to ${_LONGEST_NAME} characters.',
+        'packages',
+      )
+    }
+
+    patched = patched == nil or patched.is_empty() ? nil : patched
+    range_of(ecosystem, affected, patched)
+    found.append({
+      position,
+      ecosystem,
+      name: ecosystems.name_of(ecosystem, name),
+      affected,
+      patched,
+      functions: functions.map(@(each) => each.trim()).unique(),
+    })
+  }
+
+  return found
+}
+
+def _weaknesses_from(list) {
+  if !is_list(list) or list.length() > LIMITS.weaknesses {
+    raise Invalid(
+      'List up to ${LIMITS.weaknesses} weaknesses, such as CWE-79.',
+      'weaknesses',
+    )
+  }
+
+  var found = []
+
+  for text in list {
+    var code = is_string(text) ? weaknesses.code_of(text) : nil
+
+    if code == nil {
+      raise Invalid(
+        "${text} isn't a weakness of the Common Weakness Enumeration.",
+        'weaknesses',
+      )
+    }
+
+    found.append(code)
+  }
+
+  return found.unique()
+}
+
+# The severity and the CVSS vector that someone gave.
+def _severity_from(given, old) {
+  var has_vector = given.contains('cvss')
+  var has_severity = given.contains('severity')
+
+  if !has_vector and !has_severity {
+    return old
+  }
+
+  var vector = _text(given, 'cvss')
+  var severity = _text(given, 'severity')
+
+  vector = vector == nil or vector.is_empty() ? nil : vector
+  severity = severity == nil or severity.is_empty() ? nil : severity
+
+  if vector != nil {
+    if severity != nil {
+      raise Invalid('Give either a severity or a CVSS vector.', 'severity')
+    }
+
+    var normal = cvss.normal(vector)
+
+    if normal == nil {
+      raise Invalid(
+        'Give a complete CVSS vector of version 3.0 or 3.1, such as CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H.',
+        'cvss',
+      )
+    }
+
+    var score = cvss.score(normal)
+
+    if score == 0 {
+      raise Invalid(
+        'This vector has a score of 0, which means there is no risk. Check the metrics.',
+        'cvss',
+      )
+    }
+
+    return {
+      severity: cvss.severity(score),
+      score: (score * 10).round(),
+      cvss: normal,
+    }
+  }
+
+  if severity != nil and !SEVERITIES.contains(severity) {
+    raise Invalid(
+      'The severity has to be low, moderate, high or critical.',
+      'severity',
+    )
+  }
+
+  return { severity, score: nil, cvss: nil }
+}
+
+# The values of an advisory from what someone gave. `old` has the ones before, or `nil`.
+def _values_from(given, old, is_report) {
+  var values = {}
+  var summary = _text(given, 'summary')
+
+  if old == nil or given.contains('summary') {
+    if summary == nil or summary.is_empty() {
+      raise Invalid('Write a summary of the problem.', 'summary')
+    }
+
+    if summary.length() > LIMITS.summary {
+      raise Invalid(
+        "The summary can't be longer than ${LIMITS.summary} characters.",
+        'summary',
+      )
+    }
+
+    values['summary'] = summary
+  }
+
+  if given.contains('description') {
+    var description = _text(given, 'description')
+
+    if description != nil and description.length() > LIMITS.description {
+      raise Invalid(
+        "The description can't be longer than ${LIMITS.description} characters.",
+        'description',
+      )
+    }
+
+    values['description'] = description == nil or description.is_empty()
+        ? nil
+        : description
+  }
+
+  if given.contains('cve') {
+    if is_report {
+      raise Invalid('The administrators of the repository add the CVE.', 'cve')
+    }
+
+    var cve = _text(given, 'cve')
+
+    if cve != nil and !cve.is_empty() and !cve.match(_CVE) {
+      raise Invalid('Give the CVE in the form CVE-2026-12345.', 'cve')
+    }
+
+    values['cve'] = cve == nil or cve.is_empty() ? nil : cve.upper()
+  }
+
+  if given.contains('weaknesses') {
+    values['weaknesses'] = _weaknesses_from(given.weaknesses)
+  }
+
+  var before = old == nil
+      ? { severity: nil, score: nil, cvss: nil }
+      : { severity: old.severity, score: old.score, cvss: old.cvss }
+
+  values.extend(_severity_from(given, before))
+
+  return values
+}
+
+# The accounts for credits, `{ account, kind }` for each.
+def _credits_from(context, repository, list) {
+  if !is_list(list) or list.length() > LIMITS.credits {
+    raise Invalid('List up to ${LIMITS.credits} people to credit.', 'credits')
+  }
+
+  var found = {}
+
+  for each in list {
+    var name = _text(each, 'name')
+    var kind = _text(each, 'kind')
+    var account = name == nil
+        ? nil
+        : accounts.by_name(context, name.replace('/^@/', ''))
+
+    if account == nil or !account.is_person() {
+      raise Invalid("${name} isn't a user on this server.", 'credits')
+    }
+
+    if !CREDITS.contains(kind) {
+      raise Invalid('Select what ${account.name} did.', 'credits')
+    }
+
+    if !access.can(context.acting(account), repository, 'read') {
+      raise Invalid("${account.name} can't see this repository.", 'credits')
+    }
+
+    found[account.id] = { account, kind }
+  }
+
+  return found.values()
+}
+
+# The people and teams to add, `{ account_id }` or `{ team_id }` for each.
+def _people_from(context, repository, names) {
+  import .teams
+
+  if !is_list(names) or names.length() > LIMITS.people {
+    raise Invalid('Add up to ${LIMITS.people} people and teams.', 'people')
+  }
+
+  var found = []
+
+  for name in names {
+    var holder = is_string(name)
+        ? teams.person_or_team(context, repository.owner, name)
+        : nil
+
+    if holder == nil {
+      raise Invalid(
+        "${name} isn't a user or a team of ${repository.owner.name}.",
+        'people',
+      )
+    }
+
+    if holder.contains('account_id') {
+      var account = accounts.find(context, holder.account_id)
+
+      if !access.can(context.acting(account), repository, 'read') {
+        raise Invalid("${account.name} can't see this repository.", 'people')
+      }
+    }
+
+    if !found.contains(holder) {
+      found.append(holder)
+    }
+  }
+
+  return found
+}
+
+def _save_packages(conn, advisory, packages) {
+  conn.delete('repo_advisory_packages', { repo_advisory_id: advisory.id })
+  conn.insert_many(
+    'repo_advisory_packages',
+    packages.map(@(package) {
+      var row = package.clone()
+
+      row['repo_advisory_id'] = advisory.id
+      row['functions'] = json.encode(package.functions)
+
+      return row
+    }),
+  )
+}
+
+# Replaces the credits. Ones that stay keep their answer. Returns the accounts with new ones.
+def _save_credits(context, conn, advisory, credits) {
+  var known = {}
+  var fresh = []
+
+  for row in conn.model(RepoAdvisoryCredit).where({
+    repo_advisory_id: advisory.id,
+  }).all() {
+    known[row.account_id] = row
+  }
+
+  var kept = credits.map(@(each) => each.account.id)
+  var gone = known.keys().filter(@(id) => !kept.contains(id))
+
+  if !gone.is_empty() {
+    conn.delete('repo_advisory_credits', {
+      repo_advisory_id: advisory.id,
+      account_id: gone,
+    })
+  }
+
+  for each in credits {
+    var row = known.get(each.account.id, nil)
+
+    if row == nil {
+      # Nobody has to accept a credit that they gave themselves.
+      var is_own = context.actor != nil and context.actor.id == each.account.id
+
+      conn.insert('repo_advisory_credits', {
+        repo_advisory_id: advisory.id,
+        account_id: each.account.id,
+        kind: each.kind,
+        state: is_own ? 'accepted' : 'pending',
+        created_at: db.now_ms(),
+      })
+
+      if !is_own {
+        fresh.append(each.account.id)
+      }
+    } else if row.kind != each.kind {
+      db.change(conn, row, { kind: each.kind })
+    }
+  }
+
+  return fresh
+}
+
+def _add_people(conn, advisory, people) {
+  for holder in people {
+    db.add_if_missing(conn, 'repo_advisory_people', {
+      repo_advisory_id: advisory.id,
+      account_id: holder.get('account_id', nil),
+      team_id: holder.get('team_id', nil),
+      created_at: db.now_ms(),
+    })
+  }
+}
+
+/**
+ * Starts a draft of an advisory.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param dict given: `summary`, `description`, `severity` or `cvss`, a vector, `cve`,
+ *    `weaknesses`, such as `CWE-79`, `packages`, each with `ecosystem`, `name`, `affected`,
+ *    `patched` and `functions`, `credits`, each with the `name` of a user and the `kind`, one of
+ *    `CREDITS`
+ * @returns RepoAdvisory
+ * @throws Invalid
+ */
+def create(context, repository, given: dict) {
+  _check_admin(context, repository)
+
+  var values = _values_from(given, nil, false)
+  var packages = _packages_from(given.get('packages', []))
+  var credits = _credits_from(context, repository, given.get('credits', []))
+  var now = db.now_ms()
+
+  values.extend({
+    repository_id: repository.id,
+    code: _new_code(),
+    state: 'draft',
+    author_id: context.actor.id,
+    is_report: false,
+    created_at: now,
+    updated_at: now,
+  })
+
+  if !values.contains('weaknesses') {
+    values['weaknesses'] = []
+  }
+
+  return db.write(context.db, @(conn) {
+    var advisory = conn.model(RepoAdvisory).create(values)
+
+    advisory.repository = repository
+    _save_packages(conn, advisory, packages)
+    _save_credits(context, conn, advisory, credits)
+    _record(context, 'repo_advisory.create', advisory, nil)
+
+    return advisory
+  })
+}
+
+/**
+ * Reports a problem privately to the administrators of a repository.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param dict given: as for `create()`, without `cve`, `credits` and `people`
+ * @returns RepoAdvisory
+ * @throws Invalid
+ * @throws Forbidden if the repository doesn't take reports
+ */
+def report(context, repository, given: dict) {
+  import .notices
+
+  if context.actor == nil {
+    raise SignInNeeded()
+  }
+
+  access.check_visible(context, repository)
+
+  if context.job != nil or context.actor.is_suspended() {
+    raise Forbidden("You can't report problems.")
+  }
+
+  if !takes_reports(context, repository) {
+    raise Forbidden("This repository doesn't take private reports.")
+  }
+
+  for name in ['cve', 'credits'] {
+    if given.contains(name) {
+      raise Invalid(
+        'The administrators of the repository decide this after they accept the report.',
+        name,
+      )
+    }
+  }
+
+  var values = _values_from(given, nil, true)
+  var packages = _packages_from(given.get('packages', []))
+  var now = db.now_ms()
+  var sent = context.db
+      .model(RepoAdvisory)
+      .where({ author_id: context.actor.id, is_report: true })
+      .where('created_at > ?', [now - _HOUR])
+      .count()
+
+  if sent >= _MOST_REPORTS {
+    raise TooMany(
+      "You've sent ${_MOST_REPORTS} reports in the last hour. Try again later.",
+      3600,
+    )
+  }
+
+  values.extend({
+    repository_id: repository.id,
+    code: _new_code(),
+    state: 'triage',
+    author_id: context.actor.id,
+    is_report: true,
+    created_at: now,
+    updated_at: now,
+  })
+
+  if !values.contains('weaknesses') {
+    values['weaknesses'] = []
+  }
+
+  return db.write(context.db, @(conn) {
+    var advisory = conn.model(RepoAdvisory).create(values)
+
+    advisory.repository = repository
+    _save_packages(conn, advisory, packages)
+
+    # The reporter is credited for it.
+    conn.insert('repo_advisory_credits', {
+      repo_advisory_id: advisory.id,
+      account_id: context.actor.id,
+      kind: 'reporter',
+      state: 'accepted',
+      created_at: now,
+    })
+    _record(context, 'repo_advisory.report', advisory, nil)
+    events.announce(context, _EVENT, 'reported', repository, {
+      advisory: advisory.id,
+    })
+    notices.advisory_later(context, advisory, 'reported', {})
+
+    return advisory
+  })
+}
+
+/**
+ * Changes an advisory. The author and the people on it can change it until it's published, and
+ * administrators also after that.
+ *
+ * @param Context context
+ * @param RepoAdvisory advisory: from `find()`
+ * @param dict given: as for `create()`, without `people`. What's missing stays.
+ * @returns RepoAdvisory
+ * @throws Invalid
+ */
+def update(context, advisory, given: dict) {
+  import .notices
+
+  var role = _check_role(context, advisory, ['admin', 'collaborator'])
+  var repository = advisory.repository
+
+  _check_not_archived(repository)
+
+  if advisory.state == 'withdrawn' {
+    raise Conflict("A withdrawn advisory can't be changed.")
+  }
+
+  if advisory.state == 'closed' {
+    raise Conflict('Reopen the advisory to change it.')
+  }
+
+  if advisory.state == 'published' and role != 'admin' {
+    raise Forbidden(
+      'Only administrators of the repository can change a published advisory.',
+    )
+  }
+
+  if given.contains('people') {
+    raise Invalid('Add people and teams one at a time.', 'people')
+  }
+
+  var is_report = advisory.state == 'triage'
+
+  if is_report and given.contains('credits') {
+    raise Invalid(
+      'The administrators of the repository decide this after they accept the report.',
+      'credits',
+    )
+  }
+
+  var values = _values_from(given, advisory, is_report)
+  var packages = given.contains('packages')
+      ? _packages_from(given.packages)
+      : nil
+  var credits = given.contains('credits')
+      ? _credits_from(context, repository, given.credits)
+      : nil
+
+  values['updated_at'] = db.now_ms()
+
+  return db.write(context.db, @(conn) {
+    db.lock(conn, 'repo_advisories', advisory.id)
+    db.change(conn, advisory, values)
+
+    if packages != nil {
+      _save_packages(conn, advisory, packages)
+    }
+
+    if credits != nil {
+      var fresh = _save_credits(context, conn, advisory, credits)
+
+      if advisory.state == 'published' and !fresh.is_empty() {
+        notices.advisory_later(context, advisory, 'credited', { people: fresh })
+      }
+    }
+
+    if advisory.state == 'published' {
+      _spread(context, conn, advisory)
+    }
+
+    return advisory
+  })
+}
+
+# Changes the state, and then calls `after` with the connection in the same transaction.
+def _change_state(
+  context,
+  advisory,
+  from: list,
+  values: dict,
+  action: string,
+  after,
+) {
+  if !from.contains(advisory.state) {
+    raise Conflict(
+      {
+        accept: 'Only reports can be accepted.',
+        close: 'Only reports and drafts can be closed.',
+        reopen: 'Only closed advisories can be reopened.',
+        publish: 'Only drafts can be published. Accept the report first.',
+        withdraw: 'Only published advisories can be withdrawn.',
+      }[action],
+    )
+  }
+
+  values['updated_at'] = db.now_ms()
+
+  db.write(context.db, @(conn) {
+    db.lock(conn, 'repo_advisories', advisory.id)
+    db.change(conn, advisory, values)
+    _record(context, 'repo_advisory.${action}', advisory, nil)
+
+    if after != nil {
+      after(conn)
+    }
+  })
+}
+
+/**
+ * Accepts a report. It becomes a draft, and the reporter can keep working on it.
+ *
+ * @param Context context
+ * @param RepoAdvisory advisory: from `find()`
+ */
+def accept(context, advisory) {
+  _check_role(context, advisory, ['admin'])
+  _check_not_archived(advisory.repository)
+  _change_state(
+    context,
+    advisory,
+    ['triage'],
+    { state: 'draft', accepted_at: db.now_ms() },
+    'accept',
+    nil,
+  )
+}
+
+/**
+ * Closes a report or a draft without publishing it.
+ *
+ * @param Context context
+ * @param RepoAdvisory advisory: from `find()`
+ */
+def close(context, advisory) {
+  _check_role(context, advisory, ['admin'])
+  _check_not_archived(advisory.repository)
+  _change_state(
+    context,
+    advisory,
+    ['triage', 'draft'],
+    { state: 'closed', closed_at: db.now_ms() },
+    'close',
+    nil,
+  )
+}
+
+/**
+ * Opens a closed advisory again: as a report if it wasn't accepted, or as a draft.
+ *
+ * @param Context context
+ * @param RepoAdvisory advisory: from `find()`
+ */
+def reopen(context, advisory) {
+  _check_role(context, advisory, ['admin'])
+  _check_not_archived(advisory.repository)
+  _change_state(
+    context,
+    advisory,
+    ['closed'],
+    {
+      state: advisory.is_report and advisory.accepted_at == nil
+          ? 'triage'
+          : 'draft',
+      closed_at: nil,
+    },
+    'reopen',
+    nil,
+  )
+}
+
+/**
+ * Publishes a draft. Everyone who can read the repository sees it then, and the people credited
+ * for it are asked to accept.
+ *
+ * @param Context context
+ * @param RepoAdvisory advisory: from `find()`
+ */
+def publish(context, advisory) {
+  import .notices
+
+  _check_role(context, advisory, ['admin'])
+  _check_not_archived(advisory.repository)
+
+  _change_state(
+    context,
+    advisory,
+    ['draft'],
+    {
+      state: 'published',
+      published_at: db.now_ms(),
+      publisher_id: context.actor.id,
+    },
+    'publish',
+    @(conn) {
+      _spread(context, conn, advisory)
+      events.announce(context, _EVENT, 'published', advisory.repository, {
+        advisory: advisory.id,
+      })
+      notices.advisory_later(context, advisory, 'published', {})
+    },
+  )
+}
+
+/**
+ * Withdraws a published advisory that turned out to be wrong. It stays visible, but doesn't raise
+ * alerts anymore.
+ *
+ * @param Context context
+ * @param RepoAdvisory advisory: from `find()`
+ */
+def withdraw(context, advisory) {
+  _check_role(context, advisory, ['admin'])
+  _check_not_archived(advisory.repository)
+  _change_state(
+    context,
+    advisory,
+    ['published'],
+    { state: 'withdrawn', withdrawn_at: db.now_ms() },
+    'withdraw',
+    @(conn) => _spread(context, conn, advisory),
+  )
+}
+
+def _record(context, action, advisory, details) {
+  var noted = {
+    code: advisory.code,
+    summary: advisory.summary,
+    repository: advisory.repository.path(),
+  }
+
+  if details != nil {
+    noted.extend(details)
+  }
+
+  audit.record(context, action, advisory.repository.owner, noted)
+}
+
+/**
+ * The packages of an advisory, in their order.
+ *
+ * @param Context context
+ * @param RepoAdvisory advisory
+ * @returns list: `RepoAdvisoryPackage`s
+ */
+def packages_of(context, advisory) {
+  return context.db
+      .model(RepoAdvisoryPackage)
+      .where({ repo_advisory_id: advisory.id })
+      .order('position')
+      .all()
+}
+
+/**
+ * The credits of an advisory.
+ *
+ * @param Context context
+ * @param RepoAdvisory advisory
+ * @param bool is_all: also the ones that aren't accepted. Only people who can change the
+ *    advisory see them.
+ * @returns list: `RepoAdvisoryCredit`s with their `account`
+ */
+def credits_of(context, advisory, is_all: bool) {
+  var found = context.db
+      .model(RepoAdvisoryCredit)
+      .where({ repo_advisory_id: advisory.id })
+      .include('account')
+      .order('id')
+
+  return (is_all ? found : found.where({ state: 'accepted' })).all()
+}
+
+/**
+ * The credit of the current user, if they have one.
+ *
+ * @param Context context
+ * @param RepoAdvisory advisory
+ * @returns ?RepoAdvisoryCredit
+ */
+def own_credit(context, advisory) {
+  return context.actor == nil
+      ? nil
+      : context.db.model(RepoAdvisoryCredit).find_by({
+          repo_advisory_id: advisory.id,
+          account_id: context.actor.id,
+        })
+}
+
+/**
+ * Accepts or declines a credit.
+ *
+ * @param Context context
+ * @param RepoAdvisory advisory: from `find()`
+ * @param bool is_accepted
+ * @throws NotFound if the user has no credit
+ */
+def answer_credit(context, advisory, is_accepted: bool) {
+  var credit = own_credit(context, advisory)
+
+  if credit == nil {
+    raise NotFound("You aren't credited for this advisory.")
+  }
+
+  db.change(context.db, credit, {
+    state: is_accepted ? 'accepted' : 'declined',
+  })
+}
+
+/**
+ * The people and teams on an advisory.
+ *
+ * @param Context context
+ * @param RepoAdvisory advisory
+ * @returns list: `RepoAdvisoryPerson`s with their `account` or `team`
+ */
+def people_of(context, advisory) {
+  return context.db
+      .model(RepoAdvisoryPerson)
+      .where({ repo_advisory_id: advisory.id })
+      .include('account')
+      .include('team')
+      .order('id')
+      .all()
+}
+
+/**
+ * Adds a person or a team to an advisory. They can see it and change it until it's published.
+ *
+ * @param Context context
+ * @param RepoAdvisory advisory: from `find()`
+ * @param string name: of a user, or of a team with the organization, such as `northlight/web`
+ * @throws Invalid
+ */
+def add_person(context, advisory, name: string) {
+  _check_role(context, advisory, ['admin'])
+  _check_not_archived(advisory.repository)
+
+  var people = _people_from(context, advisory.repository, [name])
+
+  if context.db.count('repo_advisory_people', {
+        repo_advisory_id: advisory.id,
+      }) >=
+      LIMITS.people {
+    raise Invalid(
+      "An advisory can't have more than ${LIMITS.people} people and teams.",
+      'people',
+    )
+  }
+
+  db.write(context.db, @(conn) {
+    _add_people(conn, advisory, people)
+    _record(context, 'repo_advisory.add_person', advisory, { name })
+  })
+}
+
+/**
+ * Replaces the people or the teams on an advisory.
+ *
+ * @param Context context
+ * @param RepoAdvisory advisory: from `find()`
+ * @param ?list users: names of users, or `nil` to keep the ones there are
+ * @param ?list teams: names of teams of the owner of the repository, such as `web`, or `nil` to
+ *    keep the ones there are
+ * @throws Invalid
+ */
+def set_people(context, advisory, users: ?list, teams: ?list) {
+  _check_role(context, advisory, ['admin'])
+
+  var repository = advisory.repository
+
+  _check_not_archived(repository)
+
+  if users != nil and
+      users.some(@(name) => !is_string(name) or name.contains('/')) {
+    raise Invalid('Give the names of users.', 'people')
+  }
+
+  if teams != nil and
+      teams.some(@(name) => !is_string(name) or name.contains('/')) {
+    raise Invalid('Give the names of teams without the organization.', 'people')
+  }
+
+  var wanted = []
+  var known = people_of(context, advisory)
+
+  if users == nil {
+    wanted.extend(
+      known
+          .filter(@(each) => each.account_id != nil)
+          .map(@(each) => { account_id: each.account_id }),
+    )
+  } else {
+    wanted.extend(_people_from(context, repository, users))
+  }
+
+  if teams == nil {
+    wanted.extend(
+      known
+          .filter(@(each) => each.team_id != nil)
+          .map(@(each) => { team_id: each.team_id }),
+    )
+  } else {
+    wanted.extend(
+      _people_from(
+        context,
+        repository,
+        teams.map(@(name) => '${repository.owner.name}/${name}'),
+      ),
+    )
+  }
+
+  if wanted.length() > LIMITS.people {
+    raise Invalid(
+      "An advisory can't have more than ${LIMITS.people} people and teams.",
+      'people',
+    )
+  }
+
+  db.write(context.db, @(conn) {
+    for each in known {
+      var holder = each.account_id == nil
+          ? { team_id: each.team_id }
+          : { account_id: each.account_id }
+
+      if !wanted.contains(holder) {
+        _remove(context, conn, advisory, each)
+      }
+    }
+
+    for holder in wanted {
+      var is_known = known.some(
+        @(each) => holder.get('account_id', -1) == each.account_id or
+            holder.get('team_id', -1) == each.team_id,
+      )
+
+      if !is_known {
+        _add_people(conn, advisory, [holder])
+        _record(context, 'repo_advisory.add_person', advisory, {
+          name: _name_of(context, repository, holder),
+        })
+      }
+    }
+  })
+}
+
+def _name_of(context, repository, holder) {
+  import ..models { Team }
+
+  if holder.get('account_id', nil) != nil {
+    return accounts.find(context, holder.account_id).name
+  }
+
+  var team = context.db.model(Team).find_by({ id: holder.team_id })
+
+  return '${repository.owner.name}/${team.slug}'
+}
+
+# Takes a person or a team off an advisory.
+def _remove(context, conn, advisory, person) {
+  var name = person.account == nil
+      ? '${advisory.repository.owner.name}/${person.team.slug}'
+      : person.account.name
+
+  conn.delete('repo_advisory_people', { id: person.id })
+  _record(context, 'repo_advisory.remove_person', advisory, { name })
+
+  # Their notifications would name what they can't see anymore.
+  if !advisory.is_published() and person.account_id != nil {
+    conn.delete('notifications', {
+      repo_advisory_id: advisory.id,
+      account_id: person.account_id,
+    })
+  }
+}
+
+/**
+ * Removes a person or a team from an advisory.
+ *
+ * @param Context context
+ * @param RepoAdvisory advisory: from `find()`
+ * @param number id: of the `RepoAdvisoryPerson`
+ * @throws NotFound
+ */
+def remove_person(context, advisory, id: number) {
+  _check_role(context, advisory, ['admin'])
+
+  var person = context.db
+      .model(RepoAdvisoryPerson)
+      .include('account')
+      .include('team')
+      .find_by({ id, repo_advisory_id: advisory.id })
+
+  if person == nil {
+    raise NotFound('This person or team is not on the advisory.')
+  }
+
+  db.write(context.db, @(conn) => _remove(context, conn, advisory, person))
+}
+
+/**
+ * The comments on an advisory, the oldest first.
+ *
+ * @param Context context
+ * @param RepoAdvisory advisory: from `find()`
+ * @returns list: `RepoAdvisoryComment`s with their `author`, or an empty list for people who
+ *    don't work on it
+ */
+def comments_of(context, advisory) {
+  if role_of(context, advisory) == nil {
+    return []
+  }
+
+  return context.db
+      .model(RepoAdvisoryComment)
+      .where({ repo_advisory_id: advisory.id })
+      .include('author')
+      .order('id')
+      .all()
+}
+
+def _body_from(body) {
+  var text = body == nil ? '' : body.trim()
+
+  if text.is_empty() {
+    raise Invalid('Write a comment.', 'body')
+  }
+
+  if text.length() > LIMITS.comment {
+    raise Invalid(
+      "A comment can't be longer than ${LIMITS.comment} characters.",
+      'body',
+    )
+  }
+
+  return text
+}
+
+/**
+ * Adds a comment. The people who work on the advisory are told.
+ *
+ * @param Context context
+ * @param RepoAdvisory advisory: from `find()`
+ * @param string body: Markdown
+ * @returns RepoAdvisoryComment
+ */
+def comment(context, advisory, body: string) {
+  import .notices
+
+  _check_role(context, advisory, ['admin', 'collaborator'])
+  _check_not_archived(advisory.repository)
+
+  var text = _body_from(body)
+  var now = db.now_ms()
+
+  return db.write(context.db, @(conn) {
+    var found = conn.model(RepoAdvisoryComment).create({
+      repo_advisory_id: advisory.id,
+      author_id: context.actor.id,
+      body: text,
+      created_at: now,
+      updated_at: now,
+    })
+
+    notices.advisory_later(context, advisory, 'comment', { comment: found.id })
+
+    return found
+  })
+}
+
+/**
+ * A comment on an advisory.
+ *
+ * @param Context context
+ * @param RepoAdvisory advisory: from `find()`
+ * @param number id
+ * @returns RepoAdvisoryComment: with its `author`
+ * @throws NotFound
+ */
+def find_comment(context, advisory, id: number) {
+  var found = role_of(context, advisory) == nil
+      ? nil
+      : context.db.model(RepoAdvisoryComment).include('author').find_by({
+          id,
+          repo_advisory_id: advisory.id,
+        })
+
+  if found == nil {
+    raise NotFound("This comment doesn't exist.")
+  }
+
+  return found
+}
+
+/**
+ * Changes a comment. Only its author can.
+ *
+ * @param Context context
+ * @param RepoAdvisory advisory: from `find()`
+ * @param RepoAdvisoryComment found: from `find_comment()`
+ * @param string body
+ */
+def edit_comment(context, advisory, found, body: string) {
+  _check_not_archived(advisory.repository)
+
+  if found.author_id != context.actor.id {
+    raise Forbidden('Only the author can change a comment.')
+  }
+
+  db.change(context.db, found, {
+    body: _body_from(body),
+    updated_at: db.now_ms(),
+  })
+}
+
+/**
+ * Deletes a comment. Its author and administrators can.
+ *
+ * @param Context context
+ * @param RepoAdvisory advisory: from `find()`
+ * @param RepoAdvisoryComment found: from `find_comment()`
+ */
+def delete_comment(context, advisory, found) {
+  _check_not_archived(advisory.repository)
+
+  if found.author_id != context.actor.id and
+      role_of(context, advisory) != 'admin' {
+    raise Forbidden('Only the author and administrators can delete a comment.')
+  }
+
+  context.db.delete('repo_advisory_comments', { id: found.id })
+}
+
+/**
+ * The people who work on an advisory: the administrators of the repository, the author, and the
+ * people and members of the teams on it.
+ *
+ * @param Context context
+ * @param RepoAdvisory advisory
+ * @returns list: IDs of accounts
+ */
+def people_working_on(context, advisory) {
+  import .settings_files
+
+  var found = settings_files.administrators(context, advisory.repository)
+
+  if advisory.author_id != nil {
+    found.append(advisory.author_id)
+  }
+
+  var teams = []
+
+  for row in context.db.find('repo_advisory_people', {
+    repo_advisory_id: advisory.id,
+  }) {
+    if row.account_id != nil {
+      found.append(row.account_id)
+    } else {
+      teams.append(row.team_id)
+    }
+  }
+
+  if !teams.is_empty() {
+    var below = context.db
+        .find(
+          'team_ancestors',
+          { ancestor_id: teams },
+          {
+            columns: ['team_id'],
+          },
+        )
+        .column('team_id')
+
+    found.extend(
+      context.db
+          .find(
+            'team_members',
+            { team_id: below },
+            {
+              columns: ['account_id'],
+            },
+          )
+          .column('account_id'),
+    )
+  }
+
+  return found.unique()
+}
+
+# As from `app.dependencies.osv.read()`. Packages with several ranges are one entry.
+def _record_of(conn, advisory) {
+  var packages = {}
+
+  for row in conn
+      .model(RepoAdvisoryPackage)
+      .where({ repo_advisory_id: advisory.id })
+      .order('position')
+      .all() {
+    var key = '${row.ecosystem} ${row.name}'
+
+    if !packages.contains(key) {
+      packages[key] = {
+        ecosystem: row.ecosystem,
+        name: row.name,
+        ranges: [],
+        versions: [],
+      }
+    }
+
+    # Versions that a newer Gitango reads differently are left out, until someone fixes them.
+    catch {
+      packages[key].ranges.append(
+        range_of(row.ecosystem, row.affected, row.patched),
+      )
+    } as problem
+
+    if problem != nil and !instance_of(problem, Invalid) {
+      raise problem
+    }
+  }
+
+  return {
+    advisory: {
+      code: advisory.code,
+      aliases: advisory.cve == nil ? [] : [advisory.cve],
+      cve: advisory.cve,
+      summary: advisory.summary,
+      details: advisory.description,
+      severity: advisory.severity,
+      score: advisory.score,
+      cvss: advisory.cvss,
+      weaknesses: advisory.weaknesses,
+      links: [],
+      is_malware: false,
+      published_at: advisory.published_at,
+      changed_at: advisory.updated_at,
+      withdrawn_at: advisory.withdrawn_at,
+      repo_advisory_id: advisory.id,
+    },
+    packages: packages.values(),
+  }
+}
+
+# Puts a published advisory in the list of the server, or takes it out if the repository is
+# private now. Then the repositories that use its packages are checked again.
+def _spread(context, conn, advisory) {
+  import .dependency_alerts
+
+  var repository = advisory.repository
+  var known = conn.model(Advisory).find_by({ repo_advisory_id: advisory.id })
+  var packages = []
+
+  if advisory.is_published() and
+      repository.visibility != 'private' and
+      !repository.is_deleted() {
+    packages = advisories.save(conn, [_record_of(conn, advisory)], true)
+  } else if known != nil {
+    packages = conn
+        .model(AdvisoryPackage)
+        .where({ advisory_id: known.id })
+        .all()
+        .map(@(row) => { ecosystem: row.ecosystem, name: row.name })
+    conn.delete('advisories', { id: known.id })
+  }
+
+  dependency_alerts.check_later(conn, packages)
+}
+
+/**
+ * Puts the published advisories of a repository in the list of the server, or takes them out,
+ * after its visibility changed. Call this in the same `db.write()`.
+ *
+ * @param Context context
+ * @param Connection conn
+ * @param Repository repository: as it is now
+ */
+def spread_all(context, conn, repository) {
+  for advisory in conn.model(RepoAdvisory).where({
+    repository_id: repository.id,
+    state: ['published', 'withdrawn'],
+  }).all() {
+    advisory.repository = repository
+    _spread(context, conn, advisory)
+  }
+}

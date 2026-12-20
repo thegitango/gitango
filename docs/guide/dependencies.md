@@ -87,6 +87,10 @@ The page **Advisories** of your Gitango server, at `/advisories`, lists the know
 packages that repositories on the server use. Search for a package, a CVE number or a word, and
 choose how severe the problem is.
 
+The list also has the [advisories](security-advisories.md) that repositories on this server
+publish about their own packages. Their codes start with `TANGO-`, and they link to the
+repository.
+
 The severity comes from the CVSS score of the advisory:
 
 | Severity | Score |

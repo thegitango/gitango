@@ -166,6 +166,7 @@ payload if the order matters.
 | `secret_scanning_alert` | `created`, `resolved`, `reopened`. Sent for [secrets in the repository](secrets.md#alerts), without the secret itself. |
 | `secret_scanning_alert_location` | `created`. Sent for each place where a secret is found. |
 | `code_scanning_alert` | `created`, `appeared_in_branch`, `fixed`, `reopened`, `closed_by_user`, `reopened_by_user`. Sent for [problems that code scanners find](code-scanning.md#alerts). |
+| `repository_advisory` | `reported`, `published`. Sent for [private reports and advisories](security-advisories.md). |
 | `meta` | `deleted`. Sent when the webhook itself is deleted. |
 
 Webhooks of an organization or the server can also get these events:

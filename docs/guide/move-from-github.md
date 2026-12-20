@@ -19,6 +19,7 @@ Files and repositories:
 | `.github/ISSUE_TEMPLATE` | `.tango/ISSUE_TEMPLATE` |
 | `.github/PULL_REQUEST_TEMPLATE.md` | `.tango/PULL_REQUEST_TEMPLATE.md` |
 | `.github/PULL_REQUEST_TEMPLATE` | `.tango/PULL_REQUEST_TEMPLATE` |
+| `.github/SECURITY.md` | `.tango/SECURITY.md` |
 | `paths-ignore` in `.github/secret_scanning.yml` | `-tango-secrets` in [`.gitattributes`](secrets.md#leave-out-files) |
 | A repository named `.github` | A repository named `.tango` |
 
@@ -34,7 +35,8 @@ Attributes in `.gitattributes`:
 
 To learn what they do, see [workflows](actions.md),
 [code owners](reviews.md#code-owners), [issue templates](issues.md#templates),
-[pull request templates](pull-requests.md#templates) and
+[pull request templates](pull-requests.md#templates),
+[security policies](security-advisories.md#security-policy) and
 [languages](code.md#languages).
 
 ## Workflows
@@ -86,6 +88,20 @@ The steps `init` and `analyze` of `github/codeql-action` are made for GitHub and
 To keep using CodeQL, run its command line in a step and send the file that
 `codeql database analyze --format=sarif-latest` writes. Check its license first: CodeQL is only
 free for open source code.
+
+[Private reports and repository advisories](security-advisories.md) work like on GitHub, with
+the same API and the webhook `repository_advisory`. Some things are different:
+
+* Private reports are off until you turn them on, for each repository, organization or the whole
+  server.
+* Advisories get codes such as `TANGO-2fq7-9xmc-hv3w` instead of `GHSA-` ones. The API still
+  calls the field `ghsa_id`.
+* Gitango can't request a CVE number for you. Ask a CVE Numbering Authority and add the number to
+  the advisory.
+* There are no temporary private forks. Everyone who can read a repository sees its branches, so
+  work on the fix in a private copy of the repository, or push it only when you publish.
+* Published advisories warn the repositories on this server, and only if their own repository
+  isn't private. They don't go to GitHub's advisory database.
 
 ## Pages
 

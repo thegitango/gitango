@@ -35,7 +35,15 @@
       if (field(last).value.trim()) {
         const next = last.cloneNode(true);
 
-        field(next).value = '';
+        // A new row starts empty, with the choices that the page had in it.
+        for (const each of next.querySelectorAll('input:not([type="hidden"])')) {
+          each.value = '';
+        }
+
+        for (const option of next.querySelectorAll('option')) {
+          option.selected = option.defaultSelected;
+        }
+
         list.append(next);
       }
 

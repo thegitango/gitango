@@ -1,0 +1,586 @@
+import json
+import test { * }
+
+import ..app.dependencies.osv
+import ..app.domain.advisories
+import ..app.domain.dependency_alerts
+import ..app.domain.members
+import ..app.domain.organizations
+import ..app.domain.repo_advisories
+import ..app.domain.repositories
+import ..app.domain.security_settings
+import ..app.domain.teams
+import ..app.errors { Conflict, Forbidden, Invalid, NotFound, TooMany }
+import ..app.models { Advisory, AdvisoryPackage, Notification, RepoAdvisory }
+import ._support.actions { Workbench }
+import ._support.advisories { advisory }
+import ._support.databases { empty, label, servers }
+import ._support.people { make, sent_mail }
+
+# A lock file of npm with one package that the project needs.
+def _lock_file(name, version) {
+  var packages = {}
+
+  packages[''] = { dependencies: {} }
+  packages[''].dependencies[name] = '^1.0.0'
+  packages['node_modules/${name}'] = { version }
+
+  return json.encode({ lockfileVersion: 3, packages })
+}
+
+var _PACKAGE = {
+  ecosystem: 'npm',
+  name: 'valve',
+  affected: '>= 1.0.0, < 1.4.2',
+  patched: '1.4.2',
+  functions: ['open'],
+}
+
+describe('Ranges of versions in advisories', @{
+  it('are read from conditions', @{
+    expect(repo_advisories.range_of('npm', '< 1.2.3', nil))
+        .to_equal({ before: '1.2.3' })
+    expect(repo_advisories.range_of('npm', '>= 1.0.0, < 1.2.3', '1.2.3'))
+        .to_equal({ from: '1.0.0', before: '1.2.3' })
+    expect(repo_advisories.range_of('npm', '<= 1.2.2', '1.2.3'))
+        .to_equal({ upto: '1.2.2', fix: '1.2.3' })
+    expect(repo_advisories.range_of('npm', '= 1.2.0', nil))
+        .to_equal({ from: '1.2.0', upto: '1.2.0' })
+    expect(repo_advisories.range_of('pypi', '1.0', nil))
+        .to_equal({ from: '1.0', upto: '1.0' })
+  })
+
+  it('refuse what they cannot express', @{
+    for affected, patched in {
+      '': nil,
+      '> 1.0.0': nil,
+      '>= 2.0.0, < 1.0.0': nil,
+      '< 1.0.0, < 2.0.0': nil,
+      '= 1.0.0, < 2.0.0': nil,
+      '< one': nil,
+      '< 1.2.3': '1.0.0',
+      '>= 1.0.0': 'next',
+    } {
+      expect(@() => repo_advisories.range_of('npm', affected, patched))
+          .to_raise_instance_of(Invalid)
+    }
+  })
+})
+
+for each in servers() {
+  var server = each
+
+  describe('Advisories of repositories on ${label(server)}', @{
+    var bench = nil
+    var by = nil
+    var conn = nil
+    var engine = nil
+
+    before_all(@{
+      bench = Workbench(server)
+      conn = bench.conn
+    })
+
+    after_all(@{
+      bench.close()
+    })
+
+    before_each(@{
+      empty(conn, ['security_settings', 'advisories', 'teams'])
+      bench.reset()
+      by = bench.by
+      engine = bench.engine
+    })
+
+    def take_reports() {
+      security_settings.change(by.ada, engine, { takes_reports: true })
+    }
+
+    def draft(given) {
+      var fields = {
+        summary: 'Path traversal in the file server',
+        description: 'Ask for `../secret` to read any file.',
+        severity: 'high',
+        packages: [_PACKAGE],
+        weaknesses: ['CWE-22'],
+      }
+
+      if given != nil {
+        fields.extend(given)
+      }
+
+      return repo_advisories.create(by.ada, engine, fields)
+    }
+
+    def find(context, advisory) {
+      return repo_advisories.find(context, engine, advisory.code)
+    }
+
+    def seen_by(name) {
+      return repo_advisories
+          .listed(by[name], engine, {})
+          .records
+          .map(@(each) => each.summary)
+    }
+
+    def notified(name) {
+      return conn
+          .model(Notification)
+          .where({ account_id: by[name].actor.id })
+          .where_not({ repo_advisory_id: nil })
+          .count()
+    }
+
+    it('take private reports only if someone turns them on', @{
+      expect(repo_advisories.takes_reports(by.cy, engine)).to_be_false()
+      expect(@() => repo_advisories.report(by.cy, engine, { summary: 'Crash' }))
+          .to_raise_instance_of(Forbidden)
+
+      take_reports()
+
+      var found = repo_advisories.report(by.cy, engine, {
+        summary: 'Crash with a long name',
+        description: 'Send a name with 10,000 letters.',
+        packages: [_PACKAGE],
+      })
+
+      expect(
+        found.code,
+      ).to_match('/^TANGO-[2-9cfghjmpqrvwx]{4}(-[2-9cfghjmpqrvwx]{4}){2}\\z/')
+      expect(found.state).to_be('triage')
+      expect(seen_by('ada')).to_equal(['Crash with a long name'])
+      expect(seen_by('cy')).to_equal(['Crash with a long name'])
+      expect(seen_by('ben')).to_be_empty()
+      expect(seen_by('visitor')).to_be_empty()
+      expect(@() => find(by.ben, found)).to_raise_instance_of(NotFound)
+      expect(repo_advisories.role_of(by.cy, find(by.cy, found)))
+          .to_be('collaborator')
+
+      # The reporter is credited, and can't decide what only the administrators decide.
+      var credits = repo_advisories.credits_of(by.ada, found, true)
+
+      expect(credits.map(@(each) => [each.account.name, each.kind, each.state]))
+          .to_equal([
+            ['cy', 'reporter', 'accepted'],
+          ])
+      expect(
+        @() => repo_advisories.report(by.cy, engine, {
+          summary: 'Again',
+          cve: 'CVE-2026-1234',
+        }),
+      )
+          .to_raise_instance_of(Invalid)
+
+      bench.work()
+      expect(notified('ada')).to_be(1)
+      expect(notified('ben')).to_be(0)
+
+      var mails = sent_mail(conn, 'conversation')
+
+      expect(mails.map(@(mail) => mail.recipient)).to_equal(['ada@example.com'])
+      expect(mails[0].subject).to_contain('Private report: Crash')
+    })
+
+    it('limit how many reports someone sends', @{
+      take_reports()
+
+      for number in 0..10 {
+        repo_advisories.report(by.dee, engine, { summary: 'Report ${number}' })
+      }
+
+      expect(
+        @() => repo_advisories.report(by.dee, engine, { summary: 'One more' }),
+      ).to_raise_instance_of(TooMany)
+    })
+
+    it('are started as drafts by administrators', @{
+      expect(@() => repo_advisories.create(by.ben, engine, { summary: 'No' }))
+          .to_raise_instance_of(Forbidden)
+
+      var found = draft({
+        severity: nil,
+        cvss: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N/E:P',
+        cve: 'cve-2026-41234',
+        credits: [
+          { name: 'dee', kind: 'finder' },
+        ],
+      })
+
+      expect(found.state).to_be('draft')
+      expect(found.severity).to_be('high')
+      expect(found.score).to_be(75)
+      expect(found.cvss).to_be('CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N')
+      expect(found.cve).to_be('CVE-2026-41234')
+      expect(seen_by('dee')).to_be_empty()
+      expect(
+        repo_advisories
+            .credits_of(by.ada, found, true)
+            .map(@(each) => each.state),
+      )
+          .to_equal(['pending'])
+      expect(repo_advisories.credits_of(by.ada, found, false)).to_be_empty()
+
+      for wrong in [
+        { summary: ' ' },
+        {
+          severity: 'high',
+          cvss: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N',
+        },
+        { severity: nil, cvss: 'CVSS:3.1/AV:N/AC:L' },
+        { severity: nil, cvss: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N' },
+        { severity: 'bad' },
+        {
+          weaknesses: ['CWE-99999'],
+        },
+        { cve: 'CVE-1' },
+        {
+          packages: [
+            { ecosystem: 'npm', name: 'valve', affected: '< x' },
+          ],
+        },
+        {
+          packages: [
+            { ecosystem: 'cobol', name: 'valve', affected: '< 1' },
+          ],
+        },
+        {
+          credits: [
+            { name: 'nobody', kind: 'finder' },
+          ],
+        },
+        {
+          credits: [
+            { name: 'dee', kind: 'hero' },
+          ],
+        },
+      ] {
+        expect(@() => draft(wrong)).to_raise_instance_of(Invalid)
+      }
+    })
+
+    it('are worked on with the people that administrators add', @{
+      var found = draft(nil)
+
+      repo_advisories.add_person(by.ada, find(by.ada, found), 'dee')
+      expect(seen_by('dee')).to_equal([found.summary])
+      expect(seen_by('ben')).to_be_empty()
+
+      var mine = find(by.dee, found)
+
+      expect(repo_advisories.can_change(by.dee, mine)).to_be_true()
+      repo_advisories.update(by.dee, mine, { summary: 'Path traversal' })
+      expect(find(by.ada, found).summary).to_be('Path traversal')
+      expect(@() => repo_advisories.publish(by.dee, mine))
+          .to_raise_instance_of(Forbidden)
+      expect(@() => repo_advisories.add_person(by.dee, mine, 'ben'))
+          .to_raise_instance_of(Forbidden)
+
+      # Only people who can read the repository can be added.
+      make(by.visitor, 'eve')
+      repositories.set_visibility(by.ada, engine, 'private')
+
+      for name in ['eve', 'nobody'] {
+        expect(
+          @() => repo_advisories.add_person(by.ada, find(by.ada, found), name),
+        ).to_raise_instance_of(Invalid)
+      }
+
+      # Comments reach the people on it.
+      repo_advisories.comment(
+        by.ada,
+        find(by.ada, found),
+        'Can you check 1.4.1?',
+      )
+      bench.work()
+      expect(notified('dee')).to_be(1)
+      expect(notified('ben')).to_be(0)
+
+      var person = repo_advisories
+          .people_of(by.ada, found)
+          .find(@(each) => each.account != nil and each.account.name == 'dee')
+
+      repo_advisories.remove_person(by.ada, find(by.ada, found), person.id)
+      expect(seen_by('dee')).to_be_empty()
+      expect(notified('dee')).to_be(0)
+    })
+
+    it('are worked on by teams of the organization', @{
+      var org = organizations.create(by.ada, by.ada.actor, {
+        name: 'northlight',
+      })
+      var team = teams.create(by.ada, org, { name: 'Security' })
+      var repository = repositories.create(by.ada, {
+        name: 'web',
+        owner: org,
+        visibility: 'internal',
+      })
+
+      members.put(by.ada, org, by.ben.actor, 'member')
+      teams.add_member(by.ada, team, by.ben.actor, 'member')
+
+      var found = repo_advisories.create(by.ada, repository, {
+        summary: 'Open redirect',
+      })
+
+      repo_advisories.add_person(
+        by.ada,
+        repo_advisories.find(by.ada, repository, found.code),
+        'northlight/security',
+      )
+      expect(
+        repo_advisories
+            .listed(by.ben, repository, {})
+            .records
+            .map(@(each) => each.code),
+      )
+          .to_equal([found.code])
+      expect(repo_advisories.listed(by.cy, repository, {}).records)
+          .to_be_empty()
+      expect(
+        repo_advisories
+            .people_working_on(by.ada, found)
+            .contains(by.ben.actor.id),
+      )
+          .to_be_true()
+
+      repo_advisories.set_people(
+        by.ada,
+        repo_advisories.find(by.ada, repository, found.code),
+        ['dee'],
+        [],
+      )
+      expect(
+        repo_advisories
+            .people_of(by.ada, found)
+            .map(@(each) => each.account.name),
+      )
+          .to_equal(['dee'])
+      expect(repo_advisories.listed(by.ben, repository, {}).records)
+          .to_be_empty()
+    })
+
+    it('go from a report to a draft, and can be closed and reopened', @{
+      take_reports()
+
+      var found = repo_advisories.report(by.cy, engine, { summary: 'Crash' })
+
+      repo_advisories.close(by.ada, find(by.ada, found))
+      expect(find(by.ada, found).state).to_be('closed')
+      expect(
+        @() => repo_advisories.update(by.cy, find(by.cy, found), {
+          summary: 'X',
+        }),
+      )
+          .to_raise_instance_of(Conflict)
+      repo_advisories.reopen(by.ada, find(by.ada, found))
+      expect(find(by.ada, found).state).to_be('triage')
+      expect(@() => repo_advisories.publish(by.ada, find(by.ada, found)))
+          .to_raise_instance_of(Conflict)
+
+      repo_advisories.accept(by.ada, find(by.ada, found))
+      expect(find(by.ada, found).state).to_be('draft')
+      expect(@() => repo_advisories.accept(by.ada, find(by.ada, found)))
+          .to_raise_instance_of(Conflict)
+
+      # The reporter keeps working on it.
+      repo_advisories.update(by.cy, find(by.cy, found), {
+        packages: [_PACKAGE],
+      })
+      repo_advisories.close(by.ada, find(by.ada, found))
+      repo_advisories.reopen(by.ada, find(by.ada, found))
+      expect(find(by.ada, found).state).to_be('draft')
+      expect(
+        conn.count('audit_log', {
+          action: [
+            'repo_advisory.report',
+            'repo_advisory.close',
+            'repo_advisory.reopen',
+            'repo_advisory.accept',
+          ],
+        }),
+      ).to_be(6)
+    })
+
+    it('raise alerts once they are published', @{
+      bench.commit('ada', 'main', {
+        'package-lock.json': _lock_file('valve', '1.3.0'),
+      })
+      bench.work()
+
+      var found = draft({
+        credits: [
+          { name: 'dee', kind: 'finder' },
+        ],
+      })
+
+      repo_advisories.add_person(by.ada, find(by.ada, found), 'ben')
+      expect(conn.count('advisories', nil)).to_be(0)
+      repo_advisories.publish(by.ada, find(by.ada, found))
+      bench.work()
+
+      var published = conn.model(Advisory).find_by({ code: found.code })
+      var rows = conn.model(AdvisoryPackage).where({
+        advisory_id: published.id,
+      }).all()
+
+      expect(published.repo_advisory_id).to_be(found.id)
+      expect(published.weaknesses).to_equal(['CWE-22'])
+      expect(rows.map(@(row) => [row.ecosystem, row.name, row.ranges]))
+          .to_equal([
+            [
+              'npm',
+              'valve',
+              [
+                { from: '1.0.0', before: '1.4.2' },
+              ],
+            ],
+          ])
+      expect(seen_by('visitor')).to_equal([found.summary])
+
+      var alerts = dependency_alerts.listed(by.ben, engine, {}).records
+
+      expect(alerts.map(@(alert) => [alert.name, alert.fixed_in, alert.state]))
+          .to_equal([
+            ['valve', '1.4.2', 'open'],
+          ])
+      expect(advisories.find(by.visitor, found.code).summary)
+          .to_be(found.summary)
+
+      # The people on it and the people credited for it are told.
+      expect(notified('ben')).to_be(1)
+      expect(notified('dee')).to_be(1)
+      expect(repo_advisories.credits_of(by.visitor, found, false)).to_be_empty()
+      repo_advisories.answer_credit(by.dee, find(by.dee, found), true)
+      expect(
+        repo_advisories
+            .credits_of(by.visitor, found, false)
+            .map(@(each) => each.account.name),
+      )
+          .to_equal(['dee'])
+
+      # Administrators can still change it, and the alerts follow.
+      expect(
+        @() => repo_advisories.update(by.ben, find(by.ben, found), {
+          summary: 'X',
+        }),
+      )
+          .to_raise_instance_of(Forbidden)
+      repo_advisories.update(by.ada, find(by.ada, found), {
+        packages: [
+          { ecosystem: 'npm', name: 'valve', affected: '< 1.3.0' },
+        ],
+      })
+      bench.work()
+      expect(dependency_alerts.listed(by.ben, engine, {}).records[0].state)
+          .to_be('fixed')
+
+      repo_advisories.update(by.ada, find(by.ada, found), {
+        packages: [_PACKAGE],
+      })
+      bench.work()
+      expect(dependency_alerts.listed(by.ben, engine, {}).records[0].state)
+          .to_be('open')
+
+      repo_advisories.withdraw(by.ada, find(by.ada, found))
+      bench.work()
+      expect(
+        conn.model(Advisory).find_by({ code: found.code }).withdrawn_at,
+      ).not.to_be_nil()
+      expect(dependency_alerts.listed(by.ben, engine, {}).records[0].state)
+          .to_be('fixed')
+      expect(
+        @() => repo_advisories.update(by.ada, find(by.ada, found), {
+          summary: 'X',
+        }),
+      )
+          .to_raise_instance_of(Conflict)
+    })
+
+    it('of private repositories stay out of the list of the server', @{
+      repositories.set_visibility(by.ada, engine, 'private')
+
+      var found = draft(nil)
+
+      repo_advisories.publish(by.ada, find(by.ada, found))
+      expect(conn.count('advisories', nil)).to_be(0)
+      expect(seen_by('dee')).to_equal([found.summary])
+
+      repositories.set_visibility(by.ada, engine, 'internal')
+      expect(conn.count('advisories', { code: found.code })).to_be(1)
+      expect(advisories.listed(by.visitor, {}).records).to_be_empty()
+      expect(advisories.listed(by.cy, {}).total).to_be(1)
+      expect(@() => advisories.find(by.visitor, found.code))
+          .to_raise_instance_of(NotFound)
+
+      repositories.set_visibility(by.ada, engine, 'private')
+      expect(conn.count('advisories', nil)).to_be(0)
+
+      repositories.set_visibility(by.ada, engine, 'public')
+      expect(conn.count('advisories', nil)).to_be(1)
+      repositories.delete(by.ada, engine)
+      expect(conn.count('advisories', nil)).to_be(0)
+      repositories.restore(by.ada, engine.id)
+      expect(conn.count('advisories', nil)).to_be(1)
+    })
+
+    it('stay when the advisories of OSV are read again', @{
+      var found = draft(nil)
+
+      repo_advisories.publish(by.ada, find(by.ada, found))
+      advisories.save(conn, [
+        osv.read(
+          advisory('GHSA-old', 'npm', 'valve', [
+            { introduced: '0' },
+          ]),
+        ),
+      ], true)
+      advisories.keep_only(conn, 'npm', {}, @() => nil)
+      expect(conn.model(Advisory).all().map(@(each) => each.code))
+          .to_equal([found.code])
+    })
+
+    it('have comments that only their authors change', @{
+      var found = draft(nil)
+
+      repo_advisories.add_person(by.ada, find(by.ada, found), 'ben')
+
+      var comment = repo_advisories.comment(
+        by.ben,
+        find(by.ben, found),
+        'Found it',
+      )
+
+      expect(@() => repo_advisories.comment(by.dee, find(by.ada, found), 'Hi'))
+          .to_raise_instance_of(NotFound)
+      expect(
+        @() => repo_advisories.edit_comment(
+          by.ada,
+          find(by.ada, found),
+          comment,
+          'Changed',
+        ),
+      )
+          .to_raise_instance_of(Forbidden)
+      repo_advisories.edit_comment(
+        by.ben,
+        find(by.ben, found),
+        comment,
+        'Fixed',
+      )
+      expect(
+        repo_advisories
+            .comments_of(by.ada, find(by.ada, found))
+            .map(@(each) => each.body),
+      )
+          .to_equal(['Fixed'])
+
+      # Comments stay private after publishing.
+      repo_advisories.publish(by.ada, find(by.ada, found))
+      expect(repo_advisories.comments_of(by.dee, find(by.dee, found)))
+          .to_be_empty()
+      repo_advisories.delete_comment(by.ada, find(by.ada, found), comment)
+      expect(repo_advisories.comments_of(by.ada, find(by.ada, found)))
+          .to_be_empty()
+    })
+  })
+}

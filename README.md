@@ -77,6 +77,7 @@ For users:
 * [Secrets in repositories](docs/guide/secrets.md)
 * [Vulnerable packages](docs/guide/dependencies.md)
 * [Code scanning](docs/guide/code-scanning.md)
+* [Security advisories](docs/guide/security-advisories.md)
 * [Settings file](docs/guide/settings-file.md)
 * [Actions](docs/guide/actions.md)
 * [Workflow syntax](docs/guide/workflow-syntax.md)

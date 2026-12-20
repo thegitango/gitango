@@ -1,0 +1,669 @@
+/**
+ * @module app.web.pages.repository.advisories
+ *
+ * The security policy and the advisories of a repository, and private reports.
+ */
+
+import wire
+
+import .. .. ..dependencies.ecosystems
+import .. .. ..domain.access
+import .. .. ..domain.repo_advisories
+import .. .. ..domain.security_policies
+import .. .. ..errors { Invalid }
+import .. .. ..render.documents
+import .. .. ..security.cvss
+import .. .. ..security.weaknesses
+import .. ..client
+import .. ..images
+import .common
+
+var _HERE = '/security/advisories'
+
+var _AT_ONCE = 30
+
+# The tabs of the list, with the states in each.
+var _TABS = {
+  triage: {
+    title: 'Reported',
+    states: ['triage'],
+  },
+  draft: {
+    title: 'Drafts',
+    states: ['draft'],
+  },
+  published: {
+    title: 'Published',
+    states: ['published', 'withdrawn'],
+  },
+  closed: {
+    title: 'Closed',
+    states: ['closed'],
+  },
+}
+
+# The title of each ecosystem, for the form.
+var _ECOSYSTEMS = {}
+
+for name, about in ecosystems.ALL {
+  _ECOSYSTEMS[name] = about.title
+}
+
+/**
+ * @param HttpServer server
+ * @param Site site
+ */
+def register(server, site) {
+  var home = '/:owner/:repo${_HERE}'
+
+  server.get('/:owner/:repo/security/policy', site.page(show_policy))
+  server.get(home, site.page(index))
+  server.get('${home}/new', site.page(@(visit) => _open_form(visit, 'new')))
+  server.post('${home}/new', site.page(create))
+  server.get(
+    '${home}/report',
+    site.page(@(visit) => _open_form(visit, 'report')),
+  )
+  server.post('${home}/report', site.page(report))
+  server.get('${home}/:code', site.page(show))
+  server.get(
+    '${home}/:code/edit',
+    site.page(@(visit) => _open_form(visit, 'edit')),
+  )
+  server.post('${home}/:code/edit', site.page(update))
+
+  for action, done in {
+    accept: 'Report accepted. It is a draft now.',
+    close: 'Advisory closed.',
+    reopen: 'Advisory reopened.',
+    publish: 'Advisory published.',
+    withdraw: 'Advisory withdrawn.',
+  } {
+    # Each route needs its own copy of the values of the loop.
+    var chosen = action
+    var said = done
+
+    server.post(
+      '${home}/:code/${chosen}',
+      site.page(@(visit) => _change_state(visit, chosen, said)),
+    )
+  }
+
+  server.post('${home}/:code/comments', site.page(comment))
+  server.post('${home}/:code/comments/:id', site.page(edit_comment))
+  server.post('${home}/:code/comments/:id/delete', site.page(delete_comment))
+  server.post('${home}/:code/people', site.page(add_person))
+  server.post('${home}/:code/people/:id/remove', site.page(remove_person))
+  server.post('${home}/:code/credit', site.page(answer_credit))
+}
+
+/**
+ * Shows the security policy, from `SECURITY.md`.
+ */
+def show_policy(visit) {
+  var repository = common.repository_of(visit, '/security/policy')
+  var context = visit.context()
+  var found = security_policies.of(context, repository)
+
+  common.show(visit, repository, 'security/policy.html', {
+    at: 'security/policy',
+    policy: found == nil
+        ? nil
+        : {
+            path: found.path,
+            home: found.repository.path(),
+            is_shared: found.repository.id != repository.id,
+            url: '/${found.repository.path()}/blob/${client.encoded_path(found.repository.default_branch)}/${client.encoded_path(found.path)}',
+            html: _rendered(visit, repository, found.text),
+          },
+    can_add:
+        access.can(context, repository, 'write') and !repository.is_archived(),
+    takes_reports: repo_advisories.takes_reports(context, repository),
+  })
+}
+
+def _rendered(visit, repository, text) {
+  return wire.safe(
+    documents.render(text, {
+      repository,
+      proxy: @(address) => images.address_for(visit.site.config, address),
+    }),
+  )
+}
+
+/**
+ * Lists the advisories.
+ */
+def index(visit) {
+  var repository = common.repository_of(visit, _HERE)
+  var context = visit.context()
+  var counts = repo_advisories.counts(context, repository)
+  var is_admin = context.actor != nil and
+      access.can(context, repository, 'admin')
+  var tab = visit.query('state')
+
+  if !_TABS.contains(tab) {
+    tab = ['triage', 'draft'].find(@(each) => counts[each] > 0)
+    tab = tab == nil ? 'published' : tab
+  }
+
+  var list = repo_advisories.listed(context, repository, {
+    states: _TABS[tab].states,
+    page: visit.page(),
+    size: _AT_ONCE,
+  })
+
+  common.show(visit, repository, 'security/advisories.html', {
+    at: 'security/advisories',
+    list,
+    tab,
+    tabs: _TABS
+        .keys()
+        .filter(
+          @(name) => is_admin or
+              name == 'published' or
+              counts[name] > 0 or
+              name == tab,
+        )
+        .map(@(name) {
+          return {
+            name,
+            title: _TABS[name].title,
+            count: _TABS[name].states.reduce(
+              @(sum, state) => sum + counts[state],
+              0,
+            ),
+          }
+        }),
+    states: repo_advisories.STATES,
+    severities: repo_advisories.SEVERITIES,
+    can_create: is_admin and !repository.is_archived(),
+    takes_reports: repo_advisories.takes_reports(context, repository),
+    extra: 'state=${tab}&',
+  })
+}
+
+def _advisory(visit, repository) {
+  return repo_advisories.find(visit.context(), repository, visit.param('code'))
+}
+
+/**
+ * Shows an advisory.
+ */
+def show(visit) {
+  var repository = common.repository_of(visit, _HERE)
+
+  _show(visit, repository, _advisory(visit, repository), {}, {})
+}
+
+def _show(visit, repository, advisory, given, wrong) {
+  var context = visit.context()
+  var role = repo_advisories.role_of(context, advisory)
+  var credit = repo_advisories.own_credit(context, advisory)
+
+  common.show(visit, repository, 'security/advisory.html', {
+    at: 'security/advisories',
+    advisory,
+    role,
+    can_change: repo_advisories.can_change(context, advisory),
+    is_closed_repository: repository.is_archived(),
+    states: repo_advisories.STATES,
+    severities: repo_advisories.SEVERITIES,
+    credit_kinds: repo_advisories.CREDITS,
+    own_credit: credit == nil or !advisory.is_published() ? nil : credit,
+    description: advisory.description == nil
+        ? nil
+        : _rendered(visit, repository, advisory.description),
+    packages: repo_advisories
+        .packages_of(context, advisory)
+        .map(
+          @(row) => {
+            ecosystem: ecosystems.ALL[row.ecosystem].title,
+            name: row.name,
+            affected: row.affected,
+            patched: row.patched,
+            functions: row.functions,
+          },
+        ),
+    metrics: _metrics_shown(advisory.cvss),
+    weaknesses: weaknesses.describe(advisory.weaknesses),
+    credits: repo_advisories.credits_of(context, advisory, role != nil),
+    people: role == nil ? [] : repo_advisories.people_of(context, advisory),
+    comments: repo_advisories.comments_of(context, advisory).map(@(each) {
+      return {
+        comment: each,
+        html: _rendered(visit, repository, each.body),
+        is_edited: each.updated_at != each.created_at,
+        can_edit: context.actor != nil and each.author_id == context.actor.id,
+        can_delete:
+            context.actor != nil and
+            (each.author_id == context.actor.id or role == 'admin'),
+      }
+    }),
+    people_suggest: repository.owner.is_organization()
+        ? '/people/suggestions?organization=${client.encoded(repository.owner.name)}'
+        : '/people/suggestions',
+    given,
+    wrong,
+  })
+}
+
+# The metrics of a vector with their titles, for the page.
+def _metrics_shown(vector) {
+  var chosen = cvss.metrics_of(vector)
+
+  return cvss.METRICS
+      .keys()
+      .filter(@(name) => chosen.contains(name))
+      .map(
+        @(name) => {
+          title: cvss.METRICS[name].title,
+          value: cvss.METRICS[name].values[chosen[name]],
+        },
+      )
+}
+
+# The values of the form for an advisory, or for a new one.
+def _form_of(context, advisory) {
+  if advisory == nil {
+    return {
+      summary: '',
+      description: '',
+      severity: '',
+      metrics: {},
+      cve: '',
+      weaknesses: '',
+      packages: [],
+      credits: [],
+    }
+  }
+
+  return {
+    summary: advisory.summary,
+    description: advisory.description == nil ? '' : advisory.description,
+    severity: advisory.cvss != nil
+        ? 'cvss'
+        : advisory.severity == nil
+        ? ''
+        : advisory.severity,
+    metrics: cvss.metrics_of(advisory.cvss),
+    cve: advisory.cve == nil ? '' : advisory.cve,
+    weaknesses: ', '.join(advisory.weaknesses),
+    packages: repo_advisories
+        .packages_of(context, advisory)
+        .map(
+          @(row) => {
+            ecosystem: row.ecosystem,
+            name: row.name,
+            affected: row.affected,
+            patched: row.patched == nil ? '' : row.patched,
+            functions: ', '.join(row.functions),
+          },
+        ),
+    credits: repo_advisories
+        .credits_of(context, advisory, true)
+        .map(@(each) => { name: each.account.name, kind: each.kind }),
+  }
+}
+
+# A list from a field with values separated by commas.
+def _split(text) {
+  return text
+      .split(',')
+      .map(@(each) => each.trim())
+      .filter(@(each) => !each.is_empty())
+}
+
+# What the form sent, as it was sent.
+def _form_in(visit) {
+  var form = visit.form()
+  var metrics = {}
+
+  for name in cvss.METRICS.keys() {
+    metrics[name] = form.get('cvss_${name}', '')
+  }
+
+  var at = @(list, position) => position < list.length() ? list[position] : ''
+  var ecosystems_sent = visit.ticked('package_ecosystem')
+  var names = visit.ticked('package_name')
+  var affected = visit.ticked('package_affected')
+  var patched = visit.ticked('package_patched')
+  var functions = visit.ticked('package_functions')
+  var packages = []
+
+  for position, ecosystem in ecosystems_sent {
+    var row = {
+      ecosystem,
+      name: at(names, position).trim(),
+      affected: at(affected, position).trim(),
+      patched: at(patched, position).trim(),
+      functions: at(functions, position).trim(),
+    }
+
+    # The last row is always empty.
+    if !(row.name + row.affected + row.patched + row.functions).is_empty() {
+      packages.append(row)
+    }
+  }
+
+  var kinds = visit.ticked('credit_kind')
+  var credits = []
+
+  for position, name in visit.ticked('credit_name') {
+    if !name.trim().is_empty() {
+      credits.append({ name: name.trim(), kind: at(kinds, position) })
+    }
+  }
+
+  return {
+    summary: form.get('summary', ''),
+    description: form.get('description', ''),
+    severity: form.get('severity', ''),
+    metrics,
+    cve: form.get('cve', ''),
+    weaknesses: form.get('weaknesses', ''),
+    packages,
+    credits,
+  }
+}
+
+# What `app.domain.repo_advisories` expects from a form. `is_report` leaves out what only the
+# administrators decide.
+def _given_from(form, is_report) {
+  var given = {
+    summary: form.summary,
+    description: form.description,
+    weaknesses: _split(form.weaknesses),
+    packages: form.packages.map(
+      @(row) => {
+        ecosystem: row.ecosystem,
+        name: row.name,
+        affected: row.affected,
+        patched: row.patched,
+        functions: _split(row.functions),
+      },
+    ),
+  }
+
+  if form.severity == 'cvss' {
+    var vector = cvss.vector_of(form.metrics)
+
+    if vector == nil {
+      raise Invalid('Select a value for each metric.', 'cvss')
+    }
+
+    given.extend({ severity: nil, cvss: vector })
+  } else {
+    given.extend({
+      severity: form.severity.is_empty() ? nil : form.severity,
+      cvss: nil,
+    })
+  }
+
+  if !is_report {
+    given.extend({ cve: form.cve, credits: form.credits })
+  }
+
+  return given
+}
+
+# Opens the form for a new draft, a report or a change.
+def _open_form(visit, mode) {
+  visit.person()
+
+  var repository = common.repository_of(
+    visit,
+    mode == 'edit'
+        ? '${_HERE}/${visit.param("code")}/edit'
+        : '${_HERE}/${mode}',
+  )
+  var context = visit.context()
+  var advisory = mode == 'edit' ? _advisory(visit, repository) : nil
+
+  _check_form(context, repository, mode, advisory)
+  _show_form(visit, repository, mode, advisory, _form_of(context, advisory), {})
+}
+
+# Whether the user can use a form. The domain checks it again when the form is sent.
+def _check_form(context, repository, mode, advisory) {
+  import .. .. ..errors { Forbidden, NotFound }
+
+  using mode {
+    when 'new' {
+      if !access.can(context, repository, 'admin') {
+        raise NotFound()
+      }
+    }
+    when 'report' {
+      if !repo_advisories.takes_reports(context, repository) {
+        raise Forbidden("This repository doesn't take private reports.")
+      }
+    }
+    default {
+      if !repo_advisories.can_change(context, advisory) {
+        raise Forbidden("You can't change this advisory.")
+      }
+    }
+  }
+}
+
+def _show_form(visit, repository, mode, advisory, form, wrong) {
+  var context = visit.context()
+  var policy = mode == 'report'
+      ? security_policies.of(context, repository)
+      : nil
+
+  common.show(visit, repository, 'security/advisory-form.html', {
+    at: 'security/advisories',
+    mode,
+    advisory,
+    is_report:
+        mode == 'report' or (advisory != nil and advisory.state == 'triage'),
+    has_policy: policy != nil,
+    form,
+    wrong,
+    ecosystems: _ECOSYSTEMS,
+    severities: repo_advisories.SEVERITIES,
+    metrics: cvss.METRICS,
+    credit_kinds: repo_advisories.CREDITS,
+    limits: repo_advisories.LIMITS,
+    action: mode == 'edit'
+        ? '${advisory.path()}/edit'
+        : '/${repository.path()}${_HERE}/${mode}',
+  })
+}
+
+/**
+ * Starts a draft.
+ */
+def create(visit) {
+  visit.person()
+
+  var repository = common.repository_of(visit, '${_HERE}/new')
+  var form = _form_in(visit)
+
+  visit.attempt(@{
+    var advisory = repo_advisories.create(
+      visit.context(),
+      repository,
+      _given_from(form, false),
+    )
+
+    visit.go(
+      advisory.path(),
+      'Draft saved. Only you and the people you add see it.',
+    )
+  }, @(wrong) => _show_form(visit, repository, 'new', nil, form, wrong))
+}
+
+/**
+ * Sends a private report.
+ */
+def report(visit) {
+  visit.person()
+
+  var repository = common.repository_of(visit, '${_HERE}/report')
+  var form = _form_in(visit)
+
+  visit.attempt(@{
+    var advisory = repo_advisories.report(
+      visit.context(),
+      repository,
+      _given_from(form, true),
+    )
+
+    visit.go(
+      advisory.path(),
+      'Report sent. Only you and the administrators of ${repository.path()} see it.',
+    )
+  }, @(wrong) => _show_form(visit, repository, 'report', nil, form, wrong))
+}
+
+/**
+ * Saves the changes of an advisory.
+ */
+def update(visit) {
+  visit.person()
+
+  var repository = common.repository_of(visit, _HERE)
+  var advisory = _advisory(visit, repository)
+  var form = _form_in(visit)
+  var is_report = advisory.state == 'triage'
+
+  visit.attempt(@{
+    repo_advisories.update(
+      visit.context(),
+      advisory,
+      _given_from(form, is_report),
+    )
+    visit.go(advisory.path(), 'Advisory saved.')
+  }, @(wrong) => _show_form(visit, repository, 'edit', advisory, form, wrong))
+}
+
+def _change_state(visit, action, done) {
+  visit.person()
+
+  var repository = common.repository_of(visit, _HERE)
+  var advisory = _advisory(visit, repository)
+  var change = {
+    accept: repo_advisories.accept,
+    close: repo_advisories.close,
+    reopen: repo_advisories.reopen,
+    publish: repo_advisories.publish,
+    withdraw: repo_advisories.withdraw,
+  }[action]
+
+  visit.attempt(@{
+    change(visit.context(), advisory)
+    visit.go(advisory.path(), done)
+  }, @(wrong) => _show(visit, repository, advisory, {}, wrong))
+}
+
+/**
+ * Adds a comment.
+ */
+def comment(visit) {
+  visit.person()
+
+  var repository = common.repository_of(visit, _HERE)
+  var advisory = _advisory(visit, repository)
+  var body = visit.form().get('body', '')
+
+  visit.attempt(@{
+    var found = repo_advisories.comment(visit.context(), advisory, body)
+
+    visit.go('${advisory.path()}#comment-${found.id}')
+  }, @(wrong) => _show(visit, repository, advisory, { body }, wrong))
+}
+
+def _comment_in(visit, advisory) {
+  return repo_advisories.find_comment(visit.context(), advisory, visit.id('id'))
+}
+
+/**
+ * Changes a comment.
+ */
+def edit_comment(visit) {
+  visit.person()
+
+  var repository = common.repository_of(visit, _HERE)
+  var advisory = _advisory(visit, repository)
+  var found = _comment_in(visit, advisory)
+
+  visit.attempt(@{
+    repo_advisories.edit_comment(
+      visit.context(),
+      advisory,
+      found,
+      visit.form().get('body', ''),
+    )
+    visit.go('${advisory.path()}#comment-${found.id}')
+  }, @(wrong) => _show(visit, repository, advisory, {}, wrong))
+}
+
+/**
+ * Deletes a comment.
+ */
+def delete_comment(visit) {
+  visit.person()
+
+  var repository = common.repository_of(visit, _HERE)
+  var advisory = _advisory(visit, repository)
+  var found = _comment_in(visit, advisory)
+
+  visit.attempt(@{
+    repo_advisories.delete_comment(visit.context(), advisory, found)
+    visit.go(advisory.path(), 'Comment deleted.')
+  }, @(wrong) => _show(visit, repository, advisory, {}, wrong))
+}
+
+/**
+ * Adds a person or a team.
+ */
+def add_person(visit) {
+  visit.person()
+
+  var repository = common.repository_of(visit, _HERE)
+  var advisory = _advisory(visit, repository)
+  var name = visit.form().get('name', '').trim()
+
+  visit.attempt(@{
+    repo_advisories.add_person(visit.context(), advisory, name)
+    visit.go(
+      advisory.path(),
+      '${name.replace("/^@/", "")} can work on the advisory now.',
+    )
+  }, @(wrong) => _show(visit, repository, advisory, { name }, wrong))
+}
+
+/**
+ * Removes a person or a team.
+ */
+def remove_person(visit) {
+  visit.person()
+
+  var repository = common.repository_of(visit, _HERE)
+  var advisory = _advisory(visit, repository)
+
+  repo_advisories.remove_person(visit.context(), advisory, visit.id('id'))
+  visit.go(advisory.path(), 'Removed from the advisory.')
+}
+
+/**
+ * Accepts or declines a credit.
+ */
+def answer_credit(visit) {
+  visit.person()
+
+  var repository = common.repository_of(visit, _HERE)
+  var advisory = _advisory(visit, repository)
+  var is_accepted = visit.form().get('answer', '') == 'accept'
+
+  repo_advisories.answer_credit(visit.context(), advisory, is_accepted)
+  visit.go(
+    advisory.path(),
+    is_accepted
+        ? 'Credit accepted. The advisory names you.'
+        : 'Credit declined.',
+  )
+}
