@@ -1,0 +1,413 @@
+/**
+ * @module app.domain.feed
+ *
+ * Reads what people did in repositories: for the home page, the activity of a
+ * repository, a person or an organization, and the events in the API.
+ *
+ * Every list only has activity in repositories that the current user can see. What was
+ * deleted since then, such as a comment, is left out.
+ */
+
+import ..db
+import ..errors { SignInNeeded }
+import ..models {
+  Activity,
+  Comment,
+  CommitComment,
+  Release,
+  Review,
+  ReviewComment,
+}
+import .access
+import .issues
+import .repositories
+
+/**
+ * The kinds of activity that a list can be limited to, by the name of the group.
+ *
+ * @type dict
+ */
+var GROUPS = {
+  pushes: ['pushed', 'merge_pushed'],
+  branches: [
+    'branch_created',
+    'branch_deleted',
+    'tag_created',
+    'tag_deleted',
+    'tag_moved',
+  ],
+  issues: ['issue_opened', 'issue_closed', 'issue_reopened', 'issue_commented'],
+  pulls: [
+    'pull_opened',
+    'pull_merged',
+    'pull_closed',
+    'pull_reopened',
+    'pull_reviewed',
+    'pull_commented',
+    'pull_replied',
+  ],
+  discussions: [
+    'discussion_started',
+    'discussion_answered',
+    'discussion_closed',
+    'discussion_reopened',
+    'discussion_commented',
+  ],
+  releases: ['released'],
+  wiki: ['wiki_changed'],
+  stars: ['starred', 'forked'],
+}
+
+/**
+ * Where the activity on the home page comes from: everything, the repositories that the
+ * user watches, or the people that they follow.
+ *
+ * @type list
+ */
+var SOURCES = ['all', 'watching', 'following']
+
+/**
+ * The kinds that a list without a filter has. The push that merges a pull request is
+ * missing, because the merge is already there.
+ *
+ * @type list
+ */
+var USUAL = ['repository_created', 'repository_published', 'commit_commented']
+
+for kinds in GROUPS.values() {
+  USUAL.extend(kinds.filter(@(kind) => kind != 'merge_pushed'))
+}
+
+# What people see from those they follow. Every comment would be too much.
+var _FROM_PEOPLE = [
+  'repository_created',
+  'repository_published',
+  'forked',
+  'starred',
+  'released',
+  'pull_opened',
+  'pull_merged',
+  'issue_opened',
+  'discussion_started',
+]
+
+# How old the activity on the home page can be, in days.
+var _RECENT = 90
+var _DAY = 86400000
+
+# What the `about_id` of an entry belongs to.
+var _ABOUT = {
+  forked: 'fork',
+  issue_commented: 'comment',
+  pull_commented: 'comment',
+  discussion_commented: 'comment',
+  pull_reviewed: 'review',
+  pull_replied: 'reply',
+  commit_commented: 'commit_comment',
+  released: 'release',
+}
+
+def _marks(values) {
+  return ', '.join(['?'] * values.length())
+}
+
+# The entries of repositories that the current user can see.
+def _visible(context) {
+  var seen = access.visible(context)
+
+  return context.db
+      .model(Activity)
+      .where(
+        'repository_id in (select id from repositories where deleted_at is null and (${seen[0]}))',
+        seen[1],
+      )
+}
+
+# The moment and the ID of the entry that a `before` refers to. A push is recorded by a
+# job, so the order of the IDs isn't always the one in which things happened.
+def _position_in(text) {
+  var found = text == nil ? false : text.match('/^(\\d{1,15})-(\\d{1,15})\\z/')
+
+  return found ? [found[1].to_number(), found[2].to_number()] : nil
+}
+
+# Reads one page of a query. `given` is as in `of_repository()`.
+def _read(context, query, given) {
+  var size = given.size
+  var kinds = given.get('kinds', nil)
+  var before = _position_in(given.get('before', nil))
+
+  if kinds != nil {
+    query = query.where({ kind: kinds })
+  }
+
+  if given.get('ref', nil) != nil {
+    query = query.where({ ref: given.ref })
+  }
+
+  if given.get('by', nil) != nil {
+    query = query.where({ actor_id: given.by })
+  }
+
+  if before != nil {
+    query = query.where('created_at < ? or (created_at = ? and id < ?)', [
+      before[0],
+      before[0],
+      before[1],
+    ])
+  }
+
+  var found = query
+      .include(['repository.owner', 'actor'])
+      .order(['created_at desc', 'id desc'])
+      .limit(size + 1)
+      .offset(given.get('skip', 0))
+      .all()
+  var has_more = found.length() > size
+  var page = found.take(size)
+
+  return {
+    records: _with_details(context, page),
+    next: has_more ? '${page.last().created_at}-${page.last().id}' : nil,
+  }
+}
+
+# Loads what the entries are about, and leaves out those where it's gone.
+def _with_details(context, found) {
+  var all = issues.with_ids(
+    context,
+    found.map(@(each) => each.issue_id).compact().unique(),
+  )
+  var about = {}
+
+  for name in _ABOUT.values().unique() {
+    var ids = found
+        .filter(@(each) => _ABOUT.get(each.kind, nil) == name)
+        .map(@(each) => each.about_id)
+        .unique()
+
+    if !ids.is_empty() {
+      for record in _records(context, name, ids) {
+        about['${name} ${record.id}'] = record
+      }
+    }
+  }
+
+  return found.filter(@(each) {
+    if each.issue_id != nil {
+      each.issue = all.get(each.issue_id, nil)
+
+      if !_fits(each) {
+        return false
+      }
+    }
+
+    var name = _ABOUT.get(each.kind, nil)
+
+    if name == nil {
+      return true
+    }
+
+    each.about = about.get('${name} ${each.about_id}', nil)
+
+    return each.about != nil
+  })
+}
+
+# Finds what entries are about. Not everyone who sees a repository can see its forks.
+def _records(context, name, ids) {
+  var conn = context.db
+
+  using name {
+    when 'fork' {
+      return repositories.visible_of(context, ids)
+    }
+
+    when 'comment' {
+      return conn.model(Comment).include('author').where({
+        id: ids,
+        deleted_at: nil,
+      }).all()
+    }
+
+    when 'review' {
+      return conn.model(Review).include('author').where({ id: ids }).all()
+    }
+
+    when 'reply' {
+      return conn.model(ReviewComment).include('author').where({
+        id: ids,
+      }).all()
+    }
+
+    when 'commit_comment' {
+      return conn.model(CommitComment).include('account').where({
+        id: ids,
+      }).all()
+    }
+
+    default {
+      return conn.model(Release).include(['author', 'files']).where({
+        id: ids,
+        is_draft: false,
+      }).all()
+    }
+  }
+}
+
+# Whether an issue is still where it was, and what it was. It may have been turned into a
+# discussion, or issues may be turned off now.
+def _fits(activity) {
+  var issue = activity.issue
+
+  return issue != nil and
+      issue.repository_id == activity.repository_id and
+      activity.kind.starts_with(issue.kind) and
+      issues.is_enabled(activity.repository, issue.kind)
+}
+
+/**
+ * The activity of a repository, which the current user has to be able to see.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param dict given: `size`, the number of entries, and any of `kinds`, a list of
+ *    kinds, `ref`, the name of a branch or tag, `by`, the ID of who did it, `before`,
+ *    the `next` of an earlier page, and `skip`, how many entries are left out
+ * @returns dict: `records`, a list of `Activity` from the latest, and `next`, for
+ *    `before` to get more, or `nil` if there's nothing more. Entries about something that
+ *    was deleted are missing, so there can be fewer than `size`.
+ */
+def of_repository(context, repository, given: dict) {
+  return _read(
+    context,
+    context.db.model(Activity).where({ repository_id: repository.id }),
+    given,
+  )
+}
+
+/**
+ * What a person did.
+ *
+ * @param Context context
+ * @param Account person
+ * @param dict given: as in `of_repository()`, and `is_public`, to only get activity in
+ *    public repositories, and `owner`, an organization whose repositories count
+ * @returns dict: as from `of_repository()`
+ */
+def of_person(context, person, given: dict) {
+  return _read(
+    context,
+    _limited(_visible(context).where({ actor_id: person.id }), given),
+    given,
+  )
+}
+
+# Leaves out what `is_public` and `owner` don't allow.
+def _limited(query, given) {
+  var owner = given.get('owner', nil)
+
+  if given.get('is_public', false) {
+    query = query.where(
+      "repository_id in (select id from repositories where visibility = 'public')",
+      [],
+    )
+  }
+
+  return owner == nil
+      ? query
+      : query.where(
+          'repository_id in (select id from repositories where owner_id = ?)',
+          [owner.id],
+        )
+}
+
+/**
+ * What happened in all repositories.
+ *
+ * @param Context context
+ * @param dict given: as in `of_person()`
+ * @returns dict: as from `of_repository()`
+ */
+def of_everyone(context, given: dict) {
+  return _read(context, _limited(_visible(context), given), given)
+}
+
+/**
+ * What happened in the repositories that a person watches, and what the people that they
+ * follow did. Their own activity isn't there, and neither is the one of bots.
+ *
+ * Only the person is told what they don't want to see: for them, the list is also without the
+ * people that they blocked and the repositories that they ignore. Nobody else learns about
+ * those from a list with gaps.
+ *
+ * @param Context context
+ * @param Account person
+ * @param dict given: as in `of_person()`, and `source`, one of `SOURCES`
+ * @returns dict: as from `of_repository()`
+ */
+def for_person(context, person, given: dict) {
+  var source = given.get('source', SOURCES[0])
+  var is_own = context.actor != nil and context.actor.id == person.id
+  var parts = []
+
+  if source != 'following' {
+    parts.append([
+      "repository_id in (select repository_id from watches where account_id = ? and level <> 'ignore')",
+      [person.id],
+    ])
+  }
+
+  if source != 'watching' {
+    parts.append([
+      'actor_id in (select followed_id from follows where follower_id = ?) ' +
+          'and kind in (${_marks(_FROM_PEOPLE)})',
+      [person.id] + _FROM_PEOPLE,
+    ])
+  }
+
+  var wanted = access.either(parts)
+  var query = _limited(_visible(context), given)
+      .where('created_at >= ?', [db.now_ms() - _RECENT * _DAY])
+      .where(wanted[0], wanted[1])
+      .where(
+        'actor_id is null or (actor_id <> ? and actor_id not in ' +
+            "(select id from accounts where kind = 'bot'))",
+        [person.id],
+      )
+
+  if is_own {
+    query = query
+        .where(
+          'actor_id is null or actor_id not in ' +
+              '(select blocked_id from blocks where account_id = ?)',
+          [person.id],
+        )
+        .where(
+          "repository_id not in (select repository_id from watches where account_id = ? and level = 'ignore')",
+          [person.id],
+        )
+  }
+
+  return _read(context, query, given)
+}
+
+/**
+ * What the current user sees on the home page.
+ *
+ * @param Context context
+ * @param dict given: as in `for_person()`
+ * @returns dict: as from `of_repository()`
+ * @throws SignInNeeded
+ */
+def mine(context, given: dict) {
+  if context.actor == nil {
+    raise SignInNeeded()
+  }
+
+  var found = given.clone()
+
+  found['kinds'] = USUAL
+
+  return for_person(context, context.actor, found)
+}

@@ -1,0 +1,246 @@
+/**
+ * @module app.domain.activities
+ *
+ * Records what people do in repositories, such as pushing or opening an issue.
+ * `app.domain.feed` reads it. Entries are kept for a year.
+ *
+ * Most entries come from the events that `app.domain.events` announces. A push is
+ * recorded by the job that follows it, because its commits have to be read.
+ */
+
+import ..db
+import ..git.store
+import ..models { Activity }
+import .pushes
+
+/**
+ * How long activity is kept, in days.
+ *
+ * @type number
+ */
+var KEPT_FOR = 365
+
+var _DAY = 86400000
+
+var _BRANCHES = 'refs/heads/'
+var _TAGS = 'refs/tags/'
+
+# The kind of activity for an event and its action. Events without one aren't recorded.
+var _KINDS = {
+  'repository created': 'repository_created',
+  public: 'repository_published',
+  fork: 'forked',
+  'watch started': 'starred',
+  'issues opened': 'issue_opened',
+  'issues closed': 'issue_closed',
+  'issues reopened': 'issue_reopened',
+  'pull_request opened': 'pull_opened',
+  'pull_request closed': 'pull_closed',
+  'pull_request reopened': 'pull_reopened',
+  'discussion created': 'discussion_started',
+  'discussion closed': 'discussion_closed',
+  'discussion reopened': 'discussion_reopened',
+  'discussion answered': 'discussion_answered',
+  'issue_comment created': 'issue_commented',
+  'discussion_comment created': 'discussion_commented',
+  'pull_request_review submitted': 'pull_reviewed',
+  'pull_request_review_comment created': 'pull_replied',
+  'commit_comment created': 'commit_commented',
+  'release published': 'released',
+  gollum: 'wiki_changed',
+}
+
+# The details of an event with the ID of what it's about.
+var _IDS = ['comment', 'review', 'release', 'fork']
+
+# How many branches and tags of a push are recorded, and how many of the latest commits
+# of each, with the longest subject.
+var _MOST_REFS = 20
+var _MOST_COMMITS = 20
+var _LONGEST = 200
+
+# How many entries are deleted at once.
+var _AT_ONCE = 1000
+
+/**
+ * Records what an event says, if it belongs in a feed. Call this in the same
+ * `db.write()` as the change.
+ *
+ * @param Context context
+ * @param dict event: from `events.announce()`, about a repository
+ */
+def note(context, event: dict) {
+  var name = event.action == nil ? event.name : '${event.name} ${event.action}'
+  var details = event.details
+
+  if name == 'star deleted' and event.actor != nil {
+    context.db.delete('activities', {
+      repository_id: event.repository,
+      actor_id: event.actor,
+      kind: 'starred',
+    })
+
+    return
+  }
+
+  var kind = _KINDS.get(name, nil)
+
+  # The comments of a review belong to it.
+  if kind == nil or
+      details.get('is_silent', false) or
+      (kind == 'pull_replied' and !details.get('is_reply', false)) {
+    return
+  }
+
+  if kind == 'pull_closed' and
+      details.get('about', {}).get('reason', nil) == 'merged' {
+    kind = 'pull_merged'
+  } else if kind == 'issue_commented' and details.get('is_pull', false) {
+    kind = 'pull_commented'
+  }
+
+  var id = _IDS.find(@(each) => details.get(each, nil) != nil)
+
+  context.db.model(Activity).create({
+    repository_id: event.repository,
+    actor_id: event.actor,
+    kind,
+    issue_id: details.get('issue', nil),
+    about_id: id == nil ? nil : details[id],
+    details: kind == 'wiki_changed'
+        ? { before: details.before, after: details.after, pages: details.pages }
+        : {},
+    created_at: db.now_ms(),
+  })
+}
+
+/**
+ * Moves the activity around an issue to the repository that the issue was moved to.
+ *
+ * @param Connection conn
+ * @param Issue issue
+ */
+def move(conn, issue) {
+  conn.update(
+    'activities',
+    { repository_id: issue.repository_id },
+    { issue_id: issue.id },
+  )
+}
+
+# What happened to a branch or tag, or `nil` for other refs.
+def _kind_of(change, is_merge) {
+  var is_branch = change.ref.starts_with(_BRANCHES)
+
+  if !is_branch and !change.ref.starts_with(_TAGS) {
+    return nil
+  }
+
+  var noun = is_branch ? 'branch' : 'tag'
+
+  if change.before == store.NOTHING {
+    return '${noun}_created'
+  }
+
+  if change.after == store.NOTHING {
+    return '${noun}_deleted'
+  }
+
+  return !is_branch ? 'tag_moved' : is_merge ? 'merge_pushed' : 'pushed'
+}
+
+/**
+ * Records a push.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param Push push
+ * @param dict added: from `pushes.added_by()`
+ * @param bool is_merge: whether it's the merge of a pull request on the website
+ */
+def after_push(context, repository, push, added: dict, is_merge: bool) {
+  var folder = store.path_of(context.config, repository.id)
+  var rows = []
+
+  for change in push.refs {
+    var kind = _kind_of(change, is_merge)
+
+    if kind == nil or rows.length() == _MOST_REFS {
+      continue
+    }
+
+    var commits = added.get(change.ref, [])
+
+    rows.append({
+      repository_id: repository.id,
+      actor_id: push.account_id,
+      kind,
+      about_id: push.id,
+      ref: change.ref.replace('/^refs\\/(?:heads|tags)\\//', ''),
+      details: {
+        before: change.before,
+        after: change.after,
+        is_key: push.deploy_key_id != nil,
+        is_forced: kind == 'pushed' and pushes.is_rewritten(folder, change),
+        count: commits.length(),
+        has_more: commits.length() == pushes.MOST_COMMITS,
+        commits: commits[(commits.length() - _MOST_COMMITS).max(0),].map(
+          @(commit) {
+            return {
+              id: commit.id,
+              subject: commit.subject[0, commit.subject.length().min(_LONGEST)],
+              name: commit.author.name,
+              email: commit.author.email,
+            }
+          },
+        ),
+      },
+      created_at: push.created_at,
+    })
+  }
+
+  if rows.is_empty() {
+    return
+  }
+
+  db.write(context.db, @(conn) {
+    # The job may run again after a problem.
+    if conn
+            .model(Activity)
+            .where({ created_at: push.created_at, about_id: push.id })
+            .where('ref is not null')
+            .count() >
+        0 {
+      return
+    }
+
+    for row in rows {
+      conn.model(Activity).create(row)
+    }
+  })
+}
+
+/**
+ * The scheduled job that deletes old activity.
+ *
+ * @param JobContext context
+ */
+def forget(context, _payload) {
+  var oldest = db.now_ms() - KEPT_FOR * _DAY
+
+  while true {
+    var ids = context.db
+        .model(Activity)
+        .where('created_at < ?', [oldest])
+        .order('created_at')
+        .limit(_AT_ONCE)
+        .pluck('id')
+
+    if ids.is_empty() {
+      return
+    }
+
+    context.db.model(Activity).where({ id: ids }).delete()
+    context.renew()
+  }
+}

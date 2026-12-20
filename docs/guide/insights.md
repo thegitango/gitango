@@ -12,6 +12,7 @@ needs write access.
 | Changed lines | Lines that were added and deleted |
 | Forks | The forks that you can see |
 | Traffic | Visits, clones, popular pages and the sites that people came from |
+| Activity | Pushes, issues, pull requests and everything else that [people did](activity.md) |
 
 Point at a column to see its number. With a keyboard, move to the chart and use the arrow
 keys. Select **Show as a table** below a chart to get the numbers as text, for example to

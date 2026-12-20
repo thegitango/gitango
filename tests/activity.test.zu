@@ -1,0 +1,465 @@
+import test { * }
+
+import ..app.db
+import ..app.domain.accounts
+import ..app.domain.activities
+import ..app.domain.blocks
+import ..app.domain.bots
+import ..app.domain.collaborators
+import ..app.domain.comments
+import ..app.domain.commit_comments
+import ..app.domain.discussions
+import ..app.domain.edits
+import ..app.domain.feed
+import ..app.domain.follows
+import ..app.domain.issues
+import ..app.domain.merging
+import ..app.domain.releases
+import ..app.domain.repositories
+import ..app.domain.review_threads
+import ..app.domain.reviews
+import ..app.domain.stars
+import ..app.domain.watches
+import ..app.domain.wiki_pages
+import ..app.errors { SignInNeeded }
+import ..app.jobs.queue
+import ..app.models { Activity }
+import ._support.actions { Workbench }
+import ._support.databases { label, servers }
+
+for each in servers() {
+  var server = each
+
+  describe('Activity on ${label(server)}', @{
+    var bench = nil
+    var by = nil
+    var engine = nil
+
+    before_all(@{
+      bench = Workbench(server)
+    })
+
+    after_all(@{
+      bench.close()
+    })
+
+    before_each(@{
+      bench.reset()
+      by = bench.by
+      engine = bench.engine
+    })
+
+    # The activity of the repository from the oldest, without the first commit.
+    def all(given) {
+      var wanted = { size: 100, kinds: feed.USUAL }
+
+      if given != nil {
+        wanted.extend(given)
+      }
+
+      return feed.of_repository(by.ada, engine, wanted).records.reverse()
+    }
+
+    def kinds(given) {
+      return all(given).map(@(entry) => entry.kind)
+    }
+
+    def forget() {
+      bench.conn.delete('activities')
+    }
+
+    # What someone sees on the home page: who, what and where, from the latest.
+    def home(name, source) {
+      return feed
+          .mine(by[name], { size: 50, source: source == nil ? 'all' : source })
+          .records
+          .map(
+            @(
+              entry,
+            ) => '${entry.actor.name} ${entry.kind} ${entry.repository.name}',
+          )
+    }
+
+    it('records pushes to branches and tags', @{
+      expect(kinds()).to_equal(['repository_created'])
+      forget()
+
+      var before = bench.tip('main')
+      var first = bench.commit(
+        'ben',
+        'main',
+        { a: '1\n' },
+        { message: 'Add a file' },
+      )
+      var found = all()
+
+      expect(found).to_have_length(1)
+      expect([found[0].kind, found[0].actor.name, found[0].ref])
+          .to_equal(['pushed', 'ben', 'main'])
+      expect(found[0].details.before).to_be(before)
+      expect(found[0].details.after).to_be(first)
+      expect(found[0].details.is_forced).to_be_false()
+      expect(found[0].details.count).to_be(1)
+      expect(
+        found[0].details.commits.map(@(commit) => [commit.id, commit.subject]),
+      ).to_equal([
+        [first, 'Add a file'],
+      ])
+
+      # The branch goes back to an earlier commit.
+      edits.update_ref(by.ada, engine, 'refs/heads/main', before, true)
+      edits.create_tag(by.ada, engine, { name: 'v1', from: 'main' })
+      edits.create_branch(by.ben, engine, { name: 'topic', from: 'main' })
+      edits.delete_branch(by.ben, engine, 'topic')
+      bench.work()
+      found = all()[1,]
+
+      expect(found.map(@(entry) => [entry.kind, entry.ref]))
+          .to_equal([
+            ['pushed', 'main'],
+            ['tag_created', 'v1'],
+            ['branch_created', 'topic'],
+            ['branch_deleted', 'topic'],
+          ])
+      expect(found[0].details.is_forced).to_be_true()
+      expect(found[0].details.count).to_be(0)
+      expect(kinds({ ref: 'topic' }))
+          .to_equal(['branch_created', 'branch_deleted'])
+    })
+
+    it('records a push once', @{
+      bench.commit('ben', 'main', { a: '1\n' })
+
+      var count = bench.conn.count('activities')
+      var id = bench.conn.model(Activity).order('id desc').first().about_id
+
+      queue.enqueue(bench.conn, 'push.process', { id, is_by_admin: false })
+      bench.work()
+      expect(bench.conn.count('activities')).to_be(count)
+    })
+
+    it('records issues, pull requests and discussions', @{
+      repositories.edit(by.ada, engine, { has_discussions: true })
+      forget()
+
+      var issue = issues.create(by.ben, engine, { title: 'Broken' })
+
+      comments.add(by.cy, issue, { body: 'Yes' })
+      issues.set_state(by.cy, issue, 'closed')
+      issues.set_state(by.ben, issue, 'open')
+      expect(kinds()).to_equal([
+        'issue_opened',
+        'issue_commented',
+        'issue_closed',
+        'issue_reopened',
+      ])
+      expect(all().map(@(entry) => entry.issue.title).unique())
+          .to_equal(['Broken'])
+      expect(all()[1].about.body).to_be('Yes')
+      forget()
+
+      bench.commit('ben', 'topic', { a: '1\n' })
+
+      var pull = bench.open('ben', 'topic')
+      review_threads.start(by.cy, pull, {
+        path: 'a',
+        line: 1,
+        side: 'new',
+        body: 'Why?',
+        in_review: true,
+      })
+
+      reviews.submit(by.cy, pull, { state: 'commented', body: 'One question' })
+      review_threads.reply(by.ben, pull, review_threads.of(by.ben, pull)[0], {
+        body: 'Because.',
+      })
+      comments.add(by.dee, pull.issue, { body: 'Nice' })
+      merging.merge(by.ada, pull, { method: 'merge' })
+      bench.work()
+
+      expect(kinds().filter(@(kind) => !kind.starts_with('branch'))).to_equal([
+        'pull_opened',
+        'pull_reviewed',
+        'pull_replied',
+        'pull_commented',
+        'pull_merged',
+      ])
+
+      # The push of the merge is only in the list of pushes.
+      expect(kinds({ kinds: feed.GROUPS.pushes })).to_equal(['merge_pushed'])
+      forget()
+
+      var talk = discussions.create(by.dee, engine, {
+        title: 'Plans',
+        body: 'What next?',
+        category: 'q-a',
+      })
+      var answer = comments.add(by.ben, talk, { body: 'Trains' })
+
+      discussions.mark_answer(by.ada, talk, answer)
+      expect(kinds()).to_equal([
+        'discussion_started',
+        'discussion_commented',
+        'discussion_answered',
+      ])
+      expect(kinds({ by: by.ben.actor.id })).to_equal(['discussion_commented'])
+    })
+
+    it('records the rest', @{
+      forget()
+      releases.create(by.ada, engine, { tag: 'v1.0', title: 'First' })
+      releases.create(by.ada, engine, {
+        tag: 'v2.0',
+        title: 'Second',
+        is_draft: true,
+      })
+      commit_comments.add(by.ben, engine, bench.tip('main'), { body: 'Fine' })
+      wiki_pages.save(by.ben, engine, { title: 'Home', content: 'Hello' })
+      stars.set(by.dee, engine, true)
+
+      var fork = repositories.fork(by.dee, engine, {})
+
+      bench.work()
+
+      var found = all()
+
+      expect(found.map(@(entry) => entry.kind).sort()).to_equal([
+        'commit_commented',
+        'forked',
+        'released',
+        'starred',
+        'tag_created',
+        'wiki_changed',
+      ])
+
+      var of_kind = @(kind) => found.find(@(entry) => entry.kind == kind)
+
+      expect(of_kind('released').about.title).to_be('First')
+      expect(of_kind('forked').about.path()).to_be(fork.path())
+      expect(of_kind('commit_commented').about.body).to_be('Fine')
+      expect(of_kind('wiki_changed').details.pages)
+          .to_equal([
+            { action: 'created', name: 'Home', title: 'Home' },
+          ])
+
+      # Someone who changes their mind about a star doesn't leave a trace.
+      stars.set(by.dee, engine, false)
+      expect(kinds()).not.to_contain('starred')
+    })
+
+    it('leaves out what is gone', @{
+      repositories.edit(by.ada, engine, { has_discussions: true })
+
+      var issue = issues.create(by.ben, engine, { title: 'One' })
+      var comment = comments.add(by.ben, issue, { body: 'Secret' })
+      var release = releases.create(by.ada, engine, {
+        tag: 'v1.0',
+        title: 'First',
+      })
+
+      forget_all_but(['issue_opened', 'issue_commented', 'released'])
+      comments.delete(by.ben, issue, comment)
+      expect(kinds()).to_equal(['issue_opened', 'released'])
+      releases.delete(by.ada, engine, release)
+      expect(kinds()).to_equal(['issue_opened'])
+
+      repositories.edit(by.ada, engine, { has_issues: false })
+      expect(kinds()).to_equal([])
+      repositories.edit(by.ada, engine, { has_issues: true })
+      expect(kinds()).to_equal(['issue_opened'])
+
+      # An issue that becomes a discussion starts again.
+      discussions.from_issue(
+        by.ada,
+        issues.numbered(by.ada, engine, issue.number),
+        discussions.categories(by.ada, engine)[0],
+      )
+      expect(kinds()).to_equal(['discussion_started'])
+      expect(all()[0].issue.title).to_be('One')
+      issues.delete(by.ada, issues.numbered(by.ada, engine, issue.number))
+      expect(bench.conn.count('activities', { kind: 'issue_opened' })).to_be(0)
+    })
+
+    # Keeps the activity of these kinds only.
+    def forget_all_but(names) {
+      bench.conn.model(Activity).where_not({ kind: names }).delete()
+    }
+
+    it('moves with an issue', @{
+      var other = repositories.create(by.ada, {
+        name: 'secret',
+        visibility: 'private',
+      })
+      var issue = issues.create(by.ada, engine, { title: 'One' })
+
+      comments.add(by.ada, issue, { body: 'Two' })
+      forget_all_but(['issue_opened', 'issue_commented'])
+      issues.transfer(by.ada, issue, other)
+
+      expect(kinds()).to_equal([])
+      expect(
+        feed
+            .of_repository(by.ada, other, { size: 10 })
+            .records
+            .map(@(entry) => entry.kind),
+      )
+          .to_equal(['issue_commented', 'issue_opened'])
+      expect(feed.of_person(by.dee, by.ada.actor, { size: 10 }).records)
+          .to_equal([])
+    })
+
+    it('never shows what someone can not see', @{
+      var secret = repositories.create(by.ada, {
+        name: 'secret',
+        visibility: 'private',
+        readme: true,
+      })
+      var issue = issues.create(by.ada, secret, { title: 'Hidden' })
+
+      follows.follow(by.dee, by.dee.actor, by.ada.actor)
+      bench.work()
+
+      var seen = @(found) => found.records.map(
+        @(entry) => entry.repository.name,
+      )
+
+      for name in ['visitor', 'zoe', 'ben', 'cy', 'dee'] {
+        expect(seen(feed.of_person(by[name], by.ada.actor, { size: 50 }))).not
+            .to_contain('secret')
+        expect(seen(feed.of_everyone(by[name], { size: 50 }))).not
+            .to_contain('secret')
+      }
+
+      expect(home('dee')).to_equal(['ada repository_created engine'])
+      expect(seen(feed.of_person(by.ada, by.ada.actor, { size: 50 })))
+          .to_contain('secret')
+      expect(
+        seen(
+          feed.of_person(by.ada, by.ada.actor, { size: 50, is_public: true }),
+        ),
+      )
+          .not
+          .to_contain('secret')
+
+      # Someone who loses access loses the activity too.
+      collaborators.put(by.ada, secret, by.dee.actor, 'read', by.ada.actor)
+      expect(home('dee')).to_contain('ada issue_opened secret')
+      collaborators.remove(by.ada, secret, by.dee.actor)
+      expect(home('dee')).to_equal(['ada repository_created engine'])
+
+      # A deleted repository.
+      expect(issue.title).to_be('Hidden')
+      repositories.delete(by.ada, secret)
+      expect(seen(feed.of_person(by.ada, by.ada.actor, { size: 50 }))).not
+          .to_contain('secret')
+    })
+
+    it('shows what someone watches and who they follow', @{
+      var other = repositories.create(by.zoe, {
+        name: 'other',
+        visibility: 'public',
+      })
+
+      forget()
+      follows.follow(by.cy, by.cy.actor, by.ben.actor)
+      watches.set(by.dee, engine, 'all')
+
+      var issue = issues.create(by.ben, other, { title: 'One' })
+
+      comments.add(by.ben, issue, { body: 'More' })
+
+      var local = issues.create(by.ben, engine, { title: 'Two' })
+
+      comments.add(by.ada, local, { body: 'I see' })
+
+      # Dee watches the engine, and Cy follows Ben.
+      expect(home('dee'))
+          .to_equal(['ada issue_commented engine', 'ben issue_opened engine'])
+      expect(home('cy'))
+          .to_equal(['ben issue_opened engine', 'ben issue_opened other'])
+      expect(home('dee', 'following')).to_equal([])
+      expect(home('cy', 'watching')).to_equal([])
+      expect(home('cy', 'following')).to_have_length(2)
+
+      # Nobody sees their own activity.
+      expect(home('ben')).to_equal(['ada issue_commented engine'])
+
+      watches.set(by.cy, engine, 'ignore')
+      expect(home('cy')).to_equal(['ben issue_opened other'])
+      blocks.add(by.dee, by.dee.actor, by.ada.actor)
+      expect(home('dee')).to_equal(['ben issue_opened engine'])
+
+      # Nobody else finds out who was blocked and what is ignored.
+      var of_others = @(name) => feed
+          .for_person(by.zoe, by[name].actor, { size: 50, kinds: feed.USUAL })
+          .records
+          .map(
+            @(
+              entry,
+            ) => '${entry.actor.name} ${entry.kind} ${entry.repository.name}',
+          )
+
+      expect(of_others('dee')).to_contain('ada issue_commented engine')
+      expect(of_others('cy')).to_contain('ben issue_opened engine')
+
+      # Bots have too much to say.
+      var by_bot = by.ada.acting(bots.server(by.ada))
+
+      activities.note(by_bot, {
+        name: 'issues',
+        action: 'closed',
+        repository: engine.id,
+        actor: by_bot.actor.id,
+        details: { issue: local.id },
+      })
+      expect(home('dee')).to_equal(['ben issue_opened engine'])
+      expect(kinds()).to_contain('issue_closed')
+      expect(@{
+        feed.mine(by.visitor, { size: 5 })
+      }).to_raise_instance_of(SignInNeeded)
+    })
+
+    it('has pages', @{
+      forget()
+
+      for number in 1..6 {
+        issues.create(by.ben, engine, { title: 'Issue ${number}' })
+      }
+
+      var titles = @(found) => found.records.map(@(entry) => entry.issue.title)
+      var first = feed.of_repository(by.dee, engine, { size: 2 })
+      var second = feed.of_repository(by.dee, engine, {
+        size: 2,
+        before: first.next,
+      })
+      var last = feed.of_repository(by.dee, engine, {
+        size: 2,
+        before: second.next,
+      })
+
+      expect(titles(first)).to_equal(['Issue 5', 'Issue 4'])
+      expect(titles(second)).to_equal(['Issue 3', 'Issue 2'])
+      expect(titles(last)).to_equal(['Issue 1'])
+      expect(last.next).to_be_nil()
+      expect(titles(feed.of_repository(by.dee, engine, { size: 2, skip: 2 })))
+          .to_equal(titles(second))
+    })
+
+    it('is kept for a year, and without people who left', @{
+      forget()
+      issues.create(by.ben, engine, { title: 'Old' })
+      issues.create(by.dee, engine, { title: 'New' })
+      bench.conn.update(
+        'activities',
+        { created_at: db.now_ms() - 366 * 86400000 },
+        { actor_id: by.ben.actor.id },
+      )
+      bench.run_job('activity.forget')
+      expect(all().map(@(entry) => entry.issue.title)).to_equal(['New'])
+
+      bench.conn.delete('accounts', { id: by.dee.actor.id })
+      expect(all()[0].actor).to_be_nil()
+      expect(accounts.find(by.ada, by.ben.actor.id)).not.to_be_nil()
+    })
+  })
+}

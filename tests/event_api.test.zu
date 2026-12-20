@@ -1,0 +1,386 @@
+import test { * }
+
+import ..app.domain.access_tokens
+import ..app.domain.blocks
+import ..app.domain.comments
+import ..app.domain.commit_comments
+import ..app.domain.discussions
+import ..app.domain.edits
+import ..app.domain.follows
+import ..app.domain.issues
+import ..app.domain.merging
+import ..app.domain.members
+import ..app.domain.organizations
+import ..app.domain.releases
+import ..app.domain.repositories
+import ..app.domain.review_threads
+import ..app.domain.reviews
+import ..app.domain.stars
+import ..app.domain.watches
+import ..app.domain.wiki_pages
+import ._support.actions { Workbench }
+import ._support.api { Api }
+import ._support.databases { label, servers }
+
+for each in servers() {
+  var server = each
+
+  describe('The API for events on ${label(server)}', @{
+    var bench = nil
+    var api = nil
+    var by = nil
+    var engine = nil
+    var place = '/repos/ada/engine/events'
+
+    before_all(@{
+      bench = Workbench(server)
+      bench.serve({ 'api.limit': '0', 'api.anonymous_limit': '0' })
+      api = Api(bench.server)
+    })
+
+    after_all(@{
+      api.close()
+      bench.close()
+    })
+
+    before_each(@{
+      bench.reset()
+      by = bench.by
+      engine = bench.engine
+      bench.work()
+
+      for name in ['ada', 'ben', 'dee'] {
+        api.tokens[name] = access_tokens.make(by[name], by[name].actor, {
+          name: 'Test',
+          scopes: ['repo:admin', 'account:write', 'org:admin'],
+          days: 7,
+        }).token
+      }
+    })
+
+    def forget() {
+      bench.conn.delete('activities')
+    }
+
+    # The type and the action of each event from the oldest.
+    def types(path) {
+      return api.got('ada', 'GET', path == nil ? place : path).reverse().map(
+        @(event) {
+          var action = event.payload.get('action', nil)
+
+          return action == nil ? event.type : '${event.type} ${action}'
+        },
+      )
+    }
+
+    def last() {
+      return api.got('ada', 'GET', place)[0]
+    }
+
+    it('lists pushes, branches and tags', @{
+      forget()
+
+      var before = bench.tip('main')
+      var after = bench.commit(
+        'ben',
+        'main',
+        { a: '1\n' },
+        { message: 'Add a file' },
+      )
+      var event = last()
+
+      expect([event.type, event.actor.login, event.public])
+          .to_equal(['PushEvent', 'ben', true])
+      expect(event.repo.name).to_be('ada/engine')
+      expect(event.repo.url).to_end_with('/api/v1/repos/ada/engine')
+      expect(event.org).to_be_nil()
+
+      var payload = event.payload
+
+      expect([payload.ref, payload.before, payload.head, payload.size])
+          .to_equal(['refs/heads/main', before, after, 1])
+      expect([payload.commits[0].sha, payload.commits[0].message])
+          .to_equal([after, 'Add a file'])
+
+      edits.create_tag(by.ada, engine, { name: 'v1', from: 'main' })
+      edits.create_branch(by.ben, engine, { name: 'topic', from: 'main' })
+      edits.delete_branch(by.ben, engine, 'topic')
+      bench.work()
+
+      var found = api.got('ada', 'GET', place).reverse()[1,]
+
+      expect(
+        found.map(
+          @(each) => [each.type, each.payload.ref_type, each.payload.ref],
+        ),
+      )
+          .to_equal([
+            ['CreateEvent', 'tag', 'v1'],
+            ['CreateEvent', 'branch', 'topic'],
+            ['DeleteEvent', 'branch', 'topic'],
+          ])
+    })
+
+    it('lists issues, pull requests and discussions', @{
+      repositories.edit(by.ada, engine, { has_discussions: true })
+      forget()
+
+      var issue = issues.create(by.ben, engine, { title: 'Broken' })
+
+      comments.add(by.cy, issue, { body: 'Yes' })
+
+      var event = last()
+
+      expect([event.payload.issue.title, event.payload.comment.body])
+          .to_equal(['Broken', 'Yes'])
+      issues.set_state(by.cy, issue, 'closed')
+      issues.set_state(by.ben, issue, 'open')
+      expect(types()).to_equal([
+        'IssuesEvent opened',
+        'IssueCommentEvent created',
+        'IssuesEvent closed',
+        'IssuesEvent reopened',
+      ])
+
+      bench.commit('ben', 'topic', { a: '1\n' })
+      forget()
+
+      var pull = bench.open('ben', 'topic')
+
+      review_threads.start(by.cy, pull, {
+        path: 'a',
+        line: 1,
+        side: 'new',
+        body: 'Why?',
+        in_review: true,
+      })
+      reviews.submit(by.cy, pull, { state: 'commented', body: 'One question' })
+      event = last()
+      expect([event.payload.review.body, event.payload.pull_request.number])
+          .to_equal(['One question', pull.issue.number])
+      review_threads.reply(by.ben, pull, review_threads.of(by.ben, pull)[0], {
+        body: 'Because.',
+      })
+      event = last()
+      expect(event.payload.comment.body).to_be('Because.')
+      comments.add(by.dee, pull.issue, { body: 'Nice' })
+      event = last()
+      expect([event.payload.comment.body, event.payload.issue.number])
+          .to_equal(['Nice', pull.issue.number])
+      merging.merge(by.ada, pull, { method: 'merge' })
+      bench.work()
+      expect(types().sort()).to_equal([
+        'IssueCommentEvent created',
+        'PullRequestEvent closed',
+        'PullRequestEvent opened',
+        'PullRequestReviewCommentEvent created',
+        'PullRequestReviewEvent created',
+        'PushEvent',
+      ])
+      event = api
+          .got('ada', 'GET', place)
+          .find(@(each) => each.payload.get('action', nil) == 'closed')
+      expect(event.payload.pull_request.merged_at).not.to_be_nil()
+      forget()
+
+      var talk = discussions.create(by.dee, engine, {
+        title: 'Plans',
+        body: 'What next?',
+        category: 'q-a',
+      })
+      var answer = comments.add(by.ben, talk, { body: 'Trains' })
+
+      event = last()
+      expect([event.payload.discussion.title, event.payload.comment.body])
+          .to_equal(['Plans', 'Trains'])
+      discussions.mark_answer(by.ada, talk, answer)
+      expect(types()).to_equal([
+        'DiscussionEvent created',
+        'DiscussionCommentEvent created',
+        'DiscussionEvent answered',
+      ])
+    })
+
+    it('lists the rest', @{
+      forget()
+      releases.create(by.ada, engine, { tag: 'v1.0', title: 'First' })
+      expect(last().payload.release.name).to_be('First')
+      commit_comments.add(by.ben, engine, bench.tip('main'), { body: 'Fine' })
+      expect(last().payload.comment.body).to_be('Fine')
+      stars.set(by.dee, engine, true)
+      expect(last().payload).to_equal({ action: 'started' })
+
+      var fork = repositories.fork(by.dee, engine, {})
+
+      expect(last().payload.forkee.full_name).to_be(fork.path())
+      wiki_pages.save(by.ben, engine, { title: 'Home', content: 'Hello' })
+      bench.work()
+
+      var wiki = api
+          .got('ada', 'GET', place)
+          .find(@(event) => event.type == 'GollumEvent')
+
+      expect([wiki.payload.pages[0].title, wiki.payload.pages[0].action])
+          .to_equal(['Home', 'created'])
+      expect(wiki.payload.pages[0].html_url)
+          .to_end_with('/ada/engine/wiki/Home')
+      expect(types().sort()).to_equal([
+        'CommitCommentEvent created',
+        'CreateEvent',
+        'ForkEvent forked',
+        'GollumEvent',
+        'ReleaseEvent published',
+        'WatchEvent started',
+      ])
+      forget()
+      repositories.create(by.ada, {
+        name: 'tools',
+        description: 'For the workshop',
+        visibility: 'public',
+      })
+
+      var made = api.got(nil, 'GET', '/repos/ada/tools/events')[0]
+
+      expect([made.type, made.payload.ref_type, made.payload.description])
+          .to_equal(['CreateEvent', 'repository', 'For the workshop'])
+    })
+
+    it('never lists what someone can not see', @{
+      var secret = repositories.create(by.ada, {
+        name: 'secret',
+        visibility: 'private',
+        readme: true,
+      })
+
+      issues.create(by.ada, secret, { title: 'Hidden' })
+      watches.set(by.ben, engine, 'all')
+      bench.work()
+
+      def places(who, path) {
+        return api
+            .got(who, 'GET', path)
+            .map(@(event) => event.repo.name)
+            .unique()
+      }
+
+      for path in [
+        '/events',
+        '/users/ada/events',
+        '/users/ada/events/public',
+        '/users/ben/received_events',
+      ] {
+        for who in [nil, 'ben', 'dee'] {
+          expect(places(who, path)).not.to_contain('ada/secret')
+        }
+      }
+
+      expect(places('ada', '/events')).to_contain('ada/secret')
+      expect(places('ada', '/users/ada/events')).to_contain('ada/secret')
+      expect(places('ada', '/users/ada/events/public')).to_equal(['ada/engine'])
+      api.refused(404, 'ben', 'GET', '/repos/ada/secret/events')
+      api.refused(404, nil, 'GET', '/repos/ada/secret/events')
+      expect(api.got('ada', 'GET', '/repos/ada/secret/events')[0].public)
+          .to_be_false()
+    })
+
+    it('lists what someone watches and who they follow', @{
+      forget()
+      watches.set(by.dee, engine, 'all')
+      follows.follow(by.dee, by.dee.actor, by.ben.actor)
+
+      var other = repositories.create(by.ben, {
+        name: 'other',
+        visibility: 'public',
+      })
+
+      issues.create(by.ada, engine, { title: 'One' })
+
+      var received = @(path) => api
+          .got('dee', 'GET', path)
+          .map(@(event) => '${event.actor.login} ${event.repo.name}')
+
+      for path in [
+        '/users/dee/received_events',
+        '/users/dee/received_events/public',
+      ] {
+        expect(received(path)).to_equal(['ada ada/engine', 'ben ben/other'])
+      }
+
+      repositories.set_visibility(by.ben, other, 'private')
+      expect(received('/users/dee/received_events'))
+          .to_equal(['ada ada/engine'])
+
+      # The list of someone else doesn't reveal whom they have blocked.
+      blocks.add(by.dee, by.dee.actor, by.ada.actor)
+      expect(received('/users/dee/received_events')).to_equal([])
+      expect(
+        api
+            .got('ada', 'GET', '/users/dee/received_events')
+            .map(@(event) => event.actor.login),
+      )
+          .to_equal(['ada'])
+    })
+
+    it('lists the events of an organization', @{
+      var guild = organizations.create(by.ada, by.ada.actor, { name: 'guild' })
+
+      members.put(by.ada, guild, by.dee.actor, 'member')
+
+      var press = repositories.create(by.ada, {
+        name: 'press',
+        owner: guild,
+        visibility: 'public',
+      })
+
+      watches.set(by.dee, press, 'all')
+      watches.set(by.dee, engine, 'all')
+      issues.create(by.ada, press, { title: 'One' })
+      issues.create(by.ada, engine, { title: 'Two' })
+
+      var titles = @(who, path) => api
+          .got(who, 'GET', path)
+          .filter(@(event) => event.type == 'IssuesEvent')
+          .map(@(event) => event.payload.issue.title)
+
+      expect(titles(nil, '/orgs/guild/events')).to_equal(['One'])
+      expect(api.got(nil, 'GET', '/orgs/guild/events')[0].org.login)
+          .to_be('guild')
+      expect(titles('dee', '/users/dee/events/orgs/guild')).to_equal(['One'])
+      expect(titles('dee', '/users/dee/received_events'))
+          .to_equal(['Two', 'One'])
+      api.refused(404, 'ada', 'GET', '/users/dee/events/orgs/guild')
+      api.refused(404, nil, 'GET', '/users/dee/events/orgs/guild')
+      api.refused(404, 'ben', 'GET', '/users/ben/events/orgs/guild')
+      api.refused(404, nil, 'GET', '/orgs/nobody/events')
+    })
+
+    it('has pages and tells when to ask again', @{
+      forget()
+
+      for number in 1..6 {
+        issues.create(by.ben, engine, { title: 'Issue ${number}' })
+      }
+
+      var first = api.ask(nil, 'GET', '${place}?per_page=2')
+      var titles = @(path) => api
+          .got(nil, 'GET', path)
+          .map(@(event) => event.payload.issue.title)
+
+      expect(first.headers.get('link')).to_contain('page=2')
+      expect(first.headers.get('link')).to_contain('rel="next"')
+      expect(first.headers.get('x-poll-interval')).to_be('60')
+      expect(titles('${place}?per_page=2&page=1'))
+          .to_equal(['Issue 5', 'Issue 4'])
+      expect(titles('${place}?per_page=2&page=3')).to_equal(['Issue 1'])
+      expect(titles('${place}?per_page=2&page=4')).to_equal([])
+      expect(
+        api.ask(nil, 'GET', '${place}?per_page=2', nil, {
+          'if-none-match': first.headers.get('etag'),
+        }).status,
+      )
+          .to_be(304)
+      expect(api.refused(422, nil, 'GET', '${place}?per_page=100&page=11'))
+          .to_be('page: Only the latest 1,000 events can be listed.')
+    })
+  })
+}

@@ -1,0 +1,508 @@
+/**
+ * @module app.api.events
+ *
+ * What people did in repositories, as the events that GitHub has.
+ */
+
+import ..domain.access
+import ..domain.feed
+import ..domain.reactions
+import ..errors { Invalid, NotFound }
+import ..web.client
+import ..words { grouped }
+import .code_shapes { COMMIT_COMMENT, RELEASE }
+import .discussion_records
+import .discussion_shapes { DISCUSSION, DISCUSSION_COMMENT }
+import .endpoint { Endpoint }
+import .issue_records
+import .issue_shapes { COMMENT, ISSUE }
+import .organizations { organization_in }
+import .people { person_in }
+import .pull_records
+import .pull_shapes { PULL_BRIEF, REVIEW, REVIEW_COMMENT }
+import .repositories { described, repository_in }
+import .shapes
+
+# How many of the latest events can be listed.
+var _MOST = 1000
+
+# How often a client should ask, in seconds.
+var _INTERVAL = '60'
+
+# The type of the event for each kind of activity, and its action.
+var _TYPES = {
+  pushed: ['PushEvent'],
+  merge_pushed: ['PushEvent'],
+  tag_moved: ['PushEvent'],
+  branch_created: ['CreateEvent'],
+  tag_created: ['CreateEvent'],
+  repository_created: ['CreateEvent'],
+  branch_deleted: ['DeleteEvent'],
+  tag_deleted: ['DeleteEvent'],
+  repository_published: ['PublicEvent'],
+  forked: ['ForkEvent', 'forked'],
+  starred: ['WatchEvent', 'started'],
+  issue_opened: ['IssuesEvent', 'opened'],
+  issue_closed: ['IssuesEvent', 'closed'],
+  issue_reopened: ['IssuesEvent', 'reopened'],
+  issue_commented: ['IssueCommentEvent', 'created'],
+  pull_opened: ['PullRequestEvent', 'opened'],
+
+  # The pull request says that it was merged.
+  pull_merged: ['PullRequestEvent', 'closed'],
+  pull_closed: ['PullRequestEvent', 'closed'],
+  pull_reopened: ['PullRequestEvent', 'reopened'],
+  pull_commented: ['IssueCommentEvent', 'created'],
+  pull_reviewed: ['PullRequestReviewEvent', 'created'],
+  pull_replied: ['PullRequestReviewCommentEvent', 'created'],
+  discussion_started: ['DiscussionEvent', 'created'],
+  discussion_answered: ['DiscussionEvent', 'answered'],
+  discussion_closed: ['DiscussionEvent', 'closed'],
+  discussion_reopened: ['DiscussionEvent', 'reopened'],
+  discussion_commented: ['DiscussionCommentEvent', 'created'],
+  commit_commented: ['CommitCommentEvent', 'created'],
+  released: ['ReleaseEvent', 'published'],
+  wiki_changed: ['GollumEvent'],
+}
+
+var _PLACE = shapes.Shape(
+  'EventRepository',
+  {
+    id: ['integer', 'ID'],
+    name: ['string', 'Full name'],
+    url: ['uri', 'API URL'],
+  },
+  @(call, repository) {
+    return {
+      id: repository.id,
+      name: repository.path(),
+      url: call.url('/repos/${repository.path()}'),
+    }
+  },
+)
+
+var _EVENT = shapes.Shape(
+  'Event',
+  {
+    id: ['string', 'ID'],
+    type: ['string', 'Type, such as PushEvent'],
+    actor: [
+      { optional: shapes.PERSON_BRIEF },
+      'Who did it, or null after a push with a deploy key and if the account was deleted',
+    ],
+    repo: [_PLACE, 'Where it happened'],
+    org: [
+      { optional: shapes.PERSON_BRIEF },
+      'The organization, if it owns the repository',
+    ],
+    payload: ['object', 'What happened. The fields depend on the type.'],
+    public: ['boolean', 'Whether everyone can see the repository'],
+    created_at: ['date-time', 'When it happened'],
+  },
+  @(call, record) {
+    var entry = record.entry
+    var owner = entry.repository.owner
+
+    return {
+      id: '${entry.id}',
+      type: _TYPES[entry.kind][0],
+      actor: entry.actor == nil
+          ? nil
+          : shapes.PERSON_BRIEF.of(call, entry.actor),
+      repo: _PLACE.of(call, entry.repository),
+      org: owner.is_organization() ? shapes.PERSON_BRIEF.of(call, owner) : nil,
+      payload: record.payload,
+      public: entry.repository.visibility == 'public',
+      created_at: shapes.moment(entry.created_at),
+    }
+  },
+)
+
+# What happened to a branch, a tag or a repository.
+def _payload_of(call, entry) {
+  var details = entry.details
+  var kind = entry.kind
+  var repository = entry.repository
+  var is_tag = kind.starts_with('tag_')
+  var type = kind.starts_with('repository')
+      ? 'repository'
+      : is_tag
+      ? 'tag'
+      : 'branch'
+
+  if kind.ends_with('_created') {
+    return {
+      ref: entry.ref,
+      ref_type: type,
+      master_branch: repository.default_branch,
+      description: repository.description,
+      pusher_type: details.get('is_key', false) ? 'deploy_key' : 'user',
+    }
+  }
+
+  if kind.ends_with('_deleted') {
+    return {
+      ref: entry.ref,
+      ref_type: type,
+      pusher_type: details.is_key ? 'deploy_key' : 'user',
+    }
+  }
+
+  return {
+    repository_id: repository.id,
+    push_id: entry.about_id,
+    ref: 'refs/${is_tag ? "tags" : "heads"}/${entry.ref}',
+    before: details.before,
+    head: details.after,
+    size: details.count,
+    distinct_size: details.count,
+    commits: details.commits.map(@(commit) {
+      return {
+        sha: commit.id,
+        author: { name: commit.name, email: commit.email },
+        message: commit.subject,
+        distinct: true,
+        url: call.url('/repos/${repository.path()}/commits/${commit.id}'),
+      }
+    }),
+  }
+}
+
+# The shapes of records by their ID. Records of the same repository are described
+# together.
+def _by_repository(entries, kinds, describe) {
+  var places = {}
+  var found = {}
+
+  for entry in entries.filter(@(each) => kinds.contains(each.kind)) {
+    var place = places.get(entry.repository.id, nil)
+
+    if place == nil {
+      place = { repository: entry.repository, records: {} }
+      places[entry.repository.id] = place
+    }
+
+    place.records[entry.about.id] = entry.about
+  }
+
+  for place in places.values() {
+    for id, shown in describe(place.repository, place.records.values()) {
+      found[id] = shown
+    }
+  }
+
+  return found
+}
+
+# The issues, pull requests and discussions of the events, as in the rest of the API.
+def _issues_of(call, entries) {
+  var all = {}
+  var found = {}
+
+  for entry in entries {
+    if entry.issue != nil {
+      all[entry.issue.id] = entry.issue
+    }
+  }
+
+  var of_kind = @(kind) => all.values().filter(@(issue) => issue.kind == kind)
+  var pulls = of_kind('pull').map(@(issue) => issue.pull)
+
+  for record in issue_records.of_issues(
+    call,
+    of_kind('issue') + of_kind('pull'),
+  ) {
+    found['issue ${record.issue.id}'] = ISSUE.of(call, record)
+  }
+
+  for record in pull_records.of_pulls(call, pulls) {
+    found['pull ${record.pull.issue_id}'] = PULL_BRIEF.of(call, record)
+  }
+
+  for record in discussion_records.of_discussions(call, of_kind('discussion')) {
+    found['discussion ${record.issue.id}'] = DISCUSSION.of(call, record)
+  }
+
+  return found
+}
+
+# Comments on issues and pull requests, and the ones in reviews.
+def _comments_of(call, entries) {
+  return {
+    comments: _by_repository(
+      entries,
+      ['issue_commented', 'pull_commented'],
+      @(repository, all) {
+        var found = {}
+
+        for record in issue_records.of_comments(call, repository, all) {
+          found[record.comment.id] = COMMENT.of(call, record)
+        }
+
+        return found
+      },
+    ),
+    replies: _by_repository(entries, ['pull_replied'], @(repository, all) {
+      var found = {}
+
+      for record in pull_records.of_comments(call, repository, all) {
+        found[record.comment.id] = REVIEW_COMMENT.of(call, record)
+      }
+
+      return found
+    }),
+  }
+}
+
+# The payload of an entry about an issue, a pull request or a discussion.
+def _about_issue(call, entry, issues, written) {
+  var id = entry.issue.id
+
+  using entry.kind {
+    when 'issue_commented', 'pull_commented' {
+      return {
+        issue: issues['issue ${id}'],
+        comment: written.comments[entry.about.id],
+      }
+    }
+
+    when 'pull_reviewed' {
+      return {
+        review: REVIEW.of(
+          call,
+          pull_records.of_reviews(call, entry.issue.pull, [entry.about])[0],
+        ),
+        pull_request: issues['pull ${id}'],
+      }
+    }
+
+    when 'pull_replied' {
+      return {
+        comment: written.replies[entry.about.id],
+        pull_request: issues['pull ${id}'],
+      }
+    }
+
+    when 'discussion_commented' {
+      return {
+        discussion: issues['discussion ${id}'],
+        comment: DISCUSSION_COMMENT.of(
+          call,
+          discussion_records.of_comments(call, entry.issue, [entry.about])[0],
+        ),
+      }
+    }
+
+    default {
+      if entry.issue.kind == 'discussion' {
+        return { discussion: issues['discussion ${id}'] }
+      }
+
+      return entry.issue.kind == 'issue'
+          ? { issue: issues['issue ${id}'] }
+          : { number: entry.issue.number, pull_request: issues['pull ${id}'] }
+    }
+  }
+}
+
+# The payload of an entry about something else.
+def _about_rest(call, entry) {
+  var repository = entry.repository
+
+  using entry.kind {
+    when 'starred', 'repository_published' {
+      return {}
+    }
+
+    when 'forked' {
+      return {
+        forkee: shapes.REPOSITORY.of(call, described(call, [entry.about])[0]),
+      }
+    }
+
+    when 'released' {
+      return {
+        release: RELEASE.of(call, { repository, release: entry.about }),
+      }
+    }
+
+    when 'commit_commented' {
+      return {
+        comment: COMMIT_COMMENT.of(call, {
+          repository,
+          comment: entry.about,
+          reactions: reactions.of(call.context(), [
+            entry.about,
+          ])[entry.about.id],
+        }),
+      }
+    }
+
+    when 'wiki_changed' {
+      return {
+        pages: entry.details.pages.map(@(page) {
+          return {
+            page_name: page.name,
+            title: page.title,
+            action: page.action,
+            sha: entry.details.after,
+            html_url: call.page_url(
+              '/${repository.path()}/wiki/${client.encoded_path(page.name)}',
+            ),
+          }
+        }),
+      }
+    }
+
+    default {
+      return _payload_of(call, entry)
+    }
+  }
+}
+
+# Sends the page of the events that was asked for. `read` gets what to read, as in
+# `feed.of_repository()`.
+def _give(call, read) {
+  var page = call.page()
+  var size = call.page_size()
+
+  if page * size > _MOST {
+    raise Invalid(
+      'Only the latest ${grouped(_MOST)} events can be listed.',
+      'page',
+    )
+  }
+
+  var found = read({ size, skip: (page - 1) * size })
+  var entries = found.records
+  var issues = _issues_of(call, entries)
+  var written = _comments_of(call, entries)
+
+  call.link_pages(page, found.next != nil and (page + 1) * size <= _MOST)
+  call.response.headers.set('X-Poll-Interval', _INTERVAL)
+  call.give(
+    entries.map(@(entry) {
+      var action = _TYPES[entry.kind].get(1, nil)
+      var payload = action == nil ? {} : { action }
+
+      payload.extend(
+        entry.issue == nil
+            ? _about_rest(call, entry)
+            : _about_issue(call, entry, issues, written),
+      )
+
+      return { entry, payload }
+    }),
+  )
+}
+
+def _of_everyone(call) {
+  _give(call, @(given) => feed.of_everyone(call.context(), given))
+}
+
+def _of_repository(call) {
+  var repository = repository_in(call)
+
+  _give(call, @(given) => feed.of_repository(call.context(), repository, given))
+}
+
+def _of_organization(call) {
+  var owner = organization_in(call)
+
+  _give(call, @(given) {
+    given['owner'] = owner
+
+    return feed.of_everyone(call.context(), given)
+  })
+}
+
+def _of_person(is_public) {
+  return @(call) {
+    var person = person_in(call)
+
+    _give(call, @(given) {
+      given['is_public'] = is_public
+
+      return feed.of_person(call.context(), person, given)
+    })
+  }
+}
+
+def _for_person(is_public) {
+  return @(call) {
+    var person = person_in(call)
+
+    _give(call, @(given) {
+      given['is_public'] = is_public
+
+      return feed.for_person(call.context(), person, given)
+    })
+  }
+}
+
+# What happened in an organization for one of its members. Nobody else can ask for it.
+def _for_member(call) {
+  var context = call.context()
+  var person = person_in(call)
+  var owner = organization_in(call)
+
+  if context.actor == nil or context.actor.id != person.id {
+    raise NotFound('Only ${person.name} can list these events.')
+  }
+
+  access.check_member(context, owner)
+  _give(call, @(given) {
+    given['owner'] = owner
+
+    return feed.for_person(context, person, given)
+  })
+}
+
+def _endpoint(path, about, run) {
+  return Endpoint('GET', path, {
+    about,
+    is_open: true,
+    is_paged: true,
+    gives: _EVENT,
+    is_list: true,
+    run,
+  })
+}
+
+/**
+ * @type list
+ */
+var ENDPOINTS = [
+  _endpoint('/events', 'List events', _of_everyone),
+  _endpoint(
+    '/repos/:owner/:repo/events',
+    'List events of a repository',
+    _of_repository,
+  ),
+  _endpoint(
+    '/orgs/:org/events',
+    'List events of an organization',
+    _of_organization,
+  ),
+  _endpoint('/users/:name/events', 'List events of a user', _of_person(false)),
+  _endpoint(
+    '/users/:name/events/public',
+    'List events of a user in public repositories',
+    _of_person(true),
+  ),
+  _endpoint(
+    '/users/:name/events/orgs/:org',
+    'List events of an organization for a member',
+    _for_member,
+  ),
+  _endpoint(
+    '/users/:name/received_events',
+    'List events of what a user watches and follows',
+    _for_person(false),
+  ),
+  _endpoint(
+    '/users/:name/received_events/public',
+    'List events in public repositories of what a user watches and follows',
+    _for_person(true),
+  ),
+]

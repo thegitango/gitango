@@ -57,6 +57,7 @@ For users:
 * [Move from GitHub](docs/guide/move-from-github.md)
 * [Clone and push](docs/guide/git.md)
 * [Your account](docs/guide/account.md)
+* [Home page and activity](docs/guide/activity.md)
 * [Repositories](docs/guide/repositories.md)
 * [Organizations](docs/guide/organizations.md)
 * [Browse and edit code](docs/guide/code.md)
