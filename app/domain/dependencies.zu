@@ -1,0 +1,487 @@
+/**
+ * @module app.domain.dependencies
+ *
+ * The packages that repositories use, from the files in their default branches. A job reads the
+ * files that have changed after each push.
+ */
+
+import hash
+
+import ..db
+import ..db.search { anywhere }
+import ..dependencies.files
+import ..git
+import ..git.refs
+import ..git.store
+import ..git.trees
+import ..jobs.queue
+import ..models { Account, Dependency, DependencyFile, Repository }
+import .access
+import .advisory_sync
+import .dependency_alerts
+import .repositories
+import .security_settings
+
+# How many files of a repository are read.
+var _MOST_FILES = 1000
+
+# How many repositories are looked at in one go.
+var _AT_ONCE = 200
+
+var _LONGEST_PROBLEM = 300
+
+/**
+ * Queues the job that reads the packages of a repository.
+ *
+ * @param Connection conn
+ * @param number id: the repository
+ */
+def read_later(conn, id: number) {
+  queue.enqueue(
+    conn,
+    'dependencies.read',
+    { repository: id },
+    { key: 'dependencies.read:${id}', priority: 7 },
+  )
+}
+
+/**
+ * Whether the packages of a repository are read. Forks have nearly the same ones as the original,
+ * so they're only read if someone turns on their alerts.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns bool
+ */
+def is_read(context, repository) {
+  return repository.origin_id == nil or
+      security_settings.of(context, repository).finds_packages
+}
+
+/**
+ * Queues the job that looks at all repositories again after a change of the settings.
+ *
+ * @param Connection conn
+ * @param ?Repository|Account place: whose settings changed, or `nil` for the ones of the server
+ */
+def look_at_all_later(conn, place) {
+  if place != nil and !instance_of(place, Account) {
+    read_later(conn, place.id)
+
+    return
+  }
+
+  var owner = place == nil ? nil : place.id
+
+  queue.enqueue(
+    conn,
+    'dependencies.missing',
+    { is_for_all: true, owner },
+    { key: 'dependencies.all:${owner}', priority: 8 },
+  )
+}
+
+# The files of a commit that list packages, by path.
+def _files_in(folder, commit) {
+  var found = {}
+
+  for entry in trees.files(folder, commit) {
+    if entry.kind == 'file' and
+        entry.size > 0 and
+        entry.size <= files.LARGEST and
+        files.kind_of(entry.path) != nil and
+        found.length() < _MOST_FILES {
+      found[entry.path] = entry
+    }
+  }
+
+  return found
+}
+
+# Files that are read together, because a lock file and the one next to it complement each other.
+def _group_of(path) {
+  return '${files.folder_of(path)} ${files.kind_of(path).ecosystem}'
+}
+
+# Reads files: the `packages` and the `problem` of each one, by path.
+def _read(folder, entries) {
+  var found = {}
+  var problems = {}
+
+  for position, object in git.objects(
+    folder,
+    entries.map(@(entry) => entry.id),
+  ) {
+    var path = entries[position].path
+
+    catch {
+      if object == nil {
+        raise Error("The file isn't in the repository.")
+      }
+
+      var read = files.kind_of(path).read
+
+      found[path] = read(object.data.to_string())
+    } as problem {
+      # Without the name of the function that failed.
+      var text = '${problem.message}'.replace('/^[\\w.]+\\(\\): /', '')
+
+      problems[path] = text[0, text.length().min(_LONGEST_PROBLEM)]
+    }
+  }
+
+  var packages = files.combined(found)
+  var result = {}
+
+  for entry in entries {
+    result[entry.path] = {
+      packages: packages.get(entry.path, []),
+      problem: problems.get(entry.path, nil),
+    }
+  }
+
+  return result
+}
+
+# Replaces what's stored about a file.
+def _save(conn, repository, entry, about, old) {
+  var values = {
+    blob_id: entry.id,
+    ecosystem: files.kind_of(entry.path).ecosystem,
+    problem: about.problem,
+  }
+
+  # The packages from before stay if someone makes a mistake in the file. Their alerts would be
+  # closed otherwise.
+  if about.problem != nil and old != nil {
+    db.change(conn, old, values)
+
+    return
+  }
+
+  var path_hash = hash.sha256(entry.path)
+
+  conn.delete('dependency_files', { repository_id: repository.id, path_hash })
+  values.extend({ repository_id: repository.id, path: entry.path, path_hash })
+
+  var file = conn.model(DependencyFile).create(values)
+
+  conn.insert_many(
+    'dependencies',
+    about.packages.map(
+      @(package) => {
+        file_id: file.id,
+        repository_id: repository.id,
+        ecosystem: file.ecosystem,
+        name: package.name,
+        version: package.version,
+        range: package.range,
+        is_direct: package.is_direct,
+        is_development: package.is_development,
+      },
+    ),
+  )
+}
+
+def _update(context, repository, folder, tip) {
+  var wanted = tip == nil ? {} : _files_in(folder, tip)
+  var known = {}
+
+  for file in context.db.model(DependencyFile).where({
+    repository_id: repository.id,
+  }).all() {
+    known[file.path] = file
+  }
+
+  var changed = {}
+
+  for path, entry in wanted {
+    # Without a commit, nobody knows whether the stored packages belong together.
+    if repository.packages_commit == nil or
+        !known.contains(path) or
+        known[path].blob_id != entry.id {
+      changed[_group_of(path)] = true
+    }
+  }
+
+  for path, file in known {
+    if !wanted.contains(path) {
+      if files.kind_of(path) != nil {
+        changed[_group_of(path)] = true
+      }
+
+      context.db.delete('dependency_files', { id: file.id })
+    }
+  }
+
+  var entries = wanted.values().filter(
+    @(entry) => changed.contains(_group_of(entry.path)),
+  )
+  var read = _read(folder, entries)
+
+  for entry in entries {
+    db.write(context.db, @(conn) {
+      db.lock(conn, 'repositories', repository.id)
+      _save(
+        conn,
+        repository,
+        entry,
+        read[entry.path],
+        known.get(entry.path, nil),
+      )
+    })
+    context.renew()
+  }
+}
+
+/**
+ * The job that brings the packages of a repository up to date.
+ *
+ * @param JobContext context
+ * @param dict payload: `repository`, its ID
+ */
+def read(context, payload: dict) {
+  var repository = repositories.by_id(context, payload.repository)
+
+  if repository == nil or repository.state != 'ready' {
+    return
+  }
+
+  var folder = store.path_of(context.config, repository.id)
+  var branch = refs.branch(folder, repository.default_branch)
+  var tip = branch == nil or !is_read(context, repository) ? nil : branch.commit
+  var before = repository.packages_commit
+
+  if tip != before {
+    _update(context, repository, folder, tip)
+
+    if !_finish(context.db, repository, before, tip) {
+      read_later(context.db, repository.id)
+
+      return
+    }
+  }
+
+  advisory_sync.sync_new_later(
+    context,
+    context.db
+        .model(DependencyFile)
+        .where({ repository_id: repository.id })
+        .pluck('ecosystem')
+        .unique(),
+  )
+  dependency_alerts.check(context, repository)
+}
+
+# Notes which commit was read. If another job has read the same repository meanwhile, the files
+# can be from both, so all of them are read again.
+def _finish(conn, repository, before, tip) {
+  return db.write(conn, @(conn) {
+    db.lock(conn, 'repositories', repository.id)
+
+    var current = conn.model(Repository).find(repository.id)
+    var is_alone = current != nil and current.packages_commit == before
+
+    conn.update(
+      'repositories',
+      { packages_commit: is_alone ? tip : nil },
+      { id: repository.id },
+    )
+
+    return is_alone
+  })
+}
+
+/**
+ * The scheduled job that finds repositories whose packages were never read, such as the ones from
+ * before an update of Gitango.
+ *
+ * @param JobContext context
+ * @param dict payload: `is_for_all` to look at the other ones too, and `owner`, the ID of the
+ *    account to limit it to
+ */
+def look_for_missing(context, payload: dict) {
+  var last = 0
+  var limits = { deleted_at: nil, state: 'ready' }
+
+  if !payload.get('is_for_all', false) {
+    limits['packages_commit'] = nil
+  }
+
+  if payload.get('owner', nil) != nil {
+    limits['owner_id'] = payload.owner
+  }
+
+  while true {
+    var found = context.db
+        .model(Repository)
+        .where(limits)
+        .where_not({ pushed_at: nil })
+        .include('owner')
+        .where('id > ?', [last])
+        .order('id')
+        .limit(_AT_ONCE)
+        .all()
+
+    context.renew()
+
+    for repository in found {
+      last = repository.id
+
+      # Empty ones have no commit either.
+      if (repository.packages_commit != nil or is_read(context, repository)) and
+          refs.branch(
+                store.path_of(context.config, repository.id),
+                repository.default_branch,
+              ) !=
+              nil {
+        read_later(context.db, repository.id)
+      }
+    }
+
+    if found.length() < _AT_ONCE {
+      return
+    }
+  }
+}
+
+/**
+ * The packages of a repository.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param dict given: `ecosystem`, `word`, a part of the name, `is_direct`, `page` and `size`
+ * @returns dict: `records`, each a `Dependency` with its `file`, `total`, `page`, `size` and
+ *    `pages`
+ */
+def listed(context, repository, given: dict) {
+  access.check_visible(context, repository)
+
+  var found = context.db.model(Dependency).where({
+    repository_id: repository.id,
+  })
+
+  if given.get('ecosystem', nil) != nil {
+    found = found.where({ ecosystem: given.ecosystem })
+  }
+
+  if given.get('is_direct', false) {
+    found = found.where({ is_direct: true })
+  }
+
+  var word = given.get('word', nil)
+
+  if word != nil and !word.trim().is_empty() {
+    found = found.where("lower(name) like ? escape '!'", [
+      anywhere(word.trim().lower()),
+    ])
+  }
+
+  return found
+      .include('file')
+      .order(['name', 'ecosystem', 'version', 'id'])
+      .page(given.get('page', 1), given.get('size', 50))
+}
+
+/**
+ * The files of a repository that list packages.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns list: a `DependencyFile` for each, in the order of their paths
+ */
+def files_of(context, repository) {
+  access.check_visible(context, repository)
+
+  return context.db
+      .model(DependencyFile)
+      .where({ repository_id: repository.id })
+      .all()
+      .sort(@(a, b) => a.path.compare(b.path))
+}
+
+/**
+ * All packages of a repository, for an export.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns list: a `Dependency` for each, with its `file`
+ */
+def all_of(context, repository) {
+  access.check_visible(context, repository)
+
+  return context.db
+      .model(Dependency)
+      .where({ repository_id: repository.id })
+      .include('file')
+      .order(['ecosystem', 'name', 'version', 'id'])
+      .all()
+}
+
+/**
+ * The packages that are different in two commits of a repository.
+ *
+ * @param string folder: the repository
+ * @param string before: a commit
+ * @param string after: another one
+ * @returns list: `path`, `ecosystem`, `name`, `version`, `range`, `is_direct`, `is_development`,
+ *    and `is_added`, which is `false` for the ones that only the first commit has
+ */
+def changes(folder: string, before: string, after: string) {
+  var old = _files_in(folder, before)
+  var new_ones = _files_in(folder, after)
+  var groups = {}
+
+  for path, entry in old {
+    if !new_ones.contains(path) or new_ones[path].id != entry.id {
+      groups[_group_of(path)] = true
+    }
+  }
+
+  for path in new_ones.keys() {
+    if !old.contains(path) {
+      groups[_group_of(path)] = true
+    }
+  }
+
+  var read = @(entries) => _read(
+    folder,
+    entries.values().filter(@(entry) => groups.contains(_group_of(entry.path))),
+  )
+  var sides = [read(old), read(new_ones)]
+  var known = sides.map(@(side) {
+    var keys = {}
+
+    for path, about in side {
+      for package in about.packages {
+        keys[_key_of(path, package)] = true
+      }
+    }
+
+    return keys
+  })
+  var found = []
+
+  for position, side in sides {
+    for path, about in side {
+      for package in about.packages {
+        if !known[1 - position].contains(_key_of(path, package)) {
+          var entry = package.clone()
+
+          entry.extend({
+            path,
+            ecosystem: files.kind_of(path).ecosystem,
+            is_added: position == 1,
+          })
+          found.append(entry)
+        }
+      }
+    }
+  }
+
+  return found
+}
+
+def _key_of(path, package) {
+  return '${path}\x00${package.name}\x00${package.version == nil ? package.range : package.version}'
+}

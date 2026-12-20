@@ -17,6 +17,7 @@ import ..mail
 import ..mail.messages
 import ..models {
   Comment,
+  DependencyAlert,
   ProjectUpdate,
   Release,
   Review,
@@ -66,6 +67,9 @@ var _FOR_FOLLOWERS = ['pushed', 'dismissed']
 
 # How many lines of code an email shows above a comment.
 var _LINES = 5
+
+# How many secrets or packages an email names.
+var _FINDINGS = 10
 
 # How many jobs an email about a failed run names.
 var _MOST_JOBS = 10
@@ -908,7 +912,7 @@ def secrets_later(context, repository, alerts: list) {
         once: uuid.v4(),
         repository: repository.id,
         count: alerts.length(),
-        alerts: alerts.take(_LINES).map(@(alert) => alert.id),
+        alerts: alerts.take(_FINDINGS).map(@(alert) => alert.id),
       },
       { priority: 2 },
     )
@@ -923,7 +927,6 @@ def secrets_later(context, repository, alerts: list) {
  */
 def send_secrets(context, payload: dict) {
   import .secret_alerts
-  import .settings_files
 
   var repository = repositories.by_id(context, payload.repository)
   var alerts = context.db
@@ -936,6 +939,35 @@ def send_secrets(context, payload: dict) {
     return
   }
 
+  var found = _administrators(context, repository)
+
+  _put(found, secret_alerts.authors_of(context, repository, alerts), 'security')
+
+  var places = secret_alerts.first_places(context, alerts)
+  var lines = alerts.map(@(alert) {
+    var place = places.get(alert.id, nil)
+
+    return '- ${alert.title}' +
+        (place == nil ? '' : ' in ${secret_alerts.place_text(place)}')
+  })
+
+  _send_findings(context, repository, payload, found, {
+    subject: 'secrets:${repository.id}',
+    title: payload.count == 1
+        ? 'A secret was found'
+        : '${payload.count} secrets were found',
+    path:
+        '/${repository.path()}/security/secrets' +
+        (payload.count == 1 ? '/${alerts[0].number}' : ''),
+    lines,
+    line: 'Revoke what was found where it comes from, because others may have seen it already.',
+  })
+}
+
+# The administrators of a repository who want to know about problems in it, and why.
+def _administrators(context, repository) {
+  import .settings_files
+
   var found = {}
   var ignoring = _watchers(context, repository, 'security').ignoring
 
@@ -946,20 +978,17 @@ def send_secrets(context, payload: dict) {
         .filter(@(id) => !ignoring.contains(id)),
     'security',
   )
-  _put(found, secret_alerts.authors_of(context, repository, alerts), 'security')
 
-  var path = '/${repository.path()}/security/secrets' +
-      (payload.count == 1 ? '/${alerts[0].number}' : '')
-  var places = secret_alerts.first_places(context, alerts)
-  var lines = alerts.map(@(alert) {
-    var place = places.get(alert.id, nil)
+  return found
+}
 
-    return '- ${alert.title}' +
-        (place == nil ? '' : ' in ${secret_alerts.place_text(place)}')
-  })
+# Sends a list of what was found. `payload` has the `count` of all of them, and `about` the
+# `subject`, `title`, `path` and `lines`, and the `line` at the end of the email.
+def _send_findings(context, repository, payload, found, about) {
+  var lines = about.lines
 
-  if payload.count > alerts.length() {
-    lines.append('- ${payload.count - alerts.length()} more')
+  if payload.count > lines.length() {
+    lines = lines + ['- ${payload.count - lines.length()} more']
   }
 
   _deliver(
@@ -969,20 +998,18 @@ def send_secrets(context, payload: dict) {
     {
       actor: nil,
       repository,
-      subject: 'secrets:${repository.id}',
+      subject: about.subject,
       reasons: found,
       columns: {},
       subscribe: nil,
       write: @{
         return messages.conversation(context.config, {
           repository,
-          title: payload.count == 1
-              ? 'A secret was found'
-              : '${payload.count} secrets were found',
-          path,
+          title: about.title,
+          path: about.path,
           text: '\n'.join(lines),
           html: _rendered(context, repository, '\n'.join(lines)),
-          line: 'Revoke what was found where it comes from, because others may have seen it already.',
+          line: about.line,
           sender: nil,
           id: '<${payload.once}@${context.config.host()}>',
           thread: nil,
@@ -990,6 +1017,83 @@ def send_secrets(context, payload: dict) {
         })
       },
       token: ['security', repository.id],
+    },
+  )
+}
+
+/**
+ * Queues the messages about packages with known problems. Call this in the same `db.write()`.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param list alerts: the new ones, as `DependencyAlert`s
+ */
+def packages_later(context, repository, alerts: list) {
+  if !alerts.is_empty() {
+    queue.enqueue(
+      context.db,
+      'notices.packages',
+      {
+        once: uuid.v4(),
+        repository: repository.id,
+        count: alerts.length(),
+        alerts: alerts
+            .clone()
+            .sort(
+              @(a, b) => a.level == b.level
+                  ? a.number - b.number
+                  : b.level - a.level,
+            )
+            .take(_FINDINGS)
+            .map(@(alert) => alert.id),
+      },
+      { priority: 2 },
+    )
+  }
+}
+
+/**
+ * The job that tells administrators about packages with known problems.
+ *
+ * @param JobContext context
+ * @param dict payload: from `packages_later()`
+ */
+def send_packages(context, payload: dict) {
+  import .advisories
+
+  var repository = repositories.by_id(context, payload.repository)
+  var alerts = context.db
+      .model(DependencyAlert)
+      .where({ id: payload.alerts, state: 'open' })
+      .include('advisory')
+      .order(['level desc', 'number'])
+      .all()
+
+  if repository == nil or alerts.is_empty() {
+    return
+  }
+
+  _send_findings(
+    context,
+    repository,
+    payload,
+    _administrators(context, repository),
+    {
+      subject: 'packages:${repository.id}',
+      title: payload.count == 1
+          ? '${alerts[0].name} has a known problem'
+          : '${payload.count} known problems in packages',
+      path:
+          '/${repository.path()}/security/dependencies' +
+          (payload.count == 1 ? '/${alerts[0].number}' : ''),
+      lines: alerts.map(
+        @(
+          alert,
+        ) => '- `${alert.name.replace('`', '', false)}` ${alert.version}: ${alert.advisory.summary} ' +
+            '(${advisories.title_of(alert.advisory)})' +
+            (alert.fixed_in == nil ? '' : '. Fixed in ${alert.fixed_in}.'),
+      ),
+      line: 'Update the packages, or dismiss the alerts if the problems do not matter here.',
     },
   )
 }

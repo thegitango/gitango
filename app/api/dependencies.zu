@@ -1,0 +1,349 @@
+/**
+ * @module app.api.dependencies
+ *
+ * Endpoints for the packages of repositories, their known problems and the advisories.
+ */
+
+import ..db
+import ..dependencies.sbom
+import ..domain.advisories
+import ..domain.advisory_sync
+import ..domain.comparison
+import ..domain.dependencies
+import ..domain.dependency_alerts
+import ..domain.dependency_checks
+import ..errors { Conflict, Invalid, NotFound }
+import ..words { either }
+import .dependency_shapes {
+  ADVISORY,
+  ADVISORY_SOURCE,
+  DEPENDENCY_ALERT,
+  DEPENDENCY_CHANGE,
+  ecosystem_named,
+  SBOM,
+  SEVERITIES,
+  severity_named,
+}
+import .endpoint { Endpoint }
+import .repositories { repository_in }
+
+var _ALERTS = '/repos/:owner/:repo/dependabot/alerts'
+
+# The values of a list that's separated by commas, each translated by a function that returns `nil`
+# for something unknown.
+def _several(call, name, translate) {
+  var found = call
+      .query(name)
+      .split(',')
+      .map(@(each) => each.trim())
+      .filter(@(each) => !each.is_empty())
+
+  if found.is_empty() {
+    return nil
+  }
+
+  return found.map(@(each) {
+    var value = translate(each)
+
+    if value == nil {
+      raise Invalid("${name} can't be ${each}.", name)
+    }
+
+    return value
+  })
+}
+
+def _described(call, repository, alerts) {
+  var packages = advisories.packages_by_id(
+    call.context(),
+    alerts.map(@(alert) => alert.advisory),
+  )
+
+  return alerts.map(
+    @(alert) => {
+      alert,
+      repository,
+      packages: packages.get(alert.advisory_id, []),
+    },
+  )
+}
+
+def _list(call) {
+  var repository = repository_in(call)
+  var scope = call.choice('scope', ['development', 'runtime'], nil)
+  var sort = call.choice('sort', ['created', 'updated'], 'created')
+  var list = dependency_alerts.listed(call.context(), repository, {
+    state: _several(
+      call,
+      'state',
+      @(name) => dependency_alerts.STATES.contains(name) ? name : nil,
+    ),
+    severity: _several(call, 'severity', severity_named),
+    ecosystem: _several(call, 'ecosystem', ecosystem_named),
+    name: _several(call, 'package', @(name) => name),
+    path: _several(call, 'manifest', @(name) => name),
+    is_development: scope == nil ? nil : scope == 'development',
+    sort,
+    is_ascending: call.choice('direction', ['desc', 'asc'], 'desc') == 'asc',
+    page: call.page(),
+    size: call.page_size(),
+  })
+
+  list['records'] = _described(call, repository, list.records)
+  call.give_page(list)
+}
+
+def _alert_in(call) {
+  return dependency_alerts.find(
+    call.context(),
+    repository_in(call),
+    call.id('number'),
+  )
+}
+
+def _give(call, alert) {
+  call.give(_described(call, alert.repository, [alert])[0])
+}
+
+def _change(call) {
+  var alert = _alert_in(call)
+  var given = call.sent()
+
+  if !['open', 'dismissed'].contains(given.state) {
+    raise Invalid('state must be open or dismissed.', 'state')
+  }
+
+  if given.state == 'open' {
+    dependency_alerts.reopen(call.context(), alert)
+  } else {
+    if !dependency_alerts.REASONS.contains(given.get('reason', nil)) {
+      raise Invalid(
+        'dismissed_reason must be ${either(dependency_alerts.REASONS.keys())}.',
+        'dismissed_reason',
+      )
+    }
+
+    dependency_alerts.dismiss(
+      call.context(),
+      alert,
+      given.reason,
+      given.get('note', nil),
+    )
+  }
+
+  _give(call, _alert_in(call))
+}
+
+def _compare(call) {
+  var context = call.context()
+  var repository = repository_in(call)
+  var found = comparison.open(context, repository, call.param('basehead'))
+
+  if found.problem != nil {
+    raise NotFound(found.problem)
+  }
+
+  if found.other != nil {
+    raise Invalid('Both sides have to be in this repository.', 'basehead')
+  }
+
+  var changes = dependencies.changes(
+    found.folder,
+    found.start,
+    found.head.ref.commit,
+  )
+  var problems = {}
+
+  for each in dependency_checks.problems_in(context, changes) {
+    problems['${each.package.path} ${each.package.name} ${each.package.version}'] = each
+        .matches
+  }
+
+  call.give(
+    changes.map(
+      @(package) => {
+        package,
+        matches: package.is_added
+            ? problems.get(
+                '${package.path} ${package.name} ${package.version}',
+                [],
+              )
+            : [],
+      },
+    ),
+  )
+}
+
+def _export(call) {
+  var context = call.context()
+  var repository = repository_in(call)
+
+  call.give(
+    sbom.write(dependencies.all_of(context, repository), {
+      name: repository.path(),
+      url: context.config.url('/${repository.path()}'),
+      commit: repository.packages_commit,
+      now: db.now_ms(),
+    }),
+  )
+}
+
+def _advisories(call) {
+  var context = call.context()
+  var names = _several(call, 'ecosystem', ecosystem_named)
+  var type = call.choice('type', ['reviewed', 'malware'], 'reviewed')
+  var text = @(name) => call.query(name).is_empty() ? nil : call.query(name)
+  var list = advisories.listed(context, {
+    is_malware: type == 'malware',
+    is_withdrawn: call.query('is_withdrawn') == 'true',
+    severity: _several(call, 'severity', severity_named),
+    ecosystem: names == nil ? nil : names[0],
+    name: text('affects'),
+    code: text('ghsa_id'),
+    cve: text('cve_id'),
+    word: text('q'),
+    is_ascending: call.choice('direction', ['desc', 'asc'], 'desc') == 'asc',
+    page: call.page(),
+    size: call.page_size(),
+  })
+  var packages = advisories.packages_by_id(context, list.records)
+
+  list['records'] = list.records.map(
+    @(advisory) => { advisory, packages: packages.get(advisory.id, []) },
+  )
+  call.give_page(list)
+}
+
+def _advisory(call) {
+  var advisory = advisories.find(call.context(), call.param('key'))
+
+  call.give({
+    advisory,
+    packages: advisories.packages_of(call.context(), advisory),
+  })
+}
+
+def _sources(call) {
+  var found = advisory_sync.sources(call.context())
+
+  call.give(
+    found.keys().map(@(ecosystem) => { ecosystem, source: found[ecosystem] }),
+  )
+}
+
+/**
+ * @type list
+ */
+var ENDPOINTS = [
+  Endpoint('GET', _ALERTS, {
+    about: 'List alerts about packages with known problems',
+    scope: 'repo:write',
+    query: {
+      state: 'States, separated by commas: ${either(dependency_alerts.STATES.keys())}',
+      severity: 'How severe they are, separated by commas: ${either(SEVERITIES)}',
+      ecosystem: 'Where the packages come from, separated by commas, such as npm or pip',
+      package: 'Names of packages, separated by commas',
+      manifest: 'Paths of files, separated by commas',
+      scope: 'development or runtime',
+      sort: 'created (default) or updated',
+      direction: 'desc (default) or asc',
+    },
+    gives: DEPENDENCY_ALERT,
+    is_list: true,
+    is_paged: true,
+    run: _list,
+  }),
+
+  Endpoint('GET', '${_ALERTS}/:number', {
+    about: 'Get an alert about a package',
+    scope: 'repo:write',
+    gives: DEPENDENCY_ALERT,
+    run: @(call) => _give(call, _alert_in(call)),
+  }),
+
+  Endpoint('PATCH', '${_ALERTS}/:number', {
+    about: 'Dismiss or reopen an alert about a package',
+    scope: 'repo:write',
+    takes: {
+      state: { type: 'string', about: 'open or dismissed', needed: true },
+      dismissed_reason: {
+        type: 'string',
+        about: 'Why: ${either(dependency_alerts.REASONS.keys())}. Required to dismiss it.',
+        known_as: 'reason',
+      },
+      dismissed_comment: {
+        type: 'string',
+        about: 'Comment about that',
+        known_as: 'note',
+      },
+    },
+    gives: DEPENDENCY_ALERT,
+    run: _change,
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/dependency-graph/sbom', {
+    about: 'Export the packages that a repository uses as an SPDX document',
+    scope: 'repo:read',
+    is_open: true,
+    gives: SBOM,
+    run: _export,
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/dependency-graph/compare/*basehead', {
+    about: 'List the packages that are different in two commits, such as main...work',
+    scope: 'repo:read',
+    is_open: true,
+    gives: DEPENDENCY_CHANGE,
+    is_list: true,
+    run: _compare,
+  }),
+
+  Endpoint('GET', '/advisories', {
+    about: 'List known problems of packages, the latest ones first',
+    is_open: true,
+    query: {
+      q: 'Part of the name of a package or of the summary',
+      type: 'reviewed (default), or malware for packages that are harmful themselves',
+      ghsa_id: 'Name of an advisory',
+      cve_id: 'Number of a CVE',
+      ecosystem: 'Where the package comes from, such as npm or pip',
+      affects: 'Name of a package',
+      severity: 'How severe they are, separated by commas: ${either(SEVERITIES)}',
+      is_withdrawn: 'true for the ones that were withdrawn',
+      direction: 'desc (default) or asc',
+    },
+    gives: ADVISORY,
+    is_list: true,
+    is_paged: true,
+    run: _advisories,
+  }),
+
+  Endpoint('GET', '/advisories/:key', {
+    about: 'Get a known problem of packages',
+    is_open: true,
+    gives: ADVISORY,
+    run: _advisory,
+  }),
+
+  Endpoint('GET', '/admin/advisories/sources', {
+    about: 'List how far the advisories of each kind of package were downloaded',
+    scope: 'server:admin',
+    gives: ADVISORY_SOURCE,
+    is_list: true,
+    run: _sources,
+  }),
+
+  Endpoint('POST', '/admin/advisories/updates', {
+    about: 'Look for new advisories now',
+    scope: 'server:admin',
+    status: 202,
+    run: @(call) {
+      if !advisory_sync.is_on(call.context().config) {
+        raise Conflict('The download is turned off in the settings file.')
+      }
+
+      advisory_sync.sync_later(call.context().db, true)
+      call.give_nothing(202)
+    },
+  }),
+]

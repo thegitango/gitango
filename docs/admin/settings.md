@@ -126,6 +126,12 @@ Gitango loads images in a README from other servers and sends events to webhooks
 | `api.limit` | `5000` | Requests per hour for each user. Set to `0` for no limit. |
 | `api.anonymous_limit` | `60` | Requests per hour for each IP address without an access token. Set to `0` for no limit. |
 
+## Security
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| `advisories.url` | `https://osv-vulnerabilities.storage.googleapis.com` | Where Gitango downloads the [known problems of packages](../guide/dependencies.md) once a day. The default is the public OSV database. Use the address of a copy if this server can't reach the internet, or an empty text to turn the download off. See [Package advisories](advisories.md). |
+
 ## Search
 
 | Setting | Default | Description |

@@ -1,0 +1,631 @@
+/**
+ * @module app.domain.dependency_alerts
+ *
+ * Alerts about packages with known problems that a repository uses.
+ *
+ * They're opened and fixed by themselves when the files of the repository or the advisories
+ * change. People with write access can see and dismiss them.
+ */
+
+import hash
+
+import ..db
+import ..dependencies.versions
+import ..errors { Conflict, Invalid, NotFound }
+import ..jobs.queue
+import ..models { Dependency, DependencyAlert, DependencyFile }
+import .access
+import .advisories
+import .audit
+import .repositories
+import .security_settings
+
+/**
+ * Why an alert is dismissed.
+ *
+ * @type dict
+ */
+var REASONS = {
+  fix_started: 'Someone is working on a fix',
+  inaccurate: "The advisory doesn't apply",
+  no_bandwidth: "There's no time to fix it",
+  not_used: "The affected code isn't used",
+  tolerable_risk: 'The risk is acceptable',
+}
+
+/**
+ * The states of an alert.
+ *
+ * @type dict
+ */
+var STATES = { open: 'Open', fixed: 'Fixed', dismissed: 'Dismissed' }
+
+# What these events are called.
+var _EVENT = 'dependabot_alert'
+
+# How many packages are compared at once.
+var _AT_ONCE = 200
+
+var _LONGEST_NOTE = 1000
+var _LONGEST_VERSION = 100
+
+/**
+ * Queues the job that compares the packages of a repository with the advisories.
+ *
+ * @param Connection conn
+ * @param number id: the repository
+ */
+def check_one_later(conn, id: number) {
+  queue.enqueue(
+    conn,
+    'dependencies.check',
+    { repository: id },
+    { key: 'dependencies.check:${id}', priority: 7 },
+  )
+}
+
+# Calls a function with parts of a list.
+def _in_parts(list, size, handle) {
+  while !list.is_empty() {
+    handle(list.take(size))
+    list = list[size.min(list.length()),]
+  }
+}
+
+/**
+ * Queues the job for all repositories that use packages.
+ *
+ * @param Connection conn
+ * @param list packages: `ecosystem` and `name` of each
+ */
+def check_later(conn, packages: list) {
+  var groups = {}
+  var found = {}
+
+  for package in packages {
+    if !groups.contains(package.ecosystem) {
+      groups[package.ecosystem] = {}
+    }
+
+    groups[package.ecosystem][package.name] = true
+  }
+
+  for ecosystem, names in groups {
+    _in_parts(names.keys(), _AT_ONCE, @(part) {
+      for id in conn
+          .model(Dependency)
+          .where({ ecosystem, name: part })
+          .pluck('repository_id') {
+        found[id] = true
+      }
+    })
+  }
+
+  for id in found.keys() {
+    check_one_later(conn, id)
+  }
+}
+
+/**
+ * Queues the job for all repositories that use an ecosystem.
+ *
+ * @param Connection conn
+ * @param string ecosystem
+ */
+def check_ecosystem_later(conn, ecosystem: string) {
+  for id in conn
+      .model(DependencyFile)
+      .where({ ecosystem })
+      .pluck('repository_id')
+      .unique() {
+    check_one_later(conn, id)
+  }
+}
+
+/**
+ * The job that compares the packages of a repository with the advisories.
+ *
+ * @param JobContext context
+ * @param dict payload: `repository`, its ID
+ */
+def check_again(context, payload: dict) {
+  var repository = repositories.by_id(context, payload.repository)
+
+  if repository != nil {
+    check(context, repository)
+  }
+}
+
+# The same problem can be in several databases. GitHub's has the best descriptions.
+def _rank(advisory) {
+  return advisory.code.starts_with('GHSA-')
+      ? 0
+      : advisory.code.starts_with('MAL-')
+      ? 1
+      : 2
+}
+
+/**
+ * Finds the advisories that apply to packages.
+ *
+ * @param Connection conn
+ * @param list packages: each with `ecosystem`, `name` and `version`
+ * @returns list: for each package, the advisories that apply to it, each with the `advisory` and
+ *    `fixed_in`, the first version without the problem, or `nil`
+ */
+def matches(conn, packages: list) {
+  var names = {}
+
+  for package in packages {
+    if package.version != nil {
+      if !names.contains(package.ecosystem) {
+        names[package.ecosystem] = {}
+      }
+
+      names[package.ecosystem][package.name] = true
+    }
+  }
+
+  var known = {}
+
+  for ecosystem, group in names {
+    known[ecosystem] = {}
+    _in_parts(group.keys(), _AT_ONCE, @(part) {
+      known[ecosystem].extend(advisories.for_packages(conn, ecosystem, part))
+    })
+  }
+
+  return packages.map(@(package) {
+    if package.version == nil {
+      return []
+    }
+
+    var found = []
+
+    for row in known[package.ecosystem]
+        .get(package.name, [])
+        .filter(
+          @(row) => versions.is_affected(
+            row.ecosystem,
+            package.version,
+            row.ranges,
+            row.versions,
+          ),
+        )
+        .sort(@(a, b) {
+          var order = _rank(a.advisory) - _rank(b.advisory)
+
+          return order == 0 ? a.advisory.id - b.advisory.id : order
+        }) {
+      var fixed_in = versions.fix_for(
+        row.ecosystem,
+        package.version,
+        row.ranges,
+      )
+      var same = found.filter(
+        @(each) => advisories.are_same(each.advisory, row.advisory),
+      )
+
+      if same.is_empty() {
+        found.append({ advisory: row.advisory, fixed_in })
+      } else if same[0].fixed_in == nil {
+        same[0].fixed_in = fixed_in
+      }
+    }
+
+    return found
+  })
+}
+
+def _short(text) {
+  return text == nil or text.length() <= _LONGEST_VERSION ? text : nil
+}
+
+# The alerts that a repository should have, by the advisory and the place.
+def _wanted(context, repository) {
+  var packages = context.db
+      .model(Dependency)
+      .where({ repository_id: repository.id })
+      .where_not({ version: nil })
+      .include('file')
+      .order('id')
+      .all()
+  var found = {}
+
+  for position, list in matches(context.db, packages) {
+    var package = packages[position]
+
+    for each in list {
+      var place_hash = hash.sha256(
+        '${package.ecosystem}\x00${package.name}\x00${package.file.path}',
+      )
+      var key = '${each.advisory.id} ${place_hash}'
+      var old = found.get(key, nil)
+
+      if old == nil {
+        found[key] = {
+          advisory: each.advisory,
+          place_hash,
+          columns: {
+            ecosystem: package.ecosystem,
+            name: package.name,
+            path: package.file.path,
+            version: package.version,
+            fixed_in: _short(each.fixed_in),
+            level: advisories.level_of(each.advisory.severity),
+            is_direct: package.is_direct,
+            is_development: package.is_development,
+          },
+        }
+        continue
+      }
+
+      # A file can have several versions of a package. The alert shows the earliest one, and the
+      # fix that's enough for all of them.
+      var columns = old.columns
+      var order = versions.compare(
+        package.ecosystem,
+        package.version,
+        columns.version,
+      )
+
+      if order != nil and order < 0 {
+        columns.version = package.version
+      }
+
+      columns.fixed_in = _later(
+        package.ecosystem,
+        columns.fixed_in,
+        _short(each.fixed_in),
+      )
+      columns.is_development = columns.is_development and package.is_development
+
+      if columns.is_direct != true {
+        columns.is_direct = package.is_direct
+      }
+    }
+  }
+
+  return found
+}
+
+def _later(ecosystem, a, b) {
+  if a == nil or b == nil {
+    return nil
+  }
+
+  var order = versions.compare(ecosystem, a, b)
+
+  return order != nil and order < 0 ? b : a
+}
+
+/**
+ * Opens and fixes the alerts of a repository.
+ *
+ * @param Context context
+ * @param Repository repository
+ */
+def check(context, repository) {
+  import .events
+  import .notices
+
+  if !security_settings.of(context, repository).finds_packages {
+    return
+  }
+
+  var wanted = _wanted(context, repository)
+
+  db.write(context.db, @(conn) {
+    var added = []
+    var now = db.now_ms()
+    var tell = @(action, alert) => events.announce(
+      context,
+      _EVENT,
+      action,
+      repository,
+      { alert: alert.id },
+    )
+
+    db.lock(conn, 'repositories', repository.id)
+
+    var known = {}
+    var places = {}
+    var number = 0
+
+    for alert in conn
+        .model(DependencyAlert)
+        .where({ repository_id: repository.id })
+        .include('advisory')
+        .all() {
+      known['${alert.advisory_id} ${alert.place_hash}'] = alert
+      number = number.max(alert.number)
+
+      if !places.contains(alert.place_hash) {
+        places[alert.place_hash] = []
+      }
+
+      places[alert.place_hash].append(alert)
+    }
+
+    for key, each in wanted {
+      if known.contains(key) {
+        continue
+      }
+
+      # A better advisory about the same problem can be published later.
+      for alert in places.get(each.place_hash, []) {
+        var old_key = '${alert.advisory_id} ${alert.place_hash}'
+
+        if known.contains(old_key) and
+            !wanted.contains(old_key) and
+            alert.state != 'fixed' and
+            advisories.are_same(alert.advisory, each.advisory) {
+          known.remove(old_key)
+          db.change(conn, alert, { advisory_id: each.advisory.id })
+          known[key] = alert
+          break
+        }
+      }
+    }
+
+    for key, each in wanted {
+      var alert = known.get(key, nil)
+
+      if alert == nil {
+        number++
+
+        var values = each.columns.clone()
+
+        values.extend({
+          repository_id: repository.id,
+          number,
+          advisory_id: each.advisory.id,
+          place_hash: each.place_hash,
+          created_at: now,
+          updated_at: now,
+        })
+        alert = conn.model(DependencyAlert).create(values)
+        added.append(alert)
+        tell('created', alert)
+      } else if alert.state == 'fixed' {
+        var values = each.columns.clone()
+
+        values.extend({ state: 'open', resolved_at: nil, updated_at: now })
+        db.change(conn, alert, values)
+        added.append(alert)
+        tell('reintroduced', alert)
+      } else if each.columns.keys().some(
+        @(name) => getprop(alert, name) != each.columns[name],
+      ) {
+        var values = each.columns.clone()
+
+        values['updated_at'] = now
+        db.change(conn, alert, values)
+      }
+    }
+
+    for key, alert in known {
+      if alert.state == 'open' and !wanted.contains(key) {
+        db.change(conn, alert, {
+          state: 'fixed',
+          resolved_at: now,
+          updated_at: now,
+        })
+        tell('fixed', alert)
+      }
+    }
+
+    notices.packages_later(context, repository, added)
+  })
+}
+
+def _check_access(context, repository) {
+  access.check_visible(context, repository)
+
+  # A job learns which permission it needs.
+  if context.job != nil {
+    access.check(context, repository, 'write')
+  } else if context.actor == nil or !access.can(context, repository, 'write') {
+    raise NotFound()
+  }
+}
+
+/**
+ * The alerts of a repository.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param dict given: `state`, `severity`, `ecosystem`, `name`, `path`, `is_development`, only the
+ *    ones that match, where each can also be a list, `sort`, which is `severity`, `created` or
+ *    `updated`, `is_ascending`, `page` and `size`
+ * @returns dict: `records`, each a `DependencyAlert` with its `advisory`, `total`, `page`, `size`
+ *    and `pages`
+ */
+def listed(context, repository, given: dict) {
+  _check_access(context, repository)
+
+  var found = context.db.model(DependencyAlert).where({
+    repository_id: repository.id,
+  })
+
+  for name in ['state', 'ecosystem', 'name', 'path', 'is_development'] {
+    if given.get(name, nil) != nil {
+      var key = {}
+
+      key[name] = given[name]
+      found = found.where(key)
+    }
+  }
+
+  if given.get('severity', nil) != nil {
+    found = found.where({
+      level: (is_list(given.severity) ? given.severity : [given.severity]).map(
+        advisories.level_of,
+      ),
+    })
+  }
+
+  var direction = given.get('is_ascending', false) ? 'asc' : 'desc'
+  var sort = given.get('sort', 'severity')
+
+  var columns = {
+    severity: ['level', 'number'],
+    updated: ['updated_at', 'number'],
+  }
+
+  return found
+      .include('advisory')
+      .include('resolver')
+      .order(
+        columns
+            .get(sort, ['number'])
+            .map(@(column) => '${column} ${direction}'),
+      )
+      .page(given.get('page', 1), given.get('size', 30))
+}
+
+/**
+ * The ecosystems that the alerts of a repository have, for a filter.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns list
+ */
+def ecosystems_in(context, repository) {
+  return context.db
+      .model(DependencyAlert)
+      .where({ repository_id: repository.id })
+      .pluck('ecosystem')
+      .unique()
+}
+
+/**
+ * How many open alerts a repository has.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns number
+ */
+def count_open(context, repository) {
+  return context.db.count('dependency_alerts', {
+    repository_id: repository.id,
+    state: 'open',
+  })
+}
+
+/**
+ * An alert of a repository.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param number number
+ * @returns DependencyAlert
+ * @throws NotFound
+ */
+def find(context, repository, number: number) {
+  _check_access(context, repository)
+
+  var found = context.db
+      .model(DependencyAlert)
+      .where({ repository_id: repository.id, number })
+      .include('advisory')
+      .include('resolver')
+      .first()
+
+  if found == nil {
+    raise NotFound("This alert doesn't exist.")
+  }
+
+  found.repository = repository
+
+  return found
+}
+
+def _change(context, alert, values, action, event) {
+  import .events
+
+  db.write(context.db, @(conn) {
+    db.change(conn, alert, values)
+    audit.record(context, action, alert.repository.owner, {
+      name: alert.name,
+      number: alert.number,
+      repository: alert.repository.path(),
+    })
+    events.announce(context, _EVENT, event, alert.repository, {
+      alert: alert.id,
+    })
+  })
+}
+
+/**
+ * Dismisses an alert.
+ *
+ * @param Context context
+ * @param DependencyAlert alert: from `find()`
+ * @param ?string reason: one of `REASONS`
+ * @param ?string note
+ * @throws Invalid
+ */
+def dismiss(context, alert, reason: ?string, note: ?string) {
+  if reason == nil or !REASONS.contains(reason) {
+    raise Invalid('Select why you dismiss this alert.', 'reason')
+  }
+
+  var text = note == nil ? '' : note.trim()
+
+  if text.length() > _LONGEST_NOTE {
+    raise Invalid(
+      "The comment can't be longer than ${_LONGEST_NOTE} characters.",
+      'note',
+    )
+  }
+
+  if alert.state != 'open' {
+    raise Conflict('Only open alerts can be dismissed.')
+  }
+
+  var now = db.now_ms()
+
+  _change(
+    context,
+    alert,
+    {
+      state: 'dismissed',
+      reason,
+      note: text.is_empty() ? nil : text,
+      resolver_id: context.actor == nil ? nil : context.actor.id,
+      resolved_at: now,
+      updated_at: now,
+    },
+    'dependency_alert.dismiss',
+    'dismissed',
+  )
+}
+
+/**
+ * Opens a dismissed alert again. If the repository doesn't use the version anymore, it's fixed.
+ *
+ * @param Context context
+ * @param DependencyAlert alert: from `find()`
+ */
+def reopen(context, alert) {
+  if alert.state != 'dismissed' {
+    raise Conflict('Only dismissed alerts can be reopened.')
+  }
+
+  _change(
+    context,
+    alert,
+    {
+      state: 'open',
+      reason: nil,
+      note: nil,
+      resolver_id: nil,
+      resolved_at: nil,
+      updated_at: db.now_ms(),
+    },
+    'dependency_alert.reopen',
+    'reopened',
+  )
+  check_one_later(context.db, alert.repository_id)
+}

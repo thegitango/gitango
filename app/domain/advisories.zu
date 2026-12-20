@@ -1,0 +1,409 @@
+/**
+ * @module app.domain.advisories
+ *
+ * Known problems of packages. They come from the OSV database, see `advisory_sync`.
+ */
+
+import json
+
+import ..db
+import ..db.search { anywhere }
+import ..errors { NotFound }
+import ..models { Advisory, AdvisoryPackage }
+
+# The names of advisories in the databases that OSV collects.
+var _NAME = '/^(?:GHSA|CVE|PYSEC|GO|RUSTSEC|MAL|OSV)-[\\w-]+\\z/i'
+
+# How many are compared at once.
+var _AT_ONCE = 1000
+
+# The columns that a new version of an advisory can change.
+var _COLUMNS = [
+  'aliases',
+  'cve',
+  'summary',
+  'details',
+  'severity',
+  'score',
+  'cvss',
+  'weaknesses',
+  'links',
+  'is_malware',
+  'published_at',
+  'changed_at',
+  'withdrawn_at',
+]
+
+/**
+ * How severe a problem can be, with the worst one first.
+ *
+ * @type dict
+ */
+var SEVERITIES = {
+  critical: 'Critical',
+  high: 'High',
+  moderate: 'Moderate',
+  low: 'Low',
+}
+
+/**
+ * A number for how severe a problem is, so that they can be sorted.
+ *
+ * @param ?string severity
+ * @returns number: from 1 for low to 4 for critical, or 0 if nobody knows
+ */
+def level_of(severity: ?string) {
+  var names = SEVERITIES.keys()
+
+  return names.contains(severity)
+      ? names.length() - names.index_of(severity)
+      : 0
+}
+
+/**
+ * A short name with the severity, such as `High severity, CVE-2021-23337`.
+ *
+ * @param Advisory advisory
+ * @returns string
+ */
+def title_of(advisory) {
+  var name = advisory.cve == nil ? advisory.code : advisory.cve
+
+  return advisory.is_malware
+      ? 'Malware, ${name}'
+      : advisory.severity == nil
+      ? name
+      : '${SEVERITIES[advisory.severity]} severity, ${name}'
+}
+
+def _row_of(advisory) {
+  var row = advisory.clone()
+
+  for name in ['aliases', 'weaknesses', 'links'] {
+    row[name] = json.encode(row[name])
+  }
+
+  return row
+}
+
+/**
+ * Saves advisories. Packages that an advisory doesn't have anymore are removed from it.
+ *
+ * @param Connection conn
+ * @param list found: from `app.dependencies.osv.read()`, up to a few hundred
+ * @param ?bool is_forced: also the ones that have the same date as before
+ * @returns list: the packages of new and changed advisories, each with `ecosystem` and `name`
+ */
+def save(conn, found: list, is_forced: ?bool) {
+  if found.is_empty() {
+    return []
+  }
+
+  return db.write(conn, @(conn) {
+    var known = {}
+
+    for row in conn.model(Advisory).where({
+      code: found.map(@(each) => each.advisory.code),
+    }).all() {
+      known[row.code] = row
+    }
+
+    var fresh = []
+    var changed = []
+
+    for each in found {
+      var old = known.get(each.advisory.code, nil)
+
+      if old == nil {
+        fresh.append(each)
+      } else if is_forced or old.changed_at != each.advisory.changed_at {
+        var values = {}
+
+        for name in _COLUMNS {
+          values[name] = each.advisory[name]
+        }
+
+        db.change(conn, old, values)
+        changed.append(each)
+      }
+    }
+
+    if fresh.is_empty() and changed.is_empty() {
+      return []
+    }
+
+    # The packages from before can be affected too.
+    var names = []
+
+    if !changed.is_empty() {
+      var ids = changed.map(@(each) => known[each.advisory.code].id)
+
+      for row in conn.model(AdvisoryPackage).where({ advisory_id: ids }).all() {
+        names.append({ ecosystem: row.ecosystem, name: row.name })
+      }
+
+      conn.delete('advisory_packages', { advisory_id: ids })
+    }
+
+    if !fresh.is_empty() {
+      conn.insert_many(
+        'advisories',
+        fresh.map(@(each) => _row_of(each.advisory)),
+      )
+
+      for row in conn.find(
+        'advisories',
+        { code: fresh.map(@(each) => each.advisory.code) },
+        {
+          columns: ['id', 'code'],
+        },
+      ) {
+        known[row.code] = row
+      }
+    }
+
+    var rows = []
+
+    for each in fresh + changed {
+      for package in each.packages {
+        rows.append({
+          advisory_id: known[each.advisory.code].id,
+          ecosystem: package.ecosystem,
+          name: package.name,
+          ranges: json.encode(package.ranges),
+          versions: json.encode(package.versions),
+        })
+        names.append({ ecosystem: package.ecosystem, name: package.name })
+      }
+    }
+
+    conn.insert_many('advisory_packages', rows)
+
+    return names
+  })
+}
+
+/**
+ * Deletes the advisories for an ecosystem that aren't in the OSV database anymore.
+ *
+ * @param Connection conn
+ * @param string ecosystem
+ * @param dict codes: `true` for the code of each one that's still there
+ * @param function(0) renew: called from time to time
+ */
+def keep_only(conn, ecosystem: string, codes: dict, renew: function) {
+  var last = 0
+
+  while true {
+    var found = conn
+        .model(Advisory)
+        .where('id > ?', [last])
+        .where(
+          'id in (select advisory_id from advisory_packages where ecosystem = ?)',
+          [ecosystem],
+        )
+        .order('id')
+        .limit(_AT_ONCE)
+        .all()
+    var gone = found.filter(@(each) => !codes.contains(each.code))
+
+    if !gone.is_empty() {
+      conn.delete('advisories', { id: gone.map(@(each) => each.id) })
+    }
+
+    renew()
+
+    if found.length() < _AT_ONCE {
+      return
+    }
+
+    last = found.last().id
+  }
+}
+
+/**
+ * The advisories for packages, without the ones that were withdrawn.
+ *
+ * @param Connection conn
+ * @param string ecosystem
+ * @param list names: up to a few hundred
+ * @returns dict: a list of `AdvisoryPackage` by name, with their `advisory`
+ */
+def for_packages(conn, ecosystem: string, names: list) {
+  var found = {}
+
+  if names.is_empty() {
+    return found
+  }
+
+  for row in conn
+      .model(AdvisoryPackage)
+      .where({ ecosystem, name: names })
+      .include('advisory')
+      .all() {
+    if row.advisory.withdrawn_at == nil {
+      if !found.contains(row.name) {
+        found[row.name] = []
+      }
+
+      found[row.name].append(row)
+    }
+  }
+
+  return found
+}
+
+/**
+ * Whether two advisories are about the same problem. Several databases have one for each.
+ *
+ * @param Advisory a
+ * @param Advisory b
+ * @returns bool
+ */
+def are_same(a, b) {
+  var names = [b.code] + b.aliases
+
+  return ([a.code] + a.aliases).some(@(name) => names.contains(name))
+}
+
+/**
+ * An advisory.
+ *
+ * @param Context context
+ * @param string code: its own one, or the number of its CVE
+ * @returns Advisory
+ * @throws NotFound
+ */
+def find(context, code: string) {
+  var found = context.db.model(Advisory).find_by({ code })
+
+  if found == nil {
+    # Several databases can have one for the same CVE. GitHub's comes first.
+    found = context.db
+        .model(Advisory)
+        .where({ cve: code })
+        .order('code')
+        .first()
+  }
+
+  if found == nil {
+    raise NotFound("This advisory doesn't exist.")
+  }
+
+  return found
+}
+
+/**
+ * Finds advisories, the latest ones first.
+ *
+ * @param Context context
+ * @param dict given: `word`, a part of the name of a package or of the summary, or the code of an
+ *    advisory, `ecosystem`, `name`, of a package, `code`, `cve`, `severity`, also as a list, `is_malware`,
+ *    `is_withdrawn`, `is_ascending`, `page` and `size`
+ * @returns dict: `records`, `total`, `page`, `size` and `pages`
+ */
+def listed(context, given: dict) {
+  var found = context.db.model(Advisory)
+
+  if given.get('is_malware', nil) != nil {
+    found = found.where({ is_malware: given.is_malware })
+  }
+
+  found = given.get('is_withdrawn', false)
+      ? found.where_not({ withdrawn_at: nil })
+      : found.where({ withdrawn_at: nil })
+
+  for name in ['severity', 'cve', 'code'] {
+    if given.get(name, nil) != nil {
+      var limit = {}
+
+      limit[name] = given[name]
+      found = found.where(limit)
+    }
+  }
+
+  var conditions = []
+  var values = []
+
+  for name in ['ecosystem', 'name'] {
+    if given.get(name, nil) != nil {
+      conditions.append('${name} = ?')
+      values.append(given[name])
+    }
+  }
+
+  if !conditions.is_empty() {
+    found = found.where(
+      'id in (select advisory_id from advisory_packages where ${" and ".join(conditions)})',
+      values,
+    )
+  }
+
+  var word = given.get('word', nil)
+
+  if word != nil and !word.trim().is_empty() {
+    word = word.trim()
+
+    if word.match(_NAME) {
+      found = found.where('(code = ? or cve = ?)', [word, word.upper()])
+    } else {
+      var part = anywhere(word.lower())
+
+      found = found.where(
+        "(lower(summary) like ? escape '!' or id in (select advisory_id " +
+            "from advisory_packages where lower(name) like ? escape '!'))",
+        [part, part],
+      )
+    }
+  }
+
+  var direction = given.get('is_ascending', false) ? 'asc' : 'desc'
+
+  return found
+      .order(['published_at ${direction}', 'id ${direction}'])
+      .page(given.get('page', 1), given.get('size', 30))
+}
+
+/**
+ * The packages of several advisories.
+ *
+ * @param Context context
+ * @param list found: the advisories
+ * @returns dict: a list of `AdvisoryPackage` by the ID of the advisory
+ */
+def packages_by_id(context, found: list) {
+  var packages = {}
+
+  if !found.is_empty() {
+    for row in context.db
+        .model(AdvisoryPackage)
+        .where({ advisory_id: found.map(@(each) => each.id) })
+        .order(['ecosystem', 'name', 'id'])
+        .all() {
+      if !packages.contains(row.advisory_id) {
+        packages[row.advisory_id] = []
+      }
+
+      packages[row.advisory_id].append(row)
+    }
+  }
+
+  return packages
+}
+
+/**
+ * The packages that an advisory is about.
+ *
+ * @param Context context
+ * @param Advisory advisory
+ * @returns list: an `AdvisoryPackage` for each
+ */
+def packages_of(context, advisory) {
+  return context.db
+      .model(AdvisoryPackage)
+      .where({ advisory_id: advisory.id })
+      .order('ecosystem')
+      .order('name')
+      .order('id')
+      .all()
+}

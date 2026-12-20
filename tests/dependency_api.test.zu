@@ -1,0 +1,352 @@
+import json
+import test { * }
+
+import ..app.dependencies.osv
+import ..app.domain.access_tokens
+import ..app.domain.advisories
+import ..app.domain.dependencies
+import ._support.actions { Workbench }
+import ._support.advisories { advisory }
+import ._support.api { Api }
+import ._support.databases { label, servers }
+import ._support.waiting { within }
+
+var _ALERTS = '/repos/ada/engine/dependabot/alerts'
+
+# A lock file of npm with these packages. The first one is for development.
+def _lock_file(versions) {
+  var names = versions.keys()
+  var packages = {}
+
+  packages[''] = { dependencies: {}, devDependencies: {} }
+
+  for position, name in names {
+    var is_development = position == 0 and names.length() > 1
+    var place = is_development ? 'devDependencies' : 'dependencies'
+
+    packages[''][place][name] = '*'
+    packages['node_modules/${name}'] = { version: versions[name] }
+
+    if is_development {
+      packages['node_modules/${name}']['dev'] = true
+    }
+  }
+
+  return json.encode({ lockfileVersion: 3, packages })
+}
+
+for each in servers() {
+  var server = each
+
+  describe('The API for packages on ${label(server)}', @{
+    var bench = nil
+    var api = nil
+    var by = nil
+
+    before_all(@{
+      bench = Workbench(server)
+      bench.serve({
+        'api.limit': '0',
+        'api.anonymous_limit': '0',
+        'advisories.url': 'http://127.0.0.1:1',
+      })
+      bench.reset()
+      by = bench.by
+      api = Api(bench.server)
+
+      for name in ['ada', 'ben', 'dee', 'zoe'] {
+        var scopes = ['repo:write']
+
+        if name == 'zoe' {
+          scopes.append('server:admin')
+        } else if name == 'ada' {
+          scopes.append('repo:admin')
+        }
+
+        api.tokens[name] = access_tokens.make(by[name], by[name].actor, {
+          name: 'Test',
+          scopes,
+          days: 7,
+        }).token
+      }
+
+      advisories.save(
+        bench.conn,
+        [
+          advisory(
+            'GHSA-jf85-cpcp-j695',
+            'npm',
+            'left',
+            [
+              { introduced: '1.0.0' },
+              { fixed: '1.2.0' },
+              { introduced: '2.0.0' },
+              { fixed: '2.0.1' },
+            ],
+            {
+              summary: 'Templates can run any code',
+              details: 'Templates from untrusted people can run any code.',
+              aliases: ['CVE-2026-1234'],
+              severity: [
+                {
+                  type: 'CVSS_V3',
+                  score: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H',
+                },
+              ],
+              references: [
+                { type: 'WEB', url: 'https://example.com/left/issues/12' },
+              ],
+              database_specific: {
+                cwe_ids: ['CWE-94'],
+              },
+              modified: '2026-03-01T10:00:00Z',
+              published: '2026-03-01T09:00:00Z',
+            },
+          ),
+          advisory(
+            'GHSA-qp6c-hh7r-3f42',
+            'npm',
+            'right',
+            [
+              { introduced: '0' },
+            ],
+            {
+              summary: 'Long names take minutes to read',
+              database_specific: { severity: 'LOW' },
+              modified: '2026-02-01T10:00:00Z',
+              published: '2026-02-01T09:00:00Z',
+            },
+          ),
+          advisory('MAL-2026-7', 'npm', 'evil', [
+            { introduced: '0' },
+          ]),
+        ].map(osv.read),
+      )
+      bench.commit('ada', 'main', {
+        'package-lock.json': _lock_file({ right: '0.4.0', left: '1.1.0' }),
+      })
+    })
+
+    after_all(@{
+      api.close()
+      bench.close()
+    })
+
+    it('lists alerts', @{
+      var found = api.got('ben', 'GET', _ALERTS)
+
+      expect(found.map(@(each) => each.dependency.package.name).sort())
+          .to_equal(['left', 'right'])
+
+      var left = found.find(@(each) => each.dependency.package.name == 'left')
+      var one = api.got('ben', 'GET', '${_ALERTS}/${left.number}')
+
+      expect(one).to_equal(left)
+      expect([
+        one.state,
+        one.dependency.version,
+        one.dependency.manifest_path,
+        one.dependency.scope,
+        one.dependency.relationship,
+      ])
+          .to_equal(['open', '1.1.0', 'package-lock.json', 'runtime', 'direct'])
+      expect([
+        one.security_advisory.ghsa_id,
+        one.security_advisory.cve_id,
+        one.security_advisory.severity,
+        one.security_advisory.cvss.score,
+        one.security_advisory.cwes[0].cwe_id,
+      ])
+          .to_equal([
+            'GHSA-jf85-cpcp-j695',
+            'CVE-2026-1234',
+            'critical',
+            9.8,
+            'CWE-94',
+          ])
+      expect([
+        one.security_vulnerability.vulnerable_version_range,
+        one.security_vulnerability.first_patched_version.identifier,
+      ])
+          .to_equal(['>= 1.0.0, < 1.2.0', '1.2.0'])
+      expect(one.html_url)
+          .to_end_with('/ada/engine/security/dependencies/${one.number}')
+      api.refused(404, 'dee', 'GET', _ALERTS)
+      api.refused(404, 'dee', 'GET', '${_ALERTS}/1')
+      api.refused(404, 'ben', 'GET', '${_ALERTS}/99')
+      api.refused(401, nil, 'GET', _ALERTS)
+    })
+
+    it('filters alerts', @{
+      var names = @(query) => api
+          .got('ben', 'GET', '${_ALERTS}?${query}')
+          .map(@(each) => each.dependency.package.name)
+          .sort()
+
+      expect(names('state=open')).to_equal(['left', 'right'])
+      expect(names('state=fixed,dismissed')).to_be_empty()
+      expect(names('severity=critical')).to_equal(['left'])
+      expect(names('severity=low,medium')).to_equal(['right'])
+      expect(names('ecosystem=npm,pip')).to_equal(['left', 'right'])
+      expect(names('ecosystem=pip')).to_be_empty()
+      expect(names('package=left')).to_equal(['left'])
+      expect(names('manifest=package-lock.json')).to_equal(['left', 'right'])
+      expect(names('manifest=web/package-lock.json')).to_be_empty()
+      expect(names('scope=development')).to_equal(['right'])
+      expect(names('scope=runtime')).to_equal(['left'])
+      expect(names('per_page=1')).to_have_length(1)
+
+      for query in ['state=closed', 'severity=bad', 'ecosystem=cobol'] {
+        api.refused(422, 'ben', 'GET', '${_ALERTS}?${query}')
+      }
+    })
+
+    it('dismisses and reopens an alert', @{
+      var path = '${_ALERTS}/1'
+
+      for wrong in [
+        { state: 'dismissed' },
+        { state: 'dismissed', dismissed_reason: 'lazy' },
+        { state: 'fixed' },
+      ] {
+        api.refused(422, 'ben', 'PATCH', path, wrong)
+      }
+
+      var changed = api.got('ben', 'PATCH', path, {
+        state: 'dismissed',
+        dismissed_reason: 'tolerable_risk',
+        dismissed_comment: 'Only used on our own computers',
+      })
+
+      expect([
+        changed.state,
+        changed.dismissed_by.login,
+        changed.dismissed_reason,
+        changed.dismissed_comment,
+      ])
+          .to_equal([
+            'dismissed',
+            'ben',
+            'tolerable_risk',
+            'Only used on our own computers',
+          ])
+      expect(changed.dismissed_at).not.to_be_nil()
+
+      changed = api.got('ben', 'PATCH', path, { state: 'open' })
+      expect([
+        changed.state,
+        changed.dismissed_at,
+        changed.dismissed_by,
+        changed.dismissed_reason,
+        changed.dismissed_comment,
+      ])
+          .to_equal(['open', nil, nil, nil, nil])
+      api.refused(404, 'dee', 'PATCH', path, { state: 'open' })
+    })
+
+    it('turns the alerts on and off', @{
+      var path = '/repos/ada/engine/vulnerability-alerts'
+      var status = @(method) => api.ask('ada', method, path).status
+
+      expect(status('GET')).to_be(204)
+      expect(status('DELETE')).to_be(204)
+      expect(status('GET')).to_be(404)
+      expect(status('PUT')).to_be(204)
+      expect(status('GET')).to_be(204)
+      api.refused(403, 'ben', 'GET', path)
+      api.refused(403, 'ben', 'DELETE', path)
+    })
+
+    it('exports the packages', @{
+      var document = api
+          .got('dee', 'GET', '/repos/ada/engine/dependency-graph/sbom')
+          .sbom
+
+      expect(document.spdxVersion).to_be('SPDX-2.3')
+      expect(document.packages.map(@(each) => each.name).sort())
+          .to_equal(['ada/engine', 'left', 'right'])
+    })
+
+    it('compares the packages of two commits', @{
+      bench.commit('ada', 'work', {
+        'package-lock.json': _lock_file({ right: '0.4.0', left: '2.0.0' }),
+      })
+
+      var path = '/repos/ada/engine/dependency-graph/compare'
+      var found = api.got('dee', 'GET', '${path}/main...work')
+
+      expect(
+        found
+            .map(
+              @(each) => [
+                each.change_type,
+                each.package_url,
+                each.vulnerabilities.map(@(one) => one.advisory_ghsa_id),
+              ],
+            )
+            .sort(@(a, b) => a[0].compare(b[0])),
+      )
+          .to_equal([
+            [
+              'added',
+              'pkg:npm/left@2.0.0',
+              ['GHSA-jf85-cpcp-j695'],
+            ],
+            ['removed', 'pkg:npm/left@1.1.0', []],
+          ])
+      expect(api.got('dee', 'GET', '${path}/main...main')).to_be_empty()
+      api.refused(404, 'dee', 'GET', '${path}/main...nothing')
+    })
+
+    it('lists advisories', @{
+      var names = @(query) => api.list(nil, '/advisories?${query}', 'ghsa_id')
+
+      expect(names('')).to_equal(['GHSA-jf85-cpcp-j695', 'GHSA-qp6c-hh7r-3f42'])
+      expect(names('direction=asc'))
+          .to_equal(['GHSA-qp6c-hh7r-3f42', 'GHSA-jf85-cpcp-j695'])
+      expect(names('type=malware')).to_equal(['MAL-2026-7'])
+      expect(names('severity=low')).to_equal(['GHSA-qp6c-hh7r-3f42'])
+      expect(names('affects=left')).to_equal(['GHSA-jf85-cpcp-j695'])
+      expect(names('ecosystem=pip')).to_be_empty()
+      expect(names('cve_id=CVE-2026-1234')).to_equal(['GHSA-jf85-cpcp-j695'])
+      expect(names('ghsa_id=GHSA-jf85-cpcp-j695'))
+          .to_equal(['GHSA-jf85-cpcp-j695'])
+      expect(names('q=minutes')).to_equal(['GHSA-qp6c-hh7r-3f42'])
+      expect(names('is_withdrawn=true')).to_be_empty()
+
+      var one = api.got(nil, 'GET', '/advisories/GHSA-jf85-cpcp-j695')
+
+      expect(one.type).to_be('reviewed')
+      expect(one.vulnerabilities.map(@(each) => each.vulnerable_version_range))
+          .to_equal(['>= 1.0.0, < 1.2.0', '>= 2.0.0, < 2.0.1'])
+      expect(one.identifiers)
+          .to_equal([
+            { type: 'GHSA', value: 'GHSA-jf85-cpcp-j695' },
+            { type: 'CVE', value: 'CVE-2026-1234' },
+          ])
+      expect(api.got(nil, 'GET', '/advisories/CVE-2026-1234')).to_equal(one)
+      api.refused(404, nil, 'GET', '/advisories/GHSA-none')
+    })
+
+    it('lets administrators of the server update the advisories', @{
+      var sources = '/admin/advisories/sources'
+      var updates = '/admin/advisories/updates'
+
+      expect(api.ask('zoe', 'POST', updates).status).to_be(202)
+
+      # Nothing listens at the address of this server.
+      var found = within(@{
+        var list = api.got('zoe', 'GET', sources)
+
+        return list[0].error == nil ? nil : list
+      })
+
+      expect(found).to_have_length(1)
+      expect([found[0].ecosystem, found[0].updated_at]).to_equal(['npm', nil])
+      expect(found[0].error).to_contain('could not connect')
+      expect(found[0].tried_at).not.to_be_nil()
+      api.refused(403, 'ada', 'GET', sources)
+      api.refused(403, 'ada', 'POST', updates)
+    })
+  })
+}

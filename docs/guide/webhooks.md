@@ -162,6 +162,7 @@ payload if the order matters.
 | `team_add` | None. Sent when a team gets access to a repository. |
 | `deploy_key` | `created`, `deleted` |
 | `repository_ruleset` | `created`, `edited`, `deleted` |
+| `dependabot_alert` | `created`, `fixed`, `reintroduced`, `dismissed`, `reopened`. Sent for [packages with known problems](dependencies.md#alerts). |
 | `secret_scanning_alert` | `created`, `resolved`, `reopened`. Sent for [secrets in the repository](secrets.md#alerts), without the secret itself. |
 | `secret_scanning_alert_location` | `created`. Sent for each place where a secret is found. |
 | `meta` | `deleted`. Sent when the webhook itself is deleted. |

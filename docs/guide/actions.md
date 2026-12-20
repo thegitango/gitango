@@ -244,6 +244,7 @@ permissions:
 | `packages` | Publish [packages](packages.md) for the owner of the repository, and delete versions of the ones linked to it. With `read`, the job can install the private packages that are linked to the repository. |
 | `pull-requests` | Change, review and comment on pull requests |
 | `statuses` | Set the status of commits |
+| `vulnerability-alerts` | Nothing more than `read`, which lists the [alerts about packages](dependencies.md#alerts) |
 
 The [API reference](api.md#find-an-endpoint) says for each endpoint which permission a
 job needs.
@@ -258,7 +259,7 @@ exception.
 ## Pull requests from forks
 
 Workflows also run for pull requests from forks. Their jobs can read the repository,
-but they can't write to it and don't get your secrets.
+but they can't write to it, don't get your secrets and don't see security alerts.
 
 People who contribute for the first time need an approval before their workflows run.
 Check the changes in the pull request, and then select **Approve and run**.

@@ -1,0 +1,433 @@
+/**
+ * @module app.domain.advisory_sync
+ *
+ * Downloads advisories from the OSV database, or from a copy of it.
+ *
+ * Only the ecosystems that repositories on this server use are downloaded. The first time, and
+ * once a month, all advisories of an ecosystem are read from one archive. In between, only the
+ * ones that have changed. A copy that doesn't list the changes is always read completely.
+ */
+
+import compress.zip { ZipArchive }
+import json
+import url
+
+import ..db
+import ..dependencies.ecosystems
+import ..dependencies.osv
+import ..jobs.queue
+import ..models { AdvisorySource }
+import ..outgoing
+import ..secrets
+import .advisories
+import .dependency_alerts
+
+# How often the advisories are brought up to date, and when everything is read again because
+# some could have been removed. In milliseconds.
+var _EVERY = 86400000
+var _ALL_EVERY = 30 * _EVERY
+
+# How long to wait after a download that failed, in milliseconds.
+var _AGAIN_AFTER = 3 * 3600000
+
+# Changes from before the latest one are read again, since they can be published in another order.
+var _OVERLAP = 2 * 3600000
+
+# With more changes, reading the archive is faster.
+var _MOST_CHANGES = 3000
+
+# How many advisories are saved at once.
+var _AT_ONCE = 200
+
+# The largest files, in bytes.
+var _LARGEST_ARCHIVE = 4294967296
+var _LARGEST_LIST = 1073741824
+var _LARGEST_RECORD = 16777216
+
+# How often a job says that it's still running, in seconds.
+var _RENEW_EVERY = 20
+
+/**
+ * Queues the job that downloads what's missing.
+ *
+ * @param Connection conn
+ * @param ?bool is_forced: look for changes even if it isn't time yet
+ */
+def sync_later(conn, is_forced: ?bool) {
+  queue.enqueue(
+    conn,
+    'advisories.sync',
+    { is_forced: is_forced == true },
+    { key: 'advisories.sync', priority: 8 },
+  )
+}
+
+/**
+ * Queues the job if a repository uses an ecosystem for the first time.
+ *
+ * @param Context context
+ * @param list names: the ecosystems of a repository
+ */
+def sync_new_later(context, names: list) {
+  var missing = names.filter(@(name) => ecosystems.ALL[name].osv != nil)
+
+  if !missing.is_empty() and
+      is_on(context.config) and
+      context.db.count('advisory_sources', { ecosystem: missing }) <
+          missing.length() {
+    sync_later(context.db)
+  }
+}
+
+/**
+ * Whether advisories are downloaded.
+ *
+ * @param Config config
+ * @returns bool
+ */
+def is_on(config) {
+  return !config.get('advisories.url').is_empty()
+}
+
+/**
+ * How far the advisories of each ecosystem are, for the administrators.
+ *
+ * @param Context context
+ * @returns dict: an `AdvisorySource` or `nil` by ecosystem, for the ones that repositories use
+ */
+def sources(context) {
+  var found = {}
+  var known = {}
+
+  for source in context.db.model(AdvisorySource).all() {
+    known[source.ecosystem] = source
+  }
+
+  for ecosystem in _used(context.db) {
+    found[ecosystem] = known.get(ecosystem, nil)
+  }
+
+  return found
+}
+
+# The ecosystems that repositories use and that have advisories.
+def _used(conn) {
+  return ecosystems.ALL.keys().filter(
+    @(name) => ecosystems.ALL[name].osv != nil and
+        conn.count('dependency_files', { ecosystem: name }) > 0,
+  )
+}
+
+# The address of a file in the database.
+def _address(config, ecosystem, name) {
+  return config.get('advisories.url').rtrim('/') +
+      '/${url.encode(ecosystems.ALL[ecosystem].osv, true)}/${url.encode(name, true)}'
+}
+
+# Calls a function with the pieces of a file until it returns `false`. Returns `false` if the file
+# doesn't exist and `can_miss` is set.
+def _download(client, address, limit, handle, can_miss) {
+  var response = client.get(address, { stream: true })
+  var size = 0
+  var is_missing = can_miss == true and response.status == 404
+
+  catch {
+    if !is_missing and response.status != 200 {
+      raise Error('${address} responded with ${response.status}.')
+    }
+
+    while !is_missing {
+      var piece = response.body_reader.read(1048576)
+
+      if piece == nil or piece.is_empty() {
+        break
+      }
+
+      size += piece.length()
+
+      if size > limit {
+        raise Error('${address} is too large.')
+      }
+
+      if handle(piece) == false {
+        break
+      }
+    }
+  } as problem
+
+  client.finish(response)
+
+  if problem != nil {
+    raise problem
+  }
+
+  return !is_missing
+}
+
+def _is_due(source, now) {
+  return source.problem == nil
+      ? source.read_at == nil or source.read_at <= now - _EVERY
+      : source.tried_at <= now - _AGAIN_AFTER
+}
+
+/**
+ * The job that brings the advisories up to date.
+ *
+ * @param JobContext context
+ * @param dict payload: `is_forced` to look for changes even if it isn't time yet
+ */
+def sync(context, payload: dict) {
+  if !is_on(context.config) {
+    return
+  }
+
+  var is_forced = payload.get('is_forced', false)
+
+  var renewed = time()
+  var renew = @() {
+    if time() - renewed > _RENEW_EVERY {
+      context.renew()
+      renewed = time()
+    }
+  }
+
+  for ecosystem in _used(context.db) {
+    var now = db.now_ms()
+
+    db.add_if_missing(context.db, 'advisory_sources', { ecosystem })
+
+    var source = context.db.model(AdvisorySource).find_by({ ecosystem })
+
+    if !_is_due(source, now) and !is_forced {
+      continue
+    }
+
+    catch {
+      _update(context, source, renew)
+    } as problem
+
+    if problem != nil {
+      context.log.warn(
+        'The advisories for ${ecosystem} could not be downloaded: ${problem.message}',
+      )
+    }
+
+    db.change(context.db, source, {
+      tried_at: now,
+      problem: problem == nil ? nil : '${problem.message}',
+    })
+  }
+}
+
+def _update(context, source, renew) {
+  var now = db.now_ms()
+  var client = outgoing.client()
+  var changes = nil
+
+  if source.changed_through != nil and
+      source.all_read_at != nil and
+      source.all_read_at > now - _ALL_EVERY {
+    changes = _changes(context, client, source)
+  }
+
+  if changes == nil {
+    _read_all(context, client, source, renew)
+    client.close()
+
+    return
+  }
+
+  var waiting = []
+  var names = []
+  var save = @() {
+    names.extend(advisories.save(context.db, waiting))
+    waiting = []
+    renew()
+  }
+
+  for key in changes.keys {
+    var text = bytes(0)
+
+    _download(
+      client,
+      _address(context.config, source.ecosystem, '${key}.json'),
+      _LARGEST_RECORD,
+      @(piece) {
+        text.extend(piece)
+      },
+    )
+
+    var found = osv.read(json.decode(text.to_string()))
+
+    if found != nil {
+      waiting.append(found)
+    }
+
+    if waiting.length() >= _AT_ONCE {
+      save()
+    }
+  }
+
+  save()
+  client.close()
+  dependency_alerts.check_later(context.db, names)
+  db.change(context.db, source, {
+    changed_through: changes.through,
+    read_at: now,
+  })
+}
+
+# What has changed since the last time: the `keys` of advisories, and the time of the latest
+# change as `through`. `nil` if it's a lot, or if there's no list of changes.
+def _changes(context, client, source) {
+  import ..dates
+
+  var keys = []
+  var latest = source.changed_through
+  var rest = ''
+  var is_done = false
+  var read = @(line) {
+    var parts = line.trim().split(',')
+
+    if parts.length() != 2 {
+      return
+    }
+
+    var moment = dates.moment(parts[0])
+
+    if moment == nil {
+      return
+    }
+
+    # The latest changes are at the top.
+    if moment < source.changed_through - _OVERLAP {
+      is_done = true
+    } else {
+      latest = latest.max(moment)
+      keys.append(parts[1])
+    }
+  }
+
+  var is_listed = _download(
+    client,
+    _address(context.config, source.ecosystem, 'modified_id.csv'),
+    _LARGEST_LIST,
+    @(piece) {
+      var lines = (rest + piece.to_string()).split('\n')
+
+      rest = lines.pop()
+
+      for line in lines {
+        if !is_done {
+          read(line)
+        }
+      }
+
+      return !is_done and keys.length() <= _MOST_CHANGES
+    },
+    true,
+  )
+
+  if !is_listed {
+    return nil
+  }
+
+  if !is_done {
+    read(rest)
+  }
+
+  return keys.length() > _MOST_CHANGES
+      ? nil
+      : { keys: keys.unique(), through: latest }
+}
+
+# Downloads all advisories of an ecosystem.
+def _fetch_archive(context, client, ecosystem, path, renew) {
+  var target = file(path, 'wb')
+
+  target.open()
+
+  catch {
+    _download(
+      client,
+      _address(context.config, ecosystem, 'all.zip'),
+      _LARGEST_ARCHIVE,
+      @(piece) {
+        target.write(piece)
+        renew()
+      },
+    )
+  } as problem
+
+  target.close()
+
+  if problem != nil {
+    raise problem
+  }
+}
+
+# Reads all advisories of an ecosystem.
+def _read_all(context, client, source, renew) {
+  var now = db.now_ms()
+  var path = context.config.path('tmp', 'advisories-${secrets.token()}.zip')
+
+  catch {
+    _fetch_archive(context, client, source.ecosystem, path, renew)
+    _read_archive(context, source, path, now, renew)
+  } as problem
+
+  if file(path).exists() {
+    file(path).delete()
+  }
+
+  if problem != nil {
+    raise problem
+  }
+}
+
+def _read_archive(context, source, path, now, renew) {
+  var ecosystem = source.ecosystem
+  var latest = 0
+  var seen = {}
+  var waiting = []
+  var save = @() {
+    advisories.save(context.db, waiting)
+    waiting = []
+    renew()
+  }
+
+  for item in ZipArchive(path).entries().files {
+    if !item.path.ends_with('.json') or
+        item.uncompressed_size > _LARGEST_RECORD {
+      continue
+    }
+
+    var found = osv.read(json.decode(item.read().to_string()))
+
+    if found == nil {
+      continue
+    }
+
+    latest = latest.max(found.advisory.changed_at)
+    seen[found.advisory.code] = true
+    waiting.append(found)
+
+    if waiting.length() >= _AT_ONCE {
+      save()
+    }
+  }
+
+  save()
+
+  if seen.is_empty() {
+    raise Error('The archive has no advisories for ${ecosystem}.')
+  }
+
+  advisories.keep_only(context.db, ecosystem, seen, renew)
+  dependency_alerts.check_ecosystem_later(context.db, ecosystem)
+  db.change(context.db, source, {
+    changed_through: latest,
+    read_at: now,
+    all_read_at: now,
+  })
+}

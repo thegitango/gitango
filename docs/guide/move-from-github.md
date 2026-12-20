@@ -62,6 +62,20 @@ Some things are different:
 * The command `gh` isn't installed in the images of the runner. Use the
   [API](api.md), or install it in a step.
 
+## Security alerts
+
+Gitango looks for [secrets](secrets.md) and [vulnerable packages](dependencies.md) in all
+repositories. You don't have to turn this on, and it's the same for private ones. Programs that
+use the API of secret scanning, Dependabot alerts or the dependency graph work here too, and so
+do webhooks for `secret_scanning_alert` and `dependabot_alert`.
+
+Some things are different:
+
+* Gitango doesn't open pull requests with new versions, so `.github/dependabot.yml` has no
+  effect.
+* Instead of `actions/dependency-review-action`, you can require the check
+  [Dependencies](dependencies.md#check-pull-requests).
+
 ## Pages
 
 [Pages](pages.md) works like on GitHub, if your administrator has turned it on. Create the

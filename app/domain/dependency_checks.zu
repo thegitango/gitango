@@ -1,0 +1,419 @@
+/**
+ * @module app.domain.dependency_checks
+ *
+ * The check on pull requests that change packages. It fails if one of the new packages has a known
+ * problem.
+ *
+ * Pull requests that don't change packages only get it if a rule requires it.
+ */
+
+import ..dependencies.ecosystems
+import ..git.store
+import ..jobs.queue
+import ..models { Account, AdvisorySource, CheckRun, Issue, Pull, Repository }
+import .advisories
+import .advisory_sync
+import .check_runs
+import .dependencies
+import .dependency_alerts
+import .pulls
+import .requirements
+import .rulesets
+import .security_settings
+
+/**
+ * The name of the check.
+ *
+ * @type string
+ */
+var NAME = 'Dependencies'
+
+# The most packages in the result, and the most characters of them.
+var _MOST = 100
+var _LONGEST = 60000
+
+# How many pull requests are looked at together.
+var _AT_ONCE = 200
+
+/**
+ * Queues the check. Call this in the `db.write()` that adds the commits.
+ *
+ * @param Context context
+ * @param Pull pull
+ */
+def start(context, pull) {
+  queue.enqueue(
+    context.db,
+    'dependencies.compare',
+    { pull: pull.issue.id },
+    { priority: 2 },
+  )
+}
+
+/**
+ * Runs the check again for the open pull requests with a commit.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string commit_id
+ */
+def start_again(context, repository, commit_id: string) {
+  for id in pulls.open_with(context, repository, commit_id) {
+    queue.enqueue(
+      context.db,
+      'dependencies.compare',
+      { pull: id },
+      { priority: 2 },
+    )
+  }
+}
+
+/**
+ * Queues the check of a commit that the merge queue tests. Call this in the `db.write()` that
+ * saves it.
+ *
+ * @param Context context
+ * @param MergeQueueEntry entry
+ */
+def start_queue(context, entry) {
+  queue.enqueue(
+    context.db,
+    'dependencies.compare',
+    {
+      repository: entry.repository_id,
+      branch: entry.branch,
+      before: entry.onto,
+      after: entry.commit_id,
+    },
+    { priority: 2 },
+  )
+}
+
+/**
+ * Queues the check for the open pull requests that a ruleset applies to and that don't have it yet.
+ *
+ * @param Connection conn
+ * @param Ruleset ruleset
+ */
+def start_required(conn, ruleset) {
+  if ruleset.is_active() and
+      ruleset.rules.contains('checks') and
+      ruleset.rules.checks.names.contains(NAME) {
+    queue.enqueue(
+      conn,
+      'dependencies.required',
+      { repository: ruleset.repository_id, owner: ruleset.owner_id },
+      { priority: 8 },
+    )
+  }
+}
+
+/**
+ * Queues the check for the open pull requests that need it, after a change of the settings.
+ *
+ * @param Connection conn
+ * @param ?Repository|Account place: whose settings changed, or `nil` for the ones of the server
+ */
+def start_required_in(conn, place) {
+  var is_owner = place != nil and instance_of(place, Account)
+
+  queue.enqueue(
+    conn,
+    'dependencies.required',
+    {
+      repository: place == nil or is_owner ? nil : place.id,
+      owner: is_owner ? place.id : nil,
+    },
+    { priority: 8 },
+  )
+}
+
+/**
+ * The job that starts the check for open pull requests that need it and don't have it.
+ *
+ * @param JobContext context
+ * @param dict payload: `repository` or `owner`, the IDs to limit it to one of them
+ */
+def look_at_open(context, payload: dict) {
+  var last = 0
+  var needs = {}
+
+  while true {
+    var query = context.db
+        .model(Issue)
+        .where({ kind: 'pull', state: 'open' })
+        .where('id > ?', [last])
+
+    if payload.get('repository', nil) != nil {
+      query.where({ repository_id: payload.repository })
+    } else if payload.get('owner', nil) != nil {
+      query.where(
+        'repository_id in (select id from repositories where owner_id = ?)',
+        [payload.owner],
+      )
+    }
+
+    var found = query
+        .include('repository.owner')
+        .order('id')
+        .limit(_AT_ONCE)
+        .all()
+
+    if found.is_empty() {
+      return
+    }
+
+    last = found.last().id
+    context.renew()
+
+    var all = context.db.model(Pull).where({
+      issue_id: found.map(@(issue) => issue.id),
+    }).all()
+
+    for pull in all {
+      var repository = found
+          .find(@(issue) => issue.id == pull.issue_id)
+          .repository
+      var key = '${repository.id} ${pull.base_branch}'
+
+      if !needs.contains(key) {
+        needs[key] = repository.deleted_at == nil and
+            _is_required(context, repository, pull.base_branch)
+      }
+
+      if needs[key] and !_has_result(context, repository.id, pull.head_commit) {
+        queue.enqueue(
+          context.db,
+          'dependencies.compare',
+          { pull: pull.issue_id },
+          { priority: 8 },
+        )
+      }
+    }
+  }
+}
+
+def _is_required(context, repository, branch) {
+  return requirements
+      .checks_for(context, repository, branch)
+      .names
+      .contains(NAME)
+}
+
+# Whether the latest commit of a pull request was compared. That isn't the case if the alerts were
+# off.
+def _has_result(context, repository_id, commit_id) {
+  var latest = context.db
+      .model(CheckRun)
+      .where({ repository_id, commit_id, name: NAME })
+      .order('id desc')
+      .first()
+
+  return latest != nil and latest.conclusion != 'action_required'
+}
+
+# Markdown shows this text as it is.
+def _plain(text) {
+  return text.replace('/([\\\\`*_{}\\[\\]()#+!|<>~&@-])/', '\\$1')
+}
+
+/**
+ * The packages that a pull request or another comparison adds and that have known problems.
+ *
+ * @param Context context
+ * @param list changes: from `dependencies.changes()`
+ * @returns list: for each of these packages, the `package` and its `matches`, from
+ *    `dependency_alerts.matches()`
+ */
+def problems_in(context, changes: list) {
+  var added = changes.filter(@(each) => each.is_added and each.version != nil)
+  var found = []
+
+  for position, list in dependency_alerts.matches(context.db, added) {
+    if !list.is_empty() {
+      found.append({ package: added[position], matches: list })
+    }
+  }
+
+  return found
+}
+
+# The ecosystems of new packages that Gitango has no advisories for yet.
+def _unknown(context, changes) {
+  var names = changes
+      .filter(@(each) => each.is_added)
+      .map(@(each) => each.ecosystem)
+      .unique()
+      .filter(@(name) => ecosystems.ALL[name].osv != nil)
+
+  if names.is_empty() {
+    return []
+  }
+
+  var known = context.db
+      .model(AdvisorySource)
+      .where({ ecosystem: names })
+      .where_not({ read_at: nil })
+      .pluck('ecosystem')
+
+  return names.filter(@(name) => !known.contains(name))
+}
+
+def _line_for(context, match) {
+  var advisory = match.advisory
+
+  return '  * ${advisories.title_of(advisory)}: ' +
+      '[${_plain(advisory.summary)}](${context.config.url("/advisories/${advisory.code}")})' +
+      (match.fixed_in == nil
+          ? '. There is no fix yet.'
+          : '. Fixed in ${_plain(match.fixed_in)}.')
+}
+
+def _details(context, problems) {
+  var text = ''
+
+  for position, each in problems {
+    var package = each.package
+    var part = '* **${_plain(package.name)} ${_plain(package.version)}** in ${_plain(package.path)}\n' +
+        ''.join(each.matches.map(@(match) => '${_line_for(context, match)}\n'))
+
+    if position == _MOST or text.length() + part.length() > _LONGEST {
+      return '${text}* And ${problems.length() - position} more'
+    }
+
+    text += part
+  }
+
+  return text
+}
+
+def _result(context, changes) {
+  var problems = problems_in(context, changes)
+  var added = changes.filter(@(each) => each.is_added).length()
+  var count = problems.length()
+
+  if count > 0 {
+    return {
+      conclusion: 'failure',
+      output: {
+        title: count == 1
+            ? '1 new package has a known problem'
+            : '${count} new packages have known problems',
+        summary: 'Use a version with a fix, or another package.',
+        details: _details(context, problems),
+      },
+    }
+  }
+
+  var unknown = _unknown(context, changes)
+
+  if !unknown.is_empty() {
+    var names = ', '.join(unknown.map(@(name) => ecosystems.ALL[name].title))
+
+    return {
+      conclusion: 'neutral',
+      output: {
+        title: 'No known problems for ${names} available',
+        summary: advisory_sync.is_on(context.config)
+            ? 'Gitango downloads them after the first file with these packages is in the default branch.'
+            : 'An administrator of this server has turned the download off.',
+      },
+    }
+  }
+
+  return {
+    conclusion: 'success',
+    output: {
+      title: 'No known problems',
+      summary: changes.is_empty()
+          ? 'The packages are the same as before.'
+          : added == 0
+          ? 'This change only removes packages.'
+          : added == 1
+          ? 'The new package has no known problems.'
+          : 'None of the ${added} new packages has a known problem.',
+    },
+  }
+}
+
+# What a job compares, or `nil` if it isn't needed anymore.
+def _subject(context, payload) {
+  if payload.contains('pull') {
+    var pull = pulls.by_issue(context, payload.pull)
+
+    return pull == nil or !pull.is_open()
+        ? nil
+        : {
+            repository: pull.issue.repository,
+            branch: pull.base_branch,
+            before: pull.start_commit,
+            after: pull.head_commit,
+          }
+  }
+
+  var repository = context.db.model(Repository).include('owner').find_by({
+    id: payload.repository,
+    deleted_at: nil,
+  })
+  var is_waiting = context.db.count('merge_queue', {
+        repository_id: payload.repository,
+        commit_id: payload.after,
+      }) >
+      0
+
+  return repository == nil or !is_waiting
+      ? nil
+      : {
+          repository,
+          branch: payload.branch,
+          before: payload.before,
+          after: payload.after,
+        }
+}
+
+/**
+ * The job that compares the packages of a pull request with the ones it started from.
+ *
+ * @param JobContext context
+ * @param dict payload: `pull`, the ID of its issue. For the merge queue, the `repository`, its
+ *    `branch`, and the commits `before` and `after`
+ */
+def run(context, payload: dict) {
+  var subject = _subject(context, payload)
+
+  if subject == nil {
+    return
+  }
+
+  var repository = subject.repository
+  var is_required = _is_required(context, repository, subject.branch)
+  var result = nil
+
+  if security_settings.of(context, repository).finds_packages {
+    var changes = dependencies.changes(
+      store.path_of(context.config, repository.id),
+      subject.before,
+      subject.after,
+    )
+
+    if is_required or !changes.is_empty() {
+      result = _result(context, changes)
+    }
+  } else if is_required {
+    result = {
+      conclusion: 'action_required',
+      output: {
+        title: 'Turned off in this repository',
+        summary:
+            'The rules of the branch require this check. Turn on **Look for vulnerable ' +
+            'packages** under [Security](${context.config.url("/${repository.path()}/settings/security")}) ' +
+            'in the settings.',
+      },
+    }
+  }
+
+  if result != nil {
+    result.extend({ name: NAME, state: 'completed' })
+    check_runs.report(context, repository, subject.after, result)
+  }
+}

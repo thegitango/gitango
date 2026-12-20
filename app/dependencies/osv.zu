@@ -1,0 +1,259 @@
+/**
+ * @module app.dependencies.osv
+ *
+ * Reads advisories in the format of the OSV database.
+ */
+
+import ..dates
+import ..security.cvss
+import .ecosystems
+import .versions
+
+var _LONGEST_CODE = 100
+var _LONGEST_CVE = 30
+var _LONGEST_SUMMARY = 500
+var _LONGEST_DETAILS = 60000
+var _LONGEST_NAME = 255
+var _MOST_LINKS = 50
+var _MOST_VERSIONS = 2000
+
+# Packages that are harmful on purpose.
+var _MALWARE = 'MAL-'
+
+# How severe something is, with the names that the databases use.
+var _SEVERITIES = {
+  LOW: 'low',
+  MODERATE: 'moderate',
+  MEDIUM: 'moderate',
+  HIGH: 'high',
+  CRITICAL: 'critical',
+}
+
+# The ecosystems by the name in OSV.
+var _NAMES = {}
+
+for name, about in ecosystems.ALL {
+  if about.osv != nil {
+    _NAMES[about.osv] = name
+  }
+}
+
+def _dict(value, name) {
+  var found = is_dict(value) ? value.get(name, nil) : nil
+
+  return is_dict(found) ? found : {}
+}
+
+def _list(value, name) {
+  var found = is_dict(value) ? value.get(name, nil) : nil
+
+  return is_list(found) ? found : []
+}
+
+def _text(value, name) {
+  var found = is_dict(value) ? value.get(name, nil) : nil
+
+  return is_string(found) and !found.trim().is_empty() ? found.trim() : nil
+}
+
+# The ranges in a list of events, which are in the order of the versions.
+def _ranges_from(events, last) {
+  var found = []
+  var open = nil
+
+  for event in events {
+    var start = _text(event, 'introduced')
+    var fixed = _text(event, 'fixed')
+    var upto = _text(event, 'last_affected')
+
+    if start != nil {
+      if open != nil {
+        found.append(open)
+      }
+
+      open = start == '0' ? {} : { from: start }
+    } else if open != nil and (fixed != nil or upto != nil) {
+      open[fixed == nil ? 'upto' : 'before'] = fixed == nil ? upto : fixed
+      found.append(open)
+      open = nil
+    }
+  }
+
+  if open != nil {
+    # GitHub writes down the last version it knows of if there's no fix.
+    var known = last == nil ? false : last.match('/^(<=?)\\s*([^\\s,]+)\\z/')
+
+    if known {
+      open[known[1] == '<' ? 'before' : 'upto'] = known[2]
+    }
+
+    found.append(open)
+  }
+
+  return found
+}
+
+# A package and its versions, or `nil` if Gitango doesn't know the ecosystem.
+def _package_from(affected) {
+  var place = _dict(affected, 'package')
+  var name = _text(place, 'name')
+
+  # Some have an address after the name, such as `Maven:https://repo.example.com`.
+  var ecosystem = _NAMES.get('${place.get("ecosystem", "")}'.split(':')[0], nil)
+  var more = _dict(affected, 'database_specific')
+
+  # Notes about packages that nobody maintains, and similar ones.
+  if ecosystem == nil or
+      name == nil or
+      name.length() > _LONGEST_NAME or
+      more.get('informational', nil) != nil {
+    return nil
+  }
+
+  var ranges = []
+
+  for range in _list(affected, 'ranges') {
+    # The others have the commits of a Git repository.
+    if ['SEMVER', 'ECOSYSTEM'].contains(_text(range, 'type')) {
+      ranges.extend(
+        _ranges_from(
+          _list(range, 'events'),
+          _text(more, 'last_known_affected_version_range'),
+        ),
+      )
+    }
+  }
+
+  # Most databases also list each version in the ranges.
+  var others = _list(affected, 'versions')
+      .filter(@(version) => is_string(version))
+      .take(_MOST_VERSIONS)
+      .filter(
+        @(version) => !versions.is_affected(ecosystem, version, ranges, []),
+      )
+
+  return ranges.is_empty() and others.is_empty()
+      ? nil
+      : {
+          ecosystem,
+          name: ecosystems.name_of(ecosystem, name),
+          ranges,
+          versions: others,
+        }
+}
+
+# The vector to show, and what it means. Version 4 of CVSS can't be calculated, but most databases
+# say how severe the problem is.
+def _severity_of(record, is_malware) {
+  var vectors = {}
+
+  for entry in _list(record, 'severity') {
+    var vector = _text(entry, 'score')
+
+    if vector != nil and vector.length() <= 255 {
+      vectors['${entry.get("type", "")}'] = vector
+    }
+  }
+
+  var score = nil
+
+  for type in ['CVSS_V3', 'CVSS_V2'] {
+    if score == nil and vectors.contains(type) {
+      score = cvss.score(vectors[type])
+    }
+  }
+
+  var severity = _SEVERITIES.get(
+    '${_dict(record, "database_specific").get("severity", "")}'.upper(),
+    nil,
+  )
+
+  if severity == nil {
+    severity = is_malware
+        ? 'critical'
+        : score == nil
+        ? nil
+        : cvss.severity(score)
+  }
+
+  return {
+    severity,
+    score: score == nil ? nil : (score * 10).round(),
+    cvss: vectors.get(
+      'CVSS_V4',
+      vectors.get('CVSS_V3', vectors.get('CVSS_V2', nil)),
+    ),
+  }
+}
+
+/**
+ * Reads an advisory.
+ *
+ * @param any record: the decoded JSON
+ * @returns ?dict: the columns of the `advisory`, and `packages`, the rows of its packages without
+ *    `advisory_id`. `nil` if it isn't about packages that Gitango knows
+ */
+def read(record) {
+  var code = _text(record, 'id')
+
+  if code == nil or code.length() > _LONGEST_CODE {
+    return nil
+  }
+
+  var packages = _list(
+    record,
+    'affected',
+  ).map(_package_from).filter(@(each) => each != nil)
+
+  if packages.is_empty() {
+    return nil
+  }
+
+  var is_malware = code.starts_with(_MALWARE)
+  var details = _text(record, 'details')
+  var summary = _text(record, 'summary')
+
+  if summary == nil {
+    summary = details == nil
+        ? code
+        : details.replace('/^#+\\s*\\w+\\s*\\n/', '').trim().split('\n')[0]
+  }
+
+  var aliases = _list(record, 'aliases').filter(@(each) => is_string(each))
+  var cve = ([code] + aliases).find(@(each) => each.starts_with('CVE-'))
+  var weaknesses = _list(
+    _dict(record, 'database_specific'),
+    'cwe_ids',
+  ).filter(@(each) => is_string(each) and each.match('/^CWE-\\d+\\z/'))
+  var found = {
+    code,
+    aliases,
+    cve: cve == nil ? nil : cve[0, cve.length().min(_LONGEST_CVE)],
+    summary: summary.length() > _LONGEST_SUMMARY
+        ? summary[0, _LONGEST_SUMMARY - 1] + '…'
+        : summary,
+
+    # For these, it's only the output of programs.
+    details: is_malware or details == nil
+        ? nil
+        : details[0, details.length().min(_LONGEST_DETAILS)],
+    weaknesses,
+    links: _list(record, 'references')
+        .map(@(each) => _text(each, 'url'))
+        .filter(@(each) => each != nil and each.match('/^https?:\\/\\//'))
+        .unique()
+        .take(_MOST_LINKS),
+    is_malware,
+    published_at: dates.moment('${record.get("published", "")}'),
+    changed_at: dates.moment('${record.get("modified", "")}'),
+    withdrawn_at: dates.moment('${record.get("withdrawn", "")}'),
+  }
+
+  if found.changed_at == nil {
+    return nil
+  }
+
+  found.extend(_severity_of(record, is_malware))
+
+  return { advisory: found, packages }
+}

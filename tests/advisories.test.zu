@@ -1,0 +1,452 @@
+import json
+import test { * }
+
+import ..app.db
+import ..app.dependencies.osv
+import ..app.domain.advisories
+import ..app.domain.advisory_sync
+import ..app.errors { NotFound }
+import ..app.models { Advisory, AdvisorySource }
+import ..app.security.cvss
+import ._support.actions { Workbench }
+import ._support.advisories { advisory, publish }
+import ._support.databases { empty, label, servers }
+
+describe('CVSS', @{
+  it('calculates the scores of the specification', @{
+    for vector, score in {
+      'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H': 9.8,
+      'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H': 10,
+      'CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N': 6.1,
+      'CVSS:3.0/AV:L/AC:H/PR:L/UI:N/S:U/C:H/I:N/A:N': 4.7,
+      'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N': 0,
+      'AV:N/AC:L/Au:N/C:P/I:P/A:P': 7.5,
+      'AV:N/AC:M/Au:N/C:N/I:P/A:N': 4.3,
+    } {
+      expect([vector, cvss.score(vector)]).to_equal([vector, score])
+    }
+  })
+
+  it('has no score for what it does not know', @{
+    expect(cvss.score('CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H')).to_be_nil()
+    expect(cvss.score('CVSS:3.1/AV:N/AC:L')).to_be_nil()
+    expect(cvss.score('nothing')).to_be_nil()
+    expect([0, 3.9, 4, 7, 9].map(cvss.severity))
+        .to_equal([nil, 'low', 'moderate', 'high', 'critical'])
+  })
+})
+
+describe('Advisories in the format of OSV', @{
+  it('are read with their names, links and ranges', @{
+    var found = osv.read({
+      id: 'GHSA-aaaa-bbbb-cccc',
+      modified: '2026-02-03T04:05:06.123Z',
+      published: '2026-02-01T00:00:00Z',
+      aliases: ['CVE-2026-1234', 'PYSEC-2026-1'],
+      summary: 'Runs any code',
+      details: 'Long text',
+      severity: [
+        {
+          type: 'CVSS_V3',
+          score: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H',
+        },
+      ],
+      references: [
+        { type: 'WEB', url: 'https://example.com/a' },
+        { type: 'WEB', url: 'https://example.com/a' },
+        { type: 'WEB', url: 'javascript:alert(1)' },
+      ],
+      affected: [
+        {
+          package: { ecosystem: 'PyPI', name: 'Acme_Tools' },
+          ranges: [
+            {
+              type: 'GIT',
+              events: [
+                { introduced: '0' },
+              ],
+            },
+            {
+              type: 'ECOSYSTEM',
+              events: [
+                { introduced: '0' },
+                { fixed: '1.2' },
+                { introduced: '2.0' },
+                { last_affected: '2.3' },
+                { introduced: '3.0' },
+              ],
+            },
+          ],
+          versions: ['1.0', '1.1', '9.9'],
+        },
+        {
+          package: { ecosystem: 'Debian:12', name: 'acme' },
+        },
+      ],
+      database_specific: {
+        cwe_ids: ['CWE-94', 'x'],
+      },
+    })
+
+    expect(found.advisory.cve).to_be('CVE-2026-1234')
+    expect(found.advisory.severity).to_be('critical')
+    expect(found.advisory.score).to_be(98)
+    expect(found.advisory.links).to_equal(['https://example.com/a'])
+    expect(found.advisory.weaknesses).to_equal(['CWE-94'])
+    expect(found.packages).to_equal([
+      {
+        ecosystem: 'pypi',
+        name: 'acme-tools',
+        ranges: [
+          { before: '1.2' },
+          { from: '2.0', upto: '2.3' },
+          { from: '3.0' },
+        ],
+
+        # The others are in the ranges.
+        versions: [],
+      },
+    ])
+  })
+
+  it('can be incomplete', @{
+    expect(osv.read(nil)).to_be_nil()
+    expect(osv.read({ id: 'X-1' })).to_be_nil()
+    expect(
+      osv.read(
+        advisory('X-1', 'Debian', 'acme', [
+          { introduced: '0' },
+        ]),
+      ),
+    ).to_be_nil()
+
+    var found = osv.read(
+      advisory(
+        'PYSEC-1',
+        'PyPI',
+        'acme',
+        [
+          { introduced: '0' },
+        ],
+        {
+          summary: nil,
+          details: '### Impact\nAnyone can read it.\n\nMore',
+          database_specific: nil,
+          affected: [
+            {
+              package: { ecosystem: 'PyPI', name: 'acme' },
+              versions: ['1.0'],
+            },
+          ],
+        },
+      ),
+    )
+
+    expect(found.advisory.summary).to_be('Anyone can read it.')
+    expect(found.advisory.severity).to_be_nil()
+    expect(found.packages[0].versions).to_equal(['1.0'])
+  })
+
+  it('use the last known version without a fix', @{
+    var found = osv.read(
+      advisory('GHSA-1', 'npm', 'acme', [], {
+        affected: [
+          {
+            package: { ecosystem: 'npm', name: 'acme' },
+            ranges: [
+              {
+                type: 'SEMVER',
+                events: [
+                  { introduced: '1.0.0' },
+                ],
+              },
+            ],
+            database_specific: {
+              last_known_affected_version_range: '<= 1.4.0',
+            },
+          },
+        ],
+      }),
+    )
+
+    expect(found.packages[0].ranges)
+        .to_equal([
+          { from: '1.0.0', upto: '1.4.0' },
+        ])
+  })
+
+  it('mark harmful packages', @{
+    var found = osv.read(
+      advisory(
+        'MAL-2026-1',
+        'npm',
+        'evil',
+        [
+          { introduced: '0' },
+        ],
+        { database_specific: nil },
+      ),
+    )
+
+    expect(found.advisory.is_malware).to_be_true()
+    expect(found.advisory.severity).to_be('critical')
+    expect(found.advisory.details).to_be_nil()
+  })
+})
+
+for each in servers() {
+  var server = each
+
+  describe('Downloads of advisories on ${label(server)}', @{
+    var bench = nil
+    var conn = nil
+
+    before_all(@{
+      bench = Workbench(server, true)
+      conn = bench.conn
+      bench.settings.values['advisories.url'] = bench.receiver.url
+    })
+
+    after_all(@{
+      bench.close()
+    })
+
+    before_each(@{
+      empty(conn, ['advisories', 'advisory_sources', 'dependency_files'])
+      bench.reset()
+      bench.receiver.clear()
+    })
+
+    def offer(records) {
+      publish(bench.receiver, bench.database.folder(), 'npm', records)
+    }
+
+    # The paths that were downloaded.
+    def asked() {
+      return bench.receiver
+          .received()
+          .map(@(each) => each.path)
+          .filter(@(path) => !path.starts_with('/api'))
+    }
+
+    def keys() {
+      return conn.model(Advisory).order('code').pluck('code')
+    }
+
+    var package = json.encode({
+      lockfileVersion: 3,
+      packages: {
+        '': {
+          dependencies: { left: '^1.0.0' },
+        },
+        'node_modules/left': { version: '1.0.0' },
+      },
+    })
+
+    it('start with the first package of an ecosystem', @{
+      offer([
+        advisory('GHSA-1', 'npm', 'left', [
+          { introduced: '0' },
+        ]),
+        advisory('GHSA-2', 'npm', 'other', [
+          { introduced: '0' },
+        ]),
+      ])
+      bench.commit('ada', 'main', { 'README.md': 'Hi' })
+      expect(asked()).to_be_empty()
+      bench.commit('ada', 'main', { 'package-lock.json': package })
+      expect(asked()).to_equal(['/npm/all.zip'])
+      expect(keys()).to_equal(['GHSA-1', 'GHSA-2'])
+
+      # It isn't time yet.
+      bench.run_job('advisories.sync')
+      expect(asked()).to_have_length(1)
+    })
+
+    it('only get what has changed after that', @{
+      offer([
+        advisory('GHSA-1', 'npm', 'left', [
+          { introduced: '0' },
+        ]),
+      ])
+      bench.commit('ada', 'main', { 'package-lock.json': package })
+      bench.receiver.clear()
+      offer([
+        advisory(
+          'GHSA-1',
+          'npm',
+          'left',
+          [
+            { introduced: '2.0.0' },
+          ],
+          { modified: '2026-03-01T00:00:00Z', summary: 'New text' },
+        ),
+        advisory(
+          'GHSA-3',
+          'npm',
+          'more',
+          [
+            { introduced: '0' },
+          ],
+          { modified: '2026-02-01T00:00:00Z' },
+        ),
+        advisory(
+          'GHSA-0',
+          'npm',
+          'old',
+          [
+            { introduced: '0' },
+          ],
+          { modified: '2025-01-01T00:00:00Z' },
+        ),
+      ])
+      advisory_sync.sync_later(conn, true)
+      bench.work()
+      expect(asked()).to_equal([
+        '/npm/modified_id.csv',
+        '/npm/GHSA-1.json',
+        '/npm/GHSA-3.json',
+      ])
+      expect(keys()).to_equal(['GHSA-1', 'GHSA-3'])
+
+      var changed = advisories.find(bench.by.ada, 'GHSA-1')
+
+      expect(changed.summary).to_be('New text')
+      expect(advisories.packages_of(bench.by.ada, changed)[0].ranges)
+          .to_equal([
+            { from: '2.0.0' },
+          ])
+    })
+
+    it('read everything again after a month', @{
+      offer([
+        advisory('GHSA-1', 'npm', 'left', [
+          { introduced: '0' },
+        ]),
+        advisory('GHSA-2', 'npm', 'other', [
+          { introduced: '0' },
+        ]),
+      ])
+      bench.commit('ada', 'main', { 'package-lock.json': package })
+
+      var long_ago = db.now_ms() - 40 * 86400000
+
+      conn.update('advisory_sources', {
+        all_read_at: long_ago,
+        read_at: long_ago,
+      }, nil)
+      offer([
+        advisory('GHSA-2', 'npm', 'other', [
+          { introduced: '0' },
+        ]),
+      ])
+      bench.run_job('advisories.sync')
+      expect(keys()).to_equal(['GHSA-2'])
+    })
+
+    it('read everything again from a copy without a list of changes', @{
+      offer([
+        advisory('GHSA-1', 'npm', 'left', [
+          { introduced: '0' },
+        ]),
+      ])
+      bench.commit('ada', 'main', { 'package-lock.json': package })
+      offer([
+        advisory('GHSA-2', 'npm', 'other', [
+          { introduced: '0' },
+        ]),
+      ])
+      bench.receiver.offer('/npm/modified_id.csv', 'Not here', 404)
+      advisory_sync.sync_later(conn, true)
+      bench.work()
+      expect(keys()).to_equal(['GHSA-2'])
+      expect(conn.model(AdvisorySource).first().problem).to_be_nil()
+    })
+
+    it('say why they failed, and wait before the next attempt', @{
+      bench.receiver.offer('/npm/all.zip', 'Not here', 404)
+      bench.commit('ada', 'main', { 'package-lock.json': package })
+
+      var source = conn.model(AdvisorySource).first()
+
+      expect(source.problem).to_contain('404')
+      expect(source.read_at).to_be_nil()
+      bench.run_job('advisories.sync')
+      expect(asked()).to_have_length(1)
+
+      offer([
+        advisory('GHSA-1', 'npm', 'left', [
+          { introduced: '0' },
+        ]),
+      ])
+      advisory_sync.sync_later(conn, true)
+      bench.work()
+      expect(conn.model(AdvisorySource).first().problem).to_be_nil()
+      expect(keys()).to_equal(['GHSA-1'])
+    })
+
+    it('can be searched', @{
+      advisories.save(
+        conn,
+        [
+          advisory(
+            'GHSA-1',
+            'npm',
+            'left',
+            [
+              { introduced: '0' },
+            ],
+            {
+              aliases: ['CVE-2026-1'],
+            },
+          ),
+          advisory(
+            'GHSA-2',
+            'npm',
+            'right',
+            [
+              { introduced: '0' },
+            ],
+            {
+              database_specific: { severity: 'LOW' },
+              published: '2026-01-05T00:00:00Z',
+            },
+          ),
+          advisory('MAL-1', 'npm', 'evil', [
+            { introduced: '0' },
+          ]),
+          advisory(
+            'GHSA-3',
+            'npm',
+            'left',
+            [
+              { introduced: '0' },
+            ],
+            { withdrawn: '2026-01-06T00:00:00Z' },
+          ),
+        ].map(osv.read),
+      )
+
+      var found = @(given) => advisories
+          .listed(bench.by.ben, given)
+          .records
+          .map(@(each) => each.code)
+
+      expect(found({})).to_equal(['GHSA-2', 'MAL-1', 'GHSA-1'])
+      expect(found({ is_malware: false })).to_equal(['GHSA-2', 'GHSA-1'])
+      expect(found({ word: 'LEFT' })).to_equal(['GHSA-1'])
+      expect(found({ word: 'cve-2026-1' })).to_equal(['GHSA-1'])
+      expect(found({ word: 'problem in r' })).to_equal(['GHSA-2'])
+      expect(
+        found({
+          severity: ['low'],
+        }),
+      ).to_equal(['GHSA-2'])
+      expect(found({ ecosystem: 'npm', name: 'evil' })).to_equal(['MAL-1'])
+      expect(found({ ecosystem: 'pypi' })).to_be_empty()
+      expect(found({ is_withdrawn: true })).to_equal(['GHSA-3'])
+      expect(advisories.find(bench.by.ben, 'CVE-2026-1').code).to_be('GHSA-1')
+      expect(@() => advisories.find(bench.by.ben, 'CVE-1')).to_raise(NotFound)
+    })
+  })
+}

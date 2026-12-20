@@ -11,6 +11,7 @@ needs write access.
 | Commits | Commits of the last 12 months by week and by day, and the time of day |
 | Changed lines | Lines that were added and deleted |
 | Forks | The forks that you can see |
+| Dependencies | The [packages](dependencies.md#list-all-packages) that the repository uses |
 | Traffic | Visits, clones, popular pages and the sites that people came from |
 | Activity | Pushes, issues, pull requests and everything else that [people did](activity.md) |
 
