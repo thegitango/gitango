@@ -1,0 +1,193 @@
+/**
+ * @module app.runner.built_in.scans
+ *
+ * `gitango/upload-scan`, which sends the results of a code scanner to the server. It's also used for
+ * `github/codeql-action/upload-sarif`.
+ */
+
+import base64
+import compress.gzip
+import json
+import os
+import tango.app.artifacts
+import tango.app.service { Service }
+
+import .. ..errors { Invalid }
+import .. ..version { VERSION }
+
+# How often this asks whether the results were read, and how long it waits, in seconds.
+var _ASK_EVERY = 1
+var _LONGEST = 120
+
+/**
+ * @param Task task
+ */
+def upload(task) {
+  _upload(task, {
+    path: task.needed('path'),
+    folder: task.workspace,
+    category: task.input('category'),
+    waits: task.flag('wait'),
+  })
+}
+
+/**
+ * The same with the inputs that GitHub's action has.
+ *
+ * @param Task task
+ */
+def upload_sarif(task) {
+  var folder = task.input('checkout_path')
+
+  _upload(task, {
+    path: task.needed('sarif_file'),
+    folder: folder.is_empty() ? task.workspace : task.full(folder),
+    category: task.input('category'),
+    waits: task.flag('wait-for-processing'),
+  })
+}
+
+# Reads a file where the job runs.
+def _read(task, path) {
+  if !task.place.is_container {
+    return file(path, 'rb').read()
+  }
+
+  var found = bytes(0)
+  var code = task.follow(task.start(['cat', path]), @(data, is_error) {
+    if !is_error {
+      found.extend(data)
+    }
+  })
+
+  if code != 0 {
+    raise Invalid("${path} can't be read.")
+  }
+
+  return found
+}
+
+# The results of all files together. Two files of the same tool would replace each other otherwise.
+def _combined(task, path) {
+  var found = artifacts.find_files(task, [path], true)
+  var names = found.names.length() == 1
+      ? found.names
+      : found.names.filter(@(name) => name.ends_with('.sarif')).sort()
+  var all = nil
+
+  if names.is_empty() {
+    raise Invalid('There are no files with results in ${path}.')
+  }
+
+  for name in names {
+    var document = nil
+
+    catch {
+      document = json.decode(
+        _read(task, os.join_paths(found.root, name)).to_string(),
+      )
+    } as problem
+
+    if problem != nil or
+        !is_dict(document) or
+        !is_list(document.get('runs', nil)) {
+      raise Invalid('${name} is not a SARIF file.')
+    }
+
+    task.say('Found ${name}')
+
+    if all == nil {
+      all = document
+    } else {
+      all.runs.extend(document.runs)
+    }
+  }
+
+  return all
+}
+
+# The commit in the folder, and the ref that it belongs to. A pull request can be scanned as a test
+# merge or as it is.
+def _place_of(task, folder) {
+  var tango = task.tango
+  var ref = task.input('ref')
+  var commit = task.input('sha')
+
+  if commit.is_empty() and task.has('git') {
+    var found = task.run(
+      ['git', '-c', 'safe.directory=*', '-C', folder, 'rev-parse', 'HEAD'],
+      { is_quiet: true },
+    )
+
+    commit = found.code == 0 ? found.output : ''
+  }
+
+  if commit.is_empty() {
+    commit = tango.sha
+  }
+
+  if ref.is_empty() {
+    ref = commit == tango.sha
+        ? tango.ref
+        : tango.ref.replace('/^(refs\\/pull\\/\\d+)\\/merge$/', '$1/head')
+  }
+
+  return { commit, ref }
+}
+
+# Waits until the server has read the results.
+def _wait(task, api, path) {
+  var give_up_at = time() + _LONGEST
+
+  while time() < give_up_at {
+    var found = task.again(@() => api.call('GET', path, nil))
+
+    if found.processing_status == 'complete' {
+      task.say('The server has read the results.')
+
+      return
+    }
+
+    if found.processing_status == 'failed' {
+      raise Invalid(
+        "The server couldn't read the results. ${' '.join(found.errors)}",
+      )
+    }
+
+    os.sleep(_ASK_EVERY)
+  }
+
+  task.warn("The server hasn't read the results yet. It does that later.")
+}
+
+def _upload(task, given) {
+  var home = '/repos/${task.tango.repository}/code-scanning/sarifs'
+  var place = _place_of(task, given.folder)
+  var document = _combined(task, given.path)
+  var api = Service(
+    task.service.url,
+    '/api/v3',
+    task.needed('token'),
+    'Gitango-Runner/${VERSION}',
+  )
+  var sent = {
+    commit_sha: place.commit,
+    ref: place.ref,
+    sarif: base64.encode(gzip.compress(json.encode(document))),
+    checkout_uri: 'file://${given.folder}',
+  }
+
+  if !given.category.is_empty() {
+    sent['category'] = given.category
+  }
+
+  task.say('Sending the results for ${place.ref} (${place.commit})')
+
+  var made = task.again(@() => api.call('POST', home, sent))
+
+  task.set_output('sarif-id', made.id)
+
+  if given.waits {
+    _wait(task, api, '${home}/${made.id}')
+  }
+}

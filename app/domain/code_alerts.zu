@@ -1,0 +1,823 @@
+/**
+ * @module app.domain.code_alerts
+ *
+ * Alerts about problems that scanners found in the code of a repository.
+ *
+ * Each problem has one alert, also if it's in several branches. Whether it's open or fixed depends on
+ * the default branch. One that was never there is open as long as any branch has it. People with
+ * write access can see alerts and dismiss them.
+ */
+
+import hash
+import json
+
+import ..db
+import ..errors { Conflict, Invalid, NotFound }
+import ..models { CodeAlert, CodeAlertPlace, CodeRule, CodeSource }
+import ..security.sarif
+import .access
+import .audit
+
+/**
+ * Why an alert is dismissed.
+ *
+ * @type dict
+ */
+var REASONS = {
+  false_positive: "It isn't a problem",
+  used_in_tests: 'The code is only used in tests',
+  wont_fix: "It won't be fixed",
+}
+
+/**
+ * The states of an alert.
+ *
+ * @type dict
+ */
+var STATES = { open: 'Open', fixed: 'Fixed', dismissed: 'Dismissed' }
+
+/**
+ * The names of the levels, from 0 to 4.
+ *
+ * @type list
+ */
+var LEVELS = ['Information', 'Low', 'Moderate', 'High', 'Critical']
+
+# What these events are called.
+var _EVENT = 'code_scanning_alert'
+
+# How many rows are looked up at once.
+var _AT_ONCE = 200
+
+var _LONGEST_NOTE = 1000
+
+# Calls a function with parts of a list.
+def _in_parts(list, handle) {
+  while !list.is_empty() {
+    handle(list.take(_AT_ONCE))
+    list = list[_AT_ONCE.min(list.length()),]
+  }
+}
+
+/**
+ * The full name of the default branch.
+ *
+ * @param Repository repository
+ * @returns string
+ */
+def home_of(repository) {
+  return 'refs/heads/${repository.default_branch}'
+}
+
+def _values_of(rule) {
+  return {
+    name: rule.name,
+    summary: rule.summary,
+    details: rule.details,
+    help: rule.help,
+    help_url: rule.help_url,
+    severity: rule.severity,
+    score: rule.score,
+    tags: rule.tags,
+  }
+}
+
+# Saves what the rules say now. Returns the ID of each by its name in the tool.
+def _save_rules(conn, repository, tool, rules) {
+  var hashes = {}
+  var known = {}
+  var ids = {}
+
+  for key in rules.keys() {
+    hashes[key] = hash.sha256('${tool}\x00${key}')
+  }
+
+  var look_up = @(wanted) {
+    _in_parts(wanted, @(part) {
+      for rule in conn.model(CodeRule).where({
+        repository_id: repository.id,
+        rule_hash: part,
+      }).all() {
+        known[rule.rule_hash] = rule
+      }
+    })
+  }
+
+  look_up(hashes.values())
+
+  var missing = []
+
+  for key, rule in rules {
+    var values = _values_of(rule)
+    var old = known.get(hashes[key], nil)
+
+    if old == nil {
+      values.extend({
+        repository_id: repository.id,
+        tool,
+        code: key,
+        rule_hash: hashes[key],
+        tags: json.encode(rule.tags),
+      })
+      missing.append(values)
+    } else if values.keys().some(
+      @(name) => getprop(old, name) != values[name],
+    ) {
+      db.change(conn, old, values)
+    }
+  }
+
+  conn.insert_many('code_rules', missing)
+  look_up(missing.map(@(row) => row.rule_hash))
+
+  for key in rules.keys() {
+    ids[key] = known[hashes[key]].id
+  }
+
+  return ids
+}
+
+# The alerts with these prints.
+def _with_prints(conn, repository, prints) {
+  var found = {}
+
+  _in_parts(prints, @(part) {
+    for alert in conn.model(CodeAlert).where({
+      repository_id: repository.id,
+      print: part,
+    }).all() {
+      found[alert.print] = alert
+    }
+  })
+
+  return found
+}
+
+/**
+ * Saves the results of the latest scan of a tool and a branch. Call this in a `db.write()` that has
+ * locked the repository.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param CodeSource source
+ * @param CodeScan scan
+ * @param dict run: from `app.security.sarif`, where `print` is a hash that's different for each
+ *    result
+ */
+def save(context, repository, source, scan, run) {
+  import .notices
+
+  var conn = context.db
+  var now = db.now_ms()
+  var is_home = source.ref == home_of(repository)
+  var rules = _save_rules(conn, repository, run.tool, run.rules)
+  var known = _with_prints(
+    conn,
+    repository,
+    run.results.map(@(each) => each.print),
+  )
+  var last = conn
+      .model(CodeAlert)
+      .where({ repository_id: repository.id })
+      .max('number')
+  var number = last == nil ? 0 : db.number_of(last)
+  var missing = []
+  var arrived = []
+
+  for each in run.results {
+    var alert = known.get(each.print, nil)
+    var values = {
+      severity: each.severity,
+      level: sarif.level_of(each.severity, run.rules[each.rule].score),
+      path: each.path,
+      line: each.line,
+      message: each.message,
+    }
+
+    if alert == nil {
+      number++
+      values.extend({
+        repository_id: repository.id,
+        number,
+        rule_id: rules[each.rule],
+        tool: run.tool,
+        print: each.print,
+        is_in_default: is_home,
+        created_at: now,
+        updated_at: now,
+      })
+      missing.append(values)
+    } else if is_home or !alert.is_in_default {
+      if is_home {
+        values['is_in_default'] = true
+
+        if !alert.is_in_default and alert.state != 'dismissed' {
+          arrived.append(alert)
+        }
+      }
+
+      if values.keys().some(@(name) => getprop(alert, name) != values[name]) {
+        values['updated_at'] = now
+        db.change(conn, alert, values)
+      }
+    }
+  }
+
+  conn.insert_many('code_alerts', missing)
+
+  var added = _with_prints(conn, repository, missing.map(@(row) => row.print))
+
+  known.extend(added)
+
+  var moved = _save_places(conn, source, scan, run.results, known, now)
+
+  _announce(context, repository, source.ref, scan.commit_id, {
+    created: added.values(),
+    appeared_in_branch: moved.fresh.filter(
+      @(alert) => !added.contains(alert.print),
+    ),
+  })
+  settle(
+    context,
+    repository,
+    moved.gone + known.values().map(@(alert) => alert.id),
+    { ref: source.ref, commit_id: scan.commit_id },
+  )
+
+  if is_home {
+    notices.code_later(context, repository, added.values() + arrived)
+  }
+}
+
+# Saves where the results are. Returns the `fresh` alerts, which this branch didn't have before, and
+# the IDs of the ones that are `gone`.
+def _save_places(conn, source, scan, results, alerts, now) {
+  var known = {}
+  var wanted = {}
+
+  for place in conn.model(CodeAlertPlace).where({
+    source_id: source.id,
+  }).all() {
+    known[place.alert_id] = place
+  }
+
+  for each in results {
+    wanted[alerts[each.print].id] = true
+  }
+
+  var gone = known.values().filter(
+    @(place) => place.is_open and !wanted.contains(place.alert_id),
+  )
+
+  _in_parts(gone.map(@(place) => place.id), @(part) {
+    conn.model(CodeAlertPlace).where({ id: part }).update({
+      is_open: false,
+      fixed_at: now,
+    })
+  })
+  conn
+      .model(CodeAlertPlace)
+      .where({ source_id: source.id, is_open: true })
+      .update({ commit_id: scan.commit_id })
+
+  var missing = []
+  var fresh = []
+
+  for each in results {
+    var alert = alerts[each.print]
+    var place = known.get(alert.id, nil)
+    var values = {
+      path: each.path,
+      line: each.line,
+      last_line: each.last_line,
+      from_column: each.column,
+      to_column: each.last_column,
+      message: each.message,
+      is_open: true,
+    }
+
+    if place == nil {
+      values.extend({
+        alert_id: alert.id,
+        source_id: source.id,
+        commit_id: scan.commit_id,
+        created_at: now,
+      })
+      missing.append(values)
+      fresh.append(alert)
+    } else if values.keys().some(
+      @(name) => getprop(place, name) != values[name],
+    ) {
+      values.extend({ commit_id: scan.commit_id, fixed_at: nil })
+      db.change(conn, place, values)
+    }
+  }
+
+  conn.insert_many('code_alert_places', missing)
+
+  return { fresh, gone: gone.map(@(place) => place.alert_id) }
+}
+
+# Tells webhooks about alerts. A first scan can have thousands, so this only does something if
+# somebody waits for it.
+def _announce(context, repository, ref, commit_id, groups) {
+  import .events
+
+  if !groups.values().every(@(alerts) => alerts.is_empty()) and
+      events.is_awaited(context, _EVENT, repository) {
+    for action, alerts in groups {
+      for alert in alerts {
+        events.announce(context, _EVENT, action, repository, {
+          alert: alert.id,
+          ref,
+          commit: commit_id,
+        })
+      }
+    }
+  }
+}
+
+/**
+ * Opens alerts that are in the code again, and marks the ones as fixed that aren't anymore. Call
+ * this in a `db.write()` that has locked the repository.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param list ids
+ * @param ?dict cause: the `ref` and `commit_id` of the scan that found it out
+ */
+def settle(context, repository, ids: list, cause: ?dict) {
+  var conn = context.db
+  var now = db.now_ms()
+  var home = home_of(repository)
+  var fixed = []
+  var reopened = []
+
+  _in_parts(ids.unique(), @(part) {
+    var anywhere = {}
+    var at_home = {}
+
+    for place in conn
+        .model(CodeAlertPlace)
+        .where({ alert_id: part, is_open: true })
+        .include('source')
+        .all() {
+      anywhere[place.alert_id] = true
+
+      if place.source.ref == home {
+        at_home[place.alert_id] = true
+      }
+    }
+
+    for alert in conn.model(CodeAlert).where({
+      id: part,
+      state: ['open', 'fixed'],
+    }).all() {
+      var is_open = (alert.is_in_default ? at_home : anywhere).contains(
+        alert.id,
+      )
+
+      if is_open and alert.state == 'fixed' {
+        reopened.append(alert)
+      } else if !is_open and alert.state == 'open' {
+        fixed.append(alert)
+      }
+    }
+  })
+
+  _in_parts(fixed.map(@(alert) => alert.id), @(part) {
+    conn.model(CodeAlert).where({ id: part }).update({
+      state: 'fixed',
+      resolved_at: now,
+      updated_at: now,
+    })
+  })
+  _in_parts(reopened.map(@(alert) => alert.id), @(part) {
+    conn.model(CodeAlert).where({ id: part }).update({
+      state: 'open',
+      resolved_at: nil,
+      updated_at: now,
+    })
+  })
+  _announce(
+    context,
+    repository,
+    cause == nil ? home : cause.ref,
+    cause == nil ? nil : cause.commit_id,
+    { fixed, reopened },
+  )
+}
+
+/**
+ * Looks at all alerts again after the default branch was changed. Call this in the `db.write()` that
+ * changes it.
+ *
+ * @param Context context
+ * @param Repository repository
+ */
+def change_home(context, repository) {
+  var conn = context.db
+
+  if conn.count('code_alerts', { repository_id: repository.id }) == 0 {
+    return
+  }
+
+  db.lock(conn, 'repositories', repository.id)
+  conn.model(CodeAlert).where({ repository_id: repository.id }).update({
+    is_in_default: false,
+  })
+  conn
+      .model(CodeAlert)
+      .where({ repository_id: repository.id })
+      .where(
+        'id in (select alert_id from code_alert_places where source_id in ' +
+            '(select id from code_sources where repository_id = ? and ref_hash = ?))',
+        [repository.id, hash.sha256(home_of(repository))],
+      )
+      .update({ is_in_default: true })
+  settle(
+    context,
+    repository,
+    conn.model(CodeAlert).where({ repository_id: repository.id }).pluck('id'),
+  )
+}
+
+def _check_access(context, repository) {
+  access.check_visible(context, repository)
+
+  # A job learns which permission it needs.
+  if context.job != nil {
+    access.check(context, repository, 'write')
+  } else if context.actor == nil or !access.can(context, repository, 'write') {
+    raise NotFound()
+  }
+}
+
+# The condition for the alerts of a branch, with its values.
+def _in_ref(repository, ref, is_open) {
+  import .code_scans
+
+  return [
+    'id in (select alert_id from code_alert_places where source_id in ' +
+        '(select id from code_sources where repository_id = ? and ref_hash = ?)' +
+        '${is_open ? " and is_open = true" : ""})',
+    [repository.id, hash.sha256(code_scans.group_of(ref))],
+  ]
+}
+
+/**
+ * The alerts of a repository. Without a `ref`, these are the ones in the default branch.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param dict given: `ref`, such as `refs/heads/work`, `state`, `level`, `severity`, `tool`,
+ *    `rule`, the name of one, and `word`, a part of the text, only the ones that match, where
+ *    `state`, `level` and `severity` can also be lists, `sort`, which is `severity`, `created` or
+ *    `updated`, `is_ascending`, `page` and `size`
+ * @returns dict: `records`, each a `CodeAlert` with its `rule`, `total`, `page`, `size` and `pages`
+ */
+def listed(context, repository, given: dict) {
+  _check_access(context, repository)
+
+  var found = context.db.model(CodeAlert).where({
+    repository_id: repository.id,
+  })
+  var states = given.get('state', nil)
+  var ref = given.get('ref', nil)
+
+  if states != nil and !is_list(states) {
+    states = [states]
+  }
+
+  if ref == nil or ref == home_of(repository) {
+    found = found.where({ is_in_default: true })
+
+    if states != nil {
+      found = found.where({ state: states })
+    }
+  } else {
+    var there = _in_ref(repository, ref, false)
+    var open = _in_ref(repository, ref, true)
+
+    found = found.where(there[0], there[1])
+
+    # Alerts are open or fixed in each branch, and dismissed in all of them.
+    if states != nil {
+      var conditions = []
+      var values = []
+
+      if states.contains('dismissed') {
+        conditions.append("state = 'dismissed'")
+      }
+
+      if states.contains('open') {
+        conditions.append("(state <> 'dismissed' and ${open[0]})")
+        values.extend(open[1])
+      }
+
+      if states.contains('fixed') {
+        conditions.append("(state <> 'dismissed' and not ${open[0]})")
+        values.extend(open[1])
+      }
+
+      found = found.where(
+        '(${conditions.is_empty() ? "1 = 0" : " or ".join(conditions)})',
+        values,
+      )
+    }
+  }
+
+  for name in ['level', 'severity', 'tool'] {
+    if given.get(name, nil) != nil {
+      var key = {}
+
+      key[name] = given[name]
+      found = found.where(key)
+    }
+  }
+
+  if given.get('rule', nil) != nil {
+    found = found.where(
+      'rule_id in (select id from code_rules where repository_id = ? and code = ?)',
+      [repository.id, given.rule],
+    )
+  }
+
+  var word = given.get('word', nil)
+
+  if word != nil and !word.trim().is_empty() {
+    import ..db.search { anywhere }
+
+    var part = anywhere(word.trim().lower())
+
+    found = found.where(
+      "(lower(message) like ? escape '!' or lower(path) like ? escape '!' or " +
+          'rule_id in (select id from code_rules where repository_id = ? and ' +
+          "(lower(name) like ? escape '!' or lower(code) like ? escape '!' or " +
+          "lower(summary) like ? escape '!')))",
+      [part, part, repository.id, part, part, part],
+    )
+  }
+
+  var direction = given.get('is_ascending', false) ? 'asc' : 'desc'
+  var columns = {
+    severity: ['level', 'number'],
+    updated: ['updated_at', 'number'],
+  }
+
+  return found
+      .include('rule')
+      .include('resolver')
+      .order(
+        columns
+            .get(given.get('sort', 'severity'), ['number'])
+            .map(@(column) => '${column} ${direction}'),
+      )
+      .page(given.get('page', 1), given.get('size', 30))
+}
+
+/**
+ * The tools and branches that have alerts, for filters.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns dict: the names of the `tools` and the `refs`, such as `refs/heads/main` or
+ *    `refs/pull/7`
+ */
+def choices_in(context, repository) {
+  _check_access(context, repository)
+
+  var sources = context.db
+      .model(CodeSource)
+      .where({ repository_id: repository.id })
+      .where_not({ scan_id: nil })
+
+  return {
+    tools: context.db
+        .model(CodeRule)
+        .where({ repository_id: repository.id })
+        .pluck('tool')
+        .unique()
+        .sort(),
+    refs: sources.pluck('ref').unique().sort(),
+  }
+}
+
+/**
+ * Where alerts were found the last time. An open place is preferred, then one in the default branch.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param list alerts
+ * @param ?string ref: only in this one
+ * @returns dict: a `CodeAlertPlace` with its `source` by the ID of the alert. An alert whose branch
+ *    was deleted has none.
+ */
+def places_for(context, repository, alerts: list, ref: ?string) {
+  import .code_scans
+
+  var found = {}
+  var home = home_of(repository)
+  var group = ref == nil ? nil : code_scans.group_of(ref)
+  var rank = @(place) => (place.is_open ? 2 : 0) +
+      (place.source.ref == home ? 4 : 0)
+
+  if !alerts.is_empty() {
+    for place in context.db
+        .model(CodeAlertPlace)
+        .where({ alert_id: alerts.map(@(alert) => alert.id) })
+        .include('source')
+        .order('id')
+        .all() {
+      if group != nil and place.source.ref != group {
+        continue
+      }
+
+      var old = found.get(place.alert_id, nil)
+
+      if old == nil or rank(place) >= rank(old) {
+        found[place.alert_id] = place
+      }
+    }
+  }
+
+  return found
+}
+
+/**
+ * The state of an alert in the branch of a place.
+ *
+ * @param CodeAlert alert
+ * @param ?CodeAlertPlace place
+ * @returns string: one of `STATES`
+ */
+def state_in(alert, place) {
+  if place == nil or alert.state == 'dismissed' {
+    return alert.state
+  }
+
+  return place.is_open ? 'open' : 'fixed'
+}
+
+/**
+ * The branches and pull requests that an alert was found in.
+ *
+ * @param Context context
+ * @param CodeAlert alert
+ * @returns list: a `CodeAlertPlace` with its `source` for each, with the default branch first, then
+ *    the ones where it's open
+ */
+def places_of(context, alert) {
+  var home = home_of(alert.repository)
+  var rank = @(place) => (place.source.ref == home ? 0 : 2) +
+      (place.is_open ? 0 : 1)
+
+  return context.db
+      .model(CodeAlertPlace)
+      .where({ alert_id: alert.id })
+      .include('source')
+      .order('id desc')
+      .all()
+      .sort(@(a, b) {
+        var order = rank(a) - rank(b)
+
+        return order == 0 ? b.id - a.id : order
+      })
+}
+
+/**
+ * How many open alerts the default branch of a repository has.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns number
+ */
+def count_open(context, repository) {
+  return context.db.count('code_alerts', {
+    repository_id: repository.id,
+    is_in_default: true,
+    state: 'open',
+  })
+}
+
+/**
+ * An alert of a repository.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param number number
+ * @returns CodeAlert: with its `rule`, `resolver` and `repository`
+ * @throws NotFound
+ */
+def find(context, repository, number: number) {
+  _check_access(context, repository)
+
+  var found = context.db
+      .model(CodeAlert)
+      .where({ repository_id: repository.id, number })
+      .include('rule')
+      .include('resolver')
+      .first()
+
+  if found == nil {
+    raise NotFound("This alert doesn't exist.")
+  }
+
+  found.repository = repository
+
+  return found
+}
+
+def _change(context, alert, values, action, event) {
+  import .code_checks
+
+  var groups = {}
+
+  groups[event] = [alert]
+  db.write(context.db, @(conn) {
+    db.lock(conn, 'repositories', alert.repository_id)
+    db.change(conn, alert, values)
+    audit.record(context, action, alert.repository.owner, {
+      name: alert.rule.name,
+      number: alert.number,
+      repository: alert.repository.path(),
+    })
+    _announce(context, alert.repository, home_of(alert.repository), nil, groups)
+    code_checks.start_for(context, alert)
+  })
+}
+
+/**
+ * Dismisses an alert.
+ *
+ * @param Context context
+ * @param CodeAlert alert: from `find()`
+ * @param ?string reason: one of `REASONS`
+ * @param ?string note
+ * @throws Invalid
+ */
+def dismiss(context, alert, reason: ?string, note: ?string) {
+  if reason == nil or !REASONS.contains(reason) {
+    raise Invalid('Select why you dismiss this alert.', 'reason')
+  }
+
+  var text = note == nil ? '' : note.trim()
+
+  if text.length() > _LONGEST_NOTE {
+    raise Invalid(
+      "The comment can't be longer than ${_LONGEST_NOTE} characters.",
+      'note',
+    )
+  }
+
+  if alert.state != 'open' {
+    raise Conflict('Only open alerts can be dismissed.')
+  }
+
+  var now = db.now_ms()
+
+  _change(
+    context,
+    alert,
+    {
+      state: 'dismissed',
+      reason,
+      note: text.is_empty() ? nil : text,
+      resolver_id: context.actor == nil ? nil : context.actor.id,
+      resolved_at: now,
+      updated_at: now,
+    },
+    'code_alert.dismiss',
+    'closed_by_user',
+  )
+}
+
+/**
+ * Opens a dismissed alert again. If the problem isn't in the code anymore, it's fixed.
+ *
+ * @param Context context
+ * @param CodeAlert alert: from `find()`
+ */
+def reopen(context, alert) {
+  if alert.state != 'dismissed' {
+    raise Conflict('Only dismissed alerts can be reopened.')
+  }
+
+  db.write(context.db, @(_conn) {
+    _change(
+      context,
+      alert,
+      {
+        state: 'open',
+        reason: nil,
+        note: nil,
+        resolver_id: nil,
+        resolved_at: nil,
+        updated_at: db.now_ms(),
+      },
+      'code_alert.reopen',
+      'reopened_by_user',
+    )
+    settle(context, alert.repository, [alert.id])
+  })
+}

@@ -76,6 +76,17 @@ Some things are different:
 * Instead of `actions/dependency-review-action`, you can require the check
   [Dependencies](dependencies.md#check-pull-requests).
 
+Results of [code scanners](code-scanning.md) are sent with the same API as on GitHub. The action
+`github/codeql-action/upload-sarif` is a part of the runner here and sends them to Gitango, so
+workflows that run a scanner and upload its file work without changes. The check of a tool is
+called `Code scanning / Semgrep` instead of `Semgrep`, so rulesets that require it need the new
+name.
+
+The steps `init` and `analyze` of `github/codeql-action` are made for GitHub and aren't supported.
+To keep using CodeQL, run its command line in a step and send the file that
+`codeql database analyze --format=sarif-latest` writes. Check its license first: CodeQL is only
+free for open source code.
+
 ## Pages
 
 [Pages](pages.md) works like on GitHub, if your administrator has turned it on. Create the

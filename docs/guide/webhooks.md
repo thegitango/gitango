@@ -165,6 +165,7 @@ payload if the order matters.
 | `dependabot_alert` | `created`, `fixed`, `reintroduced`, `dismissed`, `reopened`. Sent for [packages with known problems](dependencies.md#alerts). |
 | `secret_scanning_alert` | `created`, `resolved`, `reopened`. Sent for [secrets in the repository](secrets.md#alerts), without the secret itself. |
 | `secret_scanning_alert_location` | `created`. Sent for each place where a secret is found. |
+| `code_scanning_alert` | `created`, `appeared_in_branch`, `fixed`, `reopened`, `closed_by_user`, `reopened_by_user`. Sent for [problems that code scanners find](code-scanning.md#alerts). |
 | `meta` | `deleted`. Sent when the webhook itself is deleted. |
 
 Webhooks of an organization or the server can also get these events:

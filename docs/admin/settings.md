@@ -131,6 +131,7 @@ Gitango loads images in a README from other servers and sends events to webhooks
 | Setting | Default | Description |
 | --- | --- | --- |
 | `advisories.url` | `https://osv-vulnerabilities.storage.googleapis.com` | Where Gitango downloads the [known problems of packages](../guide/dependencies.md) once a day. The default is the public OSV database. Use the address of a copy if this server can't reach the internet, or an empty text to turn the download off. See [Package advisories](advisories.md). |
+| `scans.max_size` | `33554432` | The largest file with the results of [code scanners](../guide/code-scanning.md), in bytes without compression. Reading a file needs up to 20 times its size in memory for a moment, and only one is read at a time. |
 
 ## Search
 

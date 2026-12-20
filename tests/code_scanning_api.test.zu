@@ -1,0 +1,552 @@
+import base64
+import json
+import test { * }
+
+import ..app.domain.access_tokens
+import ..app.domain.repositories
+import ..app.domain.run_controls
+import ..app.domain.webhooks
+import ._support.actions { Workbench }
+import ._support.api { Api }
+import ._support.databases { label, servers }
+import ._support.scans { packed, result, scan_file }
+
+var _CODE = '/repos/ada/engine/code-scanning'
+
+var _RULE = {
+  id: 'js/eval',
+  name: 'Eval',
+  shortDescription: { text: 'Never run text as code' },
+  fullDescription: { text: 'eval() runs any text, also from other people.' },
+  help: { text: 'Use JSON.parse().' },
+  helpUri: 'https://example.com/rules/eval',
+  properties: {
+    tags: ['security'],
+    'security-severity': '9.8',
+  },
+}
+
+# The results of a scan with two problems, as they're sent.
+def _sarif(given) {
+  var run = {
+    tool: {
+      driver: {
+        name: 'Lint',
+        semanticVersion: '3.2.1',
+        rules: [_RULE],
+      },
+    },
+    automationDetails: { id: 'web/' },
+    results: [
+      result('a.js', 3, { ruleId: 'js/eval', level: 'error' }),
+      result('b.js', 1, { level: 'note' }),
+    ],
+  }
+
+  if given != nil {
+    run.extend(given)
+  }
+
+  return base64.encode(packed(scan_file(run)))
+}
+
+for each in servers() {
+  var server = each
+
+  describe('The API for code scanning on ${label(server)}', @{
+    var bench = nil
+    var api = nil
+    var by = nil
+
+    before_all(@{
+      bench = Workbench(server, true)
+      bench.serve({ 'api.limit': '0', 'api.anonymous_limit': '0' })
+    })
+
+    after_all(@{
+      api.close()
+      bench.close()
+    })
+
+    before_each(@{
+      bench.reset()
+      by = bench.by
+
+      if api != nil {
+        api.close()
+      }
+
+      api = Api(bench.server)
+
+      for name in ['ada', 'ben', 'dee'] {
+        api.tokens[name] = access_tokens.make(by[name], by[name].actor, {
+          name: 'Test',
+          scopes: [name == 'ada' ? 'repo:admin' : 'repo:write'],
+          days: 7,
+        }).token
+      }
+
+      bench.commit('ada', 'main', {
+        'a.js': 'one\ntwo\neval(x)\nfour\n',
+        'b.js': 'eval(y)\n',
+      })
+      bench.work()
+    })
+
+    def send(given) {
+      var fields = {
+        commit_sha: bench.tip('main'),
+        ref: 'refs/heads/main',
+        sarif: _sarif(),
+      }
+
+      if given != nil {
+        fields.extend(given)
+      }
+
+      var sent = api.got('ben', 'POST', '${_CODE}/sarifs', fields)
+
+      bench.work()
+
+      return sent
+    }
+
+    it('takes results', @{
+      var sent = api.got('ben', 'POST', '${_CODE}/sarifs', {
+        commit_sha: bench.tip('main'),
+        ref: 'refs/heads/main',
+        sarif: _sarif(),
+        checkout_uri: 'file:///work/engine',
+      })
+      var look = @() => api.got('ben', 'GET', '${_CODE}/sarifs/${sent.id}')
+
+      expect(sent.url).to_end_with('/code-scanning/sarifs/${sent.id}')
+      expect(look().processing_status).to_be('pending')
+      bench.work()
+      expect(look().processing_status).to_be('complete')
+
+      var analyses = api.got(
+        'ben',
+        'GET',
+        '${_CODE}/analyses?sarif_id=${sent.id}',
+      )
+
+      expect(analyses).to_have_length(1)
+
+      var one = api.got('ben', 'GET', '${_CODE}/analyses/${analyses[0].id}')
+
+      expect(one).to_equal(analyses[0])
+      expect([
+        one.ref,
+        one.commit_sha,
+        one.category,
+        one.tool.name,
+        one.tool.version,
+        one.results_count,
+        one.rules_count,
+        one.deletable,
+        one.analysis_key,
+      ])
+          .to_equal([
+            'refs/heads/main',
+            bench.tip('main'),
+            'web',
+            'Lint',
+            '3.2.1',
+            2,
+            2,
+            true,
+            nil,
+          ])
+
+      var content = api.ask('ben', 'GET', '${_CODE}/analyses/${one.id}', nil, {
+        accept: 'application/sarif+json',
+      })
+
+      expect(content.headers.get('content-type'))
+          .to_start_with('application/sarif+json')
+      expect(json.decode(content.as_text()).runs[0].results).to_have_length(2)
+      api.refused(404, 'ben', 'GET', '${_CODE}/sarifs/none')
+      api.refused(404, 'ben', 'GET', '${_CODE}/analyses/99')
+    })
+
+    it('says what is wrong with results', @{
+      for given in [
+        { sarif: '*' },
+        { sarif: base64.encode('text'.to_bytes()) },
+        { ref: 'main' },
+        { commit_sha: 'main' },
+      ] {
+        var fields = {
+          commit_sha: bench.tip('main'),
+          ref: 'refs/heads/main',
+          sarif: _sarif(),
+        }
+
+        fields.extend(given)
+        api.refused(422, 'ben', 'POST', '${_CODE}/sarifs', fields)
+      }
+
+      var sent = send({
+        sarif: base64.encode(packed({ version: '2.1.0', runs: [] })),
+      })
+      var status = api.got('ben', 'GET', '${_CODE}/sarifs/${sent.id}')
+
+      expect(status.processing_status).to_be('failed')
+      expect(
+        status.errors,
+      ).to_equal(['The file has no results of a scan, not even an empty list.'])
+      api.refused(403, 'dee', 'POST', '${_CODE}/sarifs', {
+        commit_sha: bench.tip('main'),
+        ref: 'refs/heads/main',
+        sarif: _sarif(),
+      })
+    })
+
+    it('lists alerts', @{
+      send()
+
+      var found = api.got('ben', 'GET', '${_CODE}/alerts?direction=asc')
+
+      expect(found.map(@(each) => each.number)).to_equal([1, 2])
+
+      var one = api.got('ben', 'GET', '${_CODE}/alerts/1')
+
+      expect(one).to_equal(found[0])
+      expect(one.rule)
+          .to_equal({
+            id: 'js/eval',
+            name: 'Eval',
+            description: 'Never run text as code',
+            full_description: 'eval() runs any text, also from other people.',
+            severity: 'error',
+            security_severity_level: 'critical',
+            tags: ['security'],
+            help: 'Use JSON.parse().',
+            help_uri: 'https://example.com/rules/eval',
+          })
+      expect([one.state, one.tool.name, one.fixed_at])
+          .to_equal(['open', 'Lint', nil])
+      expect(one.html_url).to_end_with('/ada/engine/security/code/1')
+      expect(one.most_recent_instance).to_equal({
+        ref: 'refs/heads/main',
+        category: 'web',
+        state: 'open',
+        commit_sha: bench.tip('main'),
+        message: { text: 'Never use eval().' },
+        location: {
+          path: 'a.js',
+          start_line: 3,
+          end_line: 3,
+          start_column: nil,
+          end_column: nil,
+        },
+      })
+      expect(found[1].rule.security_severity_level).to_be_nil()
+
+      for name in ['dee'] {
+        api.refused(404, name, 'GET', '${_CODE}/alerts')
+        api.refused(404, name, 'GET', '${_CODE}/alerts/1')
+        api.refused(404, name, 'GET', '${_CODE}/analyses')
+      }
+
+      api.refused(404, 'ben', 'GET', '${_CODE}/alerts/99')
+    })
+
+    it('filters alerts', @{
+      send()
+      bench.commit('ben', 'work', { 'c.js': 'eval(z)\n' })
+      send({
+        commit_sha: bench.tip('work'),
+        ref: 'refs/heads/work',
+        sarif: _sarif({
+          results: [result('c.js', 1)],
+        }),
+      })
+
+      var numbers = @(query) => api
+          .got('ben', 'GET', '${_CODE}/alerts?direction=asc&${query}')
+          .map(@(each) => each.number)
+
+      expect(numbers('state=open')).to_equal([1, 2])
+      expect(numbers('state=closed')).to_be_empty()
+      expect(numbers('severity=critical')).to_equal([1])
+      expect(numbers('severity=note')).to_equal([2])
+      expect(numbers('tool_name=Lint')).to_equal([1, 2])
+      expect(numbers('tool_name=Other')).to_be_empty()
+      expect(numbers('rule_id=js%2Feval')).to_equal([1])
+      expect(numbers('ref=work')).to_equal([3])
+      expect(numbers('ref=refs%2Fheads%2Fwork')).to_equal([3])
+      expect(numbers('pr=7')).to_be_empty()
+      expect(numbers('per_page=1')).to_equal([1])
+      expect(
+        api
+            .got('ben', 'GET', '${_CODE}/analyses?ref=work')
+            .map(@(each) => each.ref),
+      )
+          .to_equal(['refs/heads/work'])
+
+      for query in ['state=good', 'severity=bad', 'sort=age', 'pr=x'] {
+        api.refused(422, 'ben', 'GET', '${_CODE}/alerts?${query}')
+      }
+    })
+
+    it('lists the branches of an alert', @{
+      send()
+      bench.commit('ben', 'work', { 'c.js': 'fine\n' })
+      send({ commit_sha: bench.tip('work'), ref: 'refs/heads/work' })
+
+      var refs = @(query) => api
+          .got('ben', 'GET', '${_CODE}/alerts/1/instances${query}')
+          .map(@(each) => each.ref)
+
+      expect(refs('')).to_equal(['refs/heads/main', 'refs/heads/work'])
+      expect(refs('?ref=work')).to_equal(['refs/heads/work'])
+      expect(refs('?per_page=1&page=2')).to_equal(['refs/heads/work'])
+    })
+
+    it('dismisses and reopens alerts', @{
+      send()
+
+      var changed = api.got('ben', 'PATCH', '${_CODE}/alerts/1', {
+        state: 'dismissed',
+        dismissed_reason: "won't fix",
+        dismissed_comment: 'It is gone soon',
+      })
+
+      expect([
+        changed.state,
+        changed.dismissed_reason,
+        changed.dismissed_comment,
+        changed.dismissed_by.login,
+      ])
+          .to_equal(['dismissed', "won't fix", 'It is gone soon', 'ben'])
+      changed = api.got('ben', 'PATCH', '${_CODE}/alerts/1', { state: 'open' })
+      expect([changed.state, changed.dismissed_at]).to_equal(['open', nil])
+
+      for given in [
+        { state: 'fixed' },
+        { state: 'dismissed' },
+        { state: 'dismissed', dismissed_reason: 'wont_fix' },
+      ] {
+        api.refused(422, 'ben', 'PATCH', '${_CODE}/alerts/1', given)
+      }
+
+      api.refused(409, 'ben', 'PATCH', '${_CODE}/alerts/1', { state: 'open' })
+    })
+
+    it('deletes scans', @{
+      send()
+      send({
+        sarif: _sarif({ results: [] }),
+      })
+
+      var states = @() => api
+          .got('ben', 'GET', '${_CODE}/alerts')
+          .map(@(each) => each.state)
+      var analyses = api.got('ben', 'GET', '${_CODE}/analyses')
+
+      expect(states()).to_equal(['fixed', 'fixed'])
+      api.refused(409, 'ben', 'DELETE', '${_CODE}/analyses/${analyses[1].id}')
+
+      var deleted = api.got(
+        'ben',
+        'DELETE',
+        '${_CODE}/analyses/${analyses[0].id}',
+      )
+
+      expect(deleted.next_analysis_url)
+          .to_end_with('/code-scanning/analyses/${analyses[1].id}')
+      bench.work()
+      expect(states()).to_equal(['open', 'open'])
+      api.refused(400, 'ben', 'DELETE', '${_CODE}/analyses/${analyses[1].id}')
+      deleted = api.got(
+        'ben',
+        'DELETE',
+        '${_CODE}/analyses/${analyses[1].id}?confirm_delete',
+      )
+      expect(deleted)
+          .to_equal({ next_analysis_url: nil, confirm_delete_url: nil })
+      expect(states()).to_equal(['fixed', 'fixed'])
+    })
+
+    it('has a setting for the check', @{
+      var path = '/repos/ada/engine/security-settings'
+
+      expect(api.got('ada', 'GET', path).code_scanning_fails_at).to_be('high')
+
+      var changed = api.got('ada', 'PATCH', path, {
+        code_scanning_fails_at: 'medium',
+      })
+
+      expect(
+        [changed.code_scanning_fails_at, changed.own.code_scanning_fails_at],
+      ).to_equal(['medium', 'medium'])
+      changed = api.got('ada', 'PATCH', path, { code_scanning_fails_at: nil })
+      expect(changed.own.code_scanning_fails_at).to_be_nil()
+      api.refused(422, 'ada', 'PATCH', path, {
+        code_scanning_fails_at: 'moderate',
+      })
+    })
+
+    it('tells webhooks about alerts', @{
+      var hook = webhooks.create(by.ada, bench.engine, {
+        url: bench.receiver.url + '/hook',
+        events: ['code_scanning_alert'],
+      })
+
+      send()
+      api.got('ben', 'PATCH', '${_CODE}/alerts/1', {
+        state: 'dismissed',
+        dismissed_reason: 'false positive',
+      })
+      bench.work()
+      api.got('ben', 'PATCH', '${_CODE}/alerts/1', { state: 'open' })
+      bench.commit('ben', 'work', { 'c.js': 'fine\n' })
+      send({ commit_sha: bench.tip('work'), ref: 'refs/heads/work' })
+      send({
+        sarif: _sarif({ results: [] }),
+      })
+      send()
+
+      var found = []
+
+      for row in bench.conn.find(
+        'webhook_deliveries',
+        { webhook_id: hook.id },
+        {
+          order: ['id'],
+        },
+      ) {
+        if row.event != 'ping' {
+          var body = json.decode(row.payload)
+
+          found.append([
+            row.action,
+            body.alert.number,
+            body.alert.state,
+            body.ref.replace('refs/heads/', '', false),
+          ])
+        }
+      }
+
+      for action, state in {
+        created: 'open',
+        fixed: 'fixed',
+        reopened: 'open',
+      } {
+        for number in [1, 2] {
+          expect(found).to_contain([action, number, state, 'main'])
+        }
+      }
+
+      expect(found).to_contain(['closed_by_user', 1, 'dismissed', 'main'])
+      expect(found).to_contain(['reopened_by_user', 1, 'open', 'main'])
+      expect(found).to_contain(['appeared_in_branch', 1, 'open', 'work'])
+      expect(found).to_have_length(10)
+    })
+
+    describe('for jobs', @{
+      var order = nil
+
+      # The answer to a request with the token of the job.
+      def ask(method, path, body) {
+        api.tokens['job'] = order.token
+
+        return api.ask('job', method, path, body)
+      }
+
+      def start(permissions) {
+        bench.workflow(
+          'on: push\npermissions: ${permissions}\njobs:\n  scan:\n    runs-on: ubuntu-latest\n    strategy:\n      matrix:\n        part: [web]\n    steps:\n      - run: make\n',
+          'scan.yml',
+        )
+        order = bench.ask(bench.runner())
+      }
+
+      it('needs the permission', @{
+        start('{ contents: read }')
+
+        var answer = ask('POST', '${_CODE}/sarifs', {
+          commit_sha: bench.tip('main'),
+          ref: 'refs/heads/main',
+          sarif: _sarif(),
+        })
+
+        expect(answer.status).to_be(403)
+        expect(answer.as_text()).to_contain('security-events: write')
+        expect(ask('GET', '${_CODE}/alerts').status).to_be(403)
+      })
+
+      it('uses the name of the job', @{
+        start('{ security-events: write }')
+
+        api.tokens['job'] = order.token
+        api.got('job', 'PUT', '${_CODE}/analysis', {
+          commit_oid: bench.tip('main'),
+          ref: 'refs/heads/main',
+          sarif: _sarif({ automationDetails: {} }),
+        })
+        bench.work()
+
+        var found = json.decode(ask('GET', '${_CODE}/analyses').as_text())[0]
+
+        expect([found.analysis_key, found.category]).to_equal([
+          '.tango/workflows/scan.yml:scan',
+          '.tango/workflows/scan.yml:scan/part:web',
+        ])
+        expect(ask('GET', '${_CODE}/alerts').status).to_be(200)
+      })
+
+      it('takes the results of a pull request from a fork', @{
+        bench.workflow(
+          'on: pull_request\npermissions: write-all\njobs:\n  scan:\n    runs-on: ubuntu-latest\n    steps:\n      - run: make\n',
+          'scan.yml',
+        )
+        bench.work()
+
+        var fork = repositories.fork(by.dee, bench.engine, {
+          owner: by.dee.actor,
+          name: 'engine',
+        })
+
+        bench.work()
+        fork = repositories.named(by.dee, 'dee', 'engine')
+        bench.commit('dee', 'fix', { 'c.js': 'eval(z)\n' }, { 'in': fork })
+
+        var pull = bench.open('dee', 'dee:fix')
+
+        bench.work()
+        run_controls.approve(by.ada, bench.engine, bench.runs()[0])
+        bench.work()
+        order = bench.ask(bench.runner())
+        pull = bench.pull(pull.issue.number)
+
+        var ref = 'refs/pull/${pull.issue.number}/merge'
+        var fields = { commit_sha: pull.test_commit, ref, sarif: _sarif() }
+        var answer = ask('POST', '${_CODE}/sarifs', fields)
+
+        expect(answer.status).to_be(202)
+
+        var id = json.decode(answer.as_text()).id
+
+        expect(ask('GET', '${_CODE}/sarifs/${id}').status).to_be(200)
+
+        # Nothing else is allowed.
+        expect(ask('GET', '${_CODE}/alerts').status).to_be(403)
+        expect(ask('GET', '${_CODE}/analyses').status).to_be(403)
+
+        for given in [
+          { ref: 'refs/heads/main' },
+          { ref: 'refs/heads/main', commit_sha: bench.tip('main') },
+          { commit_sha: bench.tip('main') },
+        ] {
+          var other = fields.clone()
+
+          other.extend(given)
+          expect(ask('POST', '${_CODE}/sarifs', other).status).to_be(403)
+        }
+      })
+    })
+  })
+}

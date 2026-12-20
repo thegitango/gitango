@@ -1,0 +1,354 @@
+/**
+ * @module app.web.pages.repository.code_alerts
+ *
+ * The alerts about problems that scanners found in the code, and the scans.
+ */
+
+import wire
+
+import .. .. ..domain.code_alerts
+import .. .. ..domain.code_scans
+import .. .. ..git
+import .. .. ..git.commits
+import .. .. ..git.store
+import .. .. ..render.code
+import .. ..client
+import .. ..images
+import .common
+
+var _HERE = '/security/code'
+
+var _AT_ONCE = 30
+
+# How many lines are shown before and after a problem, and at most.
+var _AROUND = 4
+var _MOST_LINES = 60
+
+# Larger files aren't shown.
+var _LARGEST = 2097152
+
+# How many files that couldn't be read are listed.
+var _FAILED = 10
+
+/**
+ * @param HttpServer server
+ * @param Site site
+ */
+def register(server, site) {
+  var home = '/:owner/:repo${_HERE}'
+
+  server.get(home, site.page(show))
+  server.get('${home}/scans', site.page(show_scans))
+  server.post('${home}/scans/:id/remove', site.page(remove_scans))
+  server.get('${home}/:number', site.page(show_alert))
+  server.post('${home}/:number/dismiss', site.page(dismiss))
+  server.post('${home}/:number/reopen', site.page(reopen))
+}
+
+def _repository(visit, rest) {
+  visit.person()
+
+  return common.repository_of(visit, rest)
+}
+
+# What people call a ref.
+def _name_of(ref) {
+  var number = code_scans.pull_in(ref)
+
+  return number == nil
+      ? ref.replace('/^refs\\/(?:heads|tags)\\//', '')
+      : 'Pull request #${number}'
+}
+
+def _address_of(repository, ref) {
+  var number = code_scans.pull_in(ref)
+
+  return '/${repository.path()}/' +
+      (number == nil
+          ? 'tree/${client.encoded_path(_name_of(ref))}'
+          : 'pulls/${number}')
+}
+
+# The refs that have results, with the default branch first and the pull requests last. Commits
+# that the merge queue tests are left out.
+def _refs_in(repository, refs) {
+  var home = code_alerts.home_of(repository)
+  var found = {}
+
+  found[home] = _name_of(home)
+  refs = refs.filter(@(ref) => !ref.starts_with('refs/queue/'))
+
+  for ref in refs.filter(@(ref) => code_scans.pull_in(ref) == nil) +
+      refs
+          .filter(@(ref) => code_scans.pull_in(ref) != nil)
+          .sort(@(a, b) => code_scans.pull_in(b) - code_scans.pull_in(a)) {
+    found[ref] = _name_of(ref)
+  }
+
+  return found
+}
+
+/**
+ * Lists the alerts.
+ */
+def show(visit) {
+  var repository = _repository(visit, _HERE)
+  var context = visit.context()
+  var choices = code_alerts.choices_in(context, repository)
+  var refs = _refs_in(repository, choices.refs)
+  var one_of = @(name, known, otherwise) {
+    var value = visit.query(name)
+
+    return known.contains(value) ? value : otherwise
+  }
+  var home = code_alerts.home_of(repository)
+  var ref = one_of('ref', refs, home)
+  var state = one_of('state', code_alerts.STATES, 'open')
+  var level = one_of('severity', ['4', '3', '2', '1', '0'], nil)
+  var tool = one_of('tool', choices.tools, nil)
+  var word = visit.query('q')
+  var list = code_alerts.listed(context, repository, {
+    ref,
+    state,
+    level: level == nil ? nil : level.to_number(),
+    tool,
+    word,
+    sort: state == 'open' ? 'severity' : 'updated',
+    page: visit.page(),
+    size: _AT_ONCE,
+  })
+  var places = code_alerts.places_for(context, repository, list.records, ref)
+  var rows = list.records.map(@(alert) {
+    var place = places.get(alert.id, nil)
+    var shown = code_alerts.state_in(alert, place)
+
+    return {
+      alert,
+      state: shown,
+      at: place == nil
+          ? '${alert.path}:${alert.line}'
+          : '${place.path}:${place.line}',
+      moment: shown == 'open'
+          ? (place == nil ? alert.created_at : place.created_at)
+          : shown == 'fixed' and place != nil and place.fixed_at != nil
+          ? place.fixed_at
+          : alert.resolved_at == nil
+          ? alert.updated_at
+          : alert.resolved_at,
+    }
+  })
+  var filters = {
+    state,
+    severity: level,
+    tool,
+    ref: ref == home ? nil : ref,
+    q: word,
+  }
+  var extra = @(names) => ''.join(
+    names
+        .filter(@(name) => filters[name] != nil and filters[name] != '')
+        .map(@(name) => '${name}=${client.encoded(filters[name])}&'),
+  )
+
+  common.show(visit, repository, 'security/code.html', {
+    at: 'security/scanning',
+    list,
+    rows,
+    state,
+    states: code_alerts.STATES,
+    severity: level,
+    levels: code_alerts.LEVELS,
+    level_choices: ['4', '3', '2', '1', '0'].map(
+      @(each) => { value: each, title: code_alerts.LEVELS[each.to_number()] },
+    ),
+    tool,
+    tools: choices.tools,
+    ref,
+    refs,
+    ref_name: _name_of(ref),
+    word,
+    reasons: code_alerts.REASONS,
+    is_scanned: !choices.refs.is_empty() or !choices.tools.is_empty(),
+    is_filtered: level != nil or tool != nil or word != '',
+    rest: extra(['severity', 'tool', 'ref', 'q']),
+    extra: extra(filters.keys()),
+  })
+}
+
+# The lines around a problem, or `nil` if the file isn't in the commit, which can also be gone.
+def _excerpt(visit, repository, place) {
+  import .. .. ..domain.languages
+
+  var folder = store.path_of(visit.site.config, repository.id)
+  var name = '${place.commit_id}:${place.path}'
+  var entry = git.lines(
+    ['cat-file', '-z', '--batch-check=%(objecttype) %(objectsize)'],
+    { folder, input: name + '\x00' },
+  )
+  var about = entry.is_empty() ? nil : entry[0].match('/^blob (\\d+)$/')
+
+  if !about or about[1].to_number() > _LARGEST {
+    return nil
+  }
+
+  var text = git.objects(folder, [name])[0].data.to_string()
+  var all = code.lines(
+    text,
+    languages
+        .rules_for(folder, place.commit_id, [place.path])
+        .language_of(place.path, text),
+  )
+
+  if place.line > all.length() {
+    return nil
+  }
+
+  var last = place.last_line.min(place.line + _MOST_LINES).min(all.length())
+  var start = (place.line - _AROUND).max(1)
+
+  return wire.safe(
+    code.rows(all[start - 1, (last + _AROUND).min(all.length())], start, nil, [
+      place.line,
+      last,
+    ]),
+  )
+}
+
+# Help texts are Markdown.
+def _rendered(visit, text) {
+  import .. .. ..render.documents
+
+  return text == nil
+      ? nil
+      : wire.safe(
+          documents.render(text, {
+            proxy: @(address) => images.address_for(visit.site.config, address),
+          }),
+        )
+}
+
+def _alert(visit, repository) {
+  return code_alerts.find(visit.context(), repository, visit.id('number'))
+}
+
+def _show_alert(visit, repository, alert, given, wrong) {
+  var places = code_alerts.places_of(visit.context(), alert)
+  var place = places.is_empty() ? nil : places[0]
+  var has_commit = place != nil and
+      commits.one(
+            store.path_of(visit.site.config, repository.id),
+            place.commit_id,
+          ) !=
+          nil
+
+  common.show(visit, repository, 'security/code-alert.html', {
+    at: 'security/scanning',
+    under: '#${alert.number}',
+    alert,
+    rule: alert.rule,
+    score: alert.rule.score == nil
+        ? nil
+        : '${(alert.rule.score / 10).fixed(1)} of 10',
+    place,
+    severity: code_alerts.LEVELS[alert.level],
+    rows: has_commit ? _excerpt(visit, repository, place) : nil,
+    path: has_commit
+        ? '/${repository.path()}/blob/${place.commit_id}/${client.encoded_path(place.path)}#L${place.line}'
+        : nil,
+    help: _rendered(visit, alert.rule.help),
+    places: places.map(
+      @(each) => {
+        place: each,
+        name: _name_of(each.source.ref),
+        url: _address_of(repository, each.source.ref),
+        is_pull: code_scans.pull_in(each.source.ref) != nil,
+        is_home: each.source.ref == code_alerts.home_of(repository),
+      },
+    ),
+    reasons: code_alerts.REASONS,
+    given,
+    wrong,
+  })
+}
+
+/**
+ * Shows an alert with the code that it's about.
+ */
+def show_alert(visit) {
+  var repository = _repository(visit, '${_HERE}/${visit.param("number")}')
+
+  _show_alert(visit, repository, _alert(visit, repository), {}, {})
+}
+
+/**
+ * Dismisses an alert.
+ */
+def dismiss(visit) {
+  var repository = _repository(visit, _HERE)
+  var alert = _alert(visit, repository)
+  var form = visit.form()
+  var given = { reason: form.get('reason', nil), note: form.get('note', '') }
+
+  visit.attempt(@{
+    code_alerts.dismiss(visit.context(), alert, given.reason, given.note)
+    visit.go(
+      '/${repository.path()}${_HERE}/${alert.number}',
+      'Alert dismissed.',
+    )
+  }, @(wrong) => _show_alert(visit, repository, alert, given, wrong))
+}
+
+/**
+ * Opens a dismissed alert again.
+ */
+def reopen(visit) {
+  var repository = _repository(visit, _HERE)
+  var alert = _alert(visit, repository)
+
+  code_alerts.reopen(visit.context(), alert)
+  visit.go('/${repository.path()}${_HERE}/${alert.number}', 'Alert reopened.')
+}
+
+/**
+ * Lists the tools that scan a branch, and files that couldn't be read.
+ */
+def show_scans(visit) {
+  var repository = _repository(visit, '${_HERE}/scans')
+  var context = visit.context()
+  var refs = _refs_in(
+    repository,
+    code_alerts.choices_in(context, repository).refs,
+  )
+  var ref = visit.query('ref')
+
+  ref = refs.contains(ref) ? ref : code_alerts.home_of(repository)
+  common.show(visit, repository, 'security/scans.html', {
+    at: 'security/scanning',
+    under: 'Scans',
+    ref,
+    refs,
+    ref_name: _name_of(ref),
+    sources: code_scans.sources_of(context, repository, ref),
+    failed: code_scans
+        .failed(context, repository, _FAILED)
+        .map(@(upload) => { upload, name: _name_of(upload.ref) }),
+  })
+}
+
+/**
+ * Removes the scans of a tool and a branch.
+ */
+def remove_scans(visit) {
+  var repository = _repository(visit, '${_HERE}/scans')
+  var source = code_scans.find_source(
+    visit.context(),
+    repository,
+    visit.id('id'),
+  )
+
+  code_scans.remove_source(visit.context(), repository, source)
+  visit.go(
+    '/${repository.path()}${_HERE}/scans?ref=${client.encoded(source.ref)}',
+    'Results of ${source.tool} removed.',
+  )
+}

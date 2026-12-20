@@ -1,0 +1,419 @@
+/**
+ * @module app.api.code_scanning
+ *
+ * Endpoints for problems that scanners found in the code.
+ */
+
+import base64
+
+import ..domain.code_alerts
+import ..domain.code_scans
+import ..errors { BadRequest, Invalid }
+import ..words { either }
+import .code_scanning_shapes {
+  CODE_ALERT,
+  CODE_ANALYSIS,
+  CODE_ANALYSIS_DELETION,
+  CODE_INSTANCE,
+  reason_named,
+  REASONS,
+  SARIF_RECEIPT,
+  SARIF_STATUS,
+  SEVERITIES,
+  severity_named,
+}
+import .endpoint { Endpoint }
+import .repositories { repository_in }
+
+var _CODE = '/repos/:owner/:repo/code-scanning'
+
+# The kind of content that `Accept` asks for to get the file of a scan.
+var _SARIF = 'application/sarif+json'
+
+# The branch, tag or pull request of a request. `nil` stands for the default branch.
+def _ref_in(call) {
+  var ref = call.query('ref')
+  var pull = call.query('pr')
+
+  if !pull.is_empty() {
+    if !pull.match('/^\\d{1,9}\\z/') {
+      raise Invalid('pr must be the number of a pull request.', 'pr')
+    }
+
+    return 'refs/pull/${pull}/head'
+  }
+
+  return ref.is_empty()
+      ? nil
+      : ref.starts_with('refs/')
+      ? ref
+      : 'refs/heads/${ref}'
+}
+
+def _described(call, repository, alerts, ref) {
+  var places = code_alerts.places_for(call.context(), repository, alerts, ref)
+
+  return alerts.map(
+    @(alert) => { alert, repository, place: places.get(alert.id, nil) },
+  )
+}
+
+def _list(call) {
+  var repository = repository_in(call)
+  var ref = _ref_in(call)
+  var state = call.choice('state', [
+    'open',
+    'closed',
+    'fixed',
+    'dismissed',
+  ], nil)
+  var given = {
+    ref,
+    state: state == 'closed' ? ['fixed', 'dismissed'] : state,
+    sort: call.choice('sort', ['created', 'updated'], 'created'),
+    is_ascending: call.choice('direction', ['desc', 'asc'], 'desc') == 'asc',
+    page: call.page(),
+    size: call.page_size(),
+  }
+  var severity = call.query('severity')
+
+  if !severity.is_empty() {
+    var condition = severity_named(severity)
+
+    if condition == nil {
+      raise Invalid('severity must be ${either(SEVERITIES)}.', 'severity')
+    }
+
+    given.extend(condition)
+  }
+
+  for name, query in { tool: 'tool_name', rule: 'rule_id' } {
+    if !call.query(query).is_empty() {
+      given[name] = call.query(query)
+    }
+  }
+
+  var list = code_alerts.listed(call.context(), repository, given)
+
+  list['records'] = _described(call, repository, list.records, ref)
+  call.give_page(list)
+}
+
+def _alert_in(call) {
+  return code_alerts.find(
+    call.context(),
+    repository_in(call),
+    call.id('number'),
+  )
+}
+
+def _give(call, alert) {
+  call.give(_described(call, alert.repository, [alert], nil)[0])
+}
+
+def _change(call) {
+  var alert = _alert_in(call)
+  var given = call.sent()
+
+  if !['open', 'dismissed'].contains(given.state) {
+    raise Invalid('state must be open or dismissed.', 'state')
+  }
+
+  if given.state == 'open' {
+    code_alerts.reopen(call.context(), alert)
+  } else {
+    var reason = reason_named(given.get('reason', nil))
+
+    if reason == nil {
+      raise Invalid(
+        'dismissed_reason must be ${either(REASONS)}.',
+        'dismissed_reason',
+      )
+    }
+
+    code_alerts.dismiss(call.context(), alert, reason, given.get('note', nil))
+  }
+
+  _give(call, _alert_in(call))
+}
+
+def _instances(call) {
+  var alert = _alert_in(call)
+  var ref = _ref_in(call)
+  var all = code_alerts.places_of(call.context(), alert)
+  var size = call.page_size()
+  var start = (call.page() - 1) * size
+
+  if ref != nil {
+    all = all.filter(@(place) => place.source.ref == code_scans.group_of(ref))
+  }
+
+  call.give_page({
+    records: all[start.min(all.length()), (start + size).min(all.length())].map(
+      @(place) => { alert, place },
+    ),
+    page: call.page(),
+    size,
+    pages: (all.length() / size).ceil().max(1),
+    total: all.length(),
+  })
+}
+
+def _analyses(call) {
+  var repository = repository_in(call)
+  var given = {
+    ref: _ref_in(call),
+    is_ascending: call.choice('direction', ['desc', 'asc'], 'desc') == 'asc',
+    page: call.page(),
+    size: call.page_size(),
+  }
+
+  for name, query in { tool: 'tool_name', upload: 'sarif_id' } {
+    if !call.query(query).is_empty() {
+      given[name] = call.query(query)
+    }
+  }
+
+  var list = code_scans.listed(call.context(), repository, given)
+
+  list['records'] = list.records.map(@(scan) => { scan, repository })
+  call.give_page(list)
+}
+
+def _analysis(call) {
+  var repository = repository_in(call)
+  var scan = code_scans.find(call.context(), repository, call.id('id'))
+
+  if call.request.headers.get('Accept', '').contains(_SARIF) {
+    call.response.headers.set('Content-Type', _SARIF)
+    call.response.write(code_scans.content_of(call.context(), scan))
+
+    return
+  }
+
+  call.give({ scan, repository })
+}
+
+def _delete_analysis(call) {
+  var context = call.context()
+  var repository = repository_in(call)
+  var scan = code_scans.find(context, repository, call.id('id'))
+
+  # The alerts of a tool are gone with its last scan.
+  if call.request.query_param('confirm_delete', nil) == nil and
+      code_scans.is_latest(scan) and
+      code_scans.before(context, scan) == nil {
+    raise BadRequest(
+      'This is the last scan of this tool, branch and category. Add confirm_delete to the address to delete it with its alerts.',
+    )
+  }
+
+  call.give({ scan: code_scans.remove(context, repository, scan), repository })
+}
+
+def _send(call, given) {
+  var repository = repository_in(call)
+  var content = nil
+
+  catch {
+    content = base64.decode(given.sarif.replace('/\\s+/', ''))
+  } as problem
+
+  if problem != nil {
+    raise Invalid('sarif must be encoded with Base64.', 'sarif')
+  }
+
+  var upload = code_scans.receive(call.context(), repository, {
+    commit_id: given.commit,
+    ref: given.ref,
+    content,
+    root: given.get('root', nil),
+    origin: given.get('origin', nil),
+    category: given.get('category', nil),
+  })
+
+  call.give({ upload, repository })
+}
+
+var _SENT = {
+  ref: {
+    type: 'string',
+    about: 'Full name of the branch, tag or pull request, such as refs/heads/main or refs/pull/7/merge',
+    needed: true,
+  },
+  sarif: {
+    type: 'string',
+    about: 'SARIF 2.1.0 file, compressed with gzip and then encoded with Base64',
+    needed: true,
+  },
+  checkout_uri: {
+    type: 'string',
+    about: 'Folder that the tool ran in, such as file:///work/engine. Gitango needs it if the file has absolute paths.',
+    known_as: 'root',
+  },
+}
+
+def _fields(more) {
+  var found = {}
+
+  found.extend(more)
+  found.extend(_SENT)
+
+  return found
+}
+
+/**
+ * @type list
+ */
+var ENDPOINTS = [
+  Endpoint('GET', '${_CODE}/alerts', {
+    about: 'List problems that scanners found in the code of the default branch or another one',
+    scope: 'repo:write',
+    query: {
+      ref: 'Branch, or the full name of a branch, tag or pull request, such as refs/pull/7/merge',
+      pr: 'Number of a pull request, instead of ref',
+      state: 'open, closed, fixed or dismissed',
+      severity: 'How severe they are: ${either(SEVERITIES)}',
+      tool_name: 'Name of a tool',
+      rule_id: 'Name of a rule in the tool',
+      sort: 'created (default) or updated',
+      direction: 'desc (default) or asc',
+    },
+    gives: CODE_ALERT,
+    is_list: true,
+    is_paged: true,
+    run: _list,
+  }),
+
+  Endpoint('GET', '${_CODE}/alerts/:number', {
+    about: 'Get an alert about code',
+    scope: 'repo:write',
+    gives: CODE_ALERT,
+    run: @(call) => _give(call, _alert_in(call)),
+  }),
+
+  Endpoint('PATCH', '${_CODE}/alerts/:number', {
+    about: 'Dismiss or reopen an alert about code',
+    scope: 'repo:write',
+    takes: {
+      state: { type: 'string', about: 'open or dismissed', needed: true },
+      dismissed_reason: {
+        type: 'string',
+        about: 'Why: ${either(REASONS)}. Required to dismiss it.',
+        known_as: 'reason',
+      },
+      dismissed_comment: {
+        type: 'string',
+        about: 'Comment about that',
+        known_as: 'note',
+      },
+    },
+    gives: CODE_ALERT,
+    run: _change,
+  }),
+
+  Endpoint('GET', '${_CODE}/alerts/:number/instances', {
+    about: 'List the branches and pull requests that have a problem',
+    scope: 'repo:write',
+    query: {
+      ref: 'Only this branch, tag or pull request',
+      pr: 'Number of a pull request, instead of ref',
+    },
+    gives: CODE_INSTANCE,
+    is_list: true,
+    is_paged: true,
+    run: _instances,
+  }),
+
+  Endpoint('GET', '${_CODE}/analyses', {
+    about: 'List scans, with the latest first',
+    scope: 'repo:write',
+    query: {
+      ref: 'Branch, or the full name of a branch, tag or pull request',
+      pr: 'Number of a pull request, instead of ref',
+      tool_name: 'Name of a tool',
+      sarif_id: 'ID of the file that they were in',
+      direction: 'desc (default) or asc',
+    },
+    gives: CODE_ANALYSIS,
+    is_list: true,
+    is_paged: true,
+    run: _analyses,
+  }),
+
+  Endpoint('GET', '${_CODE}/analyses/:id', {
+    about: 'Get a scan. With the header Accept: application/sarif+json, the response is the file itself.',
+    scope: 'repo:write',
+    gives: CODE_ANALYSIS,
+    run: _analysis,
+  }),
+
+  Endpoint('DELETE', '${_CODE}/analyses/:id', {
+    about: 'Delete the latest scan of a tool, branch and category. The results of the one before count again.',
+    scope: 'repo:write',
+    query: {
+      confirm_delete: 'Required to delete the last one, because its alerts are fixed then',
+    },
+    gives: CODE_ANALYSIS_DELETION,
+    run: _delete_analysis,
+  }),
+
+  Endpoint('POST', '${_CODE}/sarifs', {
+    about: 'Send the results of a code scanner. Gitango reads them in the background.',
+    scope: 'repo:write',
+    takes: _fields({
+      commit_sha: {
+        type: 'string',
+        about: 'Full hash of the commit that was scanned',
+        needed: true,
+        known_as: 'commit',
+      },
+      category: {
+        type: 'string',
+        about: 'What the scan is for if a tool has several for the same commit and the file does not say so. Jobs use the name of the workflow and the job by default.',
+      },
+    }),
+    gives: SARIF_RECEIPT,
+    status: 202,
+    run: @(call) => _send(call, call.sent()),
+  }),
+
+  Endpoint('PUT', '${_CODE}/analysis', {
+    about: 'Send the results of a code scanner in the form of the actions of GitHub',
+    scope: 'repo:write',
+    takes: _fields({
+      commit_oid: {
+        type: 'string',
+        about: 'Full hash of the commit that was scanned',
+        needed: true,
+        known_as: 'commit',
+      },
+      analysis_key: {
+        type: 'string',
+        about: 'Workflow file and job',
+        known_as: 'origin',
+      },
+    }),
+    gives: SARIF_RECEIPT,
+    status: 202,
+    run: @(call) => _send(call, call.sent()),
+  }),
+
+  Endpoint('GET', '${_CODE}/sarifs/:id', {
+    about: 'Check whether a file with results was read',
+    scope: 'repo:write',
+    gives: SARIF_STATUS,
+    run: @(call) {
+      var repository = repository_in(call)
+
+      call.give({
+        upload: code_scans.find_upload(
+          call.context(),
+          repository,
+          call.param('id'),
+        ),
+        repository,
+      })
+    },
+  }),
+]

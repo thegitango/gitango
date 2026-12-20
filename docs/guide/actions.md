@@ -168,6 +168,7 @@ These actions are a part of the runner and don't have to be downloaded:
 | `actions/upload-artifact` | Uploads files of a run |
 | `actions/download-artifact` | Downloads files of a run |
 | `actions/configure-pages`, `actions/upload-pages-artifact`, `actions/deploy-pages` | Publish a [website](pages.md) |
+| `gitango/upload-scan` | Sends the results of a [code scanner](code-scanning.md) |
 
 ## Pass files to other jobs
 
@@ -243,6 +244,7 @@ permissions:
 | `issues` | Change and comment on issues |
 | `packages` | Publish [packages](packages.md) for the owner of the repository, and delete versions of the ones linked to it. With `read`, the job can install the private packages that are linked to the repository. |
 | `pull-requests` | Change, review and comment on pull requests |
+| `security-events` | Send the results of [code scanners](code-scanning.md), and dismiss and reopen their alerts. With `read`, the job can list the alerts. |
 | `statuses` | Set the status of commits |
 | `vulnerability-alerts` | Nothing more than `read`, which lists the [alerts about packages](dependencies.md#alerts) |
 

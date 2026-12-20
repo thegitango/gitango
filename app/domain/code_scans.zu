@@ -1,0 +1,1082 @@
+/**
+ * @module app.domain.code_scans
+ *
+ * The results of code scanners. Workflows and other tools send them as SARIF files.
+ *
+ * A job reads each file. The latest scan of a tool and a branch replaces the results of the one
+ * before.
+ */
+
+import compress.gzip { GzipDecoder }
+import hash
+import json
+import uuid
+
+import ..db
+import ..errors { Conflict, Invalid, NotFound }
+import ..git
+import ..git.commits
+import ..git.merges
+import ..git.refs
+import ..git.store
+import ..jobs.queue
+import ..models { CodeAlertPlace, CodeScan, CodeSource, Repository, ScanUpload }
+import ..security.sarif
+import ..storage
+import .access
+import .audit
+import .code_alerts
+import .repositories
+import .workflow_runs
+
+var _DAY = 86400000
+
+# How long old scans and their files are kept, and the results of a branch that was deleted or a
+# pull request that was closed, in days.
+var _KEPT_SCANS = 90
+var _KEPT_BRANCHES = 30
+
+# Files in the repository that are larger aren't read to recognize their lines.
+var _LARGEST = 2097152
+
+# How many files are read, or rows looked up, at once.
+var _AT_ONCE = 50
+
+# How much is unpacked at once.
+var _PART = 1048576
+
+var _LONGEST_CATEGORY = 255
+var _LONGEST_REF = 1000
+
+/**
+ * The ref whose results belong together. All commits of a pull request share one.
+ *
+ * @param string ref: such as `refs/heads/main` or `refs/pull/7/merge`
+ * @returns string
+ */
+def group_of(ref: string) {
+  return ref.replace('/^(refs\\/pull\\/\\d+)\\/(?:merge|head)\\z/', '$1')
+}
+
+/**
+ * The number of the pull request that a ref belongs to.
+ *
+ * @param string ref
+ * @returns ?number
+ */
+def pull_in(ref: string) {
+  var found = ref.match('/^refs\\/pull\\/(\\d{1,9})(?:\\/(?:merge|head))?\\z/')
+
+  return found ? found[1].to_number() : nil
+}
+
+# A job for a pull request from a fork can only read. It can still send the results for this pull
+# request.
+def _is_for_own_pull(context, repository, ref, commit_id) {
+  if context.job == nil or context.job.job == nil {
+    return false
+  }
+
+  var run = workflow_runs.by_id(context, context.job.job.run_id)
+
+  return run != nil and
+      run.repository_id == repository.id and
+      run.is_from_fork and
+      pull_in(ref) != nil and
+      group_of(run.ref) == group_of(ref) and
+      [run.commit_id, run.head_commit].contains(commit_id)
+}
+
+def _check_access(context, repository, ref, commit_id) {
+  access.check_visible(context, repository)
+
+  if !_is_for_own_pull(context, repository, ref, commit_id) {
+    access.check(context, repository, 'write')
+  }
+}
+
+# What sent a file: the `origin`, which is the workflow and the job, and the `category`. Several jobs
+# can use the same tool for different folders, and the ones of a matrix have the same name.
+def _sender_of(context) {
+  var job = context.job == nil ? nil : context.job.job
+  var run = job == nil ? nil : workflow_runs.by_id(context, job.run_id)
+
+  if run == nil {
+    return { origin: nil, category: nil }
+  }
+
+  var origin = '${run.file}:${job.job_key}'
+  var matrix = job.details.get('matrix', nil)
+
+  return {
+    origin,
+    category: '/'.join(
+      [origin] +
+          (is_dict(matrix) ? matrix : {}).keys().sort().map(
+            @(name) => '${name}:${matrix[name]}',
+          ),
+    ),
+  }
+}
+
+def _short(text) {
+  return text == nil or text.length() <= _LONGEST_CATEGORY
+      ? text
+      : text[0, _LONGEST_CATEGORY]
+}
+
+/**
+ * Takes a file with results. A job reads it later.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param dict given: `commit_id`, `ref`, such as `refs/heads/main`, `content`, the SARIF file
+ *    compressed with gzip, and if it's known, the `root` that the scanner ran in, `origin`, what
+ *    sends it, and `category`, what the scan is for
+ * @returns ScanUpload
+ * @throws Invalid
+ */
+def receive(context, repository, given: dict) {
+  import .pulls
+
+  _check_access(context, repository, given.ref, given.commit_id)
+
+  if repository.is_archived() {
+    raise Conflict('This repository is archived and read only.')
+  }
+
+  if !given.commit_id.match('/^[0-9a-f]{40}\\z/') or
+      commits.one(
+            store.path_of(context.config, repository.id),
+            given.commit_id,
+          ) ==
+          nil {
+    raise Invalid("This commit doesn't exist in the repository.", 'commit_id')
+  }
+
+  var number = pull_in(given.ref)
+
+  # Jobs for the merge queue run with its ref.
+  if given.ref.length() > _LONGEST_REF or
+      (number == nil and
+          (!given.ref.match('/^refs\\/(?:heads|tags|queue\\/\\d{1,9})\\/./') or
+              !refs.is_valid(given.ref.replace('/^refs\\/\\w+\\//', '')))) {
+    raise Invalid(
+      'Use the full name of a branch, a tag or a pull request, such as refs/heads/main or refs/pull/7/merge.',
+      'ref',
+    )
+  }
+
+  if number != nil {
+    pulls.numbered(context, repository, number)
+  }
+
+  if given.content.length() < 3 or
+      given.content[0] != 0x1f or
+      given.content[1] != 0x8b {
+    raise Invalid('The file has to be compressed with gzip.', 'content')
+  }
+
+  var sender = _sender_of(context)
+  var origin = given.get('origin', nil)
+  var category = given.get('category', nil)
+  var files = storage.open(context.config)
+  var key = 'scans/${repository.id}/${uuid.v4()}'
+  var made = nil
+
+  files.write(key, given.content)
+
+  catch {
+    made = db.write(context.db, @(conn) {
+      var upload = conn.model(ScanUpload).create({
+        code: uuid.v4(),
+        repository_id: repository.id,
+        creator_id: context.actor == nil ? nil : context.actor.id,
+        commit_id: given.commit_id,
+        ref: given.ref,
+        root: given.get('root', nil),
+        origin: _short(origin == nil ? sender.origin : origin),
+        category: _short(category == nil ? sender.category : category),
+        file_key: key,
+        created_at: db.now_ms(),
+      })
+
+      queue.enqueue(
+        conn,
+        'code.read',
+        { upload: upload.id },
+        { priority: 3, max_attempts: 3 },
+      )
+
+      return upload
+    })
+  } as problem
+
+  if problem != nil {
+    files.delete(key)
+
+    raise problem
+  }
+
+  return made
+}
+
+/**
+ * A file that was sent.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string code: its name in the API
+ * @returns ScanUpload
+ * @throws NotFound
+ */
+def find_upload(context, repository, code: string) {
+  var found = context.db.model(ScanUpload).find_by({
+    repository_id: repository.id,
+    code,
+  })
+
+  if found == nil {
+    raise NotFound("This file doesn't exist.")
+  }
+
+  _check_access(context, repository, found.ref, found.commit_id)
+
+  return found
+}
+
+# Unpacks a stored file and reads the results.
+def _open(context, upload) {
+  var most = context.config.get('scans.max_size')
+  var decoder = GzipDecoder(storage.open(context.config).read(upload.file_key))
+  var parts = []
+  var size = 0
+
+  catch {
+    while true {
+      var part = decoder.read(_PART)
+
+      if part.length() == 0 {
+        break
+      }
+
+      size += part.length()
+
+      if size > most {
+        raise sarif.SarifError(
+          'The file has more than ${(most / 1048576).round()} MB without compression. Leave out rules or split the scan.',
+        )
+      }
+
+      parts.append(part)
+    }
+  } as problem
+
+  decoder.close()
+
+  if problem != nil {
+    if instance_of(problem, sarif.SarifError) {
+      raise problem
+    }
+
+    raise sarif.SarifError("The file can't be unpacked.")
+  }
+
+  var document = nil
+
+  catch {
+    document = json.decode(_joined(parts))
+  } as problem
+
+  if problem != nil {
+    raise sarif.SarifError('The file has no valid JSON.')
+  }
+
+  return _combined(sarif.read(document, upload.root), upload)
+}
+
+# A character can be in two parts, so the bytes are joined first.
+def _joined(parts) {
+  var all = bytes(0)
+
+  for part in parts {
+    all.extend(part)
+  }
+
+  return all.to_string()
+}
+
+# The results by tool and category. Some tools write several lists for the same one.
+def _combined(runs, upload) {
+  var found = {}
+
+  for run in runs {
+    if run.category == nil {
+      run.category = upload.category == nil ? '' : upload.category
+    }
+
+    var key = '${run.tool}\x00${run.category}'
+
+    if found.contains(key) {
+      found[key].rules.extend(run.rules)
+      found[key].results.extend(run.results)
+      found[key].outside += run.outside
+      found[key].more += run.more
+    } else {
+      found[key] = run
+    }
+  }
+
+  return found.values()
+}
+
+# The lines of files of a commit. Large files are left out.
+def _lines_of(folder, commit_id, paths) {
+  var found = {}
+
+  while !paths.is_empty() {
+    var part = paths.take(_AT_ONCE)
+    var names = part.map(@(path) => '${commit_id}:${path}')
+    var sizes = git.lines(
+      ['cat-file', '-z', '--batch-check=%(objecttype) %(objectsize)'],
+      { folder, input: ''.join(names.map(@(name) => name + '\x00')) },
+    )
+    var wanted = []
+
+    paths = paths[part.length(),]
+
+    for position, line in sizes {
+      var about = line.match('/^blob (\\d+)$/')
+
+      if about and about[1].to_number() <= _LARGEST {
+        wanted.append(position)
+      }
+    }
+
+    for position, object in git.objects(
+      folder,
+      wanted.map(@(position) => names[position]),
+    ) {
+      if object != nil {
+        found[part[wanted[position]]] = object.data.to_string().split('\n')
+      }
+    }
+  }
+
+  return found
+}
+
+# Gives each result a hash that stays the same when lines are moved. Most tools write one
+# themselves. Otherwise it's the text of the line.
+def _add_prints(folder, commit_id, run) {
+  var lines = _lines_of(
+    folder,
+    commit_id,
+    run.results
+        .filter(@(each) => each.print == nil)
+        .map(@(each) => each.path)
+        .unique(),
+  )
+  var seen = {}
+  var counts = {}
+  var found = []
+
+  for each in run.results.sort(
+    @(a, b) => a.line == b.line ? _column(a) - _column(b) : a.line - b.line,
+  ) {
+    var about = '\x00'.join([run.tool, each.rule, each.path])
+    var place = '\x00'.join([
+      about,
+      '${each.line} ${each.last_line}',
+      '${each.column} ${each.last_column}',
+      each.message,
+    ])
+
+    if seen.contains(place) {
+      continue
+    }
+
+    seen[place] = true
+
+    var file = lines.get(each.path, [])
+    var text = each.print != nil
+        ? 'print ${each.print}'
+        : each.line <= file.length()
+        ? 'text ${file[each.line - 1].trim()}'
+        : 'line ${each.line}'
+    var key = '${about}\x00${text}'
+    var count = counts.get(key, 0)
+
+    counts[key] = count + 1
+    each['print'] = hash.sha256(count == 0 ? key : '${key}\x00${count}')
+    found.append(each)
+  }
+
+  run.results = found.sort(
+    @(a, b) => a.path == b.path ? a.line - b.line : a.path.compare(b.path),
+  )
+}
+
+def _column(result) {
+  return result.column == nil ? 0 : result.column
+}
+
+# The commit of a pull request that a test merge was made from.
+def _head_of(folder, upload) {
+  if pull_in(upload.ref) != nil and upload.ref.ends_with('/merge') {
+    var commit = commits.one(folder, upload.commit_id)
+
+    if commit != nil and commit.parents.length() == 2 {
+      return commit.parents[1]
+    }
+  }
+
+  return upload.commit_id
+}
+
+# Whether a scan is newer than the one that the results of a branch are from. Workflows don't always
+# finish in the order of the commits.
+def _is_newer(conn, folder, source, upload) {
+  var latest = source.scan_id == nil
+      ? nil
+      : conn.model(CodeScan).find_by({ id: source.scan_id })
+
+  if latest == nil {
+    return true
+  }
+
+  if latest.upload_id > upload.id {
+    return false
+  }
+
+  return latest.commit_id == upload.commit_id or
+      !upload.ref.starts_with('refs/heads/') or
+      refs.id_of(folder, upload.ref) == upload.commit_id or
+      !merges.is_ancestor(folder, upload.commit_id, latest.commit_id)
+}
+
+# What was left out of a scan.
+def _note_for(run) {
+  var found = []
+
+  if run.more > 0 {
+    found.append(
+      '${run.more} less severe results were left out, because there are too many.',
+    )
+  }
+
+  if run.outside > 0 {
+    found.append(
+      run.outside == 1
+          ? 'One result was left out, because it is not about a file in the repository.'
+          : '${run.outside} results were left out, because they are not about files in the repository.',
+    )
+  }
+
+  return found.is_empty() ? nil : ' '.join(found)
+}
+
+def _source_for(conn, repository, upload, run, now) {
+  var ref = group_of(upload.ref)
+  var key = {
+    repository_id: repository.id,
+    source_hash: hash.sha256('\x00'.join([ref, run.tool, run.category])),
+  }
+  var found = conn.model(CodeSource).find_by(key)
+
+  if found == nil {
+    key.extend({
+      ref,
+      ref_hash: hash.sha256(ref),
+      tool: run.tool,
+      category: run.category,
+      created_at: now,
+      updated_at: now,
+    })
+    found = conn.model(CodeSource).create(key)
+  }
+
+  return found
+}
+
+/**
+ * The job that reads a file.
+ *
+ * @param JobContext context
+ * @param dict payload: `upload`, its ID
+ */
+def read(context, payload: dict) {
+  import .code_checks
+
+  var upload = context.db.model(ScanUpload).find_by({ id: payload.upload })
+  var repository = upload == nil
+      ? nil
+      : repositories.by_id(context, upload.repository_id)
+
+  if repository == nil or upload.state != 'waiting' {
+    return
+  }
+
+  var folder = store.path_of(context.config, repository.id)
+  var runs = nil
+  var head_id = nil
+
+  catch {
+    runs = _open(context, upload)
+
+    for run in runs {
+      _add_prints(folder, upload.commit_id, run)
+    }
+
+    head_id = _head_of(folder, upload)
+  } as problem
+
+  if problem != nil {
+    var is_wrong = instance_of(problem, sarif.SarifError)
+
+    if is_wrong or context.is_last_try() {
+      db.change(context.db, upload, {
+        state: 'failed',
+        problem: is_wrong
+            ? problem.message
+            : 'Gitango could not read the file. An administrator can find the reason in the list of jobs.',
+        finished_at: db.now_ms(),
+      })
+    }
+
+    if is_wrong {
+      return
+    }
+
+    raise problem
+  }
+
+  db.write(context.db, @(conn) {
+    db.lock(conn, 'repositories', repository.id)
+
+    var now = db.now_ms()
+
+    for run in runs {
+      var source = _source_for(conn, repository, upload, run, now)
+      var is_newer = _is_newer(conn, folder, source, upload)
+      var scan = conn.model(CodeScan).create({
+        repository_id: repository.id,
+        source_id: source.id,
+        upload_id: upload.id,
+        commit_id: upload.commit_id,
+        head_id,
+        ref: upload.ref,
+        version: run.version,
+        results: run.results.length(),
+        rules: run.rules.length(),
+        note: _note_for(run),
+        created_at: now,
+      })
+
+      if is_newer {
+        db.change(conn, source, { scan_id: scan.id, updated_at: now })
+        code_alerts.save(context, repository, source, scan, run)
+      }
+
+      code_checks.start(conn, repository.id, run.tool, head_id)
+    }
+
+    db.change(conn, upload, { state: 'done', finished_at: now })
+  })
+}
+
+def _check_write(context, repository) {
+  access.check_visible(context, repository)
+
+  # A job learns which permission it needs.
+  if context.job != nil {
+    access.check(context, repository, 'write')
+  } else if context.actor == nil or !access.can(context, repository, 'write') {
+    raise NotFound()
+  }
+}
+
+/**
+ * The scans of a repository, with the latest ones first.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param dict given: `tool`, `ref`, `upload`, the name of a file, only the ones that match,
+ *    `is_ascending`, `page` and `size`
+ * @returns dict: `records`, each a `CodeScan` with its `source` and `upload`, `total`, `page`,
+ *    `size` and `pages`
+ */
+def listed(context, repository, given: dict) {
+  _check_write(context, repository)
+
+  var found = context.db.model(CodeScan).where({ repository_id: repository.id })
+
+  for name, column in { tool: 'tool', ref: 'ref_hash' } {
+    if given.get(name, nil) != nil {
+      found = found.where(
+        'source_id in (select id from code_sources where repository_id = ? and ${column} = ?)',
+        [
+          repository.id,
+          name == 'ref' ? hash.sha256(group_of(given.ref)) : given.tool,
+        ],
+      )
+    }
+  }
+
+  if given.get('upload', nil) != nil {
+    found = found.where(
+      'upload_id in (select id from scan_uploads where repository_id = ? and code = ?)',
+      [repository.id, given.upload],
+    )
+  }
+
+  return found
+      .include('source')
+      .include('upload')
+      .order(given.get('is_ascending', false) ? 'id' : 'id desc')
+      .page(given.get('page', 1), given.get('size', 30))
+}
+
+/**
+ * A scan of a repository.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param number id
+ * @returns CodeScan
+ * @throws NotFound
+ */
+def find(context, repository, id: number) {
+  _check_write(context, repository)
+
+  var found = context.db
+      .model(CodeScan)
+      .where({ id, repository_id: repository.id })
+      .include('source')
+      .include('upload')
+      .first()
+
+  if found == nil {
+    raise NotFound("This scan doesn't exist.")
+  }
+
+  return found
+}
+
+/**
+ * The file that a scan is from.
+ *
+ * @param Context context
+ * @param CodeScan scan: from `find()`
+ * @returns string
+ */
+def content_of(context, scan) {
+  var decoder = GzipDecoder(
+    storage.open(context.config).read(scan.upload.file_key),
+  )
+  var parts = []
+
+  while true {
+    var part = decoder.read(_PART)
+
+    if part.length() == 0 {
+      break
+    }
+
+    parts.append(part)
+  }
+
+  decoder.close()
+
+  return _joined(parts)
+}
+
+/**
+ * The tools that scan a branch, each with its latest scan.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param string ref
+ * @returns list: of `source` and `scan`
+ */
+def sources_of(context, repository, ref: string) {
+  _check_write(context, repository)
+
+  var found = context.db
+      .model(CodeSource)
+      .where({
+        repository_id: repository.id,
+        ref_hash: hash.sha256(group_of(ref)),
+      })
+      .where_not({ scan_id: nil })
+      .order(['tool', 'category'])
+      .all()
+
+  if found.is_empty() {
+    return []
+  }
+
+  var scans = {}
+
+  for scan in context.db
+      .model(CodeScan)
+      .where({ id: found.map(@(source) => source.scan_id) })
+      .include('upload')
+      .all() {
+    scans[scan.id] = scan
+  }
+
+  return found
+      .filter(@(source) => scans.contains(source.scan_id))
+      .map(@(source) => { source, scan: scans[source.scan_id] })
+}
+
+/**
+ * The files that couldn't be read lately.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param number most
+ * @returns list: of `ScanUpload`, with the latest one first
+ */
+def failed(context, repository, most: number) {
+  _check_write(context, repository)
+
+  return context.db
+      .model(ScanUpload)
+      .where({ repository_id: repository.id, state: 'failed' })
+      .where('created_at > ?', [db.now_ms() - _KEPT_BRANCHES * _DAY])
+      .order('id desc')
+      .limit(most)
+      .all()
+}
+
+# Deletes files that no scan needs anymore.
+def _forget_uploads(conn, ids) {
+  import .action_files
+
+  while !ids.is_empty() {
+    var part = ids.take(_AT_ONCE)
+    var used = conn
+        .model(CodeScan)
+        .where({ upload_id: part })
+        .pluck('upload_id')
+    var unused = part.filter(@(id) => !used.contains(id))
+
+    ids = ids[part.length(),]
+
+    if !unused.is_empty() {
+      action_files.remove(
+        conn,
+        conn.model(ScanUpload).where({ id: unused }).pluck('file_key'),
+      )
+      conn.model(ScanUpload).where({ id: unused }).delete()
+    }
+  }
+}
+
+/**
+ * Whether a scan is the latest one of its tool and branch. Only that one can be removed.
+ *
+ * @param CodeScan scan
+ * @returns bool
+ */
+def is_latest(scan) {
+  return scan.source.scan_id == scan.id
+}
+
+/**
+ * The scan whose results count again after a scan is removed.
+ *
+ * @param Context context
+ * @param CodeScan scan
+ * @returns ?CodeScan
+ */
+def before(context, scan) {
+  return context.db
+      .model(CodeScan)
+      .where({ source_id: scan.source_id })
+      .where('id < ?', [scan.id])
+      .order('id desc')
+      .first()
+}
+
+/**
+ * Removes the latest scan of a tool and a branch. The results of the one before count again.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param CodeScan scan: from `find()`
+ * @returns ?CodeScan: the one before
+ * @throws Conflict if there's a newer one
+ */
+def remove(context, repository, scan) {
+  _check_write(context, repository)
+
+  if !is_latest(scan) {
+    raise Conflict(
+      'Only the latest scan of a tool and a branch can be deleted.',
+    )
+  }
+
+  var last = before(context, scan)
+
+  if last == nil {
+    remove_source(context, repository, scan.source)
+
+    return nil
+  }
+
+  db.write(context.db, @(conn) {
+    db.lock(conn, 'repositories', repository.id)
+    db.change(conn, scan.source, { scan_id: last.id })
+    conn.delete('code_scans', { id: scan.id })
+    _forget_uploads(conn, [scan.upload_id])
+    queue.enqueue(
+      conn,
+      'code.restore',
+      { scan: last.id },
+      { priority: 3, max_attempts: 3 },
+    )
+    _record(context, repository, scan.source)
+  })
+
+  return last
+}
+
+def _record(context, repository, source) {
+  audit.record(context, 'code_scan.remove', repository.owner, {
+    tool: source.tool,
+    ref: source.ref,
+    repository: repository.path(),
+  })
+}
+
+/**
+ * The job that reads an older scan again after the one that followed was removed.
+ *
+ * @param JobContext context
+ * @param dict payload: `scan`, its ID
+ */
+def restore(context, payload: dict) {
+  import .code_checks
+
+  var scan = context.db
+      .model(CodeScan)
+      .where({ id: payload.scan })
+      .include('source')
+      .include('upload')
+      .first()
+  var repository = scan == nil
+      ? nil
+      : repositories.by_id(context, scan.repository_id)
+
+  if repository == nil or !is_latest(scan) {
+    return
+  }
+
+  var run = _open(context, scan.upload).find(
+    @(each) => each.tool == scan.source.tool and
+        each.category == scan.source.category,
+  )
+
+  _add_prints(store.path_of(context.config, repository.id), scan.commit_id, run)
+  db.write(context.db, @(conn) {
+    db.lock(conn, 'repositories', repository.id)
+
+    # There can be a new one by now.
+    if conn.count('code_sources', { id: scan.source_id, scan_id: scan.id }) >
+        0 {
+      code_alerts.save(context, repository, scan.source, scan, run)
+      code_checks.start(conn, repository.id, scan.source.tool, scan.head_id)
+    }
+  })
+}
+
+/**
+ * A tool that scans a branch.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param number id
+ * @returns CodeSource
+ * @throws NotFound
+ */
+def find_source(context, repository, id: number) {
+  _check_write(context, repository)
+
+  var found = context.db.model(CodeSource).find_by({
+    id,
+    repository_id: repository.id,
+  })
+
+  if found == nil {
+    raise NotFound("This scan doesn't exist.")
+  }
+
+  return found
+}
+
+/**
+ * Removes all scans of a tool and a branch. Alerts that nothing else has found are fixed.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param CodeSource source: from `find_source()`
+ */
+def remove_source(context, repository, source) {
+  _check_write(context, repository)
+  db.write(context.db, @(conn) {
+    db.lock(conn, 'repositories', repository.id)
+    _forget(context, repository, source)
+    _record(context, repository, source)
+  })
+}
+
+def _forget(context, repository, source) {
+  var conn = context.db
+  var alerts = conn
+      .model(CodeAlertPlace)
+      .where({ source_id: source.id })
+      .pluck('alert_id')
+  var uploads = conn
+      .model(CodeScan)
+      .where({ source_id: source.id })
+      .pluck('upload_id')
+      .unique()
+
+  conn.delete('code_sources', { id: source.id })
+  _forget_uploads(conn, uploads)
+  code_alerts.settle(context, repository, alerts)
+}
+
+/**
+ * The job that deletes old scans, and the results of branches and pull requests that are gone.
+ *
+ * @param JobContext context
+ * @param dict payload
+ */
+def sweep(context, _payload) {
+  var now = db.now_ms()
+
+  _sweep_sources(context, now - _KEPT_BRANCHES * _DAY)
+  _sweep_scans(context, now - _KEPT_SCANS * _DAY)
+}
+
+def _sweep_sources(context, until) {
+  var groups = {}
+  var last = 0
+
+  while true {
+    var part = context.db
+        .model(CodeSource)
+        .where('id > ? and updated_at < ?', [last, until])
+        .order('id')
+        .limit(_AT_ONCE)
+        .all()
+
+    if part.is_empty() {
+      break
+    }
+
+    last = part.last().id
+
+    for source in part {
+      if !groups.contains(source.repository_id) {
+        groups[source.repository_id] = []
+      }
+
+      groups[source.repository_id].append(source)
+    }
+  }
+
+  for id, sources in groups {
+    var repository = repositories.by_id(context, id)
+
+    context.renew()
+
+    if repository != nil {
+      for source in _gone(context, repository, sources, until) {
+        db.write(context.db, @(conn) {
+          db.lock(conn, 'repositories', repository.id)
+          _forget(context, repository, source)
+        })
+      }
+    }
+  }
+}
+
+# The ones whose branch, tag or open pull request doesn't exist anymore.
+def _gone(context, repository, sources, until) {
+  import ..models { Issue }
+
+  var folder = store.path_of(context.config, repository.id)
+  var known = refs.matching(folder, 'refs/').map(@(each) => each.ref)
+
+  return sources.filter(@(source) {
+    var number = pull_in(source.ref)
+
+    if number == nil {
+      return !known.contains(source.ref)
+    }
+
+    var issue = context.db.model(Issue).find_by({
+      repository_id: repository.id,
+      number,
+    })
+
+    return issue == nil or
+        (issue.state != 'open' and
+            (issue.closed_at == nil or issue.closed_at < until))
+  })
+}
+
+def _sweep_scans(context, until) {
+  while true {
+    context.renew()
+
+    var found = context.db
+        .model(CodeScan)
+        .where('created_at < ?', [until])
+        .where(
+          'not exists (select 1 from code_sources where code_sources.scan_id = code_scans.id)',
+          [],
+        )
+        .order('id')
+        .limit(_AT_ONCE)
+        .all()
+
+    if found.is_empty() {
+      break
+    }
+
+    db.write(context.db, @(conn) {
+      conn.delete('code_scans', { id: found.map(@(scan) => scan.id) })
+      _forget_uploads(conn, found.map(@(scan) => scan.upload_id).unique())
+    })
+  }
+
+  # Files without scans couldn't be read.
+  while true {
+    context.renew()
+
+    var ids = context.db
+        .model(ScanUpload)
+        .where('created_at < ?', [until])
+        .where(
+          'not exists (select 1 from code_scans where code_scans.upload_id = scan_uploads.id)',
+          [],
+        )
+        .order('id')
+        .limit(_AT_ONCE)
+        .pluck('id')
+
+    if ids.is_empty() {
+      return
+    }
+
+    db.write(context.db, @(conn) {
+      _forget_uploads(conn, ids)
+    })
+  }
+}

@@ -1,0 +1,485 @@
+/**
+ * @module app.domain.code_checks
+ *
+ * The check on pull requests about problems that a scanner found in the code. Each tool has its own
+ * one. It fails if the pull request adds problems that are severe enough.
+ */
+
+import hash
+
+import ..git.diffs
+import ..git.store
+import ..jobs.queue
+import ..models { CodeAlertPlace, CodeScan, CodeSource, MergeQueueEntry }
+import ..words { counted, listed }
+import .advisories
+import .check_runs
+import .code_alerts
+import .code_scans
+import .pulls
+import .repositories
+import .security_settings
+
+# What the name of a check starts with.
+var _NAME = 'Code scanning / '
+
+# How many problems get a note in the files, and how many are in the list.
+var _MOST_NOTES = 50
+var _MOST = 100
+var _LONGEST = 60000
+
+# How many rows are looked up at once.
+var _AT_ONCE = 200
+
+/**
+ * The name of the check of a tool.
+ *
+ * @param string tool
+ * @returns string
+ */
+def name_for(tool: string) {
+  return _NAME + tool
+}
+
+/**
+ * Whether a check is one of these.
+ *
+ * @param string name
+ * @returns bool
+ */
+def is_one(name: string) {
+  return name.starts_with(_NAME)
+}
+
+/**
+ * Queues the check of a tool. Call this in the `db.write()` that saves the results.
+ *
+ * @param Connection conn
+ * @param number repository_id
+ * @param string tool
+ * @param string commit_id: the latest commit of a pull request, or a commit that the merge queue
+ *    tests
+ */
+def start(conn, repository_id: number, tool: string, commit_id: string) {
+  queue.enqueue(
+    conn,
+    'code.compare',
+    { repository: repository_id, tool, commit: commit_id },
+    {
+      key: 'code.compare:${hash.sha256("${repository_id} ${commit_id} ${tool}")}',
+      priority: 2,
+    },
+  )
+}
+
+# The latest scans whose results are about a commit.
+def _scans_of(context, repository_id, commit_id) {
+  return context.db
+      .model(CodeScan)
+      .where({ repository_id, head_id: commit_id })
+      .include('source')
+      .order('id')
+      .all()
+      .filter(@(scan) => code_scans.is_latest(scan))
+}
+
+/**
+ * Queues the checks of a pull request whose branch was scanned before. Call this in the
+ * `db.write()` that opens it or changes its commits or its base.
+ *
+ * @param Context context
+ * @param Pull pull
+ */
+def start_for_pull(context, pull) {
+  var repository_id = pull.issue.repository_id
+
+  for tool in _scans_of(
+    context,
+    repository_id,
+    pull.head_commit,
+  ).map(@(scan) => scan.source.tool).unique() {
+    start(context.db, repository_id, tool, pull.head_commit)
+  }
+}
+
+/**
+ * Queues the checks that an alert is in, after someone has dismissed or reopened it.
+ *
+ * @param Context context
+ * @param CodeAlert alert: with its `repository`
+ */
+def start_for(context, alert) {
+  var conn = context.db
+  var ids = conn
+      .model(CodeAlertPlace)
+      .where({ alert_id: alert.id, is_open: true })
+      .pluck('source_id')
+
+  while !ids.is_empty() {
+    var part = ids.take(_AT_ONCE)
+
+    ids = ids[part.length(),]
+
+    for commit_id in conn
+        .model(CodeScan)
+        .where(
+          'id in (select scan_id from code_sources where id in ' +
+              '(${", ".join(["?"] * part.length())}))',
+          part,
+        )
+        .pluck('head_id')
+        .unique() {
+      if _is_awaited(context, alert.repository, commit_id) {
+        start(conn, alert.repository_id, alert.tool, commit_id)
+      }
+    }
+  }
+}
+
+# The entry of the merge queue that tests a commit.
+def _entry_with(context, repository, commit_id) {
+  return context.db.model(MergeQueueEntry).find_by({
+    repository_id: repository.id,
+    commit_id,
+  })
+}
+
+def _is_awaited(context, repository, commit_id) {
+  return !pulls.open_with(context, repository, commit_id).is_empty() or
+      _entry_with(context, repository, commit_id) != nil
+}
+
+/**
+ * Runs the check again.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param CheckRun check
+ */
+def start_again(context, repository, check) {
+  start(context.db, repository.id, check.name[_NAME.length(),], check.commit_id)
+}
+
+# The lines that a pull request adds, by path.
+def _added_lines(folder, before, after) {
+  var changes = diffs.changes(folder, before, after)
+  var found = {}
+
+  diffs.read(folder, before, after, changes)
+
+  for change in changes {
+    if change.hunks != nil {
+      found[change.path] = {}
+
+      for hunk in change.hunks {
+        for line in hunk.lines {
+          if line.old == nil and line.new != nil {
+            found[change.path][line.new] = true
+          }
+        }
+      }
+    }
+  }
+
+  return found
+}
+
+# Finds the lines of a test merge in the latest commit of a pull request. Returns a function that
+# gives the path and the line, or `nil` if they come from the base branch.
+def _finder(folder, from, to) {
+  if from == to {
+    return @(path, line) => { path, line }
+  }
+
+  var changes = {}
+  var all = diffs.changes(folder, from, to)
+
+  diffs.read(folder, from, to, all)
+
+  for change in all {
+    changes[change.old_path] = change
+  }
+
+  return @(path, line) {
+    var change = changes.get(path, nil)
+
+    if change == nil {
+      return { path, line }
+    }
+
+    var found = change.status == 'deleted' or change.hunks == nil
+        ? nil
+        : diffs.new_line(change, line)
+
+    return found == nil ? nil : { path: change.path, line: found }
+  }
+}
+
+# Whether each alert is open in the base branch. Alerts that it never had are missing.
+def _in_base(context, sources, ids) {
+  var found = {}
+
+  while !sources.is_empty() and !ids.is_empty() {
+    var part = ids.take(_AT_ONCE)
+
+    ids = ids[part.length(),]
+
+    for place in context.db.model(CodeAlertPlace).where({
+      source_id: sources.map(@(source) => source.id),
+      alert_id: part,
+    }).all() {
+      found[place.alert_id] = place.is_open or found.get(place.alert_id, false)
+    }
+  }
+
+  return found
+}
+
+# The problems that a pull request adds: each `alert` with its `place`, and its `path` and `line` in
+# the latest commit. `nil` without a scan of this commit. `missing` are the kinds of scans that only
+# the base branch has.
+def _compare(context, repository, subject, tool) {
+  var conn = context.db
+  var folder = store.path_of(context.config, repository.id)
+  var scans = _scans_of(
+    context,
+    repository.id,
+    subject.after,
+  ).filter(@(scan) => scan.source.tool == tool)
+
+  if scans.is_empty() {
+    return nil
+  }
+
+  var base = conn
+      .model(CodeSource)
+      .where({
+        repository_id: repository.id,
+        ref_hash: hash.sha256('refs/heads/${subject.branch}'),
+        tool,
+      })
+      .where_not({ scan_id: nil })
+      .all()
+  var found = {}
+  var added_lines = nil
+  var is_added = @(path, line) {
+    if added_lines == nil {
+      added_lines = _added_lines(folder, subject.before, subject.after)
+    }
+
+    return added_lines.get(path, {}).contains(line)
+  }
+
+  for scan in scans {
+    var places = conn
+        .model(CodeAlertPlace)
+        .where({ source_id: scan.source_id, is_open: true })
+        .include('alert.rule')
+        .all()
+        .filter(@(place) => place.alert.state != 'dismissed')
+
+    if places.is_empty() {
+      continue
+    }
+
+    var before = _in_base(context, base, places.map(@(place) => place.alert_id))
+    var find = nil
+
+    for place in places {
+      if before.get(place.alert_id, false) or found.contains(place.alert_id) {
+        continue
+      }
+
+      if find == nil {
+        find = _finder(folder, place.commit_id, subject.after)
+      }
+
+      var at = find(place.path, place.line)
+
+      # If the base branch had it before, or was never scanned, only lines of this pull request
+      # count.
+      if at != nil and
+          ((!base.is_empty() and !before.contains(place.alert_id)) or
+              is_added(at.path, at.line)) {
+        found[place.alert_id] = {
+          alert: place.alert,
+          place,
+          path: at.path,
+          line: at.line,
+        }
+      }
+    }
+  }
+
+  var kinds = scans.map(@(scan) => scan.source.category)
+
+  return {
+    problems: found.values().sort(
+      @(a, b) => a.alert.level == b.alert.level
+          ? a.alert.number - b.alert.number
+          : b.alert.level - a.alert.level,
+    ),
+    missing: base
+        .map(@(source) => source.category)
+        .filter(@(category) => !kinds.contains(category)),
+  }
+}
+
+# Markdown shows this text as it is.
+def _plain(text) {
+  return text
+      .replace('/\\s+/', ' ')
+      .replace('/([\\\\`*_{}\\[\\]()#+!|<>~&@-])/', '\\$1')
+}
+
+def _address_of(context, repository, alert) {
+  return context.config.url(
+    '/${repository.path()}/security/code/${alert.number}',
+  )
+}
+
+def _details(context, repository, problems) {
+  var text = ''
+
+  for position, each in problems {
+    var alert = each.alert
+    var line = '* ${code_alerts.LEVELS[alert.level]}: ' +
+        '[${_plain(alert.rule.summary)}](${_address_of(context, repository, alert)}) ' +
+        'in ${_plain(each.path)}, line ${each.line}\n'
+
+    if position == _MOST or text.length() + line.length() > _LONGEST {
+      return '${text}* And ${problems.length() - position} more'
+    }
+
+    text += line
+  }
+
+  return text
+}
+
+def _notes(problems) {
+  return problems
+      .take(_MOST_NOTES)
+      .map(
+        @(each) => {
+          path: each.path,
+          start_line: each.line,
+          end_line: each.line + each.place.last_line - each.place.line,
+          start_column: each.place.from_column,
+          end_column: each.place.to_column,
+          level: each.alert.level >= 3
+              ? 'failure'
+              : each.alert.level == 2
+              ? 'warning'
+              : 'notice',
+          title: each.alert.rule.summary,
+          message: each.place.message.is_empty()
+              ? each.alert.rule.summary
+              : each.place.message,
+        },
+      )
+}
+
+# How many problems of each level there are, such as `1 critical and 2 low`.
+def _counts(problems) {
+  var found = []
+
+  for level in [4, 3, 2, 1, 0] {
+    var count = problems.filter(@(each) => each.alert.level == level).length()
+
+    if count > 0 {
+      found.append('${count} ${code_alerts.LEVELS[level].lower()}')
+    }
+  }
+
+  return listed(found)
+}
+
+def _result(context, repository, found) {
+  var fails_at = security_settings.of(context, repository).code_fails_at
+  var least = fails_at == 'never' ? 5 : advisories.level_of(fails_at)
+  var problems = found.problems
+  var failing = problems.filter(@(each) => each.alert.level >= least).length()
+  var missing = found.missing.map(
+    @(category) => category.is_empty() ? 'the usual scan' : category,
+  )
+  var summary = problems.is_empty()
+      ? 'This change adds no problems.'
+      : 'This change adds ${_counts(problems)}.'
+
+  if !problems.is_empty() and failing == 0 and least < 5 {
+    summary += ' The check only fails for ${least == 4 ? "critical ones" : "${code_alerts.LEVELS[least].lower()} ones and more severe ones"}.'
+  }
+
+  if !missing.is_empty() {
+    summary += ' The base branch also has results of ${listed(missing)}, but there are none for this commit yet.'
+  }
+
+  return {
+    conclusion: failing > 0
+        ? 'failure'
+        : missing.is_empty()
+        ? 'success'
+        : 'neutral',
+    output: {
+      title: problems.is_empty()
+          ? 'No new problems'
+          : counted(problems.length(), 'new problem'),
+      summary,
+      details: _details(context, repository, problems),
+      notes: _notes(problems),
+    },
+  }
+}
+
+/**
+ * The job that compares the results of a scan with the ones of the base branch.
+ *
+ * @param JobContext context
+ * @param dict payload: `repository`, its ID, `tool` and `commit`
+ */
+def run(context, payload: dict) {
+  var repository = repositories.by_id(context, payload.repository)
+
+  if repository == nil {
+    return
+  }
+
+  var subjects = pulls
+      .open_with(context, repository, payload.commit)
+      .map(@(id) => pulls.by_issue(context, id))
+      .compact()
+      .map(
+        @(pull) => {
+          branch: pull.base_branch,
+          before: pull.start_commit,
+          after: pull.head_commit,
+        },
+      )
+  var entry = _entry_with(context, repository, payload.commit)
+
+  if entry != nil {
+    subjects.append({
+      branch: entry.branch,
+      before: entry.onto,
+      after: entry.commit_id,
+    })
+  }
+
+  # Two pull requests can have the same commit. The check belongs to the commit, so it fails if it
+  # would fail for one of them.
+  var result = nil
+
+  for subject in subjects {
+    var found = _compare(context, repository, subject, payload.tool)
+
+    if found != nil and (result == nil or result.conclusion != 'failure') {
+      result = _result(context, repository, found)
+    }
+  }
+
+  if result != nil {
+    result.extend({ name: name_for(payload.tool), state: 'completed' })
+    check_runs.report(context, repository, payload.commit, result)
+  }
+}

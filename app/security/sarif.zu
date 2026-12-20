@@ -1,0 +1,571 @@
+/**
+ * @module app.security.sarif
+ *
+ * Reads the results of code scanners in the format SARIF 2.1.0.
+ */
+
+import url
+
+import ..errors { GitangoError }
+
+# The limits for each file. What's above them is left out, and the scan says so.
+var _MOST_RUNS = 20
+var _MOST_RESULTS = 5000
+
+# The most characters of each text.
+var _LONGEST_KEY = 255
+var _LONGEST_NAME = 100
+var _LONGEST_SUMMARY = 500
+var _LONGEST_MESSAGE = 2000
+var _LONGEST_HELP = 50000
+var _LONGEST_PATH = 4000
+var _MOST_TAGS = 20
+
+var _SEVERITIES = ['error', 'warning', 'note', 'none']
+
+/**
+ * A file that can't be read.
+ */
+class SarifError < GitangoError {
+  var status = 422
+  var code = 'invalid_sarif'
+
+  /**
+   * @param string message
+   */
+  @new(message: string) {
+    parent(message)
+  }
+}
+
+def _dict(value, name) {
+  var found = is_dict(value) ? value.get(name, nil) : nil
+
+  return is_dict(found) ? found : {}
+}
+
+def _list(value, name) {
+  var found = is_dict(value) ? value.get(name, nil) : nil
+
+  return is_list(found) ? found : []
+}
+
+def _text(value, name) {
+  var found = is_dict(value) ? value.get(name, nil) : nil
+
+  return is_string(found) and !found.trim().is_empty() ? found : nil
+}
+
+def _number(value, name) {
+  var found = is_dict(value) ? value.get(name, nil) : nil
+
+  return is_number(found) and found >= 0 and found < 2000000000
+      ? found.floor()
+      : nil
+}
+
+def _short(text, most) {
+  return text == nil or text.length() <= most ? text : text[0, most - 1] + '…'
+}
+
+# The text of a message, or its Markdown.
+def _words(message, is_markdown) {
+  var found = is_markdown ? _text(message, 'markdown') : nil
+
+  return found == nil ? _text(message, 'text') : found
+}
+
+# A number from 0 to 10 that tools write as a text, multiplied by ten.
+def _score(value) {
+  var found = is_dict(value) ? value.get('security-severity', nil) : nil
+
+  if is_string(found) and found.trim().match('/^\\d{1,2}(?:\\.\\d+)?\\z/') {
+    found = found.trim().to_number()
+  }
+
+  return is_number(found) and found >= 0 and found <= 10
+      ? (found * 10).round()
+      : nil
+}
+
+# The parts of a tool that have rules: itself first, then its extensions.
+def _components(run) {
+  return [_dict(_dict(run, 'tool'), 'driver')] +
+      _list(_dict(run, 'tool'), 'extensions').filter(@(each) => is_dict(each))
+}
+
+def _read_rule(key, rule) {
+  var tags = _list(
+    _dict(rule, 'properties'),
+    'tags',
+  ).filter(@(each) => is_string(each) and !each.trim().is_empty())
+  var severity = _text(_dict(rule, 'defaultConfiguration'), 'level')
+  var name = _text(rule, 'name')
+  var summary = _words(_dict(rule, 'shortDescription'))
+  var details = _words(_dict(rule, 'fullDescription'))
+  var address = _text(rule, 'helpUri')
+
+  if summary == nil {
+    summary = details == nil ? name : details
+  }
+
+  return {
+    key,
+    name: _short(name == nil ? key : name, _LONGEST_KEY),
+    summary: _short(summary == nil ? key : summary.trim(), _LONGEST_SUMMARY),
+    details: _short(details, _LONGEST_MESSAGE),
+    help: _short(_words(_dict(rule, 'help'), true), _LONGEST_HELP),
+    help_url: address != nil and
+            address.length() <= _LONGEST_PATH and
+            address.match('/^https?:\\/\\/\\S+\\z/')
+        ? address
+        : nil,
+    severity: _SEVERITIES.contains(severity) ? severity : 'warning',
+    score: _score(_dict(rule, 'properties')),
+    tags: tags
+        .map(@(each) => _short(each.trim(), _LONGEST_NAME))
+        .unique()
+        .take(_MOST_TAGS),
+  }
+}
+
+# Finds the rules of the results in a run.
+class _Rules {
+  var _components
+  var _by_key = {}
+
+  /**
+   * The rules that results use, by their name.
+   * @type dict
+   */
+  var used = {}
+
+  @new(run) {
+    self._components = _components(run)
+
+    for component in self._components {
+      for rule in _list(component, 'rules') {
+        var key = _text(rule, 'id')
+
+        if key != nil and !self._by_key.contains(key) {
+          self._by_key[key] = rule
+        }
+      }
+    }
+  }
+
+  # The part of the tool that a result names.
+  _component(reference) {
+    var index = _number(reference, 'index')
+
+    if index != nil {
+      return index + 1 < self._components.length()
+          ? self._components[index + 1]
+          : nil
+    }
+
+    for name in ['guid', 'name'] {
+      var wanted = _text(reference, name)
+      var found = wanted == nil
+          ? nil
+          : self._components.find(@(each) => _text(each, name) == wanted)
+
+      if found != nil {
+        return found
+      }
+    }
+
+    return self._components[0]
+  }
+
+  # The rule with the name of a result. `CA1000/1` can be a part of `CA1000`.
+  _named(key) {
+    while key != nil {
+      if self._by_key.contains(key) {
+        return self._by_key[key]
+      }
+
+      var parts = key.split('/')
+
+      parts.pop()
+      key = parts.is_empty() ? nil : '/'.join(parts)
+    }
+
+    return nil
+  }
+
+  /**
+   * The rule of a result. It's added to `used`.
+   *
+   * @param dict result
+   * @returns dict: `key` and `rule`, as it is in the file
+   */
+  of(result: dict) {
+    var reference = _dict(result, 'rule')
+    var index = _number(result, 'ruleIndex')
+    var key = _text(result, 'ruleId')
+
+    index = index == nil ? _number(reference, 'index') : index
+    key = key == nil ? _text(reference, 'id') : key
+
+    var rules = _list(
+      self._component(_dict(reference, 'toolComponent')),
+      'rules',
+    )
+    var rule = index != nil and index < rules.length() ? rules[index] : nil
+
+    if rule == nil {
+      rule = self._named(key)
+    }
+
+    if key == nil {
+      key = _text(rule, 'id')
+    }
+
+    key = _short(key == nil ? 'unknown' : key.trim(), _LONGEST_KEY)
+
+    if !self.used.contains(key) {
+      self.used[key] = _read_rule(key, rule)
+    }
+
+    return { key, rule }
+  }
+}
+
+# The text of a result. Tools can leave it to the rule, with values for its gaps.
+def _message_of(result, rule, run) {
+  var message = _dict(result, 'message')
+  var found = _words(message)
+  var id = _text(message, 'id')
+
+  if found == nil and id != nil {
+    found = _words(_dict(_dict(rule, 'messageStrings'), id))
+
+    if found == nil {
+      found = _words(
+        _dict(_dict(_components(run)[0], 'globalMessageStrings'), id),
+      )
+    }
+  }
+
+  if found == nil {
+    return ''
+  }
+
+  for position, value in _list(message, 'arguments') {
+    if is_string(value) {
+      found = found.replace('{${position}}', value, false)
+    }
+  }
+
+  # Links lead to other places in the file, such as `[this value](1)`.
+  return _short(
+    found
+        .replace(
+          '/(?<!\\\\)\\[((?:[^\\[\\]\\\\]|\\\\.)+)\\]\\([^()\\s]*\\)/',
+          '$1',
+        )
+        .replace('/\\\\([\\[\\]\\\\])/', '$1')
+        .trim(),
+    _LONGEST_MESSAGE,
+  )
+}
+
+# Some tools leave out `file://`.
+def _plain(address) {
+  return address.replace('/^file:(?:\\/\\/(?:localhost)?)?(?=\\/)/', '')
+}
+
+# The folders that absolute addresses of files can start with.
+def _roots_of(run, root) {
+  var found = []
+  var add = @(address) {
+    if address != nil and address.match('/^(?:file:\\/|\\/)/') {
+      found.append(_plain(address).rtrim('/') + '/')
+    }
+  }
+
+  add(root)
+
+  for base in _dict(run, 'originalUriBaseIds').values() {
+    add(_text(base, 'uri'))
+  }
+
+  for invocation in _list(run, 'invocations') {
+    add(_text(_dict(invocation, 'workingDirectory'), 'uri'))
+  }
+
+  return found.unique().sort(@(a, b) => b.length() - a.length())
+}
+
+# The address of a file, with the folders that it's relative to. They can be relative to others.
+def _address_in(location, bases) {
+  var address = _text(location, 'uri')
+  var seen = []
+  var base = _text(location, 'uriBaseId')
+
+  while address != nil and
+      !address.match('/^(?:[A-Za-z][A-Za-z0-9+.-]*:|\\/)/') and
+      base != nil and
+      !seen.contains(base) {
+    var about = _dict(bases, base)
+    var start = _text(about, 'uri')
+
+    seen.append(base)
+
+    # The outermost folder is the repository.
+    if start == nil or start.match('/^(?:[A-Za-z][A-Za-z0-9+.-]*:|\\/)/') {
+      break
+    }
+
+    address = (start.ends_with('/') ? start : start + '/') + address
+    base = _text(about, 'uriBaseId')
+  }
+
+  return address
+}
+
+# The path in the repository, or `nil` for a file outside of it.
+def _path_of(address, roots) {
+  var path = _plain(address)
+  var root = roots.find(@(each) => path.starts_with(each))
+
+  if root != nil {
+    path = path[root.length(),]
+  }
+
+  if path.match('/^(?:[A-Za-z][A-Za-z0-9+.-]*:|\\/)/') {
+    return nil
+  }
+
+  catch {
+    path = url.decode(path.replace('+', '%2B', false))
+  } as problem
+
+  if problem != nil {
+    return nil
+  }
+
+  var parts = []
+
+  for part in path.replace('\\', '/', false).split('/') {
+    if part == '..' {
+      if parts.is_empty() {
+        return nil
+      }
+
+      parts.pop()
+    } else if part != '' and part != '.' {
+      parts.append(part)
+    }
+  }
+
+  path = '/'.join(parts)
+
+  return path.is_empty() or
+          path.length() > _LONGEST_PATH or
+          path.match('/[\\x00-\\x1f]/')
+      ? nil
+      : path
+}
+
+def _place_of(result, run, roots) {
+  for location in _list(result, 'locations') {
+    var physical = _dict(location, 'physicalLocation')
+    var file = _dict(physical, 'artifactLocation')
+    var index = _number(file, 'index')
+    var artifacts = _list(run, 'artifacts')
+
+    if _text(file, 'uri') == nil and
+        index != nil and
+        index < artifacts.length() {
+      file = _dict(artifacts[index], 'location')
+    }
+
+    var address = _address_in(file, _dict(run, 'originalUriBaseIds'))
+    var path = address == nil ? nil : _path_of(address, roots)
+
+    if path != nil {
+      var region = _dict(physical, 'region')
+      var start = _number(region, 'startLine')
+      var end = _number(region, 'endLine')
+
+      start = start == nil ? 1 : start.max(1)
+
+      return {
+        path,
+        line: start,
+        last_line: end == nil ? start : end.max(start),
+        column: _number(region, 'startColumn'),
+        last_column: _number(region, 'endColumn'),
+      }
+    }
+  }
+
+  return nil
+}
+
+# Whether a result is a problem that still exists and that nobody has accepted in the code.
+def _counts(result) {
+  var kind = _text(result, 'kind')
+
+  return (kind == nil or kind == 'fail') and
+      _text(result, 'baselineState') != 'absent' and
+      !_list(result, 'suppressions').some(@(each) {
+        var status = _text(each, 'status')
+
+        return is_dict(each) and (status == nil or status == 'accepted')
+      })
+}
+
+# What a scan is for, if a tool has several for the same commit. The last part of the name is
+# different each time.
+def _category_of(run) {
+  var name = _text(_dict(run, 'automationDetails'), 'id')
+
+  if name == nil or !name.contains('/') {
+    return nil
+  }
+
+  var parts = name.trim().split('/')
+
+  parts.pop()
+
+  return _short('/'.join(parts), _LONGEST_KEY)
+}
+
+def _read_run(run, root) {
+  var driver = _dict(_dict(run, 'tool'), 'driver')
+  var name = _text(driver, 'name')
+
+  if name == nil {
+    raise SarifError('The file does not name the tool that wrote it.')
+  }
+
+  var version = _text(driver, 'semanticVersion')
+  var rules = _Rules(run)
+  var roots = _roots_of(run, root)
+  var found = []
+  var outside = 0
+
+  for result in _list(run, 'results') {
+    if !is_dict(result) or !_counts(result) {
+      continue
+    }
+
+    var place = _place_of(result, run, roots)
+
+    if place == nil {
+      outside++
+      continue
+    }
+
+    var about = rules.of(result)
+    var severity = _text(result, 'level')
+    var prints = _dict(result, 'partialFingerprints')
+
+    place.extend({
+      rule: about.key,
+      message: _message_of(result, about.rule, run),
+      severity: _SEVERITIES.contains(severity)
+          ? severity
+          : rules.used[about.key].severity,
+      print: _text(prints, 'primaryLocationLineHash'),
+    })
+    found.append(place)
+  }
+
+  var more = (found.length() - _MOST_RESULTS).max(0)
+
+  # The most severe ones are kept.
+  if more > 0 {
+    var levels = {}
+
+    for each in found {
+      var level = level_of(each.severity, rules.used[each.rule].score)
+
+      if !levels.contains(level) {
+        levels[level] = []
+      }
+
+      levels[level].append(each)
+    }
+
+    found = []
+
+    for level in [4, 3, 2, 1, 0] {
+      found.extend(levels.get(level, []).take(_MOST_RESULTS - found.length()))
+    }
+  }
+
+  return {
+    tool: _short(name.trim(), _LONGEST_NAME),
+    version: _short(
+      version == nil ? _text(driver, 'version') : version,
+      _LONGEST_NAME,
+    ),
+    category: _category_of(run),
+    rules: rules.used,
+    results: found,
+    outside,
+    more,
+  }
+}
+
+/**
+ * Reads the results of a scan.
+ *
+ * @param any document: the decoded JSON
+ * @param ?string root: the folder that the scanner ran in, such as `file:///work/engine`
+ * @returns list: a dict for each tool, with
+ *
+ *    - `tool`, its name, and its `version`
+ *    - `category`, what the scan is for, or `nil`
+ *    - `rules` by their name, each with `key`, `name`, `summary`, `details`, `help` in Markdown,
+ *      `help_url`, `severity`, `score` from 0 to 100, or `nil`, and `tags`
+ *    - `results`, each with the name of its `rule`, `message`, `severity`, `path`, `line`,
+ *      `last_line`, `column`, `last_column`, and `print`, a hash of the code from the tool
+ *    - `outside`, how many results aren't in a file of the repository, and `more`, how many were
+ *      left out because there are too many
+ * @throws SarifError
+ */
+def read(document, root: ?string) {
+  if !is_dict(document) or !is_list(document.get('runs', nil)) {
+    raise SarifError('This is not a SARIF file.')
+  }
+
+  if document.get('version', nil) != '2.1.0' {
+    raise SarifError('Only SARIF 2.1.0 is supported.')
+  }
+
+  var runs = document.runs.filter(@(each) => is_dict(each))
+
+  if runs.is_empty() {
+    raise SarifError(
+      'The file has no results of a scan, not even an empty list.',
+    )
+  }
+
+  if runs.length() > _MOST_RUNS {
+    raise SarifError(
+      'A file can have the results of up to ${_MOST_RUNS} scans.',
+    )
+  }
+
+  return runs.map(@(run) => _read_run(run, root))
+}
+
+/**
+ * How severe a problem is as a number, like `app.domain.advisories.level_of()`.
+ *
+ * @param string severity: `error`, `warning`, `note` or `none`
+ * @param ?number score: from 0 to 100, for problems about security
+ * @returns number: from 4 for critical to 1 for low, or 0
+ */
+def level_of(severity: string, score: ?number) {
+  if score != nil and score > 0 {
+    return score >= 90 ? 4 : score >= 70 ? 3 : score >= 40 ? 2 : 1
+  }
+
+  return { error: 3, warning: 2, note: 1, none: 0 }[severity]
+}
