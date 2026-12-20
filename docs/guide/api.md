@@ -298,9 +298,14 @@ per hour for each IP address. Your administrator can change these limits.
 
 | Header | Description |
 | --- | --- |
-| `X-RateLimit-Limit` | Requests allowed per hour |
+| `X-RateLimit-Limit` | Requests allowed |
 | `X-RateLimit-Remaining` | Requests remaining |
 | `X-RateLimit-Reset` | Time when the limit resets, as a Unix timestamp |
+| `X-RateLimit-Resource` | The limit that the request counts against |
+
+Searches have a limit of their own: 60 per minute, or 20 without a token. The headers
+show this one for them, and `X-RateLimit-Resource` is `search` instead of `core`.
+`GET /rate_limit` returns both.
 
 If you exceed the limit, the API returns status 429. Wait until the time in
 `Retry-After` before you try again.

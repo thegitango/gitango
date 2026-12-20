@@ -54,6 +54,21 @@ Each worker opens up to 2 database connections. You can change this with
 `database.pool`. On a server with 16 CPU cores, Gitango can use about 70
 connections under full load. PostgreSQL allows 100 by default.
 
+## Memory for MySQL
+
+A new MySQL server uses only 128 MB of memory to keep data close at hand. Once your
+repositories have more than a few thousand files, give it more. This makes the search and
+everything else faster. For example, in `my.cnf` on a server with 8 GB of memory:
+
+```ini
+[mysqld]
+innodb_buffer_pool_size = 2G
+innodb_redo_log_capacity = 1G
+```
+
+For MySQL before 8.0.30 and for MariaDB, use `innodb_log_file_size` instead of
+`innodb_redo_log_capacity`.
+
 ## Migrating between databases
 
 Gitango doesn't have a tool to move data from one database to another yet, so

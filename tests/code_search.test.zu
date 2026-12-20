@@ -1,0 +1,551 @@
+import test { * }
+
+import ..app.domain.collaborators
+import ..app.domain.context { Context }
+import ..app.domain.repositories
+import ..app.errors { Invalid }
+import ..app.models { Repository }
+import ..app.search.code
+import ..app.search.code_blocks
+import ..app.search.code_index
+import ..app.search.code_query
+import ._support.actions { Workbench }
+import ._support.databases { label, servers }
+
+# A job that another one overtakes.
+class _Interrupted < Context {
+  renew() {
+    self.db.update('repositories', { searched_commit: 'other' })
+  }
+}
+
+describe('A code search', @{
+  # The parts as text: the name, the value and how they count.
+  def parts(text) {
+    return code_query
+        .parse(text)
+        .map(
+          @(
+            part,
+          ) => '${part.is_not ? "-" : ""}${part.name}${part.is_pattern ? "~" : "="}${part.value}',
+        )
+  }
+
+  it('has words, terms and expressions', @{
+    expect(parts('fn main')).to_equal(['any=fn', 'any=main'])
+    expect(parts('"fn main" lang:Rust'))
+        .to_equal(['any=fn main', 'language=Rust'])
+    expect(parts('repo:ada/engine org:acme user:ben symbol:start content:x'))
+        .to_equal([
+          'repo=ada/engine',
+          'owner=acme',
+          'owner=ben',
+          'symbol=start',
+          'content=x',
+        ])
+    expect(parts('/get_\\w+\\(/ a/b/c /usr/lib std::io http://x.y')).to_equal([
+      'any~get_\\w+\\(',
+      'any=a/b/c',
+      'any=/usr/lib',
+      'any=std::io',
+      'any=http://x.y',
+    ])
+    expect(parts('-draft NOT old -path:tests "say \\"hi\\""'))
+        .to_equal(['-any=draft', '-any=old', '-path=tests', 'any=say "hi"'])
+    expect(parts('  ')).to_equal([])
+    expect(parts('"" -')).to_equal(['any=-'])
+    expect(parts('word ' * 50)).to_have_length(20)
+  })
+
+  it('explains expressions that are wrong', @{
+    expect(@{
+      code_query.parse('/(abc/')
+    }).to_raise_instance_of(Invalid)
+  })
+
+  it('knows paths with stars', @{
+    def fits(glob, path) {
+      return code_query.parse('path:${glob}')[0].is_in(path)
+    }
+
+    for glob, cases in {
+      '*.js': { 'a.js': true, 'src/a.js': true, 'a.jsx': false },
+      'src/*.js': {
+        'src/a.js': true,
+        'app/src/a.js': true,
+        'src/b/a.js': false,
+        'mysrc/a.js': false,
+      },
+      '/src/**/a.js': {
+        'src/a.js': true,
+        'src/b/c/a.js': true,
+        'app/src/a.js': false,
+      },
+      'lib?.c': { 'lib1.c': true, 'lib.c': false, 'lib12.c': false },
+      'src': { 'src/a.js': true, 'a/mysrc.c': true, 'b': false },
+    } {
+      for path, expected in cases {
+        expect([glob, path, fits(glob, path)]).to_equal([glob, path, expected])
+      }
+    }
+  })
+
+  it('knows what an expression needs', @{
+    for pattern, expected in {
+      'impl\\s+Display': ['impl', 'Display'],
+      'colou?r_name': ['colo', 'r_name'],
+      'one|other': [],
+      'get(One|Other)Name': ['get', 'Name'],
+      '[abc]def\\.ghi+': ['def.ghi'],
+      'x{2}yes*no': ['ye'],
+      '\\x41bcd': [],
+      '(?x) a b c d': [],
+      'ab.cd': [],
+    } {
+      expect([pattern, code_query.parse('/${pattern}/')[0].needed()])
+          .to_equal([pattern, expected.filter(@(text) => text.length() > 2)])
+    }
+  })
+
+  it('gives a file the bits of all its words', @{
+    var content = 'Some Text\twith   spaces, Überdruck and 日本語テスト'
+    var signature = code_blocks.signature_of('src/Main.rs', [
+      'start_engine',
+    ], content)
+    var fits = @(words, names) => code_blocks
+        .bits_of(words, names)
+        .every(@(bit) => signature[bit >> 3] & (1 << (bit & 7)) != 0)
+
+    for word in ['text with spaces', 'ÜBERDRUCK', '日本語', 'main.rs', 'some'] {
+      expect([
+        word,
+        fits([word], []),
+      ]).to_equal([word, true])
+    }
+
+    expect(fits(['missing word'], [])).to_be_false()
+    expect(fits([], ['ENGINE'])).to_be_true()
+    expect(fits([], ['main.rs'])).to_be_true()
+    expect(fits([], ['überdruck'])).to_be_false()
+    expect(code_blocks.bits_of(['ab', ''], ['x'])).to_equal([])
+    expect(code_blocks.bits_of([content * 5], []).length()).to_be_less_than(33)
+  })
+
+  it('finds the places in a line', @{
+    var places = @(text, line) => code_query.parse(text)[0].places_in(line)
+
+    expect(places('foo', 'Foo bar foo'))
+        .to_equal([
+          [0, 3],
+          [8, 11],
+        ])
+    expect(places('/o+/', 'Foo bar foo'))
+        .to_equal([
+          [1, 3],
+          [9, 11],
+        ])
+    expect(places('/x*/', 'Foo')).to_equal([])
+  })
+
+  it('shows the lines around a match', @{
+    var lines = (1..40).to_list().map(@(number) => 'line ${number}')
+
+    lines[9] = 'needle one'
+    lines[11] = 'needle two'
+    lines[29] = 'needle three'
+
+    var shown = code.excerpts(code_query.parse('needle'), '\n'.join(lines))
+
+    expect(shown.parts.map(@(part) => part.map(@(line) => line.number)))
+        .to_equal([
+          [9, 10, 11, 12, 13],
+          [29, 30, 31],
+        ])
+    expect(shown.parts[0][1])
+        .to_equal({
+          number: 10,
+          text: 'needle one',
+          places: [
+            [0, 6],
+          ],
+        })
+    expect(shown.more).to_be(0)
+
+    var many = code.excerpts(code_query.parse('line'), '\n'.join(lines))
+
+    expect(many.more).to_be_greater_than(20)
+    expect(code.excerpts(code_query.parse('nothing'), 'first\nsecond\n').parts)
+        .to_equal([
+          [
+            { text: 'first', places: [], number: 1 },
+            { text: 'second', places: [], number: 2 },
+          ],
+        ])
+
+    # A file without line breaks.
+    var wide = code
+        .excerpts(
+          code_query.parse('needle'),
+          'x' * 5000 + 'needle' + 'y' * 5000,
+        )
+        .parts[0][0]
+
+    expect(wide.text).to_have_length(240)
+    expect(wide.text[wide.places[0][0], wide.places[0][1]]).to_be('needle')
+  })
+})
+
+for each in servers() {
+  var server = each
+
+  describe('Searching in code on ${label(server)}', @{
+    var bench = nil
+    var by = nil
+    var engine = nil
+
+    before_all(@{
+      bench = Workbench(server)
+    })
+
+    after_all(@{
+      bench.close()
+    })
+
+    before_each(@{
+      bench.reset()
+      by = bench.by
+      engine = bench.engine
+      bench.work()
+    })
+
+    # The paths that someone finds, from the best one.
+    def found(name, text, given) {
+      return code
+          .find(by[name], code_query.parse(text), given)
+          .files
+          .map(@(file) => file.path)
+    }
+
+    def fill() {
+      bench.commit('ben', 'main', {
+        'src/valve.py': 'def open_valve(pressure):\n    return pressure * 2\n\n\nclass Valve:\n    pass\n',
+        'src/use.py': 'from valve import open_valve\n\nopen_valve(3)\nopen_valve(4)\nopen_valve(5)\n',
+        'docs/Valves.md': '# About\n\nÜberdruck opens it.\n',
+        'web/app.js': 'function start() {\n  return "open_valve";\n}\n',
+        'node_modules/x/index.js': 'open_valve()\n',
+        'web/app.min.js': 'open_valve()',
+      })
+      bench.work()
+    }
+
+    it('finds files by their content and path', @{
+      fill()
+
+      # The definition is first, then the file that has it the most.
+      expect(found('dee', 'open_valve'))
+          .to_equal(['src/valve.py', 'src/use.py', 'web/app.js'])
+      expect(found('dee', 'OPEN_VALVE return'))
+          .to_equal(['src/valve.py', 'web/app.js'])
+      expect(found('dee', 'überdruck')).to_equal(['docs/Valves.md'])
+      expect(found('dee', 'valves')).to_equal(['docs/Valves.md'])
+      expect(found('dee', 'content:valves')).to_equal([])
+      expect(found('dee', '"valve import"')).to_equal(['src/use.py'])
+      expect(found('dee', '"import valve"')).to_equal([])
+      expect(found('dee', 'open_valve -return')).to_equal(['src/use.py'])
+      expect(found('dee', 'nothing_like_this')).to_equal([])
+    })
+
+    it('can be limited', @{
+      fill()
+      expect(found('dee', 'open_valve language:python'))
+          .to_equal(['src/valve.py', 'src/use.py'])
+      expect(found('dee', 'open_valve -lang:py')).to_equal(['web/app.js'])
+      expect(found('dee', 'open_valve path:web')).to_equal(['web/app.js'])
+      expect(found('dee', 'open_valve path:src/*.py -path:use'))
+          .to_equal(['src/valve.py'])
+      expect(found('dee', 'symbol:open_valve')).to_equal(['src/valve.py'])
+      expect(found('dee', 'symbol:valve')).to_equal(['src/valve.py'])
+      expect(found('dee', 'path:*.md'))
+          .to_equal(['README.md', 'docs/Valves.md'])
+      expect(found('dee', '/open_valve\\(\\d\\)/')).to_equal(['src/use.py'])
+      expect(found('dee', '/^class \\w+:$/')).to_equal(['src/valve.py'])
+
+      for text, count in {
+        'open_valve repo:ada/engine': 3,
+        'open_valve repo:ADA/Engine': 3,
+        'open_valve repo:ada/nothing': 0,
+        'open_valve repo:engine': 0,
+        'open_valve user:ada': 3,
+        'open_valve org:ben': 0,
+        'open_valve -user:ada': 0,
+        'open_valve -repo:ada/nothing': 3,
+      } {
+        expect([text, found('dee', text).length()]).to_equal([text, count])
+      }
+
+      expect(code.find(by.dee, code_query.parse('open_valve')).languages)
+          .to_equal({ Python: 2, JavaScript: 1 })
+    })
+
+    it('asks for something to look for', @{
+      for text in ['', 'ab', '-valve', 'repo:ada/engine', '/a|b/'] {
+        expect(@{
+          found('dee', text)
+        }).to_raise_instance_of(Invalid)
+      }
+
+      # Short words are fine with a limit.
+      fill()
+      expect(found('dee', 'it path:docs')).to_equal(['docs/Valves.md'])
+    })
+
+    it('follows every push', @{
+      fill()
+      bench.commit('ben', 'main', {
+        'src/valve.py': 'def close_valve():\n    pass\n',
+        'src/use.py': nil,
+      })
+      bench.work()
+      expect(found('dee', 'open_valve')).to_equal(['web/app.js'])
+      expect(found('dee', 'symbol:close_valve')).to_equal(['src/valve.py'])
+      expect(bench.conn.count('search_code', { path: 'src/use.py' })).to_be(0)
+
+      var row = bench.conn.model(Repository).find(engine.id)
+
+      expect(row.searched_commit).to_be(bench.tip('main'))
+
+      # Other branches aren't in the index.
+      bench.commit('ben', 'topic', { 'new.py': 'brand_new_thing = 1\n' })
+      bench.work()
+      expect(found('dee', 'brand_new_thing')).to_equal([])
+
+      # The default branch is, whichever it is.
+      repositories.edit(by.ada, engine, { default_branch: 'topic' })
+      bench.work()
+      expect(found('dee', 'brand_new_thing')).to_equal(['new.py'])
+    })
+
+    it('leaves out what is not worth finding', @{
+      bench.commit('ben', 'main', {
+        'data.bin': '\x01\x00needle_text',
+        'large.txt': 'needle_text\n' * 40000,
+        'vendor/lib.py': 'needle_text = 1\n',
+        'own/lib.py': 'needle_text = 2\n',
+        'made/lib.py': 'needle_text = 3\n',
+        'empty.py': '',
+        '.gitattributes': 'vendor/** -linguist-vendored\nmade/** linguist-generated\nown/** linguist-vendored\n',
+      })
+      bench.work()
+      expect(found('dee', 'needle_text')).to_equal(['vendor/lib.py'])
+
+      # The attributes alone can change that.
+      bench.commit('ben', 'main', {
+        '.gitattributes': '*.py linguist-language=Ruby\n',
+      })
+      bench.work()
+      expect(found('dee', 'needle_text'))
+          .to_equal(['made/lib.py', 'own/lib.py'])
+      expect(found('dee', 'needle_text language:ruby')).to_have_length(2)
+      bench.commit('ben', 'main', { '.gitattributes': nil })
+      bench.work()
+      expect(found('dee', 'needle_text language:ruby')).to_equal([])
+      expect(found('dee', 'needle_text language:python')).to_have_length(2)
+    })
+
+    it('never finds what someone can not see', @{
+      var secret = repositories.create(by.ada, { name: 'secret', readme: true })
+
+      bench.commit(
+        'ada',
+        'main',
+        { 'plan.py': 'secret_plan = 1\n' },
+        { 'in': secret },
+      )
+      bench.work()
+      expect(found('ada', 'secret_plan')).to_equal(['plan.py'])
+
+      for name in ['visitor', 'zoe', 'ben', 'cy', 'dee'] {
+        expect([name, found(name, 'secret_plan')]).to_equal([name, []])
+        expect([name, found(name, 'secret_plan repo:ada/secret')])
+            .to_equal([name, []])
+      }
+
+      collaborators.put(by.ada, secret, by.dee.actor, 'read', by.ada.actor)
+      expect(found('dee', 'secret_plan')).to_equal(['plan.py'])
+      collaborators.remove(by.ada, secret, by.dee.actor)
+      expect(found('dee', 'secret_plan')).to_equal([])
+      repositories.delete(by.ada, secret)
+      expect(found('ada', 'secret_plan')).to_equal([])
+    })
+
+    it('uses Git for forks and other branches', @{
+      fill()
+      bench.commit('ben', 'topic', {
+        'extra/new.py': 'def open_valve_slowly():\n    pass\n\nprint("Überdruck")\n',
+      })
+      bench.work()
+
+      var given = {
+        repository: bench.conn.model(Repository).find(engine.id),
+        commit: bench.tip('topic'),
+      }
+
+      expect(found('dee', 'open_valve_slowly', given))
+          .to_equal(['extra/new.py'])
+      expect(found('dee', 'überdruck', given).sort())
+          .to_equal(['docs/Valves.md', 'extra/new.py'])
+      expect(found('dee', 'symbol:open_valve language:python', given))
+          .to_equal(['src/valve.py', 'extra/new.py'])
+      expect(found('dee', 'open_valve path:web', given))
+          .to_equal(['web/app.js'])
+      expect(found('dee', 'valves', given)).to_equal(['docs/Valves.md'])
+      expect(found('dee', '/valve\\(\\d/', given)).to_equal(['src/use.py'])
+      expect(found('dee', 'it', given)).to_contain('docs/Valves.md')
+      expect(found('dee', 'nothing_at_all', given)).to_equal([])
+
+      # The same answers from the index.
+      given = {
+        repository: bench.conn.model(Repository).find(engine.id),
+        commit: bench.tip('main'),
+      }
+      expect(found('dee', 'open_valve', given))
+          .to_equal(['src/valve.py', 'src/use.py', 'web/app.js'])
+      expect(found('dee', 'open_valve', { repository: engine })).to_equal([])
+
+      var fork = repositories.fork(by.dee, engine, {})
+
+      bench.work()
+      expect(bench.conn.count('search_code', { repository_id: fork.id }))
+          .to_be(0)
+    })
+
+    it('reads the files again if two jobs did it at once', @{
+      var files = {}
+
+      for number in 1..121 {
+        files['many/${number}.txt'] = 'many_files ${number}\n'
+      }
+
+      bench.commit('ben', 'main', files)
+      bench.work()
+      bench.conn.delete('search_code')
+      bench.conn.update(
+        'repositories',
+        { searched_commit: nil },
+        { id: engine.id },
+      )
+
+      var row = @() => bench.conn.model(Repository).find(engine.id)
+
+      code_index.update(_Interrupted(bench.conn, by.ada.config, nil, nil), {
+        repository: engine.id,
+      })
+      expect(row().searched_commit).to_be_nil()
+      bench.work()
+      expect(row().searched_commit).to_be(bench.tip('main'))
+      expect(found('dee', 'many_files')).to_have_length(120)
+    })
+
+    it('keeps thousands of files in blocks', @{
+      var other = repositories.create(by.ada, { name: 'other' })
+      var entry = @(at, text) => code_index.entry_for(
+        'src/file${at}.txt',
+        nil,
+        'a' * 40,
+        'content of number${at}x ${text}',
+      )
+      var state = @() => bench.conn.find_one('search_state', { id: 1 })
+      var put = @(from, to, text) {
+        code_index.put(
+          bench.conn,
+          other.id,
+          (from..to).to_list().map(@(at) => entry(at, text)),
+        )
+      }
+
+      put(0, 1000, 'common')
+      put(1000, 2100, 'common')
+      bench.work()
+      expect(state().blocks).to_be(2)
+      expect(bench.conn.count('search_blocks', { slice: 0 })).to_be(2)
+
+      # In the first block, in the second one, and in neither yet.
+      for number in [3, 1023, 1024, 2047, 2048, 2099] {
+        expect([number, found('ada', 'number${number}x')])
+            .to_equal([
+              number,
+              ['src/file${number}.txt'],
+            ])
+      }
+
+      expect(found('ada', 'path:file2050.txt number2050x'))
+          .to_equal(['src/file2050.txt'])
+      expect(found('ada', 'number')).to_have_length(code.MOST)
+      expect(code.find(by.ada, code_query.parse('common')).is_partial)
+          .to_be_true()
+
+      # Changed files aren't found by their old content.
+      put(0, 10, 'changed')
+      bench.work()
+      expect(found('ada', 'changed')).to_have_length(10)
+      expect(found('ada', 'number3x common')).to_equal([])
+      expect(found('ada', 'number10x common')).to_equal(['src/file10.txt'])
+
+      # A block that's mostly empty is dissolved.
+      bench.run_job('search.compact')
+      bench.work()
+      expect(bench.conn.count('search_blocks', { slice: 0 })).to_be(2)
+      bench.conn.delete('search_code', {
+        path: (200..1024).to_list().map(@(at) => 'src/file${at}.txt'),
+      })
+      bench.run_job('search.compact')
+      bench.work()
+      expect(bench.conn.find('search_blocks', { slice: 0 }).column('block'))
+          .to_equal([1])
+      expect(bench.conn.count('search_blocks', { block: 0 })).to_be(0)
+
+      for number in [3, 150, 1024, 2099] {
+        expect([number, found('ada', 'number${number}x')])
+            .to_equal([
+              number,
+              ['src/file${number}.txt'],
+            ])
+      }
+
+      expect(found('ada', 'number500x')).to_equal([])
+    })
+
+    it('stops at expressions that never end', @{
+      bench.commit('ben', 'main', { 'a.txt': 'a' * 40 + 'b\n' })
+      bench.work()
+
+      var result = code.find(by.dee, code_query.parse('/^(a+)+$/ path:a.txt'))
+
+      expect(result.files).to_equal([])
+      expect(result.is_partial).to_be_true()
+    })
+
+    it('reads repositories from before the index', @{
+      fill()
+      bench.conn.delete('search_code')
+      bench.conn.update(
+        'repositories',
+        { searched_commit: nil },
+        { id: engine.id },
+      )
+      expect(found('dee', 'open_valve')).to_equal([])
+      bench.run_job('search.repositories')
+      bench.work()
+      expect(found('dee', 'open_valve')).to_have_length(3)
+
+      # The README is in the search for repositories.
+      expect(
+        bench.conn.count('search_docs', {
+          kind: 'readme',
+          repository_id: engine.id,
+        }),
+      )
+          .to_be(1)
+    })
+  })
+}

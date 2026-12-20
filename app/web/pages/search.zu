@@ -1,0 +1,579 @@
+/**
+ * @module app.web.pages.search
+ *
+ * The search in everything that the user can see, what the search field in the header
+ * suggests, and the page to explore repositories.
+ */
+
+import highlight
+import wire
+
+import .. ..db
+import .. ..domain.emails
+import .. ..domain.languages
+import .. ..domain.package_latest
+import .. ..domain.project_updates
+import .. ..domain.repositories
+import .. ..domain.stars
+import .. ..domain.topics
+import .. ..errors { Invalid }
+import .. ..render.code as tables
+import .. ..render.marks
+import .. ..search.allowance
+import .. ..search.code_query
+import .. ..search.everything
+import .. ..search.filters
+import .. ..search.repository_search
+import .. ..words
+import ..client
+import ..issue_rows
+import ..jumps
+import .projects.common { STATUSES }
+import .snippets.common as snippet_pages
+
+# How many results a page shows. Files take more room.
+var _AT_ONCE = 20
+var _FILES_AT_ONCE = 10
+
+# How many languages are listed beside the results.
+var _MOST_LANGUAGES = 10
+
+# The periods to explore, with their title and the number of days.
+var _PERIODS = {
+  day: ['Today', 1],
+  week: ['This week', 7],
+  month: ['This month', 30],
+}
+
+# How much the page to explore lists.
+var _MOST_TRENDING = 10
+var _MOST_NEW = 5
+var _MOST_TOPICS = 20
+
+# How long the text around a word is.
+var _EXCERPT = 220
+
+# What can be searched for, as examples on the page: the term and what it finds.
+var _TIPS = {
+  repositories: [
+    ['engine in:name', 'Repositories with “engine” in the name'],
+    ['topic:http stars:>=5', 'With a topic and at least 5 stars'],
+    ['language:zuri archived:false', 'In one language and not archived'],
+    ['org:acme is:private', 'Private repositories of an organization'],
+    ['parser fork:true', 'Forks too, which are left out otherwise'],
+  ],
+  code: [
+    ['"fn main"', 'Files with these words next to each other'],
+    ['parse_header language:zuri', 'In one language'],
+    ['symbol:Parser', 'Files that define a class or function with this name'],
+    ['timeout path:src/ repo:ada/engine', 'In a folder of one repository'],
+    ['/retry_(count|limit)/', 'Files that match a regular expression'],
+    ['timeout -path:tests', 'Without the files in a folder'],
+  ],
+  issues: [
+    ['crash is:open label:bug', 'Open issues with a label'],
+    ['timeout author:@me', 'Issues that you opened'],
+    ['upload org:acme sort:comments-desc', 'The most discussed ones first'],
+  ],
+  pulls: [
+    ['is:open review-requested:@me', 'Waiting for your review'],
+    ['parser is:merged', 'Pull requests that were merged'],
+    ['upload repo:ada/engine', 'In one repository'],
+  ],
+  discussions: [
+    ['deploy is:unanswered', 'Questions without an answer'],
+    ['roadmap org:acme', 'In the repositories of an organization'],
+  ],
+  people: [
+    ['ada type:user', 'People, without organizations'],
+    ['location:berlin', 'By where they are'],
+    ['type:org repos:>10', 'Organizations with more than 10 repositories'],
+  ],
+  commits: [
+    ['timeout author:ada', 'Commits by a person'],
+    ['fix repo:ada/engine author-date:>2026-01-01', 'Since a day'],
+    ['1a410ef', 'By the start of the hash'],
+  ],
+  wikis: [
+    ['setup in:title', 'Pages with “setup” in the title'],
+    ['deploy repo:ada/engine', 'In the wiki of one repository'],
+  ],
+  snippets: [
+    ['docker user:ada', 'Snippets of a person'],
+    ['nginx stars:>2', 'With more than 2 stars'],
+  ],
+  projects: [
+    ['roadmap org:acme', 'Projects of an organization'],
+    ['launch is:open', 'Projects that are still open'],
+  ],
+  packages: [
+    ['parser type:npm', 'Packages of one type'],
+    ['engine org:acme', 'Packages of an organization'],
+  ],
+}
+
+/**
+ * @param HttpServer server
+ * @param Site site
+ */
+def register(server, site) {
+  server.get('/search', site.page(show))
+  server.get('/search/counts', site.page(count))
+  server.get('/search/jump', site.page(jump))
+  server.get('/explore', site.page(explore))
+}
+
+def _address(kind, query) {
+  return '/search?type=${kind}&q=${client.encoded(query)}'
+}
+
+# A search for another kind of results. The order is different there.
+def _without_sort(query) {
+  return query.match('/(?:^|\\s)sort:/i')
+      ? filters.replaced(filters.parse(query, ['sort']), ['sort'], nil)
+      : query
+}
+
+# The links to the kinds. The number of the one that's shown is known, and a script loads
+# the others.
+def _kinds(context, kind, query, total) {
+  var others = _without_sort(query)
+
+  return everything.kinds_for(context).map(@(name) {
+    var is_here = name == kind
+
+    return {
+      kind: name,
+      title: everything.KINDS[name].title,
+      icon: everything.KINDS[name].icon,
+      url: _address(name, is_here ? query : others),
+      count: is_here ? total : 0,
+      is_here,
+    }
+  })
+}
+
+# A quoted value for a term.
+def _term(name, value) {
+  return name + ':' + (value.contains(' ') ? '"${value}"' : value)
+}
+
+# The link that adds a term to the search, or removes it if it's there.
+def _choice(kind, query, search, name, value, count) {
+  var known = kind == 'code'
+      ? code_query.values_of(query, name)
+      : filters.values_of(search, name)
+  var is_here = known.some(
+    @(each) => name == 'language'
+        ? filters.language(each) == value
+        : each.lower() == value.lower(),
+  )
+  var term = is_here ? nil : _term(name, value)
+
+  return {
+    title: value,
+    url: _address(
+      kind,
+      kind == 'code'
+          ? code_query.replaced(query, [name], term)
+          : filters.replaced(search, [name], term),
+    ),
+    icon: is_here ? 'check' : nil,
+    count,
+    is_here: false,
+    is_chosen: is_here,
+  }
+}
+
+# The groups in the sidebar that limit the results further.
+def _filters(visit, kind, query, search, list) {
+  if kind == 'issues' or kind == 'pulls' {
+    var values = filters.values_of(search, 'is').map(@(value) => value.lower())
+
+    return [
+      {
+        name: 'State',
+        links: (kind == 'pulls'
+            ? ['open', 'merged', 'closed']
+            : ['open', 'closed'])
+            .map(@(state) {
+              var is_chosen = values.contains(state)
+
+              return {
+                title: state.capitalize(),
+                url: _address(
+                  kind,
+                  filters.replaced(search, [
+                    'is:open',
+                    'is:closed',
+                    'is:merged',
+                  ], is_chosen ? nil : 'is:${state}'),
+                ),
+                icon: is_chosen ? 'check' : nil,
+                is_here: false,
+                is_chosen,
+              }
+            }),
+      },
+    ]
+  }
+
+  var found = []
+  var groups = []
+
+  if kind == 'repositories' {
+    found = repository_search.languages(
+      visit.context(),
+      search,
+      _MOST_LANGUAGES,
+    )
+  } else if kind == 'code' {
+    found = list.languages
+        .keys()
+        .map(@(name) => { name, count: list.languages[name] })
+        .sort(
+          @(a, b) => a.count == b.count
+              ? a.name.compare(b.name)
+              : b.count - a.count,
+        )
+        .take(_MOST_LANGUAGES)
+  }
+
+  if !found.is_empty() {
+    groups.append({
+      name: 'Languages',
+      links: found.map(
+        @(each) => _choice(
+          kind,
+          query,
+          search,
+          'language',
+          each.name,
+          each.count,
+        ),
+      ),
+    })
+  }
+
+  if kind == 'code' and !list.repositories.is_empty() {
+    groups.append({
+      name: 'Repositories',
+      links: list.repositories.map(
+        @(each) => _choice(
+          kind,
+          query,
+          search,
+          'repo',
+          each.repository.path(),
+          each.count,
+        ),
+      ),
+    })
+  }
+
+  return groups
+}
+
+# The menu for the order of the results.
+def _sorts(kind, search) {
+  var sorts = everything.KINDS[kind].sorts
+  var chosen = search == nil ? [] : filters.values_of(search, 'sort')
+  var usual = sorts.keys().first()
+  var here = chosen.is_empty() ? usual : chosen.last().lower()
+
+  return sorts.keys().map(
+    @(name) => {
+      title: sorts[name],
+      url: _address(
+        kind,
+        filters.replaced(search, [
+          'sort',
+        ], name == usual ? nil : 'sort:${name}'),
+      ),
+      is_on: name == here,
+    },
+  )
+}
+
+# A text with the words of the search marked.
+def _marked(text, words) {
+  return text == nil
+      ? nil
+      : wire.safe(marks.in_text(text, marks.places_of(text, words)))
+}
+
+# The part of a longer text with the first of the words, or `nil`.
+def _excerpt(text, words) {
+  var part = text == nil or words.is_empty()
+      ? ''
+      : marks.around(text, words, _EXCERPT)
+
+  return part.is_empty() ? nil : _marked(part, words)
+}
+
+# The lines of a file with the matches marked. The colors depend on what comes before, such
+# as the start of a comment, so the file is highlighted from its beginning.
+def _lines_of(file) {
+  var language = file.language == nil ? nil : highlight.find(file.language)
+  var last = file.shown.parts.last().last().number
+  var lines = file.content.split('\n').take(last)
+  var colored = tables.lines('\n'.join(lines), language)
+
+  return file.shown.parts.map(@(part) {
+    return part.map(@(line) {
+      # Long lines are cut, so they're shown without colors.
+      var is_whole = lines[line.number - 1].rtrim('\r') == line.text
+
+      return {
+        number: line.number,
+        html: wire.safe(
+          is_whole
+              ? marks.in_html(
+                  colored.get(line.number - 1, ''),
+                  line.places,
+                  'mark',
+                )
+              : marks.in_text(line.text, line.places),
+        ),
+      }
+    })
+  })
+}
+
+# What the template needs for each result.
+def _rows(visit, kind, search, records) {
+  var context = visit.context()
+  var words = search == nil ? [] : filters.words_of(search)
+
+  using kind {
+    when 'repositories' {
+      return records.map(
+        @(repository) => {
+          repository,
+          description: _marked(repository.description, words),
+        },
+      )
+    }
+
+    when 'code' {
+      return records.map(
+        @(file) => {
+          file,
+          url: '/${file.repository.path()}/blob/${file.commit}/${client.encoded_path(file.path)}',
+          parts: _lines_of(file),
+        },
+      )
+    }
+
+    when 'issues', 'pulls', 'discussions' {
+      return issue_rows.described(visit, records).map(@(row) {
+        row['title'] = _marked(row.issue.title, words)
+        row['excerpt'] = _excerpt(row.issue.body, words)
+
+        return row
+      })
+    }
+
+    when 'commits' {
+      var owners = emails.owners_of(
+        context,
+        records.map(@(commit) => commit.email).unique(),
+      )
+
+      return records.map(@(commit) {
+        var lines = commit.message.trim().split('\n')
+
+        return {
+          commit,
+          author: owners.get(commit.email.lower(), nil),
+          title: _marked(lines[0], words),
+          excerpt: _excerpt('\n'.join(lines[1,]).trim(), words),
+        }
+      })
+    }
+
+    when 'wikis' {
+      return records.map(
+        @(page) => {
+          page,
+          url: '/${page.repository.path()}/wiki/${client.encoded_path(page.target)}',
+          title: _marked(page.title, words),
+          excerpt: _excerpt(page.body, words),
+        },
+      )
+    }
+
+    when 'snippets' return snippet_pages.rows_for(records)
+
+    when 'projects' {
+      var latest = project_updates.latest(context, records)
+
+      return records.map(
+        @(project) => { project, latest: latest.get(project.id, nil) },
+      )
+    }
+
+    when 'packages' {
+      var versions = package_latest.of(context.db, records)
+
+      return records.map(
+        @(package) => { package, latest: versions.get(package.id, nil) },
+      )
+    }
+  }
+
+  return records
+}
+
+# The description of the results, such as `12 repositories`.
+def _total_of(kind, list) {
+  var names = everything.KINDS[kind].words
+
+  return list.get('is_partial', false)
+      ? 'More than ${words.counted(list.total, names[0], names[1])}'
+      : words.counted(list.total, names[0], names[1])
+}
+
+/**
+ * Shows the results of a search, or examples if nothing was entered.
+ */
+def show(visit) {
+  var context = visit.context()
+  var query = visit.query('q').trim()
+  var kind = visit.query('type')
+  var kinds = everything.kinds_for(context)
+  var search = nil
+  var list = nil
+  var problem = nil
+
+  if !kinds.contains(kind) {
+    kind = kinds[0]
+  }
+
+  if !query.is_empty() {
+    allowance.take(context)
+
+    catch {
+      search = everything.parse(kind, query)
+      list = everything.find(
+        context,
+        kind,
+        query,
+        visit.page(),
+        kind == 'code' ? _FILES_AT_ONCE : _AT_ONCE,
+      )
+    } as wrong
+
+    if instance_of(wrong, Invalid) {
+      problem = wrong.message
+    } else if wrong != nil {
+      raise wrong
+    }
+  }
+
+  var links = _kinds(context, kind, query, list == nil ? 0 : list.total)
+  var groups = list == nil ? [] : _filters(visit, kind, query, search, list)
+
+  visit.show('search/index.html', {
+    rail: {
+      title: 'Search',
+      icon: 'search',
+      groups:
+          [
+            { name: nil, links },
+          ] +
+          groups,
+      trail: [],
+    },
+    kinds: links,
+    kind,
+    query,
+    wrong: problem == nil ? {} : { form: problem },
+    list,
+    total: list == nil ? nil : _total_of(kind, list),
+    rows: list == nil ? [] : _rows(visit, kind, search, list.records),
+    sorts: list == nil or kind == 'code' ? [] : _sorts(kind, search),
+    # A search for repositories leaves out forks unless it asks for them.
+    forks: kind == 'repositories' and
+            list != nil and
+            repository_search.is_without_forks(search)
+        ? _address(kind, filters.replaced(search, ['fork'], 'fork:true'))
+        : nil,
+    tips: _TIPS[kind].map(
+      @(tip) => { query: tip[0], title: tip[1], url: _address(kind, tip[0]) },
+    ),
+    statuses: STATUSES,
+    counts: '/search/counts?q=${client.encoded(query)}',
+    extra: 'type=${kind}&q=${client.encoded(query)}&',
+  }, problem == nil ? nil : 422)
+}
+
+/**
+ * The number of results of each kind, for the sidebar.
+ */
+def count(visit) {
+  var query = visit.query('q').trim()
+  var found = {}
+
+  if !query.is_empty() {
+    allowance.take(visit.context(), 'counted searches')
+    found = everything.counts(visit.context(), _without_sort(query))
+  }
+
+  visit.json({ kinds: found })
+}
+
+/**
+ * What the search field in the header suggests while someone types, as HTML.
+ */
+def jump(visit) {
+  visit.response.html(
+    visit.site.render('parts/search/jump.html', {
+      groups: jumps.find(visit, visit.query('q').trim(), visit.query('in')),
+    }),
+  )
+}
+
+/**
+ * Shows the repositories that people like right now, the new ones, and what they're about.
+ */
+def explore(visit) {
+  var context = visit.context()
+  var period = visit.query('since')
+
+  if !_PERIODS.contains(period) {
+    period = 'week'
+  }
+
+  visit.show('search/explore.html', {
+    at: 'explore',
+    period,
+    periods: _PERIODS.keys().map(
+      @(name) => {
+        title: _PERIODS[name][0],
+        url: name == 'week' ? '/explore' : '/explore?since=${name}',
+        is_here: name == period,
+      },
+    ),
+    trending: stars.trending(
+      context,
+      db.now_ms() - _PERIODS[period][1] * 86400000,
+      _MOST_TRENDING,
+    ),
+    latest: repositories.listed(context, {
+      order: 'created',
+      size: _MOST_NEW,
+    }).records,
+    topics: topics.listed(context, { size: _MOST_TOPICS }).records,
+    languages: languages
+        .popular(context, _MOST_LANGUAGES)
+        .map(
+          @(each) => {
+            name: each.name,
+            count: each.count,
+            url: _address('repositories', _term('language', each.name)),
+          },
+        ),
+    favorites: _address('repositories', 'stars:>0 sort:stars'),
+  })
+}

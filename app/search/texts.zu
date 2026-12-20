@@ -1,11 +1,12 @@
 /**
  * @module app.search.texts
  *
- * Copies of texts that can be searched, such as the pages of wikis. Jobs keep them up
- * to date.
+ * Copies of texts that can be searched, such as the pages of wikis and the comments on
+ * issues, with an index.
  */
 
 import ..db
+import ..db.search
 import ..models { SearchText }
 
 /**
@@ -56,31 +57,45 @@ def _key(kind, place) {
   return key
 }
 
+# PostgreSQL doesn't store texts with a zero byte.
+def _cut(text, most) {
+  text = text.replace('\x00', '', false)
+
+  return text.length() > most ? text[0, most] : text
+}
+
 /**
  * Adds or replaces texts.
  *
  * @param Connection conn
  * @param string kind
  * @param dict place: the `repository_id` or the `owner_id`
- * @param list given: `target`, `title`, `body` and `version` of each
+ * @param list given: `target`, `title` and `body` of each, and optionally its `version`,
+ *    `about_id`, the ID of the original, and `issue_id`. With an `issue_id`, the body is only
+ *    in the index, because the original is in the same database.
  */
 def put(conn, kind: string, place: dict, given: list) {
   for each in given {
     var key = _key(kind, place)
+    var title = _cut(each.title, _LONGEST_TITLE)
+    var body = _cut(each.body, _LARGEST)
+    var issue_id = each.get('issue_id', nil)
+    var plain = '${title}\n${body}'.lower()
 
     key['target'] = each.target
 
-    # PostgreSQL doesn't store texts with a zero byte.
-    var body = each.body.replace('\x00', '', false)
-
-    db.put(conn, 'search_docs', key, {
-      title: each.title.length() > _LONGEST_TITLE
-          ? each.title[0, _LONGEST_TITLE]
-          : each.title,
-      body: body.length() > _LARGEST ? body[0, _LARGEST] : body,
-      version: each.version,
+    var values = {
+      title,
+      body: issue_id == nil ? body : '',
+      plain,
+      issue_id,
+      about_id: each.get('about_id', nil),
+      version: each.get('version', nil),
       updated_at: db.now_ms(),
-    })
+    }
+
+    values.extend(search.extra(conn, [plain]))
+    db.put(conn, 'search_docs', key, values)
   }
 }
 
@@ -104,6 +119,61 @@ def remove(conn, kind: string, place: dict, targets: list) {
 }
 
 /**
+ * The SQL condition for the texts in `search_docs` that contain all words.
+ *
+ * @param Connection conn
+ * @param list words
+ * @returns list: the SQL and its values
+ */
+def having(conn, words: list) {
+  var conditions = words.map(@(_word) => "search_docs.plain like ? escape '!'")
+  var values = words.map(@(word) => search.anywhere(word.lower()))
+  var index = search.candidates(conn, 'search_docs', ['plain'], words)
+
+  if index != nil {
+    conditions = [index[0]] + conditions
+    values = index[1] + values
+  }
+
+  return [conditions.is_empty() ? '1 = 1' : ' and '.join(conditions), values]
+}
+
+/**
+ * The SQL condition for records whose text contains a word, such as projects.
+ *
+ * @param Connection conn
+ * @param string kind
+ * @param string word
+ * @returns list: the SQL and its values
+ */
+def about(conn, kind: string, word: string) {
+  return among(conn, 'about_id', [kind], word)
+}
+
+/**
+ * The SQL condition for records that belong to a text with a word.
+ *
+ * @param Connection conn
+ * @param string column: of `search_docs`, with the ID of the record
+ * @param list kinds: of the texts
+ * @param string word
+ * @returns list: the SQL and its values
+ */
+def among(conn, column: string, kinds: list, word: string) {
+  var found = having(conn, [word])
+  var marks = ', '.join(['?'] * kinds.length())
+
+  # Without `distinct`, MySQL can look into its text index again for each record. It doesn't
+  # start over then, and misses the texts that it has already read past.
+  return [
+    'id in (select ${column} from (' +
+        'select distinct ${column} from search_docs ' +
+        'where kind in (${marks}) and ${found[0]}) found)',
+    kinds + found[1],
+  ]
+}
+
+/**
  * Finds texts of a repository that contain all words in the title or the body.
  *
  * @param Connection conn
@@ -116,13 +186,11 @@ def remove(conn, kind: string, place: dict, targets: list) {
 def find(conn, kind: string, repository_id: number, words: list, most: number) {
   var found = conn.model(SearchText).where({ repository_id, kind })
 
+  # One repository doesn't have so many texts that the index would help.
   for word in words {
-    var part = '%' + word.lower().replace('/([%_!])/', '!$1') + '%'
-
-    found = found.where(
-      "lower(title) like ? escape '!' or lower(body) like ? escape '!'",
-      [part, part],
-    )
+    found = found.where("plain like ? escape '!'", [
+      search.anywhere(word.lower()),
+    ])
   }
 
   return found.order(['title', 'id']).limit(most).all()

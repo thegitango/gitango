@@ -1,0 +1,553 @@
+/**
+ * @module app.search.code_blocks
+ *
+ * An index for the code search that is the same on every database.
+ *
+ * Each text is reduced to its pieces of three bytes, and each piece sets one bit in the
+ * signature of a file. A file can only contain a word if the bits of all pieces of the word
+ * are set. Reading the signatures of all files would take too long, so a job turns them
+ * around in blocks: one row then has the same bit of 1,024 files, and a search only reads
+ * the rows for its own pieces.
+ *
+ * Each file has a number, its slot, which is its place in these rows. A changed file gets a
+ * new one. Blocks never change, so the bits of files that are gone stay until most of a
+ * block is empty.
+ *
+ * The result can have files without the words, because two pieces can have the same bit. The
+ * content has to be checked.
+ */
+
+import ..db
+import ..domain.audit
+import ..errors { Invalid }
+import ..jobs.queue
+import ..models { CodeFile, Repository, SearchState }
+
+# The bits of a signature. The hash of a piece has this many different values.
+var _BITS = 16384
+var _BYTES = _BITS // 8
+
+# How many files a block has, and the bytes for one bit of all of them.
+var _FILES = 1024
+var _WIDTH = _FILES // 8
+
+# The bytes that count as a space: tabs and line breaks.
+var _SPACE = 32
+var _FIRST_BLANK = 9
+var _LAST_BLANK = 13
+
+# What keeps the bits of names apart from the ones of the content.
+var _NAMES = 9973
+
+# The most bits that a search looks at. A few of them find nearly the same files as all.
+var _MOST_PLACES = 32
+
+# How many rows are written at once, and how many files are moved at once.
+var _ROWS = 2048
+var _MOVED = 100
+
+# The only row of the table with the numbers of slots and blocks.
+var _STATE = 1
+
+def _state(conn) {
+  return conn.model(SearchState).find(_STATE)
+}
+
+# Calls a function for the bit of each piece. Upper and lower case don't matter, and several
+# spaces are the same as one.
+def _each_bit(text, salt, use) {
+  var data = text.lower().to_bytes()
+  var length = data.length()
+  var piece = 0
+  var count = 0
+  var last = 0
+
+  iter var at = 0; at < length; at++ {
+    var byte = data[at]
+
+    if byte <= _LAST_BLANK and byte >= _FIRST_BLANK {
+      byte = _SPACE
+    }
+
+    if byte == _SPACE and last == _SPACE {
+      continue
+    }
+
+    last = byte
+    piece = (piece % 65536) * 256 + byte
+    count++
+
+    if count > 2 {
+      use(((piece + salt) * 40503) % 16777216 >> 10)
+    }
+  }
+}
+
+/**
+ * The signature of a file.
+ *
+ * @param string path
+ * @param list names: what it defines, such as its functions
+ * @param string content
+ * @returns bytes
+ */
+def signature_of(path: string, names: list, content: string) {
+  var found = bytes(_BYTES)
+  var add = @(bit) {
+    found[bit >> 3] = found[bit >> 3] | (1 << (bit & 7))
+  }
+
+  _each_bit(path, 0, add)
+  _each_bit(content, 0, add)
+  _each_bit(path, _NAMES, add)
+  _each_bit('\n'.join(names), _NAMES, add)
+
+  return found
+}
+
+/**
+ * The bits that a file with these words has.
+ *
+ * @param list words: that are somewhere in the content or the path
+ * @param list names: that are in the path or in the name of a definition
+ * @returns list: empty if all of them are too short
+ */
+def bits_of(words: list, names: list) {
+  var found = {}
+  var add = @(bit) {
+    found[bit] = true
+  }
+
+  for name in names {
+    _each_bit(name, _NAMES, add)
+  }
+
+  for word in words {
+    _each_bit(word, 0, add)
+  }
+
+  var all = found.keys()
+  var step = (all.length() / _MOST_PLACES).ceil()
+
+  return all.filter(@(_bit, at) => at % step == 0)
+}
+
+/**
+ * Takes the next slots. Others who need some have to wait until the transaction ends, so a
+ * block is complete as soon as the slots after it are taken.
+ *
+ * @param Connection conn
+ * @param number count
+ * @returns number: the first one
+ */
+def take_slots(conn, count: number) {
+  conn.update(
+    'search_state',
+    { next_slot: db.added(conn, 'next_slot', count) },
+    { id: _STATE },
+  )
+
+  return _state(conn).next_slot - count
+}
+
+/**
+ * Whether the files of all repositories can be searched. If an administrator has just turned
+ * this on, it takes until the next `switch_if_needed()`.
+ *
+ * @param Context context
+ * @returns bool
+ */
+def is_in_use(context) {
+  return context.config.get('search.code') and _state(context.db).has_code
+}
+
+# Deletes all files and blocks.
+def _clear(context) {
+  while true {
+    var ids = context.db.model(CodeFile).limit(_FILES).pluck('id')
+
+    if ids.is_empty() {
+      break
+    }
+
+    context.db.delete('search_code', { id: ids })
+    context.renew()
+  }
+
+  while true {
+    var found = context.db.find_one('search_blocks', nil, {
+      columns: ['block'],
+    })
+
+    if found == nil {
+      return
+    }
+
+    _delete(context, found.block)
+    context.renew()
+  }
+}
+
+/**
+ * Queues a job that deletes the index and reads all repositories again. The index isn't in use
+ * until it starts.
+ *
+ * @param Context context
+ * @throws Invalid if an administrator has turned off the search in all repositories
+ */
+def rebuild(context) {
+  if !context.config.get('search.code') {
+    raise Invalid('The code search is turned off on this server.')
+  }
+
+  db.write(context.db, @(conn) {
+    db.lock(conn, 'search_state', _STATE)
+    conn.update('search_state', { has_code: false }, { id: _STATE })
+    queue.enqueue(conn, 'search.repositories', {}, {
+      key: 'search.repositories',
+    })
+    audit.record(context, 'search.rebuild', nil)
+  })
+}
+
+/**
+ * Deletes everything if an administrator has turned off the search in all repositories. If
+ * it's on again, all repositories count as not read. Only one job can do this at a time.
+ *
+ * @param JobContext context
+ */
+def switch_if_needed(context) {
+  var is_on = context.config.get('search.code')
+
+  # The index can still have files from before.
+  if is_on and !_state(context.db).has_code {
+    _clear(context)
+  }
+
+  db.write(context.db, @(conn) {
+    # A job that reads a repository waits here before it says which commit it has read.
+    db.lock(conn, 'search_state', _STATE)
+
+    var was_on = _state(conn).has_code
+
+    if is_on != was_on {
+      conn.update('search_state', { has_code: is_on }, { id: _STATE })
+
+      if is_on {
+        conn.model(Repository).where_not({ searched_commit: nil }).update({
+          searched_commit: nil,
+        })
+      }
+    }
+  })
+
+  # A job that was still reading a repository can have added more files since the last time.
+  if !is_on {
+    _clear(context)
+  }
+}
+
+/**
+ * Saves which commit of a repository was read.
+ *
+ * @param Connection conn
+ * @param Repository repository
+ * @param ?string commit
+ * @param bool has_files: what `is_in_use()` was before
+ * @returns bool: `false` if something has changed meanwhile, so it has to be read again
+ */
+def finish(conn, repository, commit, has_files: bool) {
+  return db.write(conn, @(conn) {
+    db.lock(conn, 'search_state', _STATE)
+
+    if _state(conn).has_code != has_files {
+      return false
+    }
+
+    return conn.update(
+          'repositories',
+          { searched_commit: commit },
+          { id: repository.id, searched_commit: repository.searched_commit },
+        ) !=
+        0
+  })
+}
+
+/**
+ * Queues the job that builds blocks if there are enough files for one.
+ *
+ * @param Connection conn
+ */
+def build_later(conn) {
+  var state = _state(conn)
+
+  if state.next_slot >= (state.blocks + 1) * _FILES {
+    queue.enqueue(conn, 'search.blocks', {}, {
+      key: 'search.blocks',
+      priority: 8,
+    })
+  }
+}
+
+# Turns signatures around: first the bit 0 of all files, then the bit 1, and so on.
+def _turned(rows, start) {
+  var matrix = bytes(_BITS * _WIDTH)
+
+  for row in rows {
+    var signature = row.signature
+
+    # The file was moved since the block was started.
+    if signature == nil {
+      continue
+    }
+
+    var column = (row.slot - start) >> 3
+    var bit = 1 << ((row.slot - start) & 7)
+
+    iter var at = 0; at < _BYTES; at++ {
+      var value = signature[at]
+      var place = at * _FILES + column
+
+      while value != 0 {
+        if value & 1 != 0 {
+          matrix[place] = matrix[place] | bit
+        }
+
+        value = value >> 1
+        place += _WIDTH
+      }
+    }
+  }
+
+  return matrix
+}
+
+def _build(context, block) {
+  var start = block * _FILES
+  var matrix = _turned(
+    context.db.find(
+      'search_code',
+      { slot: (start..(start + _FILES)).to_list() },
+      {
+        columns: ['slot', 'signature'],
+      },
+    ),
+    start,
+  )
+
+  db.write(context.db, @(conn) {
+    iter var at = 0; at < _BITS; at += _ROWS {
+      conn.insert_many(
+        'search_blocks',
+        (at..(at + _ROWS)).to_list().map(
+          @(slice) => {
+            slice,
+            block,
+            bits: matrix[slice * _WIDTH, (slice + 1) * _WIDTH],
+          },
+        ),
+      )
+    }
+
+    conn.update('search_state', { blocks: block + 1 }, { id: _STATE })
+    conn
+        .model(CodeFile)
+        .where('slot >= ? and slot < ?', [start, start + _FILES])
+        .update({ signature: nil })
+  })
+}
+
+/**
+ * The job that builds blocks. Only one runs at a time.
+ *
+ * @param JobContext context
+ */
+def build(context, _payload) {
+  while true {
+    var state = _state(context.db)
+
+    if state.next_slot < (state.blocks + 1) * _FILES {
+      return
+    }
+
+    _build(context, state.blocks)
+    context.renew()
+  }
+}
+
+def _delete(context, block) {
+  iter var at = 0; at < _BITS; at += _ROWS {
+    context.db.delete('search_blocks', {
+      slice: (at..(at + _ROWS)).to_list(),
+      block,
+    })
+  }
+}
+
+# Gives the files of a block new slots and deletes the block.
+def _dissolve(context, block) {
+  import .code_index { symbols_in }
+
+  var start = block * _FILES
+
+  while true {
+    var files = context.db
+        .model(CodeFile)
+        .where('slot >= ? and slot < ?', [start, start + _FILES])
+        .limit(_MOVED)
+        .all()
+
+    if files.is_empty() {
+      break
+    }
+
+    var signatures = files.map(
+      @(file) => signature_of(
+        file.path,
+        symbols_in(file.symbols).map(@(symbol) => symbol.name),
+        file.content,
+      ),
+    )
+
+    db.write(context.db, @(conn) {
+      var slot = take_slots(conn, files.length())
+
+      for position, file in files {
+        conn.update(
+          'search_code',
+          { slot: slot + position, signature: signatures[position] },
+          { id: file.id },
+        )
+      }
+    })
+    context.renew()
+  }
+
+  _delete(context, block)
+}
+
+/**
+ * The scheduled job that deletes blocks with fewer than half of their files.
+ *
+ * @param JobContext context
+ */
+def compact(context, _payload) {
+  var blocks = context.db
+      .find(
+        'search_blocks',
+        { slice: 0 },
+        {
+          columns: ['block'],
+        },
+      )
+      .column('block')
+
+  for block in blocks {
+    var start = block * _FILES
+    var left = context.db.model(CodeFile).where('slot >= ? and slot < ?', [
+      start,
+      start + _FILES,
+    ]).count()
+
+    if left * 2 < _FILES {
+      _dissolve(context, block)
+    }
+  }
+
+  build_later(context.db)
+}
+
+# Whether the bytes of a signature have all bits.
+def _has_all(row, masks) {
+  for position, mask in masks {
+    var value = row['b${position}']
+
+    # Without a signature, the file is in a block that was built a moment ago.
+    if value != nil and value[0] & mask != mask {
+      return false
+    }
+  }
+
+  return true
+}
+
+# The files that aren't in a block yet.
+def _in_rest(conn, bits, first) {
+  var masks = bits.map(@(bit) => 1 << (bit & 7))
+  var columns = bits.map(
+    @(bit, at) => 'substr(signature, ${(bit >> 3) + 1}, 1) as b${at}',
+  )
+
+  return conn
+      .query(
+        'select slot, ${", ".join(columns)} from search_code where slot >= ? order by slot desc',
+        [first],
+      )
+      .rows
+      .filter(@(row) => _has_all(row, masks))
+      .map(@(row) => row.slot)
+}
+
+# The slots of a block whose bits are in all rows.
+def _in_block(block, rows, into) {
+  var met = rows[0].clone()
+
+  for row in rows {
+    iter var at = 0; at < _WIDTH; at++ {
+      met[at] = met[at] & row[at]
+    }
+  }
+
+  iter var at = _WIDTH - 1; at >= 0; at-- {
+    var value = met[at]
+
+    iter var bit = 7; value != 0; bit-- {
+      if value & 128 != 0 {
+        into.append(block * _FILES + at * 8 + bit)
+      }
+
+      value = (value << 1) & 255
+    }
+  }
+}
+
+/**
+ * The slots of the files that can have what a search needs.
+ *
+ * @param Connection conn
+ * @param list wanted: lists of bits from `bits_of()`
+ * @returns list: the slots for each of the lists, with the latest first
+ */
+def slots_with(conn, wanted: list) {
+  # The blocks have to be counted first, because a job can build one meanwhile.
+  var built = _state(conn).blocks
+  var all = []
+
+  for bits in wanted {
+    all.extend(bits)
+  }
+
+  var blocks = {}
+
+  for row in conn.find('search_blocks', { slice: all.unique() }) {
+    if row.block < built {
+      if !blocks.contains(row.block) {
+        blocks[row.block] = {}
+      }
+
+      blocks[row.block][row.slice] = row.bits
+    }
+  }
+
+  var numbers = blocks.keys().sort(@(a, b) => b - a)
+
+  return wanted.map(@(bits) {
+    var found = _in_rest(conn, bits, built * _FILES)
+
+    for number in numbers {
+      _in_block(number, bits.map(@(bit) => blocks[number][bit]), found)
+    }
+
+    return found
+  })
+}

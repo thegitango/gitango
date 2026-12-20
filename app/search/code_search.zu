@@ -1,0 +1,228 @@
+/**
+ * @module app.search.code_search
+ *
+ * Finds files with terms such as `language:rust path:src/ "fn main"`.
+ *
+ * A search in all repositories uses the index, which has the default branches. A search with
+ * one `repo:` reads the latest commit instead if the index doesn't have it, and `ref:`
+ * chooses another branch, tag or commit.
+ */
+
+import ..domain.access
+import ..domain.repositories
+import ..errors { Invalid, NotFound }
+import ..git
+import ..git.refs
+import ..git.store
+import ..models { CodeFile, Repository }
+import .code
+import .code_query
+
+# How many repositories of the files are listed beside them.
+var _MOST_PLACES = 10
+
+# The repository that a search is limited to, or `nil` if it's none or several.
+def _only_one(context, parts) {
+  var places = parts.filter(@(part) => part.name == 'repo')
+
+  if places.length() != 1 or places[0].is_not {
+    return nil
+  }
+
+  var names = places[0].value.replace('/^@/', '').split('/')
+  var found = nil
+
+  if names.length() == 2 {
+    catch {
+      found = repositories.named(context, names[0], names[1])
+    } as problem {
+      if !instance_of(problem, NotFound) {
+        raise problem
+      }
+    }
+  }
+
+  return found
+}
+
+# The repository and the commit to search in, or an empty dictionary for the index.
+def _place_of(context, parts) {
+  var repository = _only_one(context, parts)
+  var wanted = parts.find(@(part) => part.name == 'ref')
+
+  if repository == nil {
+    if wanted != nil {
+      raise Invalid('Add one repo: to search in a branch.', 'q')
+    }
+
+    if !context.config.get('search.code') {
+      raise Invalid(
+        'Add repo: to search in one repository. This server has no code search for all of them.',
+        'q',
+      )
+    }
+
+    return {}
+  }
+
+  if repository.state != 'ready' {
+    return { repository, commit: nil }
+  }
+
+  var folder = store.path_of(context.config, repository.id)
+  var ref = wanted == nil
+      ? refs.branch(folder, repository.default_branch)
+      : refs.find(folder, wanted.value)
+
+  if wanted != nil and ref == nil {
+    raise Invalid(
+      'There is no branch, tag or commit called ${wanted.value} in ${repository.path()}.',
+      'q',
+    )
+  }
+
+  return { repository, commit: ref == nil ? nil : ref.commit }
+}
+
+# The content of files, by their position.
+def _contents_of(context, files, place) {
+  var found = {}
+
+  # Files from the index have an ID.
+  var ids = files.map(@(file) => file.id).compact()
+
+  if !ids.is_empty() {
+    var by_id = {}
+
+    for row in context.db.find(
+      'search_code',
+      { id: ids },
+      {
+        columns: ['id', 'content'],
+      },
+    ) {
+      by_id[row.id] = row.content
+    }
+
+    for position, file in files {
+      found[position] = by_id.get(file.id, '')
+    }
+  } else if !files.is_empty() {
+    for position, object in git.objects(
+      store.path_of(context.config, place.repository.id),
+      files.map(@(file) => file.hash),
+    ) {
+      found[position] = object == nil ? '' : object.data.to_string()
+    }
+  }
+
+  return found
+}
+
+# The number of files in each repository, for the ones with the most.
+def _counted(files, known) {
+  var counts = {}
+
+  for file in files {
+    counts[file.repository_id] = counts.get(file.repository_id, 0) + 1
+  }
+
+  return counts
+      .keys()
+      .map(@(id) => { id, count: counts[id] })
+      .sort(@(a, b) => a.count == b.count ? a.id - b.id : b.count - a.count)
+      .take(_MOST_PLACES)
+      .filter(@(each) => known.contains(each.id))
+      .map(@(each) => { repository: known[each.id], count: each.count })
+}
+
+def _repositories_of(context, ids) {
+  var seen = access.visible(context)
+  var found = {}
+
+  for repository in context.db
+      .model(Repository)
+      .where({ id: ids.unique(), deleted_at: nil })
+      .where(seen[0], seen[1])
+      .include('owner')
+      .all() {
+    found[repository.id] = repository
+  }
+
+  return found
+}
+
+/**
+ * Counts the files that the current user can see.
+ *
+ * @param Context context
+ * @param string text
+ * @returns dict: `total`, and `is_partial` if there can be more
+ * @throws Invalid if the search can't be read
+ */
+def count(context, text: string) {
+  var parts = code_query.parse(text)
+  var found = code.find(context, parts, _place_of(context, parts))
+
+  return { total: found.files.length(), is_partial: found.is_partial }
+}
+
+/**
+ * Finds files that the current user can see.
+ *
+ * @param Context context
+ * @param string text
+ * @param number page
+ * @param number size
+ * @returns dict: `records`, `page`, `pages`, `total`, `is_partial`, whether there can be
+ *    more, `languages`, the number of files by language, and `repositories`, the ones with
+ *    the most files with their `count`. Each record has the `repository`, `commit`, `path`,
+ *    `language`, `hash`, `size` and `content` of a file, and `shown`, the result of
+ *    `code.excerpts()`.
+ * @throws Invalid if the search can't be read
+ */
+def find(context, text: string, page: number, size: number) {
+  var parts = code_query.parse(text)
+  var place = _place_of(context, parts)
+  var found = code.find(context, parts, place)
+  var total = found.files.length()
+  var start = ((page - 1) * size).min(total)
+  var files = found.files[start, (start + size).min(total)]
+  var known = _repositories_of(
+    context,
+    found.files.map(@(file) => file.repository_id),
+  )
+  var contents = _contents_of(context, files, place)
+  var records = []
+
+  for position, file in files {
+    var repository = known.get(file.repository_id, nil)
+
+    # It may have been deleted meanwhile.
+    if repository != nil {
+      var content = contents.get(position, '')
+
+      records.append({
+        repository,
+        commit: place.get('commit', repository.searched_commit),
+        path: file.path,
+        language: file.language,
+        hash: file.hash,
+        score: file.score,
+        size: content.to_bytes().length(),
+        content,
+        shown: code.excerpts(parts, content),
+      })
+    }
+  }
+
+  return {
+    records,
+    page,
+    pages: (total / size).ceil().max(1),
+    total,
+    is_partial: found.is_partial,
+    languages: found.languages,
+    repositories: _counted(found.files, known),
+  }
+}

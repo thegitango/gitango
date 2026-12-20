@@ -126,6 +126,21 @@ Gitango loads images in a README from other servers and sends events to webhooks
 | `api.limit` | `5000` | Requests per hour for each user. Set to `0` for no limit. |
 | `api.anonymous_limit` | `60` | Requests per hour for each IP address without an access token. Set to `0` for no limit. |
 
+## Search
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| `search.code` | `true` | Whether people can search the code of [all repositories at once](../guide/search.md#code). The files are copied to the database, which needs up to 2.5 times their size. If you turn this off, the copy is deleted within an hour, and people can still search in one repository at a time. |
+| `search.limit` | `60` | Searches per minute for each user. Set to `0` for no limit. |
+| `search.anonymous_limit` | `20` | Searches per minute for each IP address without signing in. Set to `0` for no limit. |
+
+The limits are for the website and the API together.
+
+After an update from a version without the search, Gitango needs some time to read all
+repositories. The page **Search** in the administration shows how many are left. You can also
+build the index of the code again there, for example after restoring a backup from another
+server.
+
 ## Database
 
 | Setting | Default | Description |

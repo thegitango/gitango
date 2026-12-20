@@ -1,0 +1,310 @@
+/**
+ * @module app.search.repository_search
+ *
+ * Finds repositories with terms such as `topic:http language:zuri stars:>=5`.
+ */
+
+import ..db
+import ..db.search { anywhere }
+import ..domain.access
+import ..models { Repository }
+import .filters
+import .texts
+
+# The terms that limit a search.
+var _NAMES = [
+  'archived',
+  'created',
+  'fork',
+  'forks',
+  'in',
+  'is',
+  'language',
+  'license',
+  'org',
+  'pushed',
+  'repo',
+  'size',
+  'sort',
+  'stars',
+  'template',
+  'topic',
+  'topics',
+  'updated',
+  'user',
+]
+
+# The number of forks. Private ones aren't counted, because they don't concern others.
+def _forks_of(table) {
+  return '(select count(*) from repositories forks ' +
+      "where forks.origin_id = ${table}.id and forks.deleted_at is null and forks.visibility <> 'private')"
+}
+
+/**
+ * The orders of a search with their names in `sort:`. The first one is the default.
+ *
+ * @type dict
+ */
+var SORTS = {
+  best: 'Best match',
+  stars: 'Most stars',
+  forks: 'Most forks',
+  updated: 'Recently updated',
+  created: 'Newest',
+  'name-asc': 'Name',
+}
+
+# What they sort by.
+var _ORDERS = {
+  best: 'stars',
+  stars: 'stars',
+  forks: _forks_of('matches'),
+  updated: 'updated_at',
+  created: 'created_at',
+  name: 'lower_name',
+}
+
+# The places that `in:` can name.
+var _PLACES = ['name', 'description', 'topics', 'readme']
+
+# The values of `is:`.
+var _IS = {
+  archived: 'archived_at is not null',
+  fork: 'origin_id is not null',
+  internal: "visibility = 'internal'",
+  private: "visibility = 'private'",
+  public: "visibility = 'public'",
+  template: 'is_template = true',
+}
+
+/**
+ * Reads a search.
+ *
+ * @param string text
+ * @returns dict: the same as `filters.parse()`
+ */
+def parse(text: string) {
+  return filters.parse(text, _NAMES)
+}
+
+# The condition for a word in one of the places. With a slash, it's the owner and the start
+# of the name.
+def _word(context, value, places) {
+  var lower = value.lower()
+  var part = anywhere(lower)
+  var found = []
+  var path = lower.match('/^@?([^\\/]+)\\/([^\\/]*)$/')
+
+  if places.contains('name') {
+    found.append([
+      "lower_name like ? escape '!'",
+      [part],
+    ])
+
+    if path {
+      found.append([
+        "lower_name like ? escape '!' and owner_id in " +
+            '(select id from accounts where lower_name = ?)',
+        [anywhere(path[2])[1,], path[1]],
+      ])
+    }
+  }
+
+  if places.contains('description') {
+    found.append([
+      "lower(description) like ? escape '!'",
+      [part],
+    ])
+  }
+
+  if places.contains('topics') {
+    found.append([
+      "id in (select repository_id from repo_topics where name like ? escape '!')",
+      [part],
+    ])
+  }
+
+  if places.contains('readme') {
+    found.append(texts.about(context.db, 'readme', value))
+  }
+
+  return access.either(found)
+}
+
+# The condition for a term.
+def _condition(context, term) {
+  var value = term.value
+  var lower = value.lower()
+
+  using term.name {
+    when 'is' {
+      return _IS.contains(lower) ? [_IS[lower], []] : filters.NOTHING
+    }
+    when 'archived' {
+      return [lower == 'false' ? 'archived_at is null' : _IS.archived, []]
+    }
+    when 'template' {
+      return [lower == 'false' ? 'is_template = false' : _IS.template, []]
+    }
+    when 'fork' {
+      return lower == 'only'
+          ? [_IS.fork, []]
+          : lower == 'false'
+          ? ['origin_id is null', []]
+          : nil
+    }
+    when 'language' {
+      return [
+        'language = ?',
+        [filters.language(value)],
+      ]
+    }
+    when 'license' {
+      return [
+        'lower(license) = ?',
+        [lower],
+      ]
+    }
+    when 'topic' {
+      return [
+        'id in (select repository_id from repo_topics where name = ?)',
+        [lower],
+      ]
+    }
+    when 'topics' {
+      return filters.number(
+        '(select count(*) from repo_topics where repository_id = repositories.id)',
+        value,
+      )
+    }
+    when 'stars' return filters.number('stars', value)
+    when 'forks' {
+      return filters.number(_forks_of('repositories'), value)
+    }
+
+    # In kilobytes, as on GitHub.
+    when 'size' return filters.number('size', value, 1024)
+    when 'created', 'updated', 'pushed' {
+      return filters.moment('${term.name}_at', value)
+    }
+    when 'repo', 'org', 'user' {
+      return filters.place(
+        'repositories.id',
+        term.name,
+        term.value,
+        context.actor,
+      )
+    }
+  }
+
+  return nil
+}
+
+/**
+ * Whether a search leaves out forks, because it doesn't ask for them.
+ *
+ * @param dict search
+ * @returns bool
+ */
+def is_without_forks(search: dict) {
+  return !search.terms.some(
+    @(term) => term.name == 'fork' or
+        term.name == 'repo' or
+        (term.name == 'is' and term.value.lower() == 'fork'),
+  )
+}
+
+def _query(context, search) {
+  var seen = access.visible(context)
+  var query = context.db
+      .model(Repository)
+      .where({ deleted_at: nil })
+      .where(seen[0], seen[1])
+      .include('owner')
+  var places = filters.places_in(search, _PLACES, _PLACES.take(3))
+  var conditions = filters.conditions(
+    search,
+    @(term) => _condition(context, term),
+    @(word) => _word(context, word, places),
+  )
+
+  if is_without_forks(search) {
+    conditions.append(['origin_id is null', []])
+  }
+
+  for condition in conditions {
+    query = query.where(condition[0], condition[1])
+  }
+
+  return query
+}
+
+/**
+ * The languages of the repositories that a search finds.
+ *
+ * @param Context context
+ * @param dict search: from `parse()`
+ * @param number most
+ * @returns list: the `name` and the `count` of each, with the most frequent first
+ */
+def languages(context, search: dict, most: number) {
+  var built = _query(context, search).to_sql()
+
+  return context.db
+      .fetch_all(
+        'select language, count(*) as amount from (${built.sql}) matches ' +
+            'where language is not null group by language ' +
+            'order by count(*) desc, language limit ${most}',
+        built.values,
+      )
+      .map(@(row) => { name: row.language, count: db.number_of(row.amount) })
+}
+
+/**
+ * Finds repositories that the current user can see.
+ *
+ * @param Context context
+ * @param dict search: from `parse()`
+ * @param number page
+ * @param number size
+ * @returns dict: `records`, `page`, `pages` and `total`
+ */
+def find(context, search: dict, page: number, size: number) {
+  var query = _query(context, search)
+  var order = filters.order_of(search, _ORDERS, 'best')
+
+  return filters.ranked(
+    context,
+    query,
+    order[0] == 'best' ? _ranks(filters.words_of(search)) : [],
+    ['${order[1]} ${order[2]}, id ${order[2]}', []],
+    page,
+    size,
+  )
+}
+
+# First the repositories that are called like this, then the ones that start with it, then
+# the ones that have it somewhere in the name.
+def _ranks(words) {
+  if words.is_empty() {
+    return []
+  }
+
+  var name = words[0].lower().split('/').last()
+  var part = anywhere(name)
+
+  return [
+    [
+      'lower_name in (?, ?)',
+      ['-'.join(words).lower(), name],
+    ],
+    [
+      "lower_name like ? escape '!'",
+      [part[1,]],
+    ],
+    [
+      "lower_name like ? escape '!'",
+      [part],
+    ],
+  ]
+}

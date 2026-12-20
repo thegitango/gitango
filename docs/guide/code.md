@@ -8,6 +8,9 @@ the README. Use the branch menu to switch to another branch or tag.
 To open a file by name, press <kbd>t</kbd> or select **Go to file**, and enter a
 part of its path.
 
+To find something in the files, enter it in the search field in the header and select the
+entry **Code in this repository**. You can also [search in all repositories](search.md#code).
+
 ## View files
 
 Code is highlighted in over 130 languages, including Zuri and its Wire

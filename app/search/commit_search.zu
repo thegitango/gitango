@@ -1,0 +1,243 @@
+/**
+ * @module app.search.commit_search
+ *
+ * Finds commits in the default branches of repositories with terms such as
+ * `author:ada author-date:>2026-01-01 fix`.
+ */
+
+import ..db.search { anywhere, candidates }
+import ..domain.access
+import ..domain.accounts
+import ..domain.emails
+import ..errors { Invalid }
+import ..models { CommitRecord }
+import .filters
+
+# The terms that limit a search.
+var _NAMES = [
+  'author',
+  'author-date',
+  'author-email',
+  'author-name',
+  'committer-date',
+  'hash',
+  'is',
+  'merge',
+  'org',
+  'repo',
+  'sort',
+  'user',
+]
+
+# The terms that a search needs if the index can't help, because it would read all commits.
+var _NARROW = [
+  'author',
+  'author-email',
+  'author-name',
+  'hash',
+  'org',
+  'repo',
+  'user',
+]
+
+/**
+ * The orders of a search with their names in `sort:`. The first one is the default.
+ *
+ * @type dict
+ */
+var SORTS = {
+  author: 'Recently written',
+  'author-asc': 'Oldest',
+  committer: 'Recently committed',
+}
+
+# What they sort by.
+var _ORDERS = { author: 'authored_at', committer: 'committed_at' }
+
+# The values of `is:`.
+var _VISIBILITIES = ['public', 'internal', 'private']
+
+# How many commits can start with the same part of a hash.
+var _MOST_HASHES = 100
+
+/**
+ * Reads a search.
+ *
+ * @param string text
+ * @returns dict: the same as `filters.parse()`
+ */
+def parse(text: string) {
+  return filters.parse(text, _NAMES)
+}
+
+# The condition for the commits that someone has written, alone or with others. Only the row
+# of the first author has the message.
+def _written(condition, values) {
+  return [
+    'commits.id in (select first.id from commits people join commits first ' +
+        'on first.repository_id = people.repository_id and first.hash = people.hash ' +
+        'and first.position = 0 where ${condition})',
+    values,
+  ]
+}
+
+def _author(context, value) {
+  var account = value.lower() == '@me'
+      ? context.actor
+      : accounts.with_login(context, value.replace('/^@/', ''))
+
+  if account == nil {
+    return filters.NOTHING
+  }
+
+  var addresses = emails.counted_for(context, account)
+
+  return _written(
+    'people.email in (${", ".join(["?"] * addresses.length())})',
+    addresses,
+  )
+}
+
+def _hash(value) {
+  return value.match('/^[0-9a-f]{4,40}$/i')
+      ? [
+          'commits.hash like ?',
+          [value.lower() + '%'],
+        ]
+      : filters.NOTHING
+}
+
+def _condition(context, term) {
+  var value = term.value
+  var lower = value.lower()
+
+  using term.name {
+    when 'author' return _author(context, value)
+    when 'author-name' {
+      return _written("lower(people.name) like ? escape '!'", [anywhere(lower)])
+    }
+    when 'author-email' {
+      return _written('people.email = ?', [lower])
+    }
+    when 'author-date' {
+      return filters.moment('commits.authored_at', value)
+    }
+    when 'committer-date' {
+      return filters.moment('commits.committed_at', value)
+    }
+    when 'hash' return _hash(value)
+    when 'merge' {
+      return [
+        'commits.is_merge = ?',
+        [lower != 'false'],
+      ]
+    }
+    when 'is' {
+      return _VISIBILITIES.contains(lower)
+          ? [
+              'commits.repository_id in (select id from repositories where visibility = ?)',
+              [lower],
+            ]
+          : filters.NOTHING
+    }
+    when 'repo', 'org', 'user' {
+      return filters.place(
+        'commits.repository_id',
+        term.name,
+        term.value,
+        context.actor,
+      )
+    }
+  }
+
+  return nil
+}
+
+# The commits whose hash is the only word of a search.
+def _with_hash(context, words) {
+  if words.length() != 1 or !words[0].match('/^[0-9a-f]{7,40}$/i') {
+    return []
+  }
+
+  return context.db
+      .model(CommitRecord)
+      .where('hash like ?', [words[0].lower() + '%'])
+      .where({ position: 0 })
+      .limit(_MOST_HASHES)
+      .pluck('id')
+}
+
+/**
+ * Finds commits that the current user can see.
+ *
+ * @param Context context
+ * @param dict search: from `parse()`
+ * @param number page
+ * @param number size
+ * @returns dict: `records`, with their `repository`, `page`, `pages` and `total`
+ * @throws Invalid if the search has nothing to look for
+ */
+def find(context, search: dict, page: number, size: number) {
+  var seen = access.visible(context)
+  var query = context.db
+      .model(CommitRecord)
+      .where({ position: 0 })
+      .where(
+        'commits.repository_id in (select id from repositories where deleted_at is null and (${seen[0]}))',
+        seen[1],
+      )
+      .include('repository.owner')
+
+  # Forks have the commits of the original, and theirs are only known if someone has opened
+  # their insights.
+  if filters.values_of(search, 'repo').is_empty() {
+    query = query.where(
+      'commits.repository_id in (select id from repositories where origin_id is null)',
+    )
+  }
+
+  var words = filters.words_of(search)
+  var ids = _with_hash(context, words)
+
+  if !ids.is_empty() {
+    query = query.where({ id: ids })
+    search = { terms: search.terms, words: [] }
+    words = []
+  }
+
+  var index = candidates(context.db, 'commits', ['message'], words)
+
+  if index == nil and
+      ids.is_empty() and
+      !search.terms.some(
+        @(term) => !term.is_not and _NARROW.contains(term.name),
+      ) {
+    raise Invalid(
+      'Enter at least three characters in a row, or limit the search with repo:, org: or author:.',
+      'q',
+    )
+  }
+
+  var conditions = filters.conditions(
+    search,
+    @(term) => _condition(context, term),
+    @(word) => [
+      "lower(commits.message) like ? escape '!'",
+      [anywhere(word.lower())],
+    ],
+  )
+
+  if index != nil {
+    conditions = [index] + conditions
+  }
+
+  for condition in conditions {
+    query = query.where(condition[0], condition[1])
+  }
+
+  var order = filters.order_of(search, _ORDERS, 'author')
+
+  return query
+      .order(['${order[1]} ${order[2]}', 'id ${order[2]}'])
+      .page(page, size)
+}

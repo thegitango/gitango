@@ -1,0 +1,734 @@
+/**
+ * @module app.search.code
+ *
+ * Finds files by their content. The index of the database gives the files that can match,
+ * and each of them is checked then.
+ */
+
+import ..db.search { anywhere }
+import ..domain.access
+import ..errors { Invalid }
+import ..git
+import ..git.store
+import ..models { CodeFile, Repository }
+import .code_blocks
+import .code_index
+import .filters
+
+/**
+ * The most files that a search finds.
+ *
+ * @type number
+ */
+var MOST = 1000
+
+# How many files are checked to find them. The index can't tell whether the pieces of a word
+# are next to each other.
+var _MOST_CHECKED = 3000
+
+# How many of them can come first because of their definitions or their path.
+var _MOST_FIRST = 1000
+
+# How many of the files that the index finds are looked up at once, at first and later.
+var _SLOTS_AT_ONCE = 1000
+var _MOST_SLOTS_AT_ONCE = 8000
+
+# In how many files that aren't in the index the definitions are read, because this takes a
+# few milliseconds for each.
+var _MOST_READ = 150
+
+# How much of a file is read to detect its language, in characters.
+var _START = 8192
+
+# How long checking them can take, in seconds. Regular expressions can be slow.
+var _WITHIN = 2
+
+# How many files are read from the database at once.
+var _AT_ONCE = 100
+
+# How many parts of a file are shown, how many lines with a match they have together, and
+# how many lines around them.
+var _MOST_PARTS = 3
+var _MOST_LINES = 6
+var _AROUND = 1
+
+# Longer lines are cut off, for example in files without line breaks.
+var _WIDEST = 240
+
+# The terms that a search needs if its words are too short for the index, because it would
+# read all files.
+var _NARROW = ['language', 'owner', 'path', 'repo']
+
+# The order of the files: first the ones that define exactly this name, then the ones that
+# are called like it, then other definitions and paths. The number of places comes last.
+var _EXACT = 400000
+var _FILE_NAME = 300000
+var _DEFINITION = 200000
+var _PATH = 100000
+var _MOST_PLACES = 1000
+
+# The parts of a search with one of these names.
+def _named(parts, names, is_not) {
+  return parts.filter(
+    @(part) => names.contains(part.name) and part.is_not == is_not,
+  )
+}
+
+# The repositories that a search is limited to, of the ones that the current user can see.
+def _places(context, parts, given) {
+  var seen = access.visible(context)
+  var repository = given.get('repository', nil)
+  var found = context.db
+      .model(Repository)
+      .where({ deleted_at: nil })
+      .where(seen[0], seen[1])
+
+  if repository != nil {
+    found = found.where({ id: repository.id })
+  }
+
+  for is_not in [false, true] {
+    var places = _named(parts, ['repo', 'owner'], is_not).map(
+      @(part) => filters.place(
+        'repositories.id',
+        part.name,
+        part.value,
+        context.actor,
+      ),
+    )
+
+    if !places.is_empty() {
+      var any = access.either(places)
+
+      found = found.where(is_not ? 'not (${any[0]})' : any[0], any[1])
+    }
+  }
+
+  return found
+}
+
+def _languages_of(parts, is_not) {
+  return _named(
+    parts,
+    ['language'],
+    is_not,
+  ).map(@(part) => filters.language(part.value))
+}
+
+# Whether a file has one of the languages that a search asks for. `name` is `nil` if it isn't
+# known.
+def _has_language(name, wanted, unwanted) {
+  return !unwanted.contains(name) and
+      (wanted.is_empty() or wanted.contains(name))
+}
+
+# The IDs of the files to check if the index can't help, because the words are too short.
+def _ids_in_places(context, parts, given) {
+  if given.get('repository', nil) == nil and
+      !parts.some(@(part) => !part.is_not and _NARROW.contains(part.name)) {
+    raise Invalid(
+      'Enter at least three characters in a row, or limit the search with repo:, org:, language: or path:.',
+      'q',
+    )
+  }
+
+  var places = _places(context, parts, given).to_sql()
+  var found = context.db
+      .model(CodeFile)
+      .where(
+        'repository_id in (select id from (${places.sql}) places)',
+        places.values,
+      )
+  var wanted = _languages_of(parts, false)
+
+  if !wanted.is_empty() {
+    found = found.where({ language: wanted })
+  }
+
+  for part in _named(parts, ['path'], false) {
+    if !part.is_pattern {
+      found = found.where("lower(path) like ? escape '!'", [
+        anywhere(part.value.lower()),
+      ])
+    }
+  }
+
+  return found.order('id desc').limit(_MOST_CHECKED + 1).pluck('id')
+}
+
+# The slots of the files that can match, with the ones that define the first word or are
+# called like it at the start, or `nil` if the index can't help.
+def _slots_for(conn, parts) {
+  var words = []
+  var names = []
+
+  for part in _named(parts, ['any', 'content', 'symbol', 'path'], false) {
+    if part.name == 'symbol' or part.name == 'path' {
+      names.extend(part.needed())
+    } else {
+      words.extend(part.needed())
+    }
+  }
+
+  var bits = code_blocks.bits_of(words, names)
+
+  if bits.is_empty() {
+    return nil
+  }
+
+  var first = code_blocks.bits_of(words, names + words.take(1))
+  var found = code_blocks.slots_with(conn, [first, bits])
+  var best = found[0].take(_MOST_FIRST)
+  var known = {}
+
+  for slot in best {
+    known[slot] = true
+  }
+
+  return {
+    slots: best + found[1].filter(@(slot) => !known.contains(slot)),
+    best: best.length(),
+  }
+}
+
+# The IDs of the files to check, with the most promising ones first.
+def _ids_for(context, parts, given, until) {
+  var possible = _slots_for(context.db, parts)
+
+  if possible == nil {
+    return _ids_in_places(context, parts, given)
+  }
+
+  var slots = possible.slots
+
+  var wanted = _languages_of(parts, false)
+  var unwanted = _languages_of(parts, true)
+  var places = _places(context, parts, given)
+  var allowed = {}
+  var found = []
+  var first = {}
+  var at = 0
+  var size = _SLOTS_AT_ONCE
+
+  for slot in slots.take(possible.best) {
+    first[slot] = true
+  }
+
+  while at < slots.length() and
+      found.length() <= _MOST_CHECKED and
+      time() < until {
+    var end = (at + size).min(slots.length())
+    var rows = context.db
+        .find(
+          'search_code',
+          { slot: slots[at, end] },
+          {
+            columns: ['id', 'slot', 'repository_id', 'language', 'size'],
+          },
+        )
+        .rows
+        .filter(@(row) => _has_language(row.language, wanted, unwanted))
+    var others = rows
+        .map(@(row) => row.repository_id)
+        .unique()
+        .filter(@(id) => !allowed.contains(id))
+
+    # Asking for the repositories of these files is faster than asking the database for
+    # files in any of the repositories that someone can see.
+    if !others.is_empty() {
+      for id in others {
+        allowed[id] = false
+      }
+
+      for id in places.where({ id: others }).pluck('id') {
+        allowed[id] = true
+      }
+    }
+
+    for row in rows {
+      if allowed[row.repository_id] {
+        found.append(row)
+      }
+    }
+
+    at = end
+
+    # If few of them belong to the repositories or languages that were asked for, the rest
+    # is read faster.
+    size = (size * 2).min(_MOST_SLOTS_AT_ONCE)
+  }
+
+  # A short file is more about a word than a long one that has it too. It's also read faster.
+  return found
+      .sort(@(a, b) {
+        var order = (first.contains(a.slot) ? 0 : 1) -
+            (first.contains(b.slot) ? 0 : 1)
+
+        return order == 0 ? a.size - b.size : order
+      })
+      .map(@(row) => row.id)
+}
+
+/**
+ * A file that's checked. Its definitions are only read if they're needed.
+ */
+class _File {
+  var id
+  var repository_id
+  var path
+  var language
+  var hash
+  var content
+  var lower
+  var lower_path
+
+  # The definitions as they're stored, and the function that reads them if that has to be
+  # done first.
+  var _stored
+  var _read
+
+  # `read` gives the definitions as they're stored, if `given` doesn't have them.
+  @new(given, read) {
+    self.id = given.id
+    self.repository_id = given.repository_id
+    self.path = given.path
+    self.language = given.language
+    self.hash = given.hash
+    self.content = given.content
+    self.lower = given.content.lower()
+    self.lower_path = given.path.lower()
+    self._stored = given.symbols
+    self._read = read
+  }
+
+  # The names that it defines and that contain a part of a search.
+  names_with(part) {
+    if self._read != nil {
+      var read = self._read
+
+      self._stored = read()
+      self._read = nil
+    }
+
+    # Most files don't define it, so reading all definitions would take too long.
+    if self._stored == nil or !(part.is_pattern or part.is_in(self._stored)) {
+      return []
+    }
+
+    return code_index
+        .symbols_in(self._stored)
+        .map(@(symbol) => symbol.name)
+        .filter(@(name) => part.is_in(name))
+  }
+
+  # Whether it has what a part of a search asks for.
+  has(part) {
+    using part.name {
+      when 'any' {
+        return part.is_in(self.path, self.lower_path) or
+            part.is_in(self.content, self.lower)
+      }
+      when 'content' {
+        return part.is_in(self.content, self.lower)
+      }
+      when 'path' {
+        return part.is_in(self.path, self.lower_path)
+      }
+      when 'symbol' return !self.names_with(part).is_empty()
+    }
+
+    # The database or Git has checked it.
+    return !part.is_not
+  }
+
+  # How well it fits to a part that it has. Without `with_symbols`, the definitions don't
+  # count.
+  rank(part, with_symbols) {
+    var names = with_symbols ? self.names_with(part) : []
+
+    if !part.is_pattern {
+      var word = part.value.lower()
+      var name = self.lower_path.split('/').last()
+
+      if names.some(@(name) => name.lower() == word) {
+        return _EXACT
+      }
+
+      if name == word or name.starts_with(word + '.') {
+        return _FILE_NAME
+      }
+    }
+
+    return !names.is_empty()
+        ? _DEFINITION
+        : part.is_in(self.path, self.lower_path)
+        ? _PATH
+        : 0
+  }
+}
+
+# Checks files and collects the ones that fit.
+class _Finder {
+  var found
+
+  # Whether there can be more than what was found.
+  var is_partial = false
+
+  # When it has to be done, in seconds since 1970.
+  var until
+
+  var _parts
+
+  @new(parts) {
+    self.found = []
+    self._parts = parts
+    self.until = time() + _WITHIN
+  }
+
+  # The number for the order, or `nil` if the file doesn't fit.
+  _score(file) {
+    var score = 0
+    var places = 0
+    var with_symbols = file.id != nil or self.found.length() < _MOST_READ
+
+    for part in self._parts {
+      if file.has(part) == part.is_not {
+        return nil
+      }
+    }
+
+    for part in _named(self._parts, ['any', 'content', 'symbol'], false) {
+      places += part.count_in(file.content, file.lower)
+      score = score.max(file.rank(part, with_symbols))
+    }
+
+    return score + places.min(_MOST_PLACES)
+  }
+
+  # Checks some files. Returns whether there's time and room for more.
+  check(files) {
+    for file in files {
+      if self.found.length() == MOST or time() > self.until {
+        self.is_partial = true
+
+        return false
+      }
+
+      var score = nil
+
+      catch {
+        score = self._score(file)
+      } as problem
+
+      # The regular expression takes too long for this file.
+      if problem != nil {
+        self.is_partial = true
+        continue
+      }
+
+      if score != nil {
+        self.found.append({
+          id: file.id,
+          repository_id: file.repository_id,
+          path: file.path,
+          language: file.language,
+          hash: file.hash,
+          score,
+        })
+      }
+    }
+
+    return true
+  }
+}
+
+# Finds files with the index of the database.
+def _from_index(context, parts, given) {
+  var finder = _Finder(parts)
+  var ids = _ids_for(context, parts, given, finder.until)
+
+  if ids.length() > _MOST_CHECKED {
+    finder.is_partial = true
+    ids = ids.take(_MOST_CHECKED)
+  }
+
+  while !ids.is_empty() {
+    var batch = ids.take(_AT_ONCE)
+    var files = context.db
+        .model(CodeFile)
+        .where({ id: batch })
+        .all()
+        .map(@(file) => _File(file))
+
+    if !finder.check(files) {
+      break
+    }
+
+    ids = ids[batch.length(),]
+  }
+
+  return finder
+}
+
+# The longest text that Git can look for: it only knows the upper and lower case of ASCII
+# letters. Empty if there's none.
+def _letters_of(part) {
+  var longest = ''
+
+  for text in part.needed() {
+    for piece in text.split('/[^\\x20-\\x7e]+/') {
+      if piece.length() > longest.length() {
+        longest = piece
+      }
+    }
+  }
+
+  return longest
+}
+
+# The paths of the files in a commit that contain a text, as a dictionary.
+def _grep(folder, commit, text) {
+  # The exit code is 1 if there are none.
+  var answer = git.run(
+    ['grep', '-l', '-z', '-I', '-i', '-F', '--full-name', '-e', text, commit],
+    {
+      folder,
+      allow: [1],
+    },
+  )
+  var found = {}
+
+  for name in answer.output.to_string().split('\x00') {
+    if !name.is_empty() {
+      found[name[commit.length() + 1,]] = true
+    }
+  }
+
+  return found
+}
+
+# Finds files with Git, for repositories and branches that aren't in the index.
+def _from_git(context, parts, place) {
+  import ..domain.code
+
+  var finder = _Finder(parts)
+  var found = code_index.files_in(place.folder, place.commit)
+  var entries = found.files
+  var wanted = _languages_of(parts, false)
+  var unwanted = _languages_of(parts, true)
+
+  for part in _named(parts, ['any', 'content', 'symbol'], false) {
+    var text = _letters_of(part)
+
+    if !text.is_empty() {
+      var with_text = _grep(place.folder, place.commit, text)
+
+      entries = entries.filter(
+        @(entry) => with_text.contains(entry.path) or
+            (part.name == 'any' and part.is_in(entry.path)),
+      )
+    }
+  }
+
+  while !entries.is_empty() {
+    var batch = entries.take(_AT_ONCE)
+    var files = []
+
+    for position, object in git.objects(
+      place.folder,
+      batch.map(@(entry) => entry.id),
+    ) {
+      if object == nil or !code.is_text(object.data) {
+        continue
+      }
+
+      var entry = batch[position]
+      var content = object.data.to_string()
+      var language = found.rules.language_of(
+        entry.path,
+        content[0, _START.min(content.length())],
+      )
+      var name = language == nil ? nil : language.name
+
+      if !_has_language(name, wanted, unwanted) {
+        continue
+      }
+
+      files.append(
+        _File({
+          id: nil,
+          repository_id: place.repository_id,
+          path: entry.path,
+          language: name,
+          hash: entry.id,
+          content,
+          symbols: nil,
+        }, @() => code_index.symbols_of(content, language)),
+      )
+    }
+
+    if !finder.check(files) {
+      break
+    }
+
+    entries = entries[batch.length(),]
+  }
+
+  return finder
+}
+
+/**
+ * Finds files.
+ *
+ * @param Context context
+ * @param list parts: from `code_query.parse()`
+ * @param ?dict given: `repository`, to only search in this one, with the `commit` to search
+ *    in
+ * @returns dict: `files`, with the best ones first, each with `repository_id`, `path`,
+ *    `language` and `hash`, `is_partial`, whether there can be more than these, and
+ *    `languages`, the number of files by language
+ * @throws Invalid if the search has nothing to look for
+ */
+def find(context, parts: list, given: ?dict) {
+  var repository = given == nil ? nil : given.get('repository', nil)
+  var commit = given == nil ? nil : given.get('commit', nil)
+
+  if !parts.some(
+    @(part) => !part.is_not and
+        ['any', 'content', 'symbol', 'path'].contains(part.name),
+  ) {
+    raise Invalid('Enter a word to search for.', 'q')
+  }
+
+  var finder = nil
+
+  if repository == nil or
+      (commit != nil and
+          commit == repository.searched_commit and
+          code_blocks.is_in_use(context)) {
+    finder = _from_index(context, parts, { repository })
+  } else if commit == nil {
+    finder = _Finder(parts)
+  } else {
+    finder = _from_git(context, parts, {
+      folder: store.path_of(context.config, repository.id),
+      commit,
+      repository_id: repository.id,
+    })
+  }
+
+  var languages = {}
+
+  for file in finder.found {
+    if file.language != nil {
+      languages[file.language] = languages.get(file.language, 0) + 1
+    }
+  }
+
+  return {
+    files: finder.found.sort(@(a, b) {
+      return a.score == b.score ? a.path.compare(b.path) : b.score - a.score
+    }),
+    is_partial: finder.is_partial,
+    languages,
+  }
+}
+
+# The lines with a match and the places in them, by the number of the line from 0.
+def _matches_in(parts, lines) {
+  var found = {}
+
+  for number, line in lines {
+    var places = []
+
+    for part in parts {
+      places.extend(part.places_in(line))
+    }
+
+    if !places.is_empty() {
+      found[number] = places.sort(@(a, b) => a[0] - b[0])
+    }
+  }
+
+  return found
+}
+
+# A line for an excerpt. Long ones start shortly before the first match.
+def _cut(line, places) {
+  if line.length() <= _WIDEST {
+    return { text: line, places }
+  }
+
+  var from = places.is_empty() ? 0 : (places[0][0] - 40).max(0)
+  var to = (from + _WIDEST).min(line.length())
+
+  return {
+    text: line[from, to],
+    places: places
+        .filter(@(place) => place[0] < to)
+        .map(@(place) => [place[0] - from, place[1].min(to) - from]),
+  }
+}
+
+/**
+ * The parts of a file that show why it was found.
+ *
+ * @param list parts: from `code_query.parse()`
+ * @param string content
+ * @returns dict: `parts`, a list of lists of lines, each with its `number`, `text` and
+ *    `places`, the start and the end of each match, and `more`, the number of other lines
+ *    with a match. A file that was only found by its path has its first lines.
+ */
+def excerpts(parts: list, content: string) {
+  var wanted = _named(parts, ['any', 'content', 'symbol'], false)
+  var lines = content.split('\n')
+
+  # The last line break doesn't start another line.
+  if lines.length() > 1 and lines.last().is_empty() {
+    lines.pop()
+  }
+
+  var matches = _matches_in(wanted, lines)
+  var numbers = matches.keys().take(_MOST_LINES)
+  var found = []
+
+  if numbers.is_empty() {
+    numbers = [0]
+  }
+
+  for number in numbers {
+    var from = (number - _AROUND).max(0)
+    var to = (number + _AROUND).min(lines.length() - 1)
+
+    # Lines next to each other belong to the same part.
+    if !found.is_empty() and from <= found.last().to + 1 {
+      found.last().to = to
+    } else if found.length() < _MOST_PARTS {
+      found.append({ from, to })
+    } else {
+      break
+    }
+  }
+
+  var shown = 0
+  var result = found.map(@(range) {
+    var part = []
+
+    iter var number = range.from; number <= range.to; number++ {
+      var places = matches.get(number, [])
+
+      if !places.is_empty() {
+        shown++
+      }
+
+      var line = _cut(lines[number].rtrim('\r'), places)
+
+      line['number'] = number + 1
+      part.append(line)
+    }
+
+    return part
+  })
+
+  return { parts: result, more: matches.length() - shown }
+}

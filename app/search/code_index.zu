@@ -1,0 +1,419 @@
+/**
+ * @module app.search.code_index
+ *
+ * The files that the code search knows: those of default branches, without the ones that
+ * other people or programs have written. Forks have nearly the same files as the original,
+ * so they aren't there either. A job brings them up to date after each push.
+ */
+
+import ..db
+import ..git
+import ..git.refs
+import ..git.store
+import ..git.trees
+import ..jobs.queue
+import ..models { CodeFile, Repository }
+import .code_blocks
+import .texts
+
+/**
+ * The largest file that can be searched, in bytes.
+ *
+ * @type number
+ */
+var LARGEST = 358400
+
+# Repositories with more files are only searched in the first ones.
+var _MOST_FILES = 100000
+
+# How much is written at once: files, and bytes. Other writers have to wait meanwhile.
+var _AT_ONCE = 100
+var _BYTES_AT_ONCE = 1000000
+
+# How many definitions of a file are known.
+var _MOST_SYMBOLS = 5000
+
+# The files with the rules for languages.
+var _RULES = '.gitattributes'
+
+# How many repositories are looked at in one go.
+var _REPOSITORIES = 200
+
+def _tip_of(context, repository) {
+  if repository.state != 'ready' {
+    return nil
+  }
+
+  var branch = refs.branch(
+    store.path_of(context.config, repository.id),
+    repository.default_branch,
+  )
+
+  return branch == nil ? nil : branch.commit
+}
+
+/**
+ * Queues the job that brings the files of a repository up to date.
+ *
+ * @param Context context
+ * @param Repository repository
+ */
+def update_later(context, repository) {
+  if repository.origin_id == nil {
+    queue.enqueue(
+      context.db,
+      'search.code',
+      { repository: repository.id },
+      { key: 'search.code:${repository.id}', priority: 8 },
+    )
+  }
+}
+
+/**
+ * The files of a commit that can be searched.
+ *
+ * @param string folder: the repository
+ * @param string commit
+ * @returns dict: `files`, an `Entry` for each, and `rules`, the `LanguageRules` for them
+ */
+def files_in(folder: string, commit: string) {
+  import ..domain.languages
+
+  var all = trees
+      .files(folder, commit)
+      .filter(
+        @(entry) => entry.kind == 'file' and
+            entry.size > 0 and
+            entry.size <= LARGEST and
+            entry.path.length() <= texts.LONGEST_TARGET,
+      )
+      .take(_MOST_FILES)
+  var rules = languages.rules_for(
+    folder,
+    commit,
+    all.map(@(entry) => entry.path),
+  )
+
+  return {
+    rules,
+    files: all.filter(
+      @(entry) => !rules.is_vendored(entry.path) and
+          !rules.is_generated(entry.path),
+    ),
+  }
+}
+
+/**
+ * Adds files, or replaces the ones with the same path.
+ *
+ * @param Connection conn
+ * @param number repository_id
+ * @param list files: from `entry_for()`
+ */
+def put(conn, repository_id: number, files: list) {
+  conn.delete('search_code', {
+    repository_id,
+    path: files.map(@(file) => file.path),
+  })
+
+  var slot = code_blocks.take_slots(conn, files.length())
+
+  conn.insert_many(
+    'search_code',
+    files.map(@(file, at) {
+      var row = { repository_id, slot: slot + at }
+
+      row.extend(file)
+
+      return row
+    }),
+  )
+  code_blocks.build_later(conn)
+}
+
+/**
+ * What the index has about a file.
+ *
+ * @param string path
+ * @param ?Language language
+ * @param string hash: of the content in Git
+ * @param string content
+ * @returns dict
+ */
+def entry_for(path: string, language, hash: string, content: string) {
+  var symbols = symbols_of(content, language)
+
+  return {
+    path,
+    language: language == nil ? nil : language.name,
+    hash,
+    content,
+    size: content.to_bytes().length(),
+    symbols,
+    signature: code_blocks.signature_of(
+      path,
+      symbols_in(symbols).map(@(symbol) => symbol.name),
+      content,
+    ),
+  }
+}
+
+/**
+ * The classes, functions and other definitions in a file, as they're stored.
+ *
+ * @param string content
+ * @param ?Language language
+ * @returns ?string: a line for each, with the number of its line, its kind and its name
+ */
+def symbols_of(content: string, language) {
+  import highlight
+
+  var found = highlight
+      .symbols(content, language)
+      .take(_MOST_SYMBOLS)
+      .map(
+        @(
+          symbol,
+        ) => '${symbol.line} ${symbol.kind} ${symbol.name.replace("\n", " ", false)}',
+      )
+
+  return found.is_empty() ? nil : '\n'.join(found)
+}
+
+/**
+ * The definitions in a file.
+ *
+ * @param ?string stored: from `symbols_of()`
+ * @returns list: `line`, `kind` and `name` of each
+ */
+def symbols_in(stored: ?string) {
+  return stored == nil
+      ? []
+      : stored.split('\n').map(@(line) {
+          var parts = line.split(' ')
+
+          return {
+            line: parts[0].to_number(),
+            kind: parts[1],
+            name: ' '.join(parts[2,]),
+          }
+        })
+}
+
+# Reads files and saves the ones that are text.
+def _save(context, folder, repository, entries, rules) {
+  import ..domain.code
+
+  var files = []
+  var others = []
+
+  for position, object in git.objects(
+    folder,
+    entries.map(@(entry) => entry.id),
+  ) {
+    var entry = entries[position]
+
+    if object == nil or !code.is_text(object.data) {
+      others.append(entry.path)
+      continue
+    }
+
+    # PostgreSQL doesn't store texts with a zero byte.
+    var content = object.data.to_string().replace('\x00', '', false)
+    var language = rules.language_of(
+      entry.path,
+      content[0, 8192.min(content.length())],
+    )
+
+    files.append(entry_for(entry.path, language, entry.id, content))
+  }
+
+  db.write(context.db, @(conn) {
+    if !others.is_empty() {
+      conn.delete('search_code', { repository_id: repository.id, path: others })
+    }
+
+    if !files.is_empty() {
+      put(conn, repository.id, files)
+    }
+  })
+}
+
+# Brings the files of a repository to the ones of a commit, or removes all of them.
+def _read(context, folder, repository, tip) {
+  var found = tip == nil ? { files: [], rules: nil } : files_in(folder, tip)
+  var known = {}
+  var wanted = {}
+
+  for row in context.db.find(
+    'search_code',
+    { repository_id: repository.id },
+    {
+      columns: ['path', 'hash'],
+    },
+  ) {
+    known[row.path] = row.hash
+  }
+
+  for entry in found.files {
+    wanted[entry.path] = true
+  }
+
+  var gone = known.keys().filter(@(path) => !wanted.contains(path))
+
+  # These files can change the language of any other one.
+  var is_rules = @(path) => path == _RULES or path.ends_with('/' + _RULES)
+  var has_new_rules = gone.some(is_rules) or
+      found.files.some(
+        @(entry) => is_rules(entry.path) and
+            known.get(entry.path, nil) != entry.id,
+      )
+
+  while !gone.is_empty() {
+    context.db.delete('search_code', {
+      repository_id: repository.id,
+      path: gone.take(_AT_ONCE),
+    })
+    gone = gone[_AT_ONCE.min(gone.length()),]
+  }
+
+  var batch = []
+  var size = 0
+
+  for entry in found.files {
+    if !has_new_rules and known.get(entry.path, nil) == entry.id {
+      continue
+    }
+
+    if batch.length() == _AT_ONCE or size + entry.size > _BYTES_AT_ONCE {
+      _save(context, folder, repository, batch, found.rules)
+      context.renew()
+      batch = []
+      size = 0
+    }
+
+    batch.append(entry)
+    size += entry.size
+  }
+
+  _save(context, folder, repository, batch, found.rules)
+}
+
+# Updates the README, for searches with `in:readme`.
+def _read_readme(context, folder, repository, tip) {
+  import ..domain.code
+
+  var entry = tip == nil
+      ? nil
+      : code.readme_in(trees.entries(folder, trees.find(folder, tip, '')))
+  var place = { repository_id: repository.id }
+  var known = texts.versions(context.db, 'readme', place)
+
+  texts.remove(
+    context.db,
+    'readme',
+    place,
+    known.keys().filter(@(path) => entry == nil or path != entry.name),
+  )
+
+  if entry == nil or
+      entry.size > LARGEST or
+      known.get(entry.name, nil) == entry.id {
+    return
+  }
+
+  var data = trees.content(folder, entry.id)
+
+  if code.is_text(data) {
+    texts.put(context.db, 'readme', place, [
+      {
+        target: entry.name,
+        title: '',
+        body: data.to_string(),
+        version: entry.id,
+        about_id: repository.id,
+      },
+    ])
+  }
+}
+
+/**
+ * The job that brings the files of a repository up to date.
+ *
+ * @param JobContext context
+ * @param dict payload: the ID of the `repository`
+ */
+def update(context, payload: dict) {
+  var repository = context.db.model(Repository).find_by({
+    id: payload.repository,
+    deleted_at: nil,
+  })
+
+  # It may have been deleted.
+  if repository == nil {
+    return
+  }
+
+  var folder = store.path_of(context.config, repository.id)
+  var tip = _tip_of(context, repository)
+
+  if tip == repository.searched_commit {
+    return
+  }
+
+  var has_files = code_blocks.is_in_use(context)
+
+  if has_files {
+    _read(context, folder, repository, tip)
+  }
+
+  _read_readme(context, folder, repository, tip)
+
+  # If another job has read the same repository meanwhile, nobody knows which files are there.
+  # The next job compares all of them again.
+  if !code_blocks.finish(context.db, repository, tip, has_files) {
+    context.db.update(
+      'repositories',
+      { searched_commit: nil },
+      { id: repository.id },
+    )
+    update_later(context, repository)
+  }
+}
+
+/**
+ * The scheduled job that finds repositories whose files were never read, such as the ones
+ * from before an update of Gitango, and that follows the setting `search.code`.
+ *
+ * @param JobContext context
+ */
+def look_for_missing(context, _payload) {
+  code_blocks.switch_if_needed(context)
+
+  var last = 0
+
+  while true {
+    var found = context.db
+        .model(Repository)
+        .where({
+          deleted_at: nil,
+          origin_id: nil,
+          searched_commit: nil,
+          state: 'ready',
+        })
+        .where_not({ pushed_at: nil })
+        .where('id > ?', [last])
+        .order('id')
+        .limit(_REPOSITORIES)
+        .all()
+
+    for repository in found {
+      update_later(context, repository)
+      last = repository.id
+    }
+
+    if found.length() < _REPOSITORIES {
+      return
+    }
+  }
+}

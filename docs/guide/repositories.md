@@ -65,6 +65,8 @@ shows them too, but others only see the ones they have access to.
 A star doesn't turn on notifications. To get them, [watch](notifications.md) the
 repository.
 
+[Explore](search.md#explore) lists the repositories that got the most stars lately.
+
 ## Forks
 
 A fork is your own copy of a repository. Use one to propose changes to a

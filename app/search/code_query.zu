@@ -1,0 +1,437 @@
+/**
+ * @module app.search.code_query
+ *
+ * Reads a code search such as `"fn main" language:rust path:src/`, and checks files
+ * against it.
+ *
+ * Files have to contain all words, in their content or their path. Upper and lower case
+ * don't matter. `"quotes"` keep spaces, `/slashes/` are for a regular expression, and `-`
+ * or `NOT` leaves files out.
+ */
+
+import ..errors { Invalid }
+
+# The terms that limit a search. `content` is the same as a word, but not for the path.
+var _NAMES = {
+  branch: 'ref',
+  content: 'content',
+  lang: 'language',
+  language: 'language',
+  org: 'owner',
+  path: 'path',
+  ref: 'ref',
+  repo: 'repo',
+  symbol: 'symbol',
+  user: 'owner',
+}
+
+# A term or a word. Both can be in quotes or between slashes.
+var _PART = '/(-)?(?:([a-z]+):)?(\\/(?:[^\\/\\\\\\n]|\\\\.)+\\/(?=\\s|$)|"(?:[^"\\\\]|\\\\.)*"|\\S+)/i'
+
+# The longest search, and the most parts in one.
+var _LONGEST = 1000
+var _MOST_PARTS = 20
+
+# How much longer a text has to be to be useful for the index.
+var _USEFUL = 3
+
+/**
+ * A part of a search: a text or a regular expression.
+ */
+class Part {
+
+  /**
+   * What it's about: `any` for the content or the path, `content`, `path`, `symbol`,
+   * `language`, `repo`, `owner`, or `ref` for a branch, a tag or a commit.
+   * @type string
+   */
+  var name
+
+  /**
+   * The text, or the regular expression without its slashes.
+   * @type string
+   */
+  var value
+
+  /**
+   * Whether files with it are left out.
+   * @type bool
+   */
+  var is_not
+
+  /**
+   * Whether it's a regular expression.
+   * @type bool
+   */
+  var is_pattern
+
+  # The text in lower case, or the regular expression for Zuri.
+  var _wanted
+
+  /**
+   * @param string name
+   * @param string value
+   * @param bool is_not
+   * @param bool is_pattern
+   * @throws Invalid if the regular expression can't be read
+   */
+  @new(name: string, value: string, is_not: bool, is_pattern: bool) {
+    self.name = name
+    self.value = value
+    self.is_not = is_not
+    self.is_pattern = is_pattern
+    self._wanted = is_pattern ? '/${value}/im' : value.lower()
+
+    if is_pattern {
+      catch {
+        ''.match(self._wanted)
+      } as problem
+
+      if problem != nil {
+        raise Invalid(
+          "/${value}/ isn't a valid regular expression: ${problem.message.split(': ').last()}.",
+          'q',
+        )
+      }
+    }
+  }
+
+  /**
+   * Whether a text contains it.
+   *
+   * @param string text
+   * @param ?string lower: the text in lower case, if it's known
+   * @returns bool
+   * @throws Error if the regular expression takes too long
+   */
+  is_in(text: string, lower: ?string) {
+    if self.is_pattern {
+      return !!text.match(self._wanted)
+    }
+
+    return (lower == nil ? text.lower() : lower).contains(self._wanted)
+  }
+
+  /**
+   * How often a text contains it.
+   *
+   * @param string text
+   * @param string lower: the text in lower case
+   * @returns number
+   */
+  count_in(text: string, lower: string) {
+    if self.is_pattern {
+      var found = text.matches(self._wanted)
+
+      return found ? found[0].length() : 0
+    }
+
+    return lower.count(self._wanted)
+  }
+
+  /**
+   * Where a line contains it.
+   *
+   * @param string line
+   * @returns list: the start and the end of each place
+   */
+  places_in(line: string) {
+    var found = []
+
+    if self.is_pattern {
+      var texts = line.matches(self._wanted)
+      var from = 0
+
+      for text in texts ? texts[0] : [] {
+        if text.is_empty() {
+          continue
+        }
+
+        var at = line.index_of(text, from)
+
+        if at < 0 {
+          break
+        }
+
+        found.append([at, at + text.length()])
+        from = at + text.length()
+      }
+
+      return found
+    }
+
+    var lower = line.lower()
+    var at = lower.index_of(self._wanted)
+
+    while at >= 0 {
+      found.append([at, (at + self._wanted.length()).min(line.length())])
+      at = lower.index_of(self._wanted, at + self._wanted.length())
+    }
+
+    return found
+  }
+
+  /**
+   * Texts that every match contains, for the index. A regular expression can have none.
+   *
+   * @returns list
+   */
+  needed() {
+    return self.is_pattern ? _needed_by(self.value) : [self.value]
+  }
+}
+
+# The texts that each match of a regular expression has to contain. Only the simple parts
+# are read: anything in a group, a choice or a set is skipped.
+def _needed_by(pattern) {
+  # With this option, spaces don't count.
+  if pattern.match('/\\(\\?[a-z^-]*x/i') {
+    return []
+  }
+
+  var found = []
+  var text = ''
+  var at = 0
+  var depth = 0
+  var length = pattern.length()
+  var keep = @{
+    if text.length() >= _USEFUL {
+      found.append(text)
+    }
+
+    text = ''
+  }
+
+  while at < length {
+    var mark = pattern[at]
+    var literal = nil
+
+    at++
+
+    using mark {
+      when '\\' {
+        var next = at < length ? pattern[at] : ''
+
+        at++
+
+        # Letters and digits after a backslash have a meaning, such as `\w`, and some of
+        # them have more behind them, such as `\x41`.
+        if next.match('/^[A-Za-z0-9]$/') {
+          keep()
+
+          if !next.match('/^[wWdDsSbBAzZhHvVnrt]$/') {
+            return found
+          }
+        } else {
+          literal = next
+        }
+      }
+
+      when '[' {
+        keep()
+
+        # A bracket at the start of a set is part of it.
+        if at < length and pattern[at] == '^' {
+          at++
+        }
+
+        if at < length and pattern[at] == ']' {
+          at++
+        }
+
+        while at < length and pattern[at] != ']' {
+          at += pattern[at] == '\\' ? 2 : 1
+        }
+
+        at++
+      }
+
+      when '(' {
+        keep()
+        depth++
+      }
+
+      when ')' {
+        keep()
+        depth--
+      }
+
+      when '|' {
+        # One of several. Outside of a group, nothing is in all of them.
+        if depth == 0 {
+          return []
+        }
+
+        keep()
+      }
+
+      when '*', '?', '{' {
+        # The character before can be missing.
+        text = text.is_empty() ? text : text[0, text.length() - 1]
+        keep()
+
+        if mark == '{' {
+          while at < length and pattern[at] != '}' {
+            at++
+          }
+
+          at++
+        }
+      }
+
+      when '+', '.', '^', '$' {
+        keep()
+      }
+
+      default {
+        literal = mark
+      }
+    }
+
+    if literal != nil and depth == 0 {
+      text += literal
+    }
+  }
+
+  keep()
+
+  return found
+}
+
+# A path with `*` and `?` as a regular expression. `*` stops at a slash and `**` doesn't. It
+# can match anywhere in the path unless it starts with a slash.
+def _glob_to_pattern(glob) {
+  var is_anchored = glob.starts_with('/')
+  var text = is_anchored ? glob[1,] : glob
+  var pattern = text
+      .replace_with('/\\*\\*\\/|\\*\\*|\\*|\\?|[^\\w\\/*? -]/', @(mark) {
+        using mark {
+          when '**/' return '(?:.*\\/)?'
+          when '**' return '.*'
+          when '*' return '[^\\/]*'
+          when '?' return '[^\\/]'
+        }
+
+        return '\\' + mark
+      })
+      .replace('/(?<!\\\\)\\//', '\\/')
+
+  return '${is_anchored ? "^" : "(?:^|\\/)"}${pattern}$'
+}
+
+def _unquoted(text) {
+  return text[1, text.length() - 1].replace('/\\\\(.)/', '$1')
+}
+
+# Reads a value: a text, or a regular expression.
+def _part(name, text, is_not) {
+  if text.length() > 2 and text.starts_with('/') and text.ends_with('/') {
+    return Part(name, text[1, text.length() - 1], is_not, true)
+  }
+
+  var is_quoted = text.length() > 1 and
+      text.starts_with('"') and
+      text.ends_with('"')
+  var value = is_quoted ? _unquoted(text) : text
+
+  if name == 'path' and !is_quoted and value.match('/[*?]|^\\//') {
+    return Part(name, _glob_to_pattern(value), is_not, true)
+  }
+
+  return Part(name, value, is_not, false)
+}
+
+/**
+ * Reads a search.
+ *
+ * @param string text
+ * @returns list: a `Part` for each word and term
+ * @throws Invalid if a regular expression can't be read
+ */
+def parse(text: string) {
+  var found = []
+  var is_not = false
+  var problem = nil
+
+  text[0, text.length().min(_LONGEST)].replace_with(_PART, @(...parts) {
+    if problem != nil or found.length() == _MOST_PARTS {
+      return ''
+    }
+
+    if parts[0] == 'NOT' {
+      is_not = true
+
+      return ''
+    }
+
+    var name = parts[2] == nil ? nil : _NAMES.get(parts[2].lower(), nil)
+    var value = name == nil and parts[2] != nil
+        ? '${parts[2]}:${parts[3]}'
+        : parts[3]
+
+    if !['', '""'].contains(value) {
+      catch {
+        found.append(
+          _part(name == nil ? 'any' : name, value, is_not or parts[1] != nil),
+        )
+      } as wrong
+
+      problem = wrong
+    }
+
+    is_not = false
+
+    return ''
+  })
+
+  if problem != nil {
+    raise problem
+  }
+
+  return found
+}
+
+/**
+ * Changes a term of a search, for the links beside the results.
+ *
+ * @param string text
+ * @param list names: the kinds of the terms to remove, such as `language`. Terms that leave
+ *    files out stay.
+ * @param ?string term: the one to add, or `nil`
+ * @returns string: the new search
+ */
+def replaced(text: string, names: list, term: ?string) {
+  var found = []
+  var is_not = false
+
+  text[0, text.length().min(_LONGEST)].replace_with(_PART, @(...parts) {
+    var name = parts[2] == nil ? nil : _NAMES.get(parts[2].lower(), nil)
+
+    if is_not or parts[1] != nil or name == nil or !names.contains(name) {
+      found.append(parts[0])
+    }
+
+    is_not = parts[0] == 'NOT'
+
+    return ''
+  })
+
+  if term != nil {
+    found.append(term)
+  }
+
+  return ' '.join(found)
+}
+
+/**
+ * The values of a term that files have to have.
+ *
+ * @param string text
+ * @param string name: such as `language`
+ * @returns list
+ */
+def values_of(text: string, name: string) {
+  return parse(text)
+      .filter(@(part) => part.name == name and !part.is_not)
+      .map(@(part) => part.value)
+}
