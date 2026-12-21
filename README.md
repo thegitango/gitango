@@ -14,7 +14,7 @@ connect with webhooks, the REST API and OAuth.
 
 ## Getting started
 
-You need [Zuri](https://github.com/zuri-lang/zuri) 0.1 and Git 2.40 or newer.
+You need [Zuri](https://zurilang.org) 0.1 and Git 2.40 or newer.
 
 ```sh
 zuri restore

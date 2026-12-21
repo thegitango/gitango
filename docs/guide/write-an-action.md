@@ -1,7 +1,7 @@
 # Write an action
 
 An action is a step that several workflows can use. We recommend
-[Zuri](https://github.com/zuri-lang/zuri) for actions:
+[Zuri](https://zurilang.org) for actions:
 
 * Runners bring Zuri to every job, so your users don't install anything.
 * You commit your source code. There's nothing to build or bundle.
