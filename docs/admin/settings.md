@@ -36,6 +36,25 @@ Gitango won't start if the configuration contains an unknown setting.
 | `data` | `data` | Folder for repositories, uploads and the SQLite database. |
 | `dev` | `false` | Reloads templates and styles when they change. Only use this for development. |
 
+## File storage
+
+Files other than repositories, such as Git LFS objects, packages, attachments,
+release files, logs, artifacts and sites, are kept in `storage/` in the data
+folder. They can go in a bucket of S3 or a service with the same API instead.
+See [File storage](storage.md).
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| `storage.s3.endpoint` | | Address of the service, such as `https://s3.eu-west-1.amazonaws.com`. Files stay on disk when it's empty. |
+| `storage.s3.bucket` | | Name of the bucket. |
+| `storage.s3.region` | `us-east-1` | Region of the bucket. Services that don't have regions accept the default. |
+| `storage.s3.access_key` | | ID of the access key. |
+| `storage.s3.secret_key` | | Secret of the access key. Set it in `GITANGO_STORAGE_S3_SECRET_KEY` rather than the configuration file. |
+| `storage.s3.path_style` | `false` | Puts the bucket in the path, as in `https://minio.example.com/gitango`, instead of the host name. MinIO, Ceph and SeaweedFS usually need this. |
+| `storage.s3.prefix` | | Start of every key, such as `gitango`, so several servers can share a bucket. |
+| `storage.s3.ca_cert` | | Certificate authorities in PEM format to trust for the service, besides those of the system. |
+| `storage.s3.serve_direct` | `false` | Sends people to signed links in the bucket to download files, so the files don't pass through Gitango. |
+
 ## Web server
 
 | Setting | Default | Description |

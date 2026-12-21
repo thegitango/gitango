@@ -40,6 +40,7 @@ For administrators:
 * [Installation](docs/admin/running.md)
 * [Configuration](docs/admin/settings.md)
 * [Databases](docs/admin/databases.md)
+* [File storage](docs/admin/storage.md)
 * [HTTPS](docs/admin/https.md)
 * [Git over SSH](docs/admin/ssh.md)
 * [Email](docs/admin/mail.md)
@@ -132,6 +133,13 @@ first, or they're skipped:
 
 ```sh
 docker build -t gitango-test-ldap tests/_support/ldap
+```
+
+The tests for files in a bucket run SeaweedFS in Docker. Pull its image first, or
+they're skipped:
+
+```sh
+docker pull chrislusf/seaweedfs:4.56
 ```
 
 One test pushes and pulls images with Docker. Docker Desktop needs the image

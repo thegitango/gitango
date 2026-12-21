@@ -1,0 +1,937 @@
+/**
+ * @module s3.client
+ *
+ * A client for a bucket in S3, or in a service with the same API, such as
+ * MinIO, Ceph, SeaweedFS, Cloudflare R2 or Google Cloud Storage.
+ *
+ * ```zuri,ignore
+ * import s3
+ *
+ * var bucket = s3.connect({
+ *   endpoint: 'https://s3.eu-west-1.amazonaws.com',
+ *   region: 'eu-west-1',
+ *   bucket: 'acme-files',
+ *   access_key: access_key,
+ *   secret_key: secret_key,
+ * })
+ *
+ * bucket.put('notes/today.txt', 'Hello')
+ * bucket.put_file('backups/today.tar', '/var/backups/today.tar')
+ *
+ * echo bucket.get('notes/today.txt').to_string()
+ * echo bucket.link('backups/today.tar', { expires: 600 })
+ * ```
+ *
+ * Requests that fail because the service is busy or the connection broke are
+ * tried up to three times.
+ */
+
+import hash
+import html
+import html.entities { escape_text }
+import http
+import os
+import url
+
+import .signer { canonical_query, EMPTY, encode_key, Signer, UNSIGNED }
+
+/** The smallest part of a multipart upload, apart from the last one. */
+var SMALLEST_PART = 5 * 1024 * 1024
+
+/** The longest time a signed link can work for, in seconds. */
+var LONGEST_LINK = 604800
+
+# Files up to this size are sent in one request, and larger ones in parts of
+# this size.
+var _PART = 16 * 1024 * 1024
+
+# S3 takes at most this many parts.
+var _MOST_PARTS = 10000
+
+# How much is read at a time.
+var _PIECE = 65536
+
+# How often a request is sent when the service is busy or the connection breaks.
+var _TRIES = 3
+
+# Answers that mean the request can be tried again.
+var _BUSY = [500, 502, 503, 504]
+
+# The largest answer that is read whole, such as a list. An unread body
+# larger than this closes the connection instead of being read to its end.
+var _LARGEST_ANSWER = 4 * 1024 * 1024
+
+# Thirty seconds for connecting and for each read and write.
+var _TIMEOUT = 30000
+
+var _NAMESPACE = 'http://s3.amazonaws.com/doc/2006-03-01/'
+
+# Codes for answers without a body, such as those to `HEAD`.
+var _CODES = {
+  301: 'PermanentRedirect',
+  403: 'AccessDenied',
+  404: 'NoSuchKey',
+  412: 'PreconditionFailed',
+  416: 'InvalidRange',
+}
+
+/**
+ * A request that failed or never got an answer.
+ */
+class S3Error < Error {
+  /**
+   * The code from the service, such as `NoSuchKey`, `NoSuchBucket` or
+   * `AccessDenied`, or `nil` when there was no answer.
+   * @type ?string
+   */
+  var code
+
+  /**
+   * The status of the answer, or `nil` when there was none.
+   * @type ?number
+   */
+  var status
+
+  /**
+   * @param string message
+   * @param ?string code
+   * @param ?number status
+   */
+  @new(message: string, code: ?string, status: ?number) {
+    parent(message)
+    self.code = code
+    self.status = status
+  }
+}
+
+/**
+ * An object, or part of one, read as it arrives. Read it to its end or close
+ * it, so that the connection can be used again.
+ */
+class ObjectReader {
+  /**
+   * How many bytes this reader gives.
+   * @type number
+   */
+  var length
+
+  /**
+   * The size of the whole object, which is larger than `length` for a part.
+   * @type number
+   */
+  var size
+
+  /**
+   * The entity tag of the object, in quotes.
+   * @type ?string
+   */
+  var etag
+
+  /**
+   * The type the object was stored with.
+   * @type ?string
+   */
+  var content_type
+
+  var _http
+  var _response
+
+  @new(client, response) {
+    var headers = response.headers
+    var range = headers.get('content-range', nil)
+
+    self._http = client
+    self._response = response
+    self.length = headers.get('content-length', '0').to_number()
+    self.size = range == nil ? self.length : range.split('/').last().to_number()
+    self.etag = headers.get('etag', nil)
+    self.content_type = headers.get('content-type', nil)
+  }
+
+  /**
+   * The next piece, or empty bytes at the end.
+   *
+   * @param ?number most: the largest piece, 64 KiB by default
+   * @returns bytes
+   * @throws S3Error if the connection breaks
+   */
+  read(most: ?number) {
+    if self._response == nil {
+      return bytes(0)
+    }
+
+    var piece = nil
+
+    catch {
+      piece = self._response.body_reader.read(most or _PIECE)
+    } as problem {
+      self.close()
+
+      raise S3Error("The download broke off: ${problem.message}", nil, nil)
+    }
+
+    if piece.is_empty() {
+      self.close()
+    }
+
+    return piece
+  }
+
+  /**
+   * Stops reading. The rest isn't downloaded unless it's small.
+   */
+  close() {
+    if self._response != nil {
+      self._http.finish(self._response)
+      self._response = nil
+    }
+  }
+}
+
+/**
+ * A bucket.
+ */
+class S3Client {
+  /**
+   * The name of the bucket.
+   * @type string
+   */
+  var bucket
+
+  /**
+   * The size of the parts of a large upload, in bytes. Files up to this size
+   * are sent in one request.
+   * @type number
+   */
+  var part_size = _PART
+
+  var _http
+  var _signer
+  var _base
+  var _host
+  var _root
+
+  /**
+   * Options:
+   *
+   * | Option | Meaning |
+   * | ------ | ------- |
+   * | `endpoint` | the address of the service, such as `https://s3.eu-west-1.amazonaws.com` |
+   * | `bucket` | the name of the bucket |
+   * | `access_key` | the ID of the access key |
+   * | `secret_key` | the secret of the access key |
+   * | `region` | `us-east-1` by default |
+   * | `path_style` | `true` puts the bucket in the path, as most services other than AWS want. By default it's in the host name, such as `acme-files.s3.eu-west-1.amazonaws.com`. |
+   * | `ca_pem` | certificate authorities to trust besides the ones of the system, in PEM format |
+   * | `part_size` | the size of the parts of a large upload, at least 5 MiB |
+   * | `timeout` | milliseconds for connecting and for each read and write, 30 seconds by default |
+   * | `http_client` | an `HttpClient` to send the requests with, for a proxy or other settings of your own. Redirects and decoding are turned off on it. |
+   *
+   * @param dict options
+   * @throws Error if an option is missing or wrong
+   */
+  @new(options: dict) {
+    for name in ['endpoint', 'bucket', 'access_key', 'secret_key'] {
+      if !is_string(options.get(name, nil)) or options[name].is_empty() {
+        raise Error('${name} is missing.')
+      }
+    }
+
+    var parsed = url.parse(options.endpoint)
+
+    if !['http', 'https'].contains(parsed.scheme) or
+        parsed.host == nil or
+        parsed.host.is_empty() {
+      raise Error('The endpoint must be an http:// or https:// address.')
+    }
+
+    if parsed.path != nil and !['', '/'].contains(parsed.path) {
+      raise Error("The endpoint can't have a path. Name the bucket on its own.")
+    }
+
+    if options.bucket.contains('/') {
+      raise Error("The name of a bucket can't have a slash.")
+    }
+
+    var part = options.get('part_size', _PART)
+
+    if part < SMALLEST_PART {
+      raise Error('Parts must be at least 5 MiB.')
+    }
+
+    var host = _authority(parsed)
+    var timeout = options.get('timeout', _TIMEOUT)
+
+    self.bucket = options.bucket
+    self.part_size = part
+
+    if options.get('path_style', false) {
+      self._host = host
+      self._root = '/' + encode_key(options.bucket)
+    } else {
+      self._host = '${options.bucket}.${host}'
+      self._root = ''
+    }
+
+    self._base = '${parsed.scheme}://${self._host}'
+    self._signer = Signer(
+      options.access_key,
+      options.secret_key,
+      options.get('region', nil) or 'us-east-1',
+    )
+    self._http = options.get('http_client', nil)
+
+    if self._http == nil {
+      self._http = http.client(nil, {
+        max_body_size: _LARGEST_ANSWER,
+        connect_timeout: timeout,
+        read_timeout: timeout,
+        write_timeout: timeout,
+      })
+    }
+
+    # Signed requests can't be sent again elsewhere, and bodies are kept as
+    # they are stored.
+    self._http.follow_redirects = false
+    self._http.decode_content = false
+
+    var authorities = options.get('ca_pem', nil)
+
+    if authorities != nil and !authorities.trim().is_empty() {
+      self._http.add_ca(authorities)
+    }
+  }
+
+  /**
+   * Checks that the bucket exists and that the key may use it.
+   *
+   * @throws S3Error
+   */
+  check() {
+    self._done(self._request('HEAD', nil, {}), nil)
+  }
+
+  /**
+   * Creates the bucket.
+   *
+   * @throws S3Error, such as `BucketAlreadyOwnedByYou`
+   */
+  create_bucket() {
+    var region = self._signer.region
+    var body = region == 'us-east-1'
+        ? nil
+        : '<CreateBucketConfiguration xmlns="${_NAMESPACE}">' +
+              '<LocationConstraint>${region}</LocationConstraint>' +
+              '</CreateBucketConfiguration>'
+
+    self._done(
+      self._request('PUT', nil, { body: body == nil ? nil : body.to_bytes() }),
+      nil,
+    )
+  }
+
+  /**
+   * Stores an object and replaces any object with the same key.
+   *
+   * @param string key
+   * @param string|bytes content
+   * @param ?dict options: `content_type`
+   * @returns string: the entity tag
+   * @throws S3Error
+   */
+  put(key: string, content: string|bytes, options: ?dict) {
+    var data = is_string(content) ? content.to_bytes() : content
+
+    return self._etag(
+      self._done(
+        self._request('PUT', key, {
+          body: data,
+          headers: _typed(options),
+          payload: hash.sha256(data),
+        }),
+        key,
+      ),
+    )
+  }
+
+  /**
+   * Stores a file as an object, in parts if it's larger than `part_size`.
+   * The file is read twice: once for its digest, and once to send it.
+   *
+   * @param string key
+   * @param string path
+   * @param ?dict options: `content_type`
+   * @returns string: the entity tag
+   * @throws S3Error
+   */
+  put_file(key: string, path: string, options: ?dict) {
+    var size = os.stat(path).size
+
+    if size > self.part_size {
+      return self._put_parts(key, path, size, _typed(options))
+    }
+
+    return self._etag(
+      self._done(
+        self._request('PUT', key, {
+          path,
+          headers: _typed(options),
+          payload: _digest_of(path),
+        }),
+        key,
+      ),
+    )
+  }
+
+  /**
+   * An object, or part of it, in memory. Use `open()` or `download()` for a
+   * large one.
+   *
+   * @param string key
+   * @param ?dict options: `start` and `length` for a part
+   * @returns bytes
+   * @throws S3Error, with the code `NoSuchKey` if there's no object
+   */
+  get(key: string, options: ?dict) {
+    var reader = self.open(key, options)
+    var data = bytes(0)
+
+    while true {
+      var piece = reader.read()
+
+      if piece.is_empty() {
+        break
+      }
+
+      data.extend(piece)
+      piece.dispose()
+    }
+
+    return data
+  }
+
+  /**
+   * Starts reading an object, or part of it.
+   *
+   * @param string key
+   * @param ?dict options: `start` and `length` for a part
+   * @returns ObjectReader
+   * @throws S3Error, with the code `NoSuchKey` if there's no object and
+   *    `InvalidRange` if it's smaller than `start`
+   */
+  open(key: string, options: ?dict) {
+    var response = self._request('GET', key, {
+      headers: _range_of(options),
+      stream: true,
+    })
+
+    if response.is_ok() {
+      return ObjectReader(self._http, response)
+    }
+
+    var problem = _problem(response, key, response.body_reader.read(_PIECE))
+
+    self._http.finish(response)
+
+    raise problem
+  }
+
+  /**
+   * Writes an object to a file, which is replaced.
+   *
+   * @param string key
+   * @param string path
+   * @returns number: the size in bytes
+   * @throws S3Error
+   */
+  download(key: string, path: string) {
+    var reader = self.open(key)
+    var target = file(path, 'wb')
+    var written = 0
+
+    target.open()
+
+    catch {
+      while true {
+        var piece = reader.read()
+
+        if piece.is_empty() {
+          break
+        }
+
+        target.write(piece)
+        written += piece.length()
+        piece.dispose()
+      }
+    } as problem
+
+    target.close()
+
+    if problem != nil {
+      reader.close()
+      file(path).delete()
+
+      raise problem
+    }
+
+    if written != reader.length {
+      file(path).delete()
+
+      raise S3Error(
+        'The download of ${key} ended after ${written} of ${reader.length} bytes.',
+        nil,
+        nil,
+      )
+    }
+
+    return written
+  }
+
+  /**
+   * What's known about an object, without its content.
+   *
+   * @param string key
+   * @returns ?dict: `size`, `etag`, `content_type` and `modified`, or `nil` if
+   *    there's no object
+   * @throws S3Error
+   */
+  head(key: string) {
+    var response = self._request('HEAD', key, {})
+
+    if response.status == 404 {
+      return nil
+    }
+
+    var headers = self._done(response, key).headers
+
+    return {
+      size: headers.get('content-length', '0').to_number(),
+      etag: headers.get('etag', nil),
+      content_type: headers.get('content-type', nil),
+      modified: headers.get('last-modified', nil),
+    }
+  }
+
+  /**
+   * Deletes an object. It's not an error if there isn't one.
+   *
+   * @param string key
+   * @throws S3Error
+   */
+  delete(key: string) {
+    var response = self._request('DELETE', key, {})
+
+    if response.status != 404 {
+      self._done(response, key)
+    }
+  }
+
+  /**
+   * One page of the objects whose keys start with `prefix`, in the order of
+   * their keys.
+   *
+   * @param string prefix
+   * @param ?dict options: `after`, the `next` of the page before, and `most`,
+   *    1000 at most and by default
+   * @returns dict: the `objects`, each with its `key`, `size`, `etag` and
+   *    `modified`, and `next`, which is `nil` on the last page
+   * @throws S3Error
+   */
+  list(prefix: string, options: ?dict) {
+    var given = options or {}
+    var query = { 'list-type': '2', prefix }
+
+    if given.get('after', nil) != nil {
+      query['continuation-token'] = given.after
+    }
+
+    if given.get('most', nil) != nil {
+      query['max-keys'] = '${given.most}'
+    }
+
+    var page = _xml(self._done(self._request('GET', nil, { query }), nil))
+    var objects = page
+        .query_selector_all('Contents')
+        .map(
+          @(item) => ({
+            key: _text(item, 'Key'),
+            size: (_text(item, 'Size') or '0').to_number(),
+            etag: _text(item, 'ETag'),
+            modified: _text(item, 'LastModified'),
+          }),
+        )
+
+    return {
+      objects,
+      next: _text(page, 'IsTruncated') == 'true'
+          ? _text(page, 'NextContinuationToken')
+          : nil,
+    }
+  }
+
+  /**
+   * Calls `body` with each object whose key starts with `prefix`.
+   *
+   * @param string prefix
+   * @param function(1) body: receives what `list()` gives for each object
+   * @throws S3Error
+   */
+  each(prefix: string, body) {
+    var after = nil
+
+    while true {
+      var page = self.list(prefix, { after })
+
+      for item in page.objects {
+        body(item)
+      }
+
+      if page.next == nil {
+        return
+      }
+
+      after = page.next
+    }
+  }
+
+  /**
+   * A link that reads an object without other credentials until it expires.
+   *
+   * @param string key
+   * @param ?dict options: `expires` in seconds, 300 by default and a week at
+   *    most, and the `content_type`, `disposition` and `cache_control` headers
+   *    of the answer
+   * @returns string
+   * @throws Error if `expires` is too long
+   */
+  link(key: string, options: ?dict) {
+    var given = options or {}
+    var expires = given.get('expires', 300)
+    var query = {}
+
+    if expires < 1 or expires > LONGEST_LINK {
+      raise Error('A link can work for a week at most.')
+    }
+
+    for name, header in {
+      content_type: 'response-content-type',
+      disposition: 'response-content-disposition',
+      cache_control: 'response-cache-control',
+    } {
+      if given.get(name, nil) != nil {
+        query[header] = given[name]
+      }
+    }
+
+    var path = '${self._root}/${encode_key(key)}'
+
+    return '${self._base}${path}?' +
+        self._signer.presign('GET', self._host, path, query, expires, time())
+  }
+
+  # Sends a request, again when the service is busy or the connection broke.
+  # Options: `query`, `headers` to sign, `body` as bytes or `path` of a file,
+  # `payload` with the digest of the body, and `stream`.
+  _request(method, key, options) {
+    var path = key == nil
+        ? (self._root.is_empty() ? '/' : self._root)
+        : '${self._root}/${encode_key(key)}'
+    var query = options.get('query', {})
+    var encoded = canonical_query(query)
+    var target = self._base + path + (encoded.is_empty() ? '' : '?' + encoded)
+    var data = options.get('body', nil)
+    var source = options.get('path', nil)
+    var payload = options.get('payload', nil) or EMPTY
+    var tries = 0
+
+    while true {
+      tries++
+
+      var headers = self._signer.sign(
+        method,
+        self._host,
+        path,
+        query,
+        options.get('headers', {}),
+        payload,
+        time(),
+      )
+      var asked = { headers, stream: options.get('stream', false) }
+
+      headers['Accept-Encoding'] = 'identity'
+
+      if source != nil {
+        asked['body'] = file(source, 'rb')
+      } else if data != nil {
+        asked['body'] = data
+      }
+
+      var response = nil
+
+      catch {
+        response = self._http.request(method, target, asked)
+      } as problem {
+        if tries < _TRIES and instance_of(problem, http.HttpError) {
+          os.sleep(0.25 * tries)
+
+          continue
+        }
+
+        raise S3Error("Can't reach ${self._host}: ${problem.message}", nil, nil)
+      }
+
+      if tries < _TRIES and _BUSY.contains(response.status) {
+        self._http.finish(response)
+        os.sleep(0.25 * tries)
+
+        continue
+      }
+
+      return response
+    }
+  }
+
+  # The answer if it's a success, or else the error it describes.
+  _done(response, key) {
+    if response.is_ok() {
+      return response
+    }
+
+    raise _problem(response, key, response.as_bytes())
+  }
+
+  _etag(response) {
+    return response.headers.get('etag', nil)
+  }
+
+  # Uploads a large file in parts. The parts are given up if one fails.
+  _put_parts(key, path, size, headers) {
+    var part = self.part_size
+
+    while (size / part).ceil() > _MOST_PARTS {
+      part *= 2
+    }
+
+    var started = _xml(
+      self._done(
+        self._request('POST', key, {
+          query: { uploads: '' },
+          headers,
+        }),
+        key,
+      ),
+    )
+    var upload = _text(started, 'UploadId')
+
+    if upload == nil {
+      raise S3Error("The service didn't start an upload in parts.", nil, nil)
+    }
+
+    var tags = []
+    var source = file(path, 'rb')
+    var tag = nil
+
+    source.open()
+
+    catch {
+      var done = 0
+
+      while done < size {
+        var data = source.read(part < size - done ? part : size - done)
+
+        if data.is_empty() {
+          raise S3Error('${path} got shorter while it was uploaded.', nil, nil)
+        }
+
+        tags.append(
+          self._etag(
+            self._done(
+              self._request('PUT', key, {
+                query: { partNumber: '${tags.length() + 1}', uploadId: upload },
+                body: data,
+                payload: hash.sha256(data),
+              }),
+              key,
+            ),
+          ),
+        )
+        done += data.length()
+        data.dispose()
+      }
+
+      var list = '<CompleteMultipartUpload xmlns="${_NAMESPACE}">'
+
+      for i, each in tags {
+        list += '<Part><PartNumber>${i + 1}</PartNumber>' +
+            '<ETag>${escape_text(each or "")}</ETag></Part>'
+      }
+
+      list += '</CompleteMultipartUpload>'
+
+      var answer = self._done(
+        self._request('POST', key, {
+          query: { uploadId: upload },
+          body: list.to_bytes(),
+          headers: { 'Content-Type': 'application/xml' },
+          payload: hash.sha256(list),
+        }),
+        key,
+      )
+
+      # The service can still fail after it has answered 200.
+      var finished = _xml(answer)
+
+      if finished.local_name() == 'Error' {
+        raise _failure(finished, key, answer.status)
+      }
+
+      tag = _text(finished, 'ETag')
+    } as problem
+
+    source.close()
+
+    if problem == nil {
+      return tag
+    }
+
+    catch {
+      self._request('DELETE', key, {
+        query: { uploadId: upload },
+      })
+    } as _broken {
+      # The service deletes unfinished uploads by its own rules.
+    }
+
+    raise problem
+  }
+}
+
+/**
+ * A client for a bucket.
+ *
+ * @param dict options: as for `S3Client`
+ * @returns S3Client
+ * @throws Error if an option is missing or wrong
+ */
+def connect(options: dict) {
+  return S3Client(options)
+}
+
+# The `Host` header, as the HTTP client writes it.
+def _authority(parsed) {
+  var usual = parsed.scheme == 'https' ? 443 : 80
+
+  if parsed.port == nil or parsed.port == 0 or parsed.port == usual {
+    return parsed.host
+  }
+
+  return '${parsed.host}:${parsed.port}'
+}
+
+def _typed(options) {
+  var type = options == nil ? nil : options.get('content_type', nil)
+
+  return type == nil ? {} : { 'Content-Type': type }
+}
+
+def _range_of(options) {
+  if options == nil or options.get('start', nil) == nil {
+    return {}
+  }
+
+  var length = options.get('length', nil)
+
+  if length != nil and length < 1 {
+    raise Error('A part must be at least one byte long.')
+  }
+
+  return {
+    Range: length == nil
+        ? 'bytes=${options.start}-'
+        : 'bytes=${options.start}-${options.start + length - 1}',
+  }
+}
+
+# The SHA-256 digest of a file, in hexadecimal.
+def _digest_of(path) {
+  var hasher = hash.Hasher('sha256')
+  var source = file(path, 'rb')
+
+  source.open()
+
+  catch {
+    while true {
+      var piece = source.read(1024 * 1024)
+
+      if piece.is_empty() {
+        break
+      }
+
+      hasher.update(piece)
+      piece.dispose()
+    }
+  } as problem
+
+  source.close()
+
+  if problem != nil {
+    raise problem
+  }
+
+  return hasher.digest()
+}
+
+# The root element of an answer in XML.
+def _xml(response) {
+  catch {
+    return html.parse(response.as_bytes(), { xml: true }).document_element()
+  } as problem {
+    raise S3Error(
+      "The service answered with something that isn't XML: ${problem.message}",
+      nil,
+      response.status,
+    )
+  }
+}
+
+def _text(element, name) {
+  var found = element.query_selector(name)
+
+  return found == nil ? nil : found.text_content()
+}
+
+# The error an answer describes, from its XML body if it has one.
+def _problem(response, key, body) {
+  if body != nil and !body.is_empty() {
+    catch {
+      var root = html.parse(body, { xml: true }).document_element()
+
+      if root.local_name() == 'Error' {
+        return _failure(root, key, response.status)
+      }
+    } as _unreadable {
+      # Some proxies answer with a page of their own.
+    }
+  }
+
+  var code = _CODES.get(response.status, nil)
+  var about = key == nil ? '' : '${key}: '
+
+  return S3Error(
+    '${about}The service answered ${response.status} ${response.reason_phrase()}.',
+    code,
+    response.status,
+  )
+}
+
+def _failure(root, key, status) {
+  var code = _text(root, 'Code')
+  var message = (_text(root, 'Message') or 'The request failed').rtrim('.')
+  var about = key == nil ? '' : '${key}: '
+
+  if code == 'PermanentRedirect' and _text(root, 'Endpoint') != nil {
+    message += '. Use ${_text(root, "Endpoint")}'
+  }
+
+  return S3Error('${about}${message} (${code}).', code, status)
+}

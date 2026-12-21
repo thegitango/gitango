@@ -1,0 +1,359 @@
+/**
+ * @module app.storage.s3
+ *
+ * Storage in a bucket of S3, or of a service with the same API.
+ */
+
+import os
+import uuid
+
+import s3 { S3Error }
+
+import ..errors { NotFound }
+import .keys
+import .local { make_folder }
+
+/**
+ * Stores files as objects in a bucket. Their keys start with the prefix from
+ * the settings, so several servers can share a bucket.
+ *
+ * Files are written on this disk first, in the scratch folder, and uploaded
+ * when they're finished. Files that the web workers send themselves, such as
+ * those of sites, are kept in a cache folder on this disk once they're read.
+ */
+class S3Storage {
+  /**
+   * Whether people download files from the bucket, with signed links.
+   * @type bool
+   */
+  var serves_direct
+
+  var _bucket
+  var _prefix
+  var _scratch
+  var _cache
+
+  /**
+   * @param S3Client bucket
+   * @param string prefix: the start of every key, such as `gitango/`, or
+   *    empty
+   * @param string scratch: a folder for incomplete files
+   * @param string cache: a folder for copies of files that never change
+   * @param bool serves_direct
+   */
+  @new(
+    bucket,
+    prefix: string,
+    scratch: string,
+    cache: string,
+    serves_direct: bool,
+  ) {
+    self._bucket = bucket
+    self._prefix = prefix
+    self._scratch = scratch
+    self._cache = cache
+    self.serves_direct = serves_direct
+  }
+
+  _key(key) {
+    return self._prefix + keys.checked(key)
+  }
+
+  /**
+   * A temporary path for a file that will be passed to `adopt()`.
+   *
+   * @returns string
+   */
+  scratch_path() {
+    make_folder(self._scratch)
+
+    return os.join_paths(self._scratch, uuid.v4())
+  }
+
+  /**
+   * Stores `content` under `key` and replaces any existing file.
+   *
+   * @param string key
+   * @param string|bytes content
+   */
+  write(key: string, content: string|bytes) {
+    self._bucket.put(self._key(key), content)
+  }
+
+  /**
+   * Uploads a finished file and deletes it from this disk, also when the
+   * upload fails.
+   *
+   * @param string key
+   * @param string path: the file to upload
+   */
+  adopt(key: string, path: string) {
+    catch {
+      self._bucket.put_file(self._key(key), path)
+    } as problem
+
+    file(path).delete()
+
+    if problem != nil {
+      raise problem
+    }
+  }
+
+  /**
+   * Uploads a copy of a file, which stays where it is.
+   *
+   * @param string key
+   * @param string path
+   */
+  copy(key: string, path: string) {
+    self._bucket.put_file(self._key(key), path)
+  }
+
+  /**
+   * Returns what's stored under `key`, or a part of it, in memory.
+   *
+   * @param string key
+   * @param ?number start
+   * @param ?number length
+   * @returns bytes
+   * @throws NotFound
+   */
+  read(key: string, start: ?number, length: ?number) {
+    if length == 0 {
+      self.size(key)
+
+      return bytes(0)
+    }
+
+    catch {
+      return self._bucket.get(self._key(key), { start, length })
+    } as problem {
+      if instance_of(problem, S3Error) and problem.code == 'InvalidRange' {
+        return bytes(0)
+      }
+
+      raise _missing(problem)
+    }
+  }
+
+  /**
+   * Starts reading a file, or a part of it.
+   *
+   * @param string key
+   * @param ?number start
+   * @param ?number length
+   * @returns ObjectReader: with `length`, `size`, `read()` and `close()`
+   * @throws NotFound
+   */
+  open(key: string, start: ?number, length: ?number) {
+    if length == 0 {
+      return _Empty(self.size(key))
+    }
+
+    catch {
+      return self._bucket.open(self._key(key), { start, length })
+    } as problem {
+      if instance_of(problem, S3Error) and problem.code == 'InvalidRange' {
+        return _Empty(self.size(key))
+      }
+
+      raise _missing(problem)
+    }
+  }
+
+  /**
+   * Files in a bucket have no path that the web server can send.
+   *
+   * @param string key
+   * @returns nil
+   */
+  local_path(key: string) {
+    return nil
+  }
+
+  /**
+   * A copy of a file on this disk, which is downloaded the first time.
+   *
+   * @param string key: of a file that never changes, such as one named by
+   *    its digest
+   * @returns string
+   * @throws NotFound
+   */
+  cached_path(key: string) {
+    var path = self._copy_of(key)
+
+    if file(path).exists() {
+      return path
+    }
+
+    var fetched = self.scratch_path()
+
+    self._download(key, fetched)
+    make_folder(os.dir_name(path))
+    file(fetched).rename(path)
+
+    return path
+  }
+
+  /**
+   * Downloads the file and calls `body` with its path, which is deleted
+   * afterwards.
+   *
+   * @param string key
+   * @param function(1) body: receives the path
+   * @returns any: what `body` returns
+   * @throws NotFound
+   */
+  with_path(key: string, body) {
+    var path = self.scratch_path()
+    var result = nil
+
+    self._download(key, path)
+
+    catch {
+      result = body(path)
+    } as problem
+
+    if file(path).exists() {
+      file(path).delete()
+    }
+
+    if problem != nil {
+      raise problem
+    }
+
+    return result
+  }
+
+  /**
+   * A signed link to download the file from the bucket, when people are
+   * sent there.
+   *
+   * @param string key
+   * @param ?dict options: `content_type`, `disposition` and `cache_control`
+   *    of the answer
+   * @returns ?string: `nil` if files are sent through Gitango
+   */
+  link(key: string, options: ?dict) {
+    if !self.serves_direct {
+      return nil
+    }
+
+    var given = (options or {}).clone()
+
+    given['expires'] = 300
+
+    return self._bucket.link(self._key(key), given)
+  }
+
+  /**
+   * Calls `body` with each stored file whose key starts with `prefix`.
+   *
+   * @param string prefix: such as `lfs/`, or empty for all
+   * @param function(1) body: receives the `key` and `size`
+   */
+  each(prefix: string, body) {
+    var start = self._prefix.length()
+
+    self._bucket.each(self._prefix + prefix, @(item) {
+      body({ key: item.key[start,], size: item.size })
+    })
+  }
+
+  /**
+   * Checks that the bucket can be used.
+   *
+   * @returns string: where files are stored
+   * @throws S3Error
+   */
+  check() {
+    self._bucket.check()
+
+    return 's3://${self._bucket.bucket}/${self._prefix}'
+  }
+
+  /**
+   * @param string key
+   * @returns bool
+   */
+  exists(key: string) {
+    return self._bucket.head(self._key(key)) != nil
+  }
+
+  /**
+   * @param string key
+   * @returns number: in bytes
+   * @throws NotFound
+   */
+  size(key: string) {
+    var found = self._bucket.head(self._key(key))
+
+    if found == nil {
+      raise NotFound('File not found.')
+    }
+
+    return found.size
+  }
+
+  /**
+   * Deletes the file stored under `key`, and its copy in the cache.
+   *
+   * @param string key
+   * @returns bool: always `true`, because the bucket doesn't say whether
+   *    there was a file
+   */
+  delete(key: string) {
+    self._bucket.delete(self._key(key))
+
+    var copy = file(self._copy_of(key))
+
+    if copy.exists() {
+      copy.delete()
+    }
+
+    return true
+  }
+
+  _copy_of(key) {
+    var path = self._cache
+
+    for part in keys.checked(key).split('/') {
+      path = os.join_paths(path, part)
+    }
+
+    return path
+  }
+
+  _download(key, path) {
+    catch {
+      self._bucket.download(self._key(key), path)
+    } as problem {
+      raise _missing(problem)
+    }
+  }
+}
+
+# A part that has nothing in it.
+class _Empty {
+  var length = 0
+  var size
+
+  @new(size) {
+    self.size = size
+  }
+
+  read(most) {
+    return bytes(0)
+  }
+
+  close() {}
+}
+
+# A missing object as `NotFound`, and any other problem as it is.
+def _missing(problem) {
+  if instance_of(problem, S3Error) and problem.code == 'NoSuchKey' {
+    return NotFound('File not found.')
+  }
+
+  return problem
+}

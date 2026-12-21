@@ -76,6 +76,8 @@ need to back it up.
 Stop Gitango and copy the data folder. If you use a database server, back up
 the database at the same time.
 
+If you keep files in [a bucket](storage.md), back it up at the same time too.
+
 Make sure your backup includes `secret.key` and the `ssh` folder. Gitango uses
 `secret.key` to encrypt the secrets of two factor authentication, webhooks and
 workflows, and the keys that sign ID tokens. They can't be recovered without it. The `ssh` folder

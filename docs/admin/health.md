@@ -5,7 +5,7 @@
 | Endpoint | Description |
 | --- | --- |
 | `/healthz` | Returns `ok` while Gitango is running. Use it to restart Gitango if it stops responding. |
-| `/readyz` | Returns 200 when the database, data folder and Git are available, and 503 when they aren't. Use it to stop sending traffic to a server that isn't ready. |
+| `/readyz` | Returns 200 when the database, data folder and Git are available, and 503 when they aren't. With [a bucket](storage.md), it checks the bucket too. Use it to stop sending traffic to a server that isn't ready. |
 
 Both endpoints are public. `/readyz` shows which check failed but not why. For
 details, look at the logs or run:

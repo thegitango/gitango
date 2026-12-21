@@ -1,0 +1,622 @@
+# The client against an HTTP client that keeps the requests and plays back
+# answers. The signatures themselves are checked in signer.test.zu.
+
+import hash
+import http { ConnectionError, Headers }
+import os
+import test { * }
+
+import ..app { connect, S3Error, SMALLEST_PART }
+
+var _PHRASES = {
+  200: 'OK',
+  204: 'No Content',
+  206: 'Partial Content',
+  403: 'Forbidden',
+  404: 'Not Found',
+  502: 'Bad Gateway',
+  503: 'Service Unavailable',
+}
+
+class FakeReader {
+  var _rest
+
+  @new(body) {
+    self._rest = body
+  }
+
+  read(most) {
+    var piece = self
+        ._rest[0, most < self._rest.length() ? most : self._rest.length()]
+
+    self._rest = self._rest[piece.length(), self._rest.length()]
+
+    return piece
+  }
+}
+
+class FakeAnswer {
+  var status
+  var headers
+  var body_reader
+
+  var _body
+
+  @new(status, headers, body) {
+    self.status = status
+    self.headers = Headers(headers or {})
+    self._body = is_string(body) ? body.to_bytes() : (body or bytes(0))
+    self.body_reader = FakeReader(self._body)
+  }
+
+  is_ok() {
+    return self.status >= 200 and self.status < 300
+  }
+
+  as_bytes() {
+    return self._body
+  }
+
+  reason_phrase() {
+    return _PHRASES[self.status]
+  }
+}
+
+class FakeHttp {
+  var follow_redirects = true
+  var decode_content = true
+  var sent = []
+  var finished = 0
+
+  var _answers = []
+
+  answer(status, headers, body) {
+    self._answers.append(FakeAnswer(status, headers, body))
+
+    return self
+  }
+
+  fail(problem) {
+    self._answers.append(problem)
+
+    return self
+  }
+
+  request(method, target, options) {
+    var body = options.get('body', nil)
+
+    self.sent.append({
+      method,
+      target,
+      headers: options.headers,
+      # The client disposes of the bytes of a part once it's sent.
+      body: body == nil ? nil : (is_bytes(body) ? body.clone() : body.read()),
+    })
+
+    if self._answers.is_empty() {
+      raise Error('no answer for ${method} ${target}')
+    }
+
+    var next = self._answers[0]
+
+    self._answers = self._answers[1, self._answers.length()]
+
+    if instance_of(next, Error) {
+      raise next
+    }
+
+    return next
+  }
+
+  finish(response) {
+    self.finished++
+  }
+}
+
+def bucket_with(fake, more) {
+  var options = {
+    endpoint: 'http://127.0.0.1:9000',
+    bucket: 'acme',
+    access_key: 'key',
+    secret_key: 'secret',
+    path_style: true,
+    http_client: fake,
+  }
+
+  if more != nil {
+    options.extend(more)
+  }
+
+  return connect(options)
+}
+
+def scratch(name) {
+  var folder = os.join_paths(os.dir_name(__file__), '..', 'tmp')
+
+  if !os.dir_exists(folder) {
+    os.create_dir(folder, 0c750, true)
+  }
+
+  return os.join_paths(folder, name)
+}
+
+def problem_of(action) {
+  catch {
+    action()
+  } as problem {
+    return problem
+  }
+
+  return nil
+}
+
+def error_xml(code, message) {
+  return '<?xml version="1.0" encoding="UTF-8"?>' +
+      '<Error><Code>${code}</Code><Message>${message}</Message></Error>'
+}
+
+describe('A client', @{
+  it('refuses missing and wrong options', @{
+    var given = {
+      endpoint: 'https://s3.example.com',
+      bucket: 'acme',
+      access_key: 'key',
+      secret_key: 'secret',
+    }
+
+    for name in ['endpoint', 'bucket', 'access_key', 'secret_key'] {
+      var missing = given.clone()
+
+      missing[name] = ''
+      expect(@() => connect(missing))
+          .to_raise_with_message('${name} is missing.')
+    }
+
+    for wrong, said in {
+      endpoint: 'ftp://s3.example.com',
+      bucket: 'acme/files',
+      part_size: SMALLEST_PART - 1,
+    } {
+      var changed = given.clone()
+
+      changed[wrong] = said
+      expect(@() => connect(changed)).to_raise()
+    }
+
+    var deep = given.clone()
+
+    deep['endpoint'] = 'https://s3.example.com/acme'
+    expect(@() => connect(deep)).to_raise_with_message(
+      "The endpoint can't have a path. Name the bucket on its own.",
+    )
+  })
+
+  it('puts the bucket in the host name, or in the path', @{
+    var fake = FakeHttp().answer(200, { etag: '"1"' }, '').answer(200, {}, '')
+    var hosted = connect({
+      endpoint: 'https://s3.eu-west-1.amazonaws.com',
+      region: 'eu-west-1',
+      bucket: 'acme',
+      access_key: 'key',
+      secret_key: 'secret',
+      http_client: fake,
+    })
+
+    hosted.put('notes/a+b c.txt', 'Hello')
+    bucket_with(fake).check()
+
+    expect(fake.sent[0].target)
+        .to_be('https://acme.s3.eu-west-1.amazonaws.com/notes/a%2Bb%20c.txt')
+    expect(fake.sent[0].headers.Authorization).to_contain(
+      '/eu-west-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, ',
+    )
+    expect(fake.sent[1].method).to_be('HEAD')
+    expect(fake.sent[1].target).to_be('http://127.0.0.1:9000/acme')
+    expect(fake.sent[1].headers.Authorization).to_contain('/us-east-1/s3/')
+  })
+
+  it('turns off redirects and decoding, which would break what is stored', @{
+    var fake = FakeHttp()
+
+    bucket_with(fake)
+    expect([fake.follow_redirects, fake.decode_content])
+        .to_equal([false, false])
+  })
+
+  it('stores small things in one request', @{
+    var fake = FakeHttp().answer(200, { etag: '"abc"' }, '')
+    var bucket = bucket_with(fake)
+
+    expect(bucket.put('a.txt', 'Hello', { content_type: 'text/plain' }))
+        .to_be('"abc"')
+
+    var sent = fake.sent[0]
+
+    expect([sent.method, sent.target, sent.body.to_string()])
+        .to_equal(['PUT', 'http://127.0.0.1:9000/acme/a.txt', 'Hello'])
+    expect(sent.headers['Content-Type']).to_be('text/plain')
+    expect(sent.headers['X-Amz-Content-Sha256']).to_be(hash.sha256('Hello'))
+    expect(sent.headers['Accept-Encoding']).to_be('identity')
+    expect(sent.headers.Authorization).to_contain(
+      'SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date',
+    )
+  })
+
+  it('stores a small file in one request', @{
+    var path = scratch('small.txt')
+
+    file(path, 'w').write('Small file')
+
+    var fake = FakeHttp().answer(200, { etag: '"small"' }, '')
+
+    expect(bucket_with(fake).put_file('small.txt', path)).to_be('"small"')
+    expect(fake.sent[0].body.to_string()).to_be('Small file')
+    expect(fake.sent[0].headers['X-Amz-Content-Sha256'])
+        .to_be(hash.sha256('Small file'))
+    file(path).delete()
+  })
+
+  it('stores a large file in parts and finishes the upload', @{
+    var path = scratch('large.bin')
+    var target = file(path, 'wb')
+
+    target.open()
+
+    for letter in ['a', 'b', 'c'] {
+      target.write((letter * (SMALLEST_PART // 2)).to_bytes())
+      target.write((letter * (SMALLEST_PART // 2)).to_bytes())
+    }
+
+    target.write('end'.to_bytes())
+    target.close()
+
+    var fake = FakeHttp()
+        .answer(
+          200,
+          {},
+          '<InitiateMultipartUploadResult><Bucket>acme</Bucket>' +
+              '<Key>large.bin</Key><UploadId>up-1</UploadId></InitiateMultipartUploadResult>',
+        )
+        .answer(200, { etag: '"p1"' }, '')
+        .answer(200, { etag: '"p2"' }, '')
+        .answer(200, { etag: '"p3"' }, '')
+        .answer(200, { etag: '"p4"' }, '')
+        .answer(
+          200,
+          {},
+          '<CompleteMultipartUploadResult><ETag>"all-4"</ETag>' +
+              '</CompleteMultipartUploadResult>',
+        )
+    var tag = bucket_with(
+      fake,
+      { part_size: SMALLEST_PART },
+    ).put_file('large.bin', path, { content_type: 'application/zip' })
+
+    expect(tag).to_be('"all-4"')
+    expect(
+      fake.sent.map(
+        @(each) => '${each.method} ${each.target.split("?")[1] or ""}',
+      ),
+    )
+        .to_equal([
+          'POST uploads=',
+          'PUT partNumber=1&uploadId=up-1',
+          'PUT partNumber=2&uploadId=up-1',
+          'PUT partNumber=3&uploadId=up-1',
+          'PUT partNumber=4&uploadId=up-1',
+          'POST uploadId=up-1',
+        ])
+    expect(fake.sent[0].headers['Content-Type']).to_be('application/zip')
+    expect(fake.sent[1, 5].map(@(each) => each.body.length()))
+        .to_equal([SMALLEST_PART, SMALLEST_PART, SMALLEST_PART, 3])
+    expect(fake.sent[3].body.to_string()[0, 3]).to_be('ccc')
+    expect(fake.sent[2].headers['X-Amz-Content-Sha256'])
+        .to_be(hash.sha256(fake.sent[2].body))
+    expect(fake.sent[5].body.to_string()).to_contain(
+      '<Part><PartNumber>1</PartNumber><ETag>"p1"</ETag></Part>' +
+          '<Part><PartNumber>2</PartNumber><ETag>"p2"</ETag></Part>',
+    )
+    expect(fake.sent[5].body.to_string()).to_contain(
+      '<Part><PartNumber>4</PartNumber><ETag>"p4"</ETag></Part></CompleteMultipartUpload>',
+    )
+    file(path).delete()
+  })
+
+  it('gives up an upload in parts when a part fails', @{
+    var path = scratch('failing.bin')
+
+    file(path, 'wb').write(('x' * (SMALLEST_PART + 10)).to_bytes())
+
+    var fake = FakeHttp()
+        .answer(
+          200,
+          {},
+          '<InitiateMultipartUploadResult><UploadId>up-2</UploadId>' +
+              '</InitiateMultipartUploadResult>',
+        )
+        .answer(200, { etag: '"p1"' }, '')
+        .answer(403, {}, error_xml('AccessDenied', 'Access Denied.'))
+        .answer(204, {}, '')
+    var problem = problem_of(
+      @() => bucket_with(
+        fake,
+        { part_size: SMALLEST_PART },
+      ).put_file('failing.bin', path),
+    )
+
+    expect(problem.code).to_be('AccessDenied')
+    expect(problem.message).to_be('failing.bin: Access Denied (AccessDenied).')
+    expect(fake.sent.last().method).to_be('DELETE')
+    expect(fake.sent.last().target).to_contain('?uploadId=up-2')
+    file(path).delete()
+  })
+
+  it('fails when the service turns down the end of an upload after a 200', @{
+    var path = scratch('late.bin')
+
+    file(path, 'wb').write(('x' * (SMALLEST_PART + 1)).to_bytes())
+
+    var fake = FakeHttp()
+        .answer(
+          200,
+          {},
+          '<InitiateMultipartUploadResult><UploadId>up-3</UploadId>' +
+              '</InitiateMultipartUploadResult>',
+        )
+        .answer(200, { etag: '"p1"' }, '')
+        .answer(200, { etag: '"p2"' }, '')
+        .answer(
+          200,
+          {},
+          error_xml('InternalError', 'We encountered an internal error.'),
+        )
+        .answer(204, {}, '')
+    var problem = problem_of(
+      @() => bucket_with(
+        fake,
+        { part_size: SMALLEST_PART },
+      ).put_file('late.bin', path),
+    )
+
+    expect(problem.code).to_be('InternalError')
+    expect(fake.sent.last().method).to_be('DELETE')
+    file(path).delete()
+  })
+
+  it('reads an object, or part of it', @{
+    var fake = FakeHttp()
+        .answer(200, { 'content-length': '11' }, 'Hello there')
+        .answer(206, {
+          'content-length': '5',
+          'content-range': 'bytes 6-10/11',
+        }, 'there')
+        .answer(206, {
+          'content-length': '5',
+          'content-range': 'bytes 6-10/11',
+        }, 'there')
+    var bucket = bucket_with(fake)
+
+    expect(bucket.get('a.txt').to_string()).to_be('Hello there')
+    expect(bucket.get('a.txt', { start: 6, length: 5 }).to_string())
+        .to_be('there')
+
+    var reader = bucket.open('a.txt', { start: 6 })
+
+    expect([reader.length, reader.size]).to_equal([5, 11])
+    expect(reader.read(2).to_string()).to_be('th')
+    reader.close()
+    expect(fake.sent.map(@(each) => each.headers.get('Range', nil)))
+        .to_equal([nil, 'bytes=6-10', 'bytes=6-'])
+    expect(fake.finished).to_be(3)
+    expect(@() => bucket.get('a.txt', { start: 0, length: 0 }))
+        .to_raise_with_message('A part must be at least one byte long.')
+  })
+
+  it("says when there's no object", @{
+    var fake = FakeHttp()
+        .answer(
+          404,
+          {},
+          error_xml('NoSuchKey', 'The specified key does not exist.'),
+        )
+        .answer(404, {}, '')
+        .answer(403, {}, '')
+    var bucket = bucket_with(fake)
+    var problem = problem_of(@() => bucket.get('gone.txt'))
+
+    expect([problem.code, problem.status, problem.message]).to_equal([
+      'NoSuchKey',
+      404,
+      'gone.txt: The specified key does not exist (NoSuchKey).',
+    ])
+    expect(bucket.head('gone.txt')).to_be_nil()
+
+    var refused = problem_of(@() => bucket.head('secret.txt'))
+
+    expect([refused.code, refused.message]).to_equal([
+      'AccessDenied',
+      'secret.txt: The service answered 403 Forbidden.',
+    ])
+  })
+
+  it('writes an object to a file and checks that all of it arrived', @{
+    var path = scratch('download.txt')
+    var fake = FakeHttp()
+        .answer(200, { 'content-length': '11' }, 'Hello there')
+        .answer(200, { 'content-length': '20' }, 'Hello there')
+    var bucket = bucket_with(fake)
+
+    expect(bucket.download('a.txt', path)).to_be(11)
+    expect(file(path).read()).to_be('Hello there')
+    expect(
+      @() => bucket.download('a.txt', path),
+    ).to_raise_with_message('The download of a.txt ended after 11 of 20 bytes.')
+    expect(file(path).exists()).to_be(false)
+  })
+
+  it('tells what it knows about an object', @{
+    var fake = FakeHttp().answer(200, {
+      'content-length': '42',
+      etag: '"e"',
+      'content-type': 'image/webp',
+      'last-modified': 'Mon, 21 Dec 2026 08:00:00 GMT',
+    }, '')
+
+    expect(bucket_with(fake).head('a.webp')).to_equal({
+      size: 42,
+      etag: '"e"',
+      content_type: 'image/webp',
+      modified: 'Mon, 21 Dec 2026 08:00:00 GMT',
+    })
+    expect(fake.sent[0].method).to_be('HEAD')
+  })
+
+  it("doesn't mind deleting what isn't there", @{
+    var fake = FakeHttp()
+        .answer(204, {}, '')
+        .answer(404, {}, error_xml('NoSuchKey', 'Gone.'))
+        .answer(403, {}, error_xml('AccessDenied', 'Access Denied.'))
+    var bucket = bucket_with(fake)
+
+    bucket.delete('a.txt')
+    bucket.delete('a.txt')
+    expect(@() => bucket.delete('a.txt'))
+        .to_raise_with_message('a.txt: Access Denied (AccessDenied).')
+  })
+
+  it('lists objects page by page', @{
+    var fake = FakeHttp()
+        .answer(
+          200,
+          {},
+          '<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">' +
+              '<IsTruncated>true</IsTruncated><NextContinuationToken>next/1</NextContinuationToken>' +
+              '<Contents><Key>lfs/a</Key><Size>3</Size><ETag>"1"</ETag>' +
+              '<LastModified>2026-12-21T08:00:00.000Z</LastModified></Contents>' +
+              '<Contents><Key>lfs/b &amp; c</Key><Size>4</Size><ETag>"2"</ETag>' +
+              '<LastModified>2026-12-21T08:00:01.000Z</LastModified></Contents>' +
+              '</ListBucketResult>',
+        )
+        .answer(
+          200,
+          {},
+          '<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">' +
+              '<IsTruncated>false</IsTruncated>' +
+              '<Contents><Key>lfs/d</Key><Size>5</Size><ETag>"3"</ETag>' +
+              '<LastModified>2026-12-21T08:00:02.000Z</LastModified></Contents>' +
+              '</ListBucketResult>',
+        )
+    var found = []
+
+    bucket_with(fake).each('lfs/', @(item) {
+      found.append([item.key, item.size])
+    })
+
+    expect(found)
+        .to_equal([
+          ['lfs/a', 3],
+          ['lfs/b & c', 4],
+          ['lfs/d', 5],
+        ])
+    expect(fake.sent[0].target)
+        .to_be('http://127.0.0.1:9000/acme?list-type=2&prefix=lfs%2F')
+    expect(fake.sent[1].target).to_be(
+      'http://127.0.0.1:9000/acme?continuation-token=next%2F1&list-type=2&prefix=lfs%2F',
+    )
+  })
+
+  it('tries again when the service is busy, three times in all', @{
+    var fake = FakeHttp()
+        .answer(
+          503,
+          {},
+          error_xml('SlowDown', 'Please reduce your request rate.'),
+        )
+        .answer(200, { etag: '"1"' }, '')
+        .answer(503, {}, '')
+        .answer(503, {}, '')
+        .answer(
+          503,
+          {},
+          error_xml('SlowDown', 'Please reduce your request rate.'),
+        )
+    var bucket = bucket_with(fake)
+
+    expect(bucket.put('a.txt', 'one')).to_be('"1"')
+    expect(@() => bucket.put('a.txt', 'two')).to_raise_with_message(
+      'a.txt: Please reduce your request rate (SlowDown).',
+    )
+    expect(fake.sent.length()).to_be(5)
+    expect(fake.finished).to_be(3)
+  })
+
+  it('tries again when the connection breaks', @{
+    var fake = FakeHttp()
+        .fail(ConnectionError('Connection reset by peer'))
+        .answer(200, { etag: '"1"' }, '')
+        .fail(ConnectionError('Connection refused'))
+        .fail(ConnectionError('Connection refused'))
+        .fail(ConnectionError('Connection refused'))
+    var bucket = bucket_with(fake)
+
+    expect(bucket.put('a.txt', 'one')).to_be('"1"')
+
+    var problem = problem_of(@() => bucket.put('a.txt', 'two'))
+
+    expect([problem.code, problem.status, problem.message])
+        .to_equal([nil, nil, "Can't reach 127.0.0.1:9000: Connection refused"])
+  })
+
+  it("says what it can about an answer that isn't from S3", @{
+    var fake = FakeHttp()
+        .answer(502, {}, '<html><body>Bad gateway</body></html>')
+        .answer(502, {}, '<html><body>Bad gateway</body></html>')
+        .answer(502, {}, '<html><body>Bad gateway</body></html>')
+        .answer(
+          301,
+          {},
+          '<Error><Code>PermanentRedirect</Code><Message>The bucket you are ' +
+              'attempting to access must be addressed using the specified endpoint.</Message>' +
+              '<Endpoint>acme.s3.eu-west-1.amazonaws.com</Endpoint></Error>',
+        )
+    var bucket = bucket_with(fake)
+
+    expect(@() => bucket.get('a.txt'))
+        .to_raise_with_message('a.txt: The service answered 502 Bad Gateway.')
+    expect(@() => bucket.check()).to_raise_with_message(
+      'The bucket you are attempting to access must be addressed using the specified ' +
+          'endpoint. Use acme.s3.eu-west-1.amazonaws.com (PermanentRedirect).',
+    )
+  })
+
+  it('signs links that expire', @{
+    var bucket = bucket_with(FakeHttp())
+    var link = bucket.link('notes/a+b.txt', {
+      expires: 600,
+      disposition: 'attachment; filename="a b.txt"',
+      content_type: 'text/plain',
+    })
+
+    expect(link).to_start_with('http://127.0.0.1:9000/acme/notes/a%2Bb.txt?')
+    expect(link).to_contain('&X-Amz-Expires=600&')
+    expect(link).to_contain(
+      '&response-content-disposition=attachment%3B%20filename%3D%22a%20b.txt%22&',
+    )
+    expect(link)
+        .to_contain('&response-content-type=text%2Fplain&X-Amz-Signature=')
+    expect(@() => bucket.link('a', { expires: 604801 }))
+        .to_raise_with_message('A link can work for a week at most.')
+    expect(@() => bucket.link('a', { expires: 0 })).to_raise()
+  })
+
+  it('creates a bucket in its region', @{
+    var fake = FakeHttp().answer(200, {}, '').answer(200, {}, '')
+
+    bucket_with(fake).create_bucket()
+    bucket_with(fake, { region: 'eu-west-1' }).create_bucket()
+
+    expect(fake.sent[0].body).to_be_nil()
+    expect(fake.sent[1].body.to_string())
+        .to_contain('<LocationConstraint>eu-west-1</LocationConstraint>')
+  })
+})

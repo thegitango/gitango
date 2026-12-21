@@ -1,0 +1,626 @@
+import hash
+import http
+import os
+import test { * }
+
+import ..app.config
+import ..app.domain.artifacts
+import ..app.domain.avatars
+import ..app.domain.job_logs
+import ..app.domain.pages_sites
+import ..app.domain.runner_jobs
+import ..app.errors { NotFound }
+import ..app.health
+import ..app.paths
+import ..app.storage
+import ._support.actions { JOB, Workbench }
+import ._support.api { Api }
+import ._support.databases { TestDatabase }
+import ._support.host { ask_host }
+import ._support.object_store { ACCESS_KEY, IMAGE, ObjectStore, is_available }
+
+var _DOMAIN = 'example-pages.test'
+
+# The settings of a data folder with files in a bucket.
+def settings_for(store, folder, name, more) {
+  var values = store.settings(name, more)
+
+  values['data'] = folder
+
+  return config.load({ values })
+}
+
+# Runs `gitango` with settings, and returns its exit code and output.
+def gitango_command(words, values) {
+  var given = words.clone()
+
+  for name, value in values {
+    given.extend(['-s', '${name}=${value}'])
+  }
+
+  var process = os.spawn(os.exe_path, ['run', paths.root()] + given, {
+    stdin: 'null',
+    stdout: 'pipe',
+    stderr: 'pipe',
+  })
+  var code = process.wait()
+
+  return {
+    code,
+    output: process.read_stdout().to_string(),
+    error: process.read_stderr().to_string(),
+  }
+}
+
+def problem_of(action) {
+  catch {
+    action()
+  } as problem {
+    return problem
+  }
+
+  return nil
+}
+
+if !is_available() {
+  describe_skip('Files in a bucket need Docker with the image ${IMAGE}', @{
+    it('are stored, read and sent', @{})
+  })
+} else {
+  describe('Files in a bucket', @{
+    var store = nil
+    var database = nil
+    var folder = nil
+
+    before_all(@{
+      store = ObjectStore()
+      database = TestDatabase(nil)
+      folder = database.folder()
+    })
+
+    after_all(@{
+      if store != nil {
+        store.stop()
+      }
+
+      if database != nil {
+        database.remove()
+      }
+    })
+
+    describe('The storage', @{
+      var bucket = nil
+      var files = nil
+      var settings = nil
+      var prefix = nil
+      var count = 0
+
+      before_all(@{
+        bucket = store.make('files')
+      })
+
+      # The keys of each test are under a prefix of their own.
+      before_each(@{
+        count++
+        prefix = 'site-${count}'
+        settings = settings_for(store, folder, 'files', {
+          'storage.s3.prefix': prefix,
+        })
+        files = storage.open(settings)
+      })
+
+      def keys_in_bucket() {
+        var found = []
+
+        bucket.each('${prefix}/', @(item) {
+          found.append(item.key)
+        })
+
+        return found
+      }
+
+      it('stores, reads and deletes files', @{
+        files.write('notes/a+b.txt', 'Hello there')
+
+        expect(files.read('notes/a+b.txt').to_string()).to_be('Hello there')
+        expect(files.read('notes/a+b.txt', 6, 5).to_string()).to_be('there')
+        expect(files.read('notes/a+b.txt', 6).to_string()).to_be('there')
+        expect(files.read('notes/a+b.txt', 20, 5).to_string()).to_be('')
+        expect(files.read('notes/a+b.txt', 0, 0).to_string()).to_be('')
+        expect(files.size('notes/a+b.txt')).to_be(11)
+        expect(files.exists('notes/a+b.txt')).to_be_true()
+        expect(files.local_path('notes/a+b.txt')).to_be_nil()
+        expect(files.delete('notes/a+b.txt')).to_be_true()
+        expect(files.exists('notes/a+b.txt')).to_be_false()
+
+        for action in [
+          @() => files.read('notes/a+b.txt'),
+          @() => files.size('notes/a+b.txt'),
+          @() => files.open('notes/a+b.txt'),
+          @() => files.cached_path('notes/a+b.txt'),
+          @() => files.with_path('notes/a+b.txt', @(path) => path),
+        ] {
+          expect(action).to_raise_instance_of(NotFound)
+        }
+
+        expect(@() => files.write('../secret', 'no')).to_raise()
+      })
+
+      it('keeps keys under the prefix', @{
+        files.write('lfs/4d/one', '1')
+        files.write('lfs/4d/two', '22')
+        files.write('logs/1/three', '333')
+
+        expect(keys_in_bucket()).to_equal([
+          '${prefix}/lfs/4d/one',
+          '${prefix}/lfs/4d/two',
+          '${prefix}/logs/1/three',
+        ])
+
+        var found = []
+
+        files.each('lfs/', @(item) {
+          found.append([item.key, item.size])
+        })
+
+        expect(found)
+            .to_equal([
+              ['lfs/4d/one', 1],
+              ['lfs/4d/two', 2],
+            ])
+      })
+
+      it(
+        'uploads finished files and deletes them here, also when that fails',
+        @{
+          var path = files.scratch_path()
+
+          file(path, 'w').write('finished')
+          files.adopt('uploads/1', path)
+
+          expect(file(path).exists()).to_be_false()
+          expect(files.read('uploads/1').to_string()).to_be('finished')
+
+          var refused = storage.open(
+            settings_for(store, folder, 'files', {
+              'storage.s3.secret_key': 'not-the-secret',
+            }),
+          )
+          var lost = refused.scratch_path()
+
+          file(lost, 'w').write('lost')
+          expect(problem_of(@() => refused.adopt('uploads/2', lost)).status)
+              .to_be(403)
+          expect(file(lost).exists()).to_be_false()
+        },
+      )
+
+      it('uploads large files in parts', @{
+        var path = files.scratch_path()
+        var target = file(path, 'wb')
+
+        target.open()
+
+        for i in 0..17 {
+          target.write(('${i}'.lpad(4, '0') * 262144).to_bytes())
+        }
+
+        target.close()
+
+        var digest = hash.sha256(file(path, 'rb').read())
+
+        files.adopt('artifacts/big', path)
+
+        expect(bucket.head('${prefix}/artifacts/big').etag).to_end_with('-2"')
+        expect(files.size('artifacts/big')).to_be(17 * 1048576)
+        expect(
+          files.with_path(
+            'artifacts/big',
+            @(local) => hash.sha256(file(local, 'rb').read()),
+          ),
+        )
+            .to_be(digest)
+        expect(files.read('artifacts/big', 16 * 1048576 - 2, 6).to_string())
+            .to_be('150016')
+      })
+
+      it('reads parts as they arrive', @{
+        files.write('logs/1/a', 'abcdefghij')
+
+        var reader = files.open('logs/1/a', 2, 5)
+
+        expect([reader.length, reader.size]).to_equal([5, 10])
+        expect(reader.read(3).to_string()).to_be('cde')
+        expect(reader.read().to_string()).to_be('fg')
+        expect(reader.read().length()).to_be(0)
+
+        var empty = files.open('logs/1/a', 3, 0)
+
+        expect([empty.length, empty.size, empty.read().length()])
+            .to_equal([0, 10, 0])
+        expect(files.open('logs/1/a', 40).length).to_be(0)
+      })
+
+      it('downloads a file for code that needs a path, and deletes it after', @{
+        files.write('artifacts/1', 'zip')
+
+        var seen = nil
+
+        expect(
+          files.with_path('artifacts/1', @(path) {
+            seen = path
+
+            return file(path).read()
+          }),
+        ).to_be('zip')
+        expect(file(seen).exists()).to_be_false()
+        expect(
+          problem_of(
+            @() => files.with_path('artifacts/1', @(path) {
+              seen = path
+
+              raise Error('broken')
+            }),
+          ).message,
+        ).to_be('broken')
+        expect(file(seen).exists()).to_be_false()
+      })
+
+      it('keeps copies of files that never change on this disk', @{
+        files.write('pages/1/abc', 'page')
+
+        var path = files.cached_path('pages/1/abc')
+
+        expect(file(path).read()).to_be('page')
+        expect(path).to_start_with(settings.path('cache', 'storage'))
+
+        # The copy is used without asking the bucket.
+        bucket.delete('${prefix}/pages/1/abc')
+        expect(files.cached_path('pages/1/abc')).to_be(path)
+
+        files.write('pages/1/abc', 'page')
+        files.delete('pages/1/abc')
+        expect(file(path).exists()).to_be_false()
+
+        files.write('pages/1/old', 'old')
+        files.write('pages/1/new', 'new')
+
+        var old = files.cached_path('pages/1/old')
+        var fresh = files.cached_path('pages/1/new')
+        var long_ago = time() - 8 * 86400
+
+        file(old).set_times(long_ago, long_ago)
+        storage.forget_copies(settings)
+        expect([file(old).exists(), file(fresh).exists()])
+            .to_equal([false, true])
+      })
+
+      it('links to files only when people download them from the bucket', @{
+        files.write('releases/1', 'release')
+        expect(files.link('releases/1')).to_be_nil()
+
+        var direct = storage.open(
+          settings_for(store, folder, 'files', {
+            'storage.s3.prefix': prefix,
+            'storage.s3.serve_direct': true,
+          }),
+        )
+        var link = direct.link('releases/1', {
+          disposition: 'attachment; filename="engine.tar.gz"',
+        })
+        var answer = http.get(link)
+
+        expect(link).to_contain('/files/${prefix}/releases/1?')
+        expect(link).to_contain('X-Amz-Expires=300')
+        expect([answer.status, answer.as_text()]).to_equal([200, 'release'])
+        expect(answer.headers.get('content-disposition'))
+            .to_be('attachment; filename="engine.tar.gz"')
+      })
+
+      it('is checked by the health checks', @{
+        var conn = database.open()
+        var report = health.check(settings, conn)
+
+        expect(report.checks.map(@(item) => [item.name, item.ok]))
+            .to_equal([
+              ['database', true],
+              ['data folder', true],
+              ['file storage', true],
+              ['git', true],
+            ])
+        expect(report.checks[2].detail).to_be('s3://files/${prefix}/')
+
+        var wrong = health.check(
+          settings_for(store, folder, 'files', {
+            'storage.s3.secret_key': 'not-the-secret',
+          }),
+          conn,
+        )
+
+        expect([wrong.ok, wrong.checks[2].ok]).to_equal([false, false])
+        expect(wrong.checks[2].detail).not.to_contain('not-the-secret')
+        conn.close()
+      })
+    })
+
+    describe('Gitango', @{
+      var bench = nil
+      var by = nil
+      var api = nil
+      var name = 'gitango'
+      var direct = nil
+
+      before_all(@{
+        store.make(name)
+        bench = Workbench(nil)
+
+        for setting, value in store.settings(name) {
+          bench.settings.values[setting] = value
+        }
+
+        bench.settings.values['pages.domain'] = _DOMAIN
+        bench.serve(store.settings(name, { 'pages.domain': _DOMAIN }))
+        api = Api(bench.server)
+        direct = http.client(bench.server.url, { follow_redirects: false })
+      })
+
+      after_all(@{
+        if bench != nil {
+          bench.close()
+        }
+      })
+
+      before_each(@{
+        bench.reset()
+        by = bench.by
+      })
+
+      def upload(artifact_name, content) {
+        var made = artifacts.reserve(
+          by.visitor,
+          bench.engine,
+          bench.job('build'),
+          { name: artifact_name },
+        )
+        var path = storage.open(bench.settings).scratch_path()
+
+        file(path, 'w').write(content)
+        artifacts.finish(by.visitor, made, {
+          path,
+          size: content.length(),
+          sha256: 'a' * 64,
+        })
+
+        return made
+      }
+
+      it('sends stored files, and parts of them', @{
+        bench.workflow('on: push\njobs:\n  build:\n${JOB}')
+        bench.start('build')
+
+        var made = upload('site', 'hello artifact')
+        var path = '/repos/ada/engine/actions/artifacts/${made.id}/zip'
+
+        expect(storage.open(bench.settings).local_path(made.file_key))
+            .to_be_nil()
+        expect(api.ask(nil, 'GET', path).as_text()).to_be('hello artifact')
+
+        var part = direct.get('/api/v1${path}', {
+          headers: { range: 'bytes=6-13' },
+        })
+
+        expect([part.status, part.as_text()]).to_equal([206, 'artifact'])
+        expect(part.headers.get('content-range')).to_be('bytes 6-13/14')
+
+        var head = direct.head('/api/v1${path}')
+
+        expect([head.status, head.headers.get('content-length')])
+            .to_equal([200, '14'])
+        expect(api.ask(nil, 'GET', path, nil, { range: 'bytes=20-' }).status)
+            .to_be(416)
+      })
+
+      it('packs logs of jobs into the bucket and reads them in parts', @{
+        bench.workflow('on: push\njobs:\n  build:\n${JOB}')
+
+        var runner = bench.runner()
+        var order = bench.ask(runner)
+        var line = 'x' * 200
+
+        runner_jobs.report(by.visitor, runner, order.id, {
+          steps: [
+            { number: 1, name: 'Run make', state: 'in_progress' },
+          ],
+        })
+
+        iter var start = 0; start < 12000; start += 1000 {
+          runner_jobs.report(by.visitor, runner, order.id, {
+            lines: (start..(start + 1000)).to_list().map(
+              @(number) => ({
+                step: 1,
+                line: number,
+                content: '${line}${number}',
+              }),
+            ),
+          })
+        }
+
+        runner_jobs.finish(by.visitor, runner, order.id, {
+          conclusion: 'success',
+        })
+        bench.work()
+
+        var job = bench.job('build')
+
+        expect(job.log_key).not.to_be_nil()
+        expect(bucket_has(store.bucket(name), job.log_key)).to_be_true()
+        expect(job_logs.read(by.ada, job, 1, 11998, 10))
+            .to_equal(['${line}11998', '${line}11999'])
+        expect(job_logs.read(by.ada, job, 1, 4099, 2))
+            .to_equal(['${line}4099', '${line}4100'])
+        expect(job_logs.search(by.ada, job, '${line}7777', 5))
+            .to_equal([
+              { step: 1, line: 7777 },
+            ])
+      })
+
+      it('serves sites from copies of the files in the bucket', @{
+        bench.commit('ada', 'main', {
+          'index.html': '<h1>Hello</h1>',
+          'big.css': 'a { color: red }\n' * 200,
+        })
+        pages_sites.create(by.ada, bench.engine, { source: 'branch' })
+        bench.work()
+
+        var ask = @(path, headers) => ask_host(
+          bench.server.port,
+          'ada.${_DOMAIN}:${bench.server.port}',
+          path,
+          { method: 'GET', headers: headers or {} },
+        )
+        var page = ask('/engine/')
+        var packed = ask('/engine/big.css', { 'accept-encoding': 'gzip' })
+        var part = ask('/engine/index.html', { range: 'bytes=4-8' })
+
+        expect([page.status, page.as_text()]).to_equal([200, '<h1>Hello</h1>'])
+        expect(packed.headers.get('content-encoding', nil)).to_be('gzip')
+        expect([part.status, part.as_text()]).to_equal([206, 'Hello'])
+        expect(
+          os.dir_exists(
+            os.join_paths(bench.settings.path('cache', 'storage'), 'pages'),
+          ),
+        )
+            .to_be_true()
+      })
+
+      it('serves pictures of people from copies', @{
+        avatars.set(by.ada, by.ada.actor, avatar_png())
+
+        var answer = direct.get(avatars.url(by.ada.actor, 96))
+
+        expect([answer.status, answer.headers.get('content-type')])
+            .to_equal([200, 'image/webp'])
+      })
+
+      it('sends people to signed links when they download from the bucket', @{
+        bench.server.stop()
+        bench.serve(
+          store.settings(name, {
+            'pages.domain': _DOMAIN,
+            'storage.s3.serve_direct': true,
+          }),
+        )
+        api = Api(bench.server)
+        direct = http.client(bench.server.url, { follow_redirects: false })
+        bench.workflow('on: push\njobs:\n  build:\n${JOB}')
+        bench.start('build')
+
+        var made = upload('site', 'hello direct')
+        var token = api_token()
+        var answer = direct.get(
+          '/api/v1/repos/ada/engine/actions/artifacts/${made.id}/zip',
+          {
+            headers: { authorization: 'Bearer ${token}' },
+          },
+        )
+        var link = answer.headers.get('location')
+
+        expect([answer.status, answer.headers.get('cache-control')])
+            .to_equal([302, 'no-store'])
+        expect(link).to_start_with('${store.endpoint}/${name}/')
+
+        var fetched = http.get(link)
+
+        expect([fetched.status, fetched.as_text()])
+            .to_equal([200, 'hello direct'])
+        expect(fetched.headers.get('content-disposition'))
+            .to_be("attachment; filename*=UTF-8''site.zip")
+        expect(fetched.headers.get('content-type')).to_be('application/zip')
+      })
+
+      # A token of ada's that can read the repository.
+      def api_token() {
+        import ..app.domain.access_tokens
+
+        return access_tokens.make(by.ada, by.ada.actor, {
+          name: 'Test',
+          scopes: ['repo:admin'],
+          days: 7,
+        }).token
+      }
+    })
+
+    describe('Moving files', @{
+      it(
+        'copies them to the bucket and back, and leaves out those already there',
+        @{
+          var name = 'moved'
+          var from = TestDatabase(nil)
+          var to = TestDatabase(nil)
+          var disk = storage.open(config.load({ values: from.settings() }))
+
+          store.make(name)
+          disk.write('lfs/4d/one', 'one')
+          disk.write('uploads/2/two', 'two two')
+
+          var run = @(database, where) => gitango_command([
+            'admin',
+            'storage',
+            'move',
+            '--to',
+            where,
+          ], database.settings(store.settings(name)))
+          var first = run(from, 'bucket')
+          var again = run(from, 'bucket')
+          var back = run(to, 'disk')
+          var bucket = store.bucket(name)
+
+          expect([first.code, first.output]).to_equal([
+            0,
+            'Looking at the files in the bucket...\nCopying files to the bucket...\n' +
+                '2 files copied (10 bytes).\n',
+          ])
+          expect(again.output).to_end_with(
+            '0 files copied (0 bytes). 2 files were there already.\n',
+          )
+          expect(bucket.get('lfs/4d/one').to_string()).to_be('one')
+          expect(back.code).to_be(0)
+          expect(
+            file(os.join_paths(to.folder(), 'storage', 'uploads', '2', 'two'))
+                .read(),
+          )
+              .to_be('two two')
+          expect(file(disk.path_of('lfs/4d/one')).exists()).to_be_true()
+          from.remove()
+          to.remove()
+        },
+      )
+
+      it('needs a bucket', @{
+        var database = TestDatabase(nil)
+        var done = gitango_command([
+          'admin',
+          'storage',
+          'move',
+          '--to',
+          'bucket',
+        ], database.settings())
+
+        expect(done.code).to_be(2)
+        expect(done.error).to_contain('storage.s3.endpoint')
+        database.remove()
+      })
+    })
+  })
+}
+
+def bucket_has(bucket, key) {
+  return bucket.head(key) != nil
+}
+
+# A small picture in PNG.
+def avatar_png() {
+  import imagine
+
+  return imagine.create(120, 120, '#336699').to_png()
+}
