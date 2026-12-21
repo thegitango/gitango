@@ -1,0 +1,399 @@
+import http
+import imagine
+import json
+import test { * }
+
+import ..app.db
+import ..app.domain.access_tokens
+import ..app.domain.accounts
+import ..app.jobs.queue
+import ._support.api { Api }
+import ._support.databases { TestDatabase, empty, label, servers }
+import ._support.gitango { Gitango }
+import ._support.people { make, visitor, with_mail }
+
+for each in servers() {
+  var server = each
+
+  describe('The API for the settings of the server on ${label(server)}', @{
+    var database = nil
+    var gitango = nil
+    var api = nil
+    var conn = nil
+    var context = nil
+    var by = {}
+
+    before_all(@{
+      database = TestDatabase(server)
+      gitango = Gitango(database.settings({ 'api.limit': '0' }))
+      api = Api(gitango)
+      conn = db.open(database.config())
+    })
+
+    after_all(@{
+      if api != nil {
+        api.close()
+      }
+
+      if conn != nil {
+        conn.close()
+      }
+
+      if gitango != nil {
+        gitango.stop()
+      }
+
+      database.remove()
+    })
+
+    # Ada is the administrator.
+    before_each(@{
+      empty(conn, ['jobs', 'settings', 'rate_limits', 'audit_log', 'accounts'])
+
+      context = visitor(conn, with_mail(database))
+      by = {}
+
+      for name in ['ada', 'ben'] {
+        by[name] = make(context, name)
+      }
+
+      api.tokens['ada'] = access_tokens.make(context.acting(by.ada), by.ada, {
+        name: 'Test',
+        scopes: ['server:admin'],
+        days: 7,
+      }).token
+      api.tokens['ben'] = access_tokens.make(context.acting(by.ben), by.ben, {
+        name: 'Test',
+        scopes: ['repo:admin', 'account:write'],
+        days: 7,
+      }).token
+    })
+
+    # The actions in the audit log, oldest first.
+    def actions() {
+      return conn
+          .find('audit_log', nil, {
+            order: ['id'],
+          })
+          .rows
+          .map(@(row) => row.action)
+    }
+
+    it('are only for administrators', @{
+      for path in [
+        '/admin/limits',
+        '/admin/pages',
+        '/admin/appearance',
+        '/admin/terms',
+        '/admin/banner',
+        '/admin/jobs',
+        '/admin/scheduled-tasks',
+        '/admin/storage',
+      ] {
+        api.got('ada', 'GET', path)
+        expect(api.refused(403, 'ben', 'GET', path)).to_contain('server:admin')
+        api.refused(401, nil, 'GET', path)
+      }
+    })
+
+    it('change limits and go back to the config file', @{
+      var before = api.got('ada', 'GET', '/admin/limits')
+
+      expect(before.changed).to_equal([])
+      expect(before.git_max_push_size).to_be_greater_than(0)
+
+      var after = api.got('ada', 'PATCH', '/admin/limits', {
+        git_max_push_size: 52428800,
+        mirror_min_interval: 900,
+      })
+
+      expect([after.git_max_push_size, after.mirror_min_interval])
+          .to_equal([52428800, 900])
+      expect(after.changed)
+          .to_equal(['git_max_push_size', 'mirror_min_interval'])
+      expect(api.got('ada', 'GET', '/admin/limits').git_max_push_size)
+          .to_be(52428800)
+      expect(actions().last()).to_be('settings.change')
+
+      expect(
+        api.got('ada', 'PATCH', '/admin/limits', {
+          git_max_push_size: nil,
+          mirror_min_interval: nil,
+        }),
+      )
+          .to_equal(before)
+
+      expect(
+        api.refused(422, 'ada', 'PATCH', '/admin/limits', {
+          actions_max_log_size: 0,
+        }),
+      )
+          .to_be('actions_max_log_size: Enter a number above 0.')
+      expect(
+        api.refused(422, 'ada', 'PATCH', '/admin/limits', {
+          upload_max_size: -1,
+        }),
+      )
+          .to_be('upload_max_size: Enter a whole number.')
+      expect(
+        api.refused(422, 'ada', 'PATCH', '/admin/limits', {
+          search_limit: '10',
+        }),
+      )
+          .to_be('search_limit: search_limit must be a whole number.')
+    })
+
+    it('change the settings of Pages', @{
+      var before = api.got('ada', 'GET', '/admin/pages')
+
+      expect([before.publishing, before.public_sites, before.changed])
+          .to_equal([true, true, []])
+
+      var after = api.got('ada', 'PATCH', '/admin/pages', {
+        publishing: false,
+        max_size: 10485760,
+      })
+
+      expect([after.publishing, after.public_sites, after.max_size])
+          .to_equal([false, true, 10485760])
+      expect(after.changed).to_equal(['max_size'])
+      expect(
+        api.got('ada', 'PATCH', '/admin/pages', {
+          publishing: true,
+          max_size: nil,
+        }),
+      )
+          .to_equal(before)
+      expect(
+        api.refused(422, 'ada', 'PATCH', '/admin/pages', { public_sites: 1 }),
+      ).to_be('public_sites: public_sites must be true or false.')
+    })
+
+    it('rename the server and change its logo', @{
+      var before = api.got('ada', 'GET', '/admin/appearance')
+
+      expect([before.name_changed, before.logo_url]).to_equal([false, nil])
+
+      var after = api.got('ada', 'PATCH', '/admin/appearance', {
+        name: 'Acme Git',
+      })
+
+      expect([after.name, after.name_changed]).to_equal(['Acme Git', true])
+      expect(
+        api.refused(422, 'ada', 'PATCH', '/admin/appearance', { name: ' ' }),
+      ).to_be('name: Enter a name.')
+
+      var answer = api.ask(
+        'ada',
+        'PUT',
+        '/admin/appearance/logo',
+        imagine.create(600, 120, '#dc3612').to_png(),
+        { 'content-type': 'image/png' },
+      )
+
+      expect(answer.status).to_be(200)
+
+      var logo = json.decode(answer.as_text()).logo_url
+
+      expect(logo).to_match('/\\/site\\/logo\\/[0-9a-f]{16}$/')
+
+      var client = http.HttpClient(gitango.url)
+      var image = client.get(logo[logo.index_of('/site/'),])
+
+      expect(imagine.probe(image.as_bytes()).width).to_be(480)
+      client.close()
+
+      expect(
+        api.refused(
+          422,
+          'ada',
+          'PUT',
+          '/admin/appearance/logo',
+          'not a picture'.to_bytes(),
+          { 'content-type': 'image/png' },
+        ),
+      )
+          .to_be('logo: Choose a PNG, JPEG, GIF or WebP image.')
+      expect(api.ask('ada', 'DELETE', '/admin/appearance/logo').status)
+          .to_be(204)
+      expect(api.got('ada', 'PATCH', '/admin/appearance', { name: nil }))
+          .to_equal(before)
+    })
+
+    it('change the terms of service', @{
+      expect(api.got('ada', 'GET', '/admin/terms'))
+          .to_equal({ text: '', required: false, version: 0 })
+      expect(
+        api.got('ada', 'PATCH', '/admin/terms', {
+          text: '# Rules\n\nBe kind.',
+          required: true,
+        }),
+      )
+          .to_equal({ text: '# Rules\n\nBe kind.', required: true, version: 0 })
+
+      # The administrator who asks everyone accepts them.
+      expect(accounts.find(context, by.ada.id).terms_version).to_be(0)
+      expect(accounts.find(context, by.ben.id).terms_version).to_be_nil()
+
+      expect(
+        api.got('ada', 'PATCH', '/admin/terms', { ask_again: true }).version,
+      ).to_be(1)
+      expect(accounts.find(context, by.ada.id).terms_version).to_be(1)
+      expect(
+        api.refused(422, 'ada', 'PATCH', '/admin/terms', {
+          text: 'x'.lpad(100001, 'x'),
+        }),
+      )
+          .to_be('text: The text can have up to 100,000 characters.')
+    })
+
+    it('show and take down the banner', @{
+      expect(api.got('ada', 'GET', '/admin/banner')).to_equal({
+        text: '',
+        kind: 'notice',
+        audience: 'everyone',
+        dismissible: true,
+        ends_at: nil,
+        shown: false,
+      })
+
+      var shown = api.got('ada', 'PATCH', '/admin/banner', {
+        text: 'Git is read only from **18:00** for maintenance.',
+        kind: 'warning',
+        dismissible: false,
+        ends_at: '2099-01-31T18:00:00Z',
+      })
+
+      expect(shown).to_equal({
+        text: 'Git is read only from **18:00** for maintenance.',
+        kind: 'warning',
+        audience: 'everyone',
+        dismissible: false,
+        ends_at: '2099-01-31T18:00:00Z',
+        shown: true,
+      })
+
+      var client = http.HttpClient(gitango.url)
+
+      expect(client.get('/sign-in').as_text())
+          .to_contain('<strong>18:00</strong>')
+      client.close()
+      expect(api.got('ada', 'PATCH', '/admin/banner', { ends_at: nil }).ends_at)
+          .to_be_nil()
+
+      for body, message in {
+        '{"ends_at":"2001-01-01T00:00:00Z"}': 'ends_at: Choose a time in the future.',
+        '{"ends_at":"tomorrow"}': 'ends_at: ends_at must be a date and time, such as 2026-01-31T09:30:00Z.',
+        '{"kind":"loud"}': 'kind: Select an option.',
+        '{"text":"one\\ntwo"}': 'text: The banner has to fit on one line.',
+      } {
+        expect(
+          api.refused(422, 'ada', 'PATCH', '/admin/banner', body, {
+            'content-type': 'application/json',
+          }),
+        )
+            .to_be(message)
+      }
+
+      expect(api.ask('ada', 'DELETE', '/admin/banner').status).to_be(204)
+      expect(api.got('ada', 'GET', '/admin/banner').shown).to_be(false)
+    })
+
+    it('list failed jobs, run them again and delete them', @{
+      var add = @(kind) {
+        # The worker of the server can't take it before it's failed.
+        queue.enqueue(conn, kind, { n: 1 }, { max_attempts: 3, delay: 3600 })
+
+        var job = conn
+            .find(
+              'jobs',
+              { kind },
+              {
+                order: ['id'],
+              },
+            )
+            .rows
+            .last()
+
+        conn.update(
+          'jobs',
+          {
+            state: 'failed',
+            attempts: 3,
+            run_at: db.now_ms(),
+            last_error: 'the receiver hung up',
+          },
+          { id: job.id },
+        )
+
+        return job.id
+      }
+      var first = add('test.unknown')
+      var second = add('test.unknown')
+
+      add('other.unknown')
+      add('other.unknown')
+
+      var failed = api.got('ada', 'GET', '/admin/jobs')
+
+      expect(failed.map(@(job) => job.kind)).to_equal([
+        'other.unknown',
+        'other.unknown',
+        'test.unknown',
+        'test.unknown',
+      ])
+      expect([failed[3].state, failed[3].attempts, failed[3].error])
+          .to_equal(['failed', 3, 'the receiver hung up'])
+      expect(
+        api.list('ada', '/admin/jobs?state=failed&kind=test.unknown', 'id'),
+      ).to_equal([second, first])
+
+      expect(api.ask('ada', 'POST', '/admin/jobs/${first}/attempts').status)
+          .to_be(202)
+      expect(['ready', 'running'])
+          .to_contain(conn.find_one('jobs', { id: first }).state)
+      expect(api.refused(404, 'ada', 'POST', '/admin/jobs/${first}/attempts'))
+          .to_be("This job doesn't exist or didn't fail.")
+      expect(api.ask('ada', 'DELETE', '/admin/jobs/${second}').status)
+          .to_be(204)
+      expect(api.refused(404, 'ada', 'DELETE', '/admin/jobs/${second}'))
+          .to_be("This job doesn't exist or runs right now.")
+
+      expect(
+        api.got('ada', 'POST', '/admin/failed-jobs/attempts?kind=nothing.here'),
+      ).to_equal({ count: 0 })
+      expect(api.got('ada', 'DELETE', '/admin/failed-jobs?kind=other.unknown'))
+          .to_equal({ count: 2 })
+      expect(conn.count('jobs', { kind: 'other.unknown' })).to_be(0)
+      expect(api.refused(422, 'ada', 'GET', '/admin/jobs?state=done'))
+          .to_be('state: state must be failed, queued or running.')
+    })
+
+    it('list the scheduled tasks and run one now', @{
+      var tasks = api.got('ada', 'GET', '/admin/scheduled-tasks')
+      var task = tasks.filter(@(each) => each.kind == 'care.failed')[0]
+
+      expect([task.about, task.interval > 0])
+          .to_equal(['Delete failed jobs after 30 days', true])
+      expect(
+        api
+            .ask('ada', 'POST', '/admin/scheduled-tasks/care.failed/runs')
+            .status,
+      )
+          .to_be(202)
+      expect(actions()).to_contain('job.run')
+      expect(
+        api.refused(404, 'ada', 'POST', '/admin/scheduled-tasks/no.such/runs'),
+      ).to_be("This task doesn't exist.")
+    })
+
+    it('tell how much space files use', @{
+      var storage = api.got('ada', 'GET', '/admin/storage')
+
+      expect(storage.bucket).to_be_nil()
+      expect(storage.kinds.map(@(kind) => kind.kind)).to_contain('repositories')
+      expect(storage.size)
+          .to_be(storage.kinds.reduce(@(sum, kind) => sum + kind.size, 0))
+    })
+  })
+}

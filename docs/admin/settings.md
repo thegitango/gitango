@@ -27,6 +27,11 @@ the folder that contains the configuration file.
 
 Gitango won't start if the configuration contains an unknown setting.
 
+Administrators can change `name` and the limits of files, pushes, packages,
+Actions, requests, mirrors and Pages on the website. A value set there wins over
+all four, and the others see it within a few seconds. See
+[Server settings on the website](console.md).
+
 ## General
 
 | Setting | Default | Description |
@@ -205,3 +210,12 @@ server.
 | --- | --- | --- |
 | `log.level` | `info` | Minimum log level: `debug`, `info`, `warn` or `error`. |
 | `log.format` | `text` | Log format: `text` or `json`. |
+
+## Metrics
+
+`/metrics` is off until you set one of these. See [Metrics](health.md#metrics).
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| `metrics.allowed_networks` | None | IP addresses or ranges that can read `/metrics` without a token, such as the one of your Prometheus server. |
+| `metrics.token` | None | Token that Prometheus sends from other addresses, with at least 20 characters. Set it in `GITANGO_METRICS_TOKEN` rather than the configuration file. |

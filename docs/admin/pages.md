@@ -89,6 +89,9 @@ dns_servers = ["9.9.9.9", "1.1.1.1"]
 | `pages.max_size` | 1 GB | How large a site can be |
 | `pages.keep_deploys` | `10` | How many earlier versions of each site are kept |
 
+You can also change both in **Administration > Pages**, which wins over the configuration
+file.
+
 Files that several versions of a site have in common are only stored once. The files are
 in the folder `storage/pages` of the data folder.
 
@@ -97,3 +100,13 @@ in the folder `storage/pages` of the data folder.
 The site of a private or internal repository is only for people with access to the
 repository. Administrators of the repository can make it public. The audit log has an entry
 for this, and for new sites and domains.
+
+To keep every site of a private or internal repository private, turn off **Sites of private
+and internal repositories can be public** in **Administration > Pages**. Sites that are
+public already become private too.
+
+## Turn sites off for a while
+
+Turn off **People can publish sites** in **Administration > Pages**. Nobody can publish a
+site or deploy one again, and visitors get a page that says sites are turned off. Nothing
+is deleted, and the sites come back when you turn it on again.

@@ -78,11 +78,30 @@ Deleting a user can't be undone, and nobody else can use their username. If they
 are the only owner of an organization,
 [choose another owner](organizations.md#organizations-without-an-owner) first.
 
+## Sign in as someone
+
+To see a problem the way a user sees it, open their page in **Administration >
+Users**, enter a reason such as the number of a support ticket, and select
+**Sign in as**. You can't sign in as another administrator or a suspended user.
+
+While you're signed in as them:
+
+* A red bar at the top of every page shows whose account you're using, with
+  **Back to your account**.
+* You can't change their password, email addresses, keys, tokens, two factor
+  authentication or other security settings.
+* The audit log records what you do as done by them, by you as the
+  administrator.
+
+They get an email with your name and reason, and the audit log has an entry
+when you start and when you go back to your own account.
+
 ## Audit log
 
 **Administration > Audit log** shows security events for every account,
 including sign ins, password changes, new keys and tokens, and changes made by
 administrators. Changes made from the command line are shown as "Command line".
+You can [export it](console.md#export-the-audit-log) as CSV or JSON.
 
 ## Rotate the encryption key
 

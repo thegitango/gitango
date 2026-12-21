@@ -1,0 +1,317 @@
+import http
+import test { * }
+
+import ..app.domain.access_tokens
+import ..app.domain.ssh_keys
+import ..app.jobs.queue
+import ..app.metrics
+import ._support.actions { Workbench }
+import ._support.databases { TestDatabase, empty, label, servers }
+import ._support.git { Client }
+import ._support.gitango { Gitango, free_port }
+import ._support.waiting { within }
+
+# The token in the settings of the server.
+var _TOKEN = 'only-prometheus-knows-this-one'
+
+# The value of the line that starts with `start`, or `nil`.
+def value_of(text: string, start: string) {
+  for line in text.split('\n') {
+    if line.starts_with(start + ' ') {
+      return line[start.length() + 1,].to_number()
+    }
+  }
+
+  return nil
+}
+
+describe('The areas of requests', @{
+  it('come from the path', @{
+    for path, area in {
+      '/': 'web',
+      '/ada/engine/issues': 'web',
+      '/api/v1/user': 'api',
+      '/api/runner/jobs/request': 'actions',
+      '/_services/token/.well-known/jwks': 'actions',
+      '/ada/engine.git/info/refs': 'git',
+      '/ada/engine/git-upload-pack': 'git',
+      '/ada/engine.git/info/lfs/objects/batch': 'lfs',
+      '/packages/npm/@ada/engine': 'packages',
+      '/v2/': 'packages',
+      '/assets/site.css': 'assets',
+      '/avatars/ada.webp': 'assets',
+      '/readyz': 'monitoring',
+    } {
+      expect([path, metrics.area_of(path)]).to_equal([path, area])
+    }
+  })
+})
+
+for each in servers() {
+  var server = each
+
+  describe('The counts for /metrics on ${label(server)}', @{
+
+    var database = nil
+    var conn = nil
+
+    before_all(@{
+      database = TestDatabase(server)
+      conn = database.open()
+    })
+
+    after_all(@{
+      conn.close()
+      database.remove()
+    })
+
+    it('add up the counts of several processes', @{
+      empty(conn, ['metric_counts'])
+
+      var one = metrics.Counts()
+      var two = metrics.Counts()
+      var fetches = { operation: 'fetch', protocol: 'http' }
+      var api = { area: 'api' }
+
+      one.add('gitango_git_operations_total', fetches, 2)
+      one.observe('gitango_http_request_duration_seconds', api, 0.3)
+      one.save(conn)
+      expect(one.is_empty()).to_be(true)
+
+      two.add('gitango_git_operations_total', fetches, 3)
+      two.add('gitango_jobs_finished_total', {
+        queue: 'mail',
+        result: 'failed',
+      }, 1)
+      two.observe('gitango_http_request_duration_seconds', api, 0.03)
+      two.observe('gitango_http_request_duration_seconds', api, 40)
+      two.save(conn)
+
+      var lines = metrics.lines(conn)
+      var text = '\n'.join(lines)
+
+      expect(
+        value_of(
+          text,
+          'gitango_git_operations_total{operation="fetch",protocol="http"}',
+        ),
+      )
+          .to_be(5)
+      expect(
+        value_of(
+          text,
+          'gitango_jobs_finished_total{queue="mail",result="failed"}',
+        ),
+      )
+          .to_be(1)
+
+      var start = lines.index_of(
+        'gitango_http_request_duration_seconds_bucket{area="api",le="0.05"} 1',
+      )
+
+      expect(start).to_be_greater_than(-1)
+      expect(lines[start, start + 12]).to_equal([
+        'gitango_http_request_duration_seconds_bucket{area="api",le="0.05"} 1',
+        'gitango_http_request_duration_seconds_bucket{area="api",le="0.1"} 1',
+        'gitango_http_request_duration_seconds_bucket{area="api",le="0.25"} 1',
+        'gitango_http_request_duration_seconds_bucket{area="api",le="0.5"} 2',
+        'gitango_http_request_duration_seconds_bucket{area="api",le="1"} 2',
+        'gitango_http_request_duration_seconds_bucket{area="api",le="2.5"} 2',
+        'gitango_http_request_duration_seconds_bucket{area="api",le="5"} 2',
+        'gitango_http_request_duration_seconds_bucket{area="api",le="10"} 2',
+        'gitango_http_request_duration_seconds_bucket{area="api",le="30"} 2',
+        'gitango_http_request_duration_seconds_bucket{area="api",le="+Inf"} 3',
+        'gitango_http_request_duration_seconds_sum{area="api"} 40.33',
+        'gitango_http_request_duration_seconds_count{area="api"} 3',
+      ])
+
+      # Each metric has its help and type once, also without counts.
+      for name in [
+        'gitango_http_requests_total',
+        'gitango_http_request_duration_seconds',
+        'gitango_git_operations_total',
+        'gitango_jobs_finished_total',
+      ] {
+        expect(
+          lines.filter(@(line) => line.starts_with('# TYPE ${name} ')).length(),
+        ).to_be(1)
+      }
+    })
+  })
+
+  describe('/metrics on ${label(server)}', @{
+
+    var bench = nil
+    var ssh_port = nil
+    var client = nil
+
+    before_all(@{
+      ssh_port = free_port()
+      bench = Workbench(server)
+      bench.serve({
+        'ssh.port': '${ssh_port}',
+        'ssh.workers': '2',
+        'web.trusted_proxies': '127.0.0.1',
+        'metrics.allowed_networks': '10.9.9.0/24',
+        'metrics.token': _TOKEN,
+      })
+      client = http.HttpClient(bench.server.url)
+    })
+
+    after_all(@{
+      client.close()
+      bench.close()
+    })
+
+    before_each(@{
+      empty(bench.conn, ['sessions', 'metric_counts'])
+      bench.reset({ readme: true })
+    })
+
+    def scrape(headers: ?dict) {
+      return client.get('/metrics', { headers: headers == nil ? {} : headers })
+    }
+
+    it('are for listed networks and the token', @{
+      var refused = scrape()
+
+      expect(refused.status).to_be(401)
+      expect(refused.headers.get('www-authenticate', ''))
+          .to_be('Bearer realm="Gitango"')
+      expect(
+        scrape({ authorization: 'Bearer only-prometheus-knows-this-on' })
+            .status,
+      )
+          .to_be(401)
+      expect(scrape({ 'x-forwarded-for': '203.0.113.7' }).status).to_be(401)
+      expect(scrape({ 'x-forwarded-for': '10.9.9.4' }).status).to_be(200)
+
+      var answer = scrape({ authorization: 'Bearer ${_TOKEN}' })
+      var text = answer.as_text()
+
+      expect(answer.status).to_be(200)
+      expect(answer.headers.get('content-type', ''))
+          .to_be('text/plain; version=0.0.4; charset=utf-8')
+      expect(text).to_contain('# TYPE gitango_http_requests_total counter\n')
+      expect(
+        text,
+      ).to_contain('# TYPE gitango_http_request_duration_seconds histogram\n')
+      expect(text).to_match('/\\ngitango_info\\{version="[^"]+"\\} 1\\n/')
+      expect(value_of(text, 'gitango_people{state="active"}')).to_be(5)
+      expect(value_of(text, 'gitango_people{state="suspended"}')).to_be(0)
+      expect(value_of(text, 'gitango_repositories')).to_be(1)
+      expect(value_of(text, 'gitango_storage_bytes{kind="repositories"}'))
+          .to_be_greater_than(0)
+      expect(value_of(text, 'gitango_runners{state="online"}')).to_be(0)
+      expect(value_of(text, 'gitango_health_check{check="database"}')).to_be(1)
+      expect(value_of(text, 'gitango_jobs{state="failed"}')).to_be(0)
+
+      # Without networks or a token, there's no /metrics.
+      var other = Gitango(bench.database.settings())
+      var plain = http.HttpClient(other.url)
+
+      expect(plain.get('/metrics').status).to_be(404)
+      plain.close()
+      other.stop()
+    })
+
+    it('count requests, Git operations and jobs', @{
+      var git = Client()
+      var token = access_tokens.make(bench.by.ben, bench.by.ben.actor, {
+        name: 'test',
+        scopes: ['repo:write'],
+        days: 7,
+      }).token
+      var web = '${bench.server.url}/ada/engine.git'.replace(
+        '://',
+        '://x:${token}@',
+      )
+      var shell = 'ssh://git@localhost:${ssh_port}/ada/engine.git'
+
+      ssh_keys.add(bench.by.ben, bench.by.ben.actor, {
+        title: 'laptop',
+        content: git.use_key(),
+      })
+
+      expect(client.get('/explore').status).to_be(200)
+      expect(client.get('/api/v1/users/ada').status).to_be(200)
+      expect(client.get('/ada/engine/nothing/here').status).to_be(404)
+
+      git.must(['clone', '--quiet', web, 'web'])
+      git.commit('web', 'a.txt', 'a\n')
+      git.must(['push', '--quiet', 'origin', 'main'], 'web')
+      git.must(['clone', '--quiet', shell, 'shell'])
+      git.commit('shell', 'b.txt', 'b\n')
+      git.must(['push', '--quiet', 'origin', 'main'], 'shell')
+      git.remove()
+      queue.enqueue(bench.conn, 'care.failed', nil)
+
+      var expected = {
+        'gitango_git_operations_total{operation="fetch",protocol="http"}': 1,
+        'gitango_git_operations_total{operation="push",protocol="http"}': 1,
+        'gitango_git_operations_total{operation="fetch",protocol="ssh"}': 1,
+        'gitango_git_operations_total{operation="push",protocol="ssh"}': 1,
+      }
+      var at_least = {
+        'gitango_http_requests_total{area="web",status="2xx"}': 1,
+        'gitango_http_requests_total{area="web",status="4xx"}': 1,
+        'gitango_http_requests_total{area="api",status="2xx"}': 1,
+        'gitango_http_requests_total{area="git",status="2xx"}': 4,
+        'gitango_jobs_finished_total{queue="care",result="done"}': 1,
+      }
+
+      # The web server saves its counts every few seconds, and the workers of
+      # jobs every 10 seconds.
+      var text = within(@{
+        var found = scrape({ authorization: 'Bearer ${_TOKEN}' }).as_text()
+        var is_there = expected.keys().every(
+              @(start) => value_of(found, start) != nil,
+            ) and
+            at_least.keys().every(@(start) {
+              var value = value_of(found, start)
+
+              return value != nil and value >= at_least[start]
+            })
+
+        return is_there ? found : nil
+      })
+
+      for start, value in expected {
+        expect([start, value_of(text, start)]).to_equal([start, value])
+      }
+
+      # The buckets count up to all requests.
+      var count = value_of(
+        text,
+        'gitango_http_request_duration_seconds_count{area="web"}',
+      )
+      var last = 0
+
+      for bound in [
+        '0.05',
+        '0.1',
+        '0.25',
+        '0.5',
+        '1',
+        '2.5',
+        '5',
+        '10',
+        '30',
+        '+Inf',
+      ] {
+        var value = value_of(
+          text,
+          'gitango_http_request_duration_seconds_bucket{area="web",le="${bound}"}',
+        )
+
+        expect(value).to_be_greater_than_or_equal(last)
+        last = value
+      }
+
+      expect(last).to_be(count)
+      expect(
+        value_of(text, 'gitango_http_request_duration_seconds_sum{area="web"}'),
+      ).to_be_greater_than(0)
+    })
+  })
+}

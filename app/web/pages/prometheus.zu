@@ -1,0 +1,196 @@
+/**
+ * @module app.web.pages.prometheus
+ *
+ * `/metrics` in the text format of Prometheus. It's off until the config file
+ * lists networks that can read it or sets a token.
+ */
+
+import hash
+
+import .. ..db
+import .. ..domain.overview
+import .. ..errors { Forbidden, NotFound, SignInNeeded }
+import .. ..health
+import .. ..jobs.queue
+import .. ..metrics
+import .. ..models { Account, Mail, Runner, WorkflowJob }
+import .. ..networks { Networks, read_address }
+import .. ..version { VERSION }
+import ..credentials
+import ..visit { MISSING }
+
+# Runners that were seen this long ago are online, in milliseconds. It's the
+# same as for the pages of runners.
+var _ONLINE_FOR = 60000
+
+/**
+ * @param HttpServer server
+ * @param Site site
+ */
+def register(server, site) {
+  server.get('/metrics', site.page(show))
+}
+
+/**
+ * Answers Prometheus.
+ */
+def show(visit) {
+  _check(visit)
+
+  var context = visit.context()
+  var found = metrics.lines(context.db)
+
+  found.extend(_gauges(visit, context))
+  visit.response.headers.set('Cache-Control', 'no-store')
+  visit.response
+      .text('\n'.join(found) + '\n', 200)
+      .content_type('text/plain; version=0.0.4; charset=utf-8')
+}
+
+# Lets in the listed networks, and everyone with the token.
+def _check(visit) {
+  var config = visit.site.config
+  var networks = Networks(config.get('metrics.allowed_networks'))
+  var token = config.get('metrics.token')
+  var has_token = token != nil and !token.is_empty()
+
+  if networks.is_empty() and !has_token {
+    raise NotFound(MISSING)
+  }
+
+  var address = read_address(visit.site.address_of(visit.request))
+
+  if networks.contains(address) {
+    return
+  }
+
+  if !has_token {
+    raise Forbidden("This address can't read the metrics.")
+  }
+
+  var given = credentials.token_in(visit.request)
+
+  # Comparing the hashes takes the same time however much of the token is
+  # right.
+  if given == nil or hash.sha256(given) != hash.sha256(token) {
+    visit.response.headers.set('WWW-Authenticate', 'Bearer realm="Gitango"')
+
+    raise SignInNeeded('Send the metrics token as a bearer token.')
+  }
+}
+
+# Figures that are read from the database when Prometheus asks.
+def _gauges(visit, context) {
+  var conn = context.db
+  var found = []
+  var add = @(name, help, samples) {
+    found.append('# HELP ${name} ${help}')
+    found.append('# TYPE ${name} gauge')
+
+    for each in samples {
+      found.append(metrics.sample(name, metrics.labels_of(each[0]), each[1]))
+    }
+  }
+  var now = db.now_ms()
+  var people = conn.model(Account).where({ kind: 'person' })
+  var jobs = queue.counts(conn)
+  var report = health.check(visit.site.config, conn)
+
+  add('gitango_info', 'The version of Gitango.', [
+    [
+      { version: VERSION },
+      1,
+    ],
+  ])
+  add('gitango_people', 'Accounts of people.', [
+    [
+      { state: 'active' },
+      people.where({ suspended_at: nil }).count(),
+    ],
+    [
+      { state: 'suspended' },
+      people.where_not({ suspended_at: nil }).count(),
+    ],
+  ])
+  add('gitango_organizations', 'Organizations.', [
+    [
+      {},
+      conn.count('accounts', { kind: 'organization' }),
+    ],
+  ])
+  add('gitango_repositories', 'Repositories that are not deleted.', [
+    [
+      {},
+      conn.count('repositories', { deleted_at: nil }),
+    ],
+  ])
+  add(
+    'gitango_storage_bytes',
+    'Space used by files, by kind.',
+    overview
+        .storage(context)
+        .map(
+          @(each) => [
+            { kind: each.kind },
+            each.size,
+          ],
+        ),
+  )
+  add(
+    'gitango_jobs',
+    'Background jobs by state.',
+    queue.STATES.map(
+      @(state) => [
+        { state },
+        jobs[state],
+      ],
+    ),
+  )
+  add('gitango_mails', 'Emails that wait to be sent or failed.', [
+    [
+      { state: 'waiting' },
+      conn.model(Mail).where({ state: 'waiting' }).count(),
+    ],
+    [
+      { state: 'failed' },
+      conn.model(Mail).where({ state: 'failed' }).count(),
+    ],
+  ])
+  add(
+    'gitango_actions_jobs',
+    'Jobs of workflows that wait or run.',
+    ['waiting', 'queued', 'in_progress'].map(@(state) {
+      return [
+        { state },
+        conn.model(WorkflowJob).where({ state }).count(),
+      ]
+    }),
+  )
+
+  var runners = conn.model(Runner).where({ is_enabled: true })
+
+  add('gitango_runners', 'Runners that are turned on.', [
+    [
+      { state: 'online' },
+      runners.where('seen_at > ?', [now - _ONLINE_FOR]).count(),
+    ],
+    [
+      { state: 'offline' },
+      runners.where('seen_at is null or seen_at <= ?', [
+        now - _ONLINE_FOR,
+      ]).count(),
+    ],
+  ])
+  add(
+    'gitango_health_check',
+    'Whether a health check of /readyz passes, 1 or 0.',
+    report.checks.map(
+      @(item) => [
+        { check: item.name },
+        item.ok ? 1 : 0,
+      ],
+    ),
+  )
+
+  return found
+}

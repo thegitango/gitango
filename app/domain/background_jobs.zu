@@ -1,0 +1,287 @@
+/**
+ * @module app.domain.background_jobs
+ *
+ * The job queue for administrators: jobs that failed, wait or run, and the
+ * tasks that run on a schedule.
+ */
+
+import ..db
+import ..errors { Forbidden, NotFound }
+import ..jobs.handlers
+import ..jobs.queue
+import ..models { Job }
+import .audit
+
+/**
+ * What each scheduled task does.
+ *
+ * @type dict
+ */
+var TASKS = {
+  'actions.schedules': 'Start workflows that run on a schedule',
+  'actions.watch': 'End Actions jobs whose runner is gone or that wait too long',
+  'care.recover': 'Try jobs again whose worker stopped',
+  'mail.replies': 'Read replies to notification emails',
+  'pulls.queues': 'Check the time limits of merge queues',
+  'mirrors.due': 'Update mirrors that are due',
+  'care.certificate': 'Request or renew the HTTPS certificate',
+  'pages.certificates': 'Request certificates for sites',
+  'pages.domains': 'Check the custom domains of sites',
+  'care.leftovers': 'Delete abandoned temporary files',
+  'care.outdated': 'Delete expired sessions, links, tokens and exports',
+  'insights.missing': 'Count the commits of repositories that need it',
+  'sign_in.directories': 'Check accounts in directories such as LDAP',
+  'search.repositories': 'Index the code of repositories that need it',
+  'insights.traffic': 'Delete old visitor numbers',
+  'security.missing': 'Scan repositories for secrets that need it',
+  'dependencies.missing': 'Read the dependencies of repositories that need it',
+  'advisories.sync': 'Get new security advisories',
+  'activity.forget': 'Delete old activity',
+  'code.sweep': 'Delete old code scans',
+  'search.missing': 'Index issues and pull requests that need it',
+  'search.compact': 'Make the code search index smaller',
+  'care.failed': 'Delete failed jobs after 30 days',
+  'packages.clean_up': 'Delete package versions that cleanup rules match',
+  'projects.archive': 'Archive project items that rules match',
+  'repos.expired': 'Delete repositories for good after their time to restore',
+  'repos.unused_files': 'Delete files in Git LFS that no repository uses',
+}
+
+/**
+ * The states that administrators look at, in the order of the page.
+ *
+ * @type list
+ */
+var STATES = ['failed', 'ready', 'running']
+
+# Jobs on a page.
+var _PAGE_SIZE = 50
+
+def _check_admin(context) {
+  if context.actor == nil or !context.actor.is_admin {
+    raise Forbidden('Only administrators can manage background jobs.')
+  }
+}
+
+def _in(context, state, kind) {
+  var found = context.db.model(Job).where({ state })
+
+  return kind == nil ? found : found.where({ kind })
+}
+
+/**
+ * Jobs in a state. Failed jobs come newest first, waiting jobs in the order
+ * they run, and running jobs by how long they have run.
+ *
+ * @param Context context
+ * @param string state: one of `STATES`
+ * @param ?string kind: only jobs of this kind, such as `mail.send`
+ * @param number page
+ * @param ?number size: jobs on a page, 50 if it's missing
+ * @returns dict: `records`, `page`, `pages` and `total`
+ * @throws Forbidden
+ */
+def listed(context, state: string, kind: ?string, page: number, size: ?number) {
+  _check_admin(context)
+
+  var order = state == 'failed'
+      ? ['id desc']
+      : state == 'ready'
+      ? ['priority', 'run_at', 'id']
+      : ['lease_until', 'id']
+
+  return _in(
+    context,
+    state,
+    kind,
+  ).order(order).page(page, size == nil ? _PAGE_SIZE : size)
+}
+
+/**
+ * The kinds of jobs in a state.
+ *
+ * @param Context context
+ * @param string state
+ * @returns list: `{ kind, count }`, sorted by kind
+ * @throws Forbidden
+ */
+def kinds(context, state: string) {
+  _check_admin(context)
+
+  # The query builder has no way to group rows.
+  return context.db
+      .fetch_all(
+        'select kind, count(*) as amount from jobs where state = ? ' +
+            'group by kind order by kind',
+        [state],
+      )
+      .map(@(row) => { kind: row.kind, count: db.number_of(row.amount) })
+}
+
+/**
+ * Tries a failed job again now.
+ *
+ * @param Context context
+ * @param number id
+ * @throws Forbidden
+ * @throws NotFound if the job doesn't exist or didn't fail
+ */
+def retry(context, id: number) {
+  _check_admin(context)
+
+  var job = context.db.model(Job).where({ id, state: 'failed' }).first()
+
+  if job == nil {
+    raise NotFound("This job doesn't exist or didn't fail.")
+  }
+
+  db.write(context.db, @(conn) {
+    queue.retry(conn, id)
+    audit.record(context, 'job.retry', nil, { kind: job.kind })
+  })
+}
+
+/**
+ * Deletes a job that failed or waits. Running jobs can't be deleted.
+ *
+ * @param Context context
+ * @param number id
+ * @throws Forbidden
+ * @throws NotFound if the job doesn't exist or runs
+ */
+def remove(context, id: number) {
+  _check_admin(context)
+
+  var job = context.db.model(Job).where({
+    id,
+    state: ['failed', 'ready'],
+  }).first()
+
+  if job == nil {
+    raise NotFound("This job doesn't exist or runs right now.")
+  }
+
+  db.write(context.db, @(conn) {
+    if conn.delete('jobs', { id, state: job.state }) == 1 {
+      audit.record(context, 'job.delete', nil, { kind: job.kind })
+    }
+  })
+}
+
+/**
+ * Tries all failed jobs again, or those of one kind.
+ *
+ * @param Context context
+ * @param ?string kind
+ * @returns number: how many
+ * @throws Forbidden
+ */
+def retry_failed(context, kind: ?string) {
+  _check_admin(context)
+
+  var where = kind == nil ? { state: 'failed' } : { state: 'failed', kind }
+
+  return db.write(context.db, @(conn) {
+    var count = conn.update('jobs', {
+      state: 'ready',
+      attempts: 0,
+      run_at: db.now_ms(),
+    }, where)
+
+    if count > 0 {
+      audit.record(context, 'jobs.retry', nil, {
+        count,
+        kind: kind == nil ? 'all' : kind,
+      })
+    }
+
+    return count
+  })
+}
+
+/**
+ * Deletes all failed jobs, or those of one kind.
+ *
+ * @param Context context
+ * @param ?string kind
+ * @returns number: how many
+ * @throws Forbidden
+ */
+def remove_failed(context, kind: ?string) {
+  _check_admin(context)
+
+  var where = kind == nil ? { state: 'failed' } : { state: 'failed', kind }
+
+  return db.write(context.db, @(conn) {
+    var count = conn.delete('jobs', where)
+
+    if count > 0 {
+      audit.record(context, 'jobs.delete', nil, {
+        count,
+        kind: kind == nil ? 'all' : kind,
+      })
+    }
+
+    return count
+  })
+}
+
+/**
+ * The tasks that run on a schedule on this server.
+ *
+ * @param Context context
+ * @returns list: `{ kind, title, every, last_run_at, next_run_at, is_waiting }`,
+ *    with the times in milliseconds or `nil` before the first run, and
+ *    `is_waiting` if it's queued now
+ * @throws Forbidden
+ */
+def scheduled(context) {
+  _check_admin(context)
+
+  var rows = {}
+
+  for row in context.db.find('job_schedules', nil) {
+    rows[row.name] = row
+  }
+
+  var waiting = context.db
+      .model(Job)
+      .where({ unique_key: TASKS.keys() })
+      .pluck('unique_key')
+
+  return handlers.schedules_for(context.config).map(@(schedule) {
+    var row = rows.get(schedule.kind, nil)
+
+    return {
+      kind: schedule.kind,
+      title: TASKS.get(schedule.kind, schedule.kind),
+      every: schedule.every,
+      last_run_at: row == nil ? nil : row.last_run_at,
+      next_run_at: row == nil ? nil : row.next_run_at,
+      is_waiting: waiting.contains(schedule.kind),
+    }
+  })
+}
+
+/**
+ * Runs a scheduled task now, as well as at its usual times.
+ *
+ * @param Context context
+ * @param string kind
+ * @throws Forbidden
+ * @throws NotFound if this server has no such task
+ */
+def run_now(context, kind: string) {
+  _check_admin(context)
+
+  if !handlers
+      .schedules_for(context.config)
+      .some(@(schedule) => schedule.kind == kind) {
+    raise NotFound("This task doesn't exist.")
+  }
+
+  db.write(context.db, @(conn) {
+    queue.enqueue(conn, kind, nil, { key: kind })
+    audit.record(context, 'job.run', nil, { kind })
+  })
+}

@@ -54,6 +54,7 @@ For administrators:
 * [Package advisories](docs/admin/advisories.md)
 * [Webhooks for the server](docs/admin/webhooks.md)
 * [OAuth apps](docs/admin/apps.md)
+* [Server settings on the website](docs/admin/console.md)
 * [Monitoring](docs/admin/health.md)
 
 For users:

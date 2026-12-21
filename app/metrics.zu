@@ -1,0 +1,342 @@
+/**
+ * @module app.metrics
+ *
+ * Counts for Prometheus. Each process counts in memory and adds its counts to
+ * the `metric_counts` table every few seconds, so `/metrics` on any node shows
+ * the whole server.
+ */
+
+import .db
+import .models { MetricCount }
+
+/**
+ * The upper bounds of the buckets of request durations, in seconds.
+ *
+ * @type list
+ */
+var BUCKETS = [0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30]
+
+/**
+ * The counted metrics in the order of `/metrics`, with their type and help.
+ *
+ * @type list
+ */
+var COUNTED = [
+  {
+    name: 'gitango_http_requests_total',
+    type: 'counter',
+    help: 'HTTP requests by area and status class.',
+  },
+  {
+    name: 'gitango_http_request_duration_seconds',
+    type: 'histogram',
+    help: 'How long HTTP requests took, by area.',
+  },
+  {
+    name: 'gitango_git_operations_total',
+    type: 'counter',
+    help: 'Git fetches, which include clones, and pushes by protocol.',
+  },
+  {
+    name: 'gitango_jobs_finished_total',
+    type: 'counter',
+    help: 'Background jobs that ran, by queue and result.',
+  },
+]
+
+# The sum of a histogram is kept in milliseconds, because the table only has
+# whole numbers.
+var _IN_MILLISECONDS = '_sum'
+
+/**
+ * Counts that haven't been saved yet.
+ */
+class Counts {
+  # By name, then by labels.
+  var values = {}
+
+  /**
+   * Adds an amount to a count.
+   *
+   * @param string name
+   * @param dict labels
+   * @param number amount: a whole number
+   */
+  add(name: string, labels: dict, amount: number) {
+    var text = labels_of(labels)
+    var named = self.values.get(name, nil)
+
+    if named == nil {
+      named = {}
+      self.values[name] = named
+    }
+
+    named[text] = named.get(text, 0) + amount
+  }
+
+  /**
+   * Counts a duration in a histogram.
+   *
+   * @param string name: without `_bucket`, `_sum` or `_count`
+   * @param dict labels
+   * @param number seconds
+   */
+  observe(name: string, labels: dict, seconds: number) {
+    for bound in BUCKETS + ['+Inf'] {
+      if bound == '+Inf' or seconds <= bound {
+        var with = labels.clone()
+
+        with['le'] = '${bound}'
+        self.add('${name}_bucket', with, 1)
+      }
+    }
+
+    self.add('${name}_count', labels, 1)
+    self.add('${name}${_IN_MILLISECONDS}', labels, (seconds * 1000).round())
+  }
+
+  /**
+   * @returns bool
+   */
+  is_empty() {
+    return self.values.is_empty()
+  }
+
+  /**
+   * Adds the counts to the table and starts again from nothing. Counts that
+   * couldn't be saved are lost, so a database that's down can't fill the
+   * memory.
+   *
+   * @param Connection conn
+   */
+  save(conn) {
+    if self.is_empty() {
+      return
+    }
+
+    var values = self.values
+
+    self.values = {}
+
+    # The same order in every process, so two of them can't wait for each
+    # other's rows.
+    var names = values.keys()
+
+    names.sort()
+    db.write(conn, @(conn) {
+      for name in names {
+        var named = values[name]
+        var labels = named.keys()
+
+        labels.sort()
+
+        for text in labels {
+          _add_to(conn, name, text, named[text])
+        }
+      }
+    })
+  }
+}
+
+def _add_to(conn, name, labels, amount) {
+  var where = { name, labels }
+  var change = { value: db.added(conn, 'value', amount) }
+
+  if conn.update('metric_counts', change, where) > 0 {
+    return
+  }
+
+  # Another process may add the row at the same time.
+  if !db.add_if_missing(conn, 'metric_counts', {
+    name,
+    labels,
+    value: amount,
+  }) {
+    conn.update('metric_counts', change, where)
+  }
+}
+
+/**
+ * Labels in the form of Prometheus, such as `area="api",status="2xx"`.
+ *
+ * @param dict labels
+ * @returns string
+ */
+def labels_of(labels: dict) {
+  var keys = labels.keys()
+
+  keys.sort()
+
+  return ','.join(keys.map(@(key) => '${key}="${_escaped(labels[key])}"'))
+}
+
+def _escaped(value) {
+  return ''.join(
+    '${value}'.to_list().map(@(char) {
+      return char == '\\'
+          ? '\\\\'
+          : char == '"'
+          ? '\\"'
+          : char == '\n'
+          ? '\\n'
+          : char
+    }),
+  )
+}
+
+/**
+ * The part of Gitango that a request is for.
+ *
+ * @param string path
+ * @returns string: `web`, `api`, `git`, `lfs`, `packages`, `actions`,
+ *    `assets` or `monitoring`
+ */
+def area_of(path: string) {
+  if path.starts_with('/api/runner/') or path.starts_with('/_services/') {
+    return 'actions'
+  }
+
+  if path.starts_with('/api/') {
+    return 'api'
+  }
+
+  if path.match('/\\/info\\/lfs(\\/|$)/') {
+    return 'lfs'
+  }
+
+  if path.match('/\\/(info\\/refs|git-upload-pack|git-receive-pack)$/') {
+    return 'git'
+  }
+
+  if path.starts_with('/packages/') or
+      path == '/v2' or
+      path.starts_with('/v2/') {
+    return 'packages'
+  }
+
+  if path.starts_with('/assets/') or
+      path.starts_with('/avatars/') or
+      path == '/favicon.ico' {
+    return 'assets'
+  }
+
+  if ['/healthz', '/readyz', '/metrics'].contains(path) {
+    return 'monitoring'
+  }
+
+  return 'web'
+}
+
+/**
+ * The counted metrics in the text format of Prometheus.
+ *
+ * @param Connection conn
+ * @returns list: the lines
+ */
+def lines(conn) {
+  var rows = conn.model(MetricCount).order('name').order('labels').all()
+  var found = []
+
+  for family in COUNTED {
+    var name = family.name
+    var own = rows.filter(@(row) {
+      return row.name == name or
+          (family.type == 'histogram' and
+              [
+                '_bucket',
+                '_count',
+                '_sum',
+              ].some(@(end) => row.name == name + end))
+    })
+
+    found.append('# HELP ${name} ${family.help}')
+    found.append('# TYPE ${name} ${family.type}')
+
+    if family.type == 'histogram' {
+      found.extend(_histogram(name, own))
+    } else {
+      for row in own {
+        found.append(sample(row.name, row.labels, db.number_of(row.value)))
+      }
+    }
+  }
+
+  return found
+}
+
+/**
+ * One line of the text format.
+ *
+ * @param string name
+ * @param string labels: from `labels_of()`
+ * @param number value
+ * @returns string
+ */
+def sample(name: string, labels: string, value: number) {
+  return labels.is_empty() ? '${name} ${value}' : '${name}{${labels}} ${value}'
+}
+
+# The lines of a histogram, with the buckets of each set of labels in order
+# and followed by their sum and count.
+def _histogram(name, rows) {
+  var sets = {}
+
+  for row in rows {
+    var labels = row.labels
+    var bound = nil
+
+    if row.name.ends_with('_bucket') {
+      var at = labels.last_index_of('le="')
+
+      bound = labels[at + 4, labels.length() - 1]
+      labels = labels[0, at].rtrim(',')
+    }
+
+    var group = sets.get(labels, nil)
+
+    if group == nil {
+      group = { buckets: [], sum: 0, count: 0 }
+      sets[labels] = group
+    }
+
+    var value = db.number_of(row.value)
+
+    if bound != nil {
+      group.buckets.append({ bound, value })
+    } else if row.name.ends_with(_IN_MILLISECONDS) {
+      group.sum = value / 1000
+    } else {
+      group.count = value
+    }
+  }
+
+  var found = []
+  var keys = sets.keys()
+
+  keys.sort()
+
+  for labels in keys {
+    var group = sets[labels]
+    var buckets = group.buckets
+
+    buckets.sort(@(a, b) => _upper(a.bound) - _upper(b.bound))
+
+    for bucket in buckets {
+      var with = labels.is_empty()
+          ? 'le="${bucket.bound}"'
+          : '${labels},le="${bucket.bound}"'
+
+      found.append(sample('${name}_bucket', with, bucket.value))
+    }
+
+    found.append(sample('${name}_sum', labels, group.sum))
+    found.append(sample('${name}_count', labels, group.count))
+  }
+
+  return found
+}
+
+# Every bucket is far below a year in seconds.
+def _upper(bound) {
+  return bound == '+Inf' ? 31536000 : bound.to_number()
+}

@@ -23,8 +23,8 @@ deleted too.
 ## Storage
 
 Repositories are stored in the `repositories` folder inside the data folder, and
-files in Git LFS are in the `storage` folder. **Administration > Overview** shows
-how much space they use.
+files in Git LFS are in the `storage` folder. **Administration > Storage** shows
+how much space each kind of file uses, and the largest repositories.
 
 Gitango compresses repositories in the background after they've received many
 pushes. You don't need to run `git gc`.
@@ -37,5 +37,6 @@ pushes. You don't need to run `git gc`.
 | Push | 2 GB | `git.max_push_size` |
 | File in Git LFS | 5 GB | `lfs.max_file_size` |
 
-See [Configuration](settings.md#git) to change them. If you use a reverse proxy,
-its own limit for request bodies needs to be at least as high.
+Change them in **Administration > Limits** or in the
+[configuration](settings.md#git). If you use a reverse proxy, its own limit for
+request bodies needs to be at least as high.

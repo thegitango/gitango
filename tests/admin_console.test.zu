@@ -1,0 +1,513 @@
+import csv
+import http
+import imagine
+import json
+import test { * }
+
+import ..app.db
+import ..app.domain.accounts
+import ..app.domain.organizations
+import ..app.domain.settings
+import ..app.jobs.queue
+import ._support.browser { Browser }
+import ._support.databases { TestDatabase, empty, label, servers }
+import ._support.gitango { Gitango }
+import ._support.people { PASSWORD, make, visitor, with_mail }
+import ._support.waiting { within }
+
+for each in servers() {
+  var server = each
+
+  describe('The settings of the server on ${label(server)}', @{
+
+    var database = nil
+    var gitango = nil
+    var conn = nil
+    var context = nil
+    var ada = nil
+    var brook = nil
+    var browser = nil
+
+    var enter = @(name) {
+      var visitor = Browser(gitango.url)
+
+      visitor.open('/sign-in')
+      visitor.send('/sign-in', { login: name, password: PASSWORD })
+
+      return visitor
+    }
+
+    var entries = @(action) {
+      return conn
+          .find(
+            'audit_log',
+            { action },
+            {
+              order: ['id'],
+            },
+          )
+          .rows
+    }
+
+    before_all(@{
+      database = TestDatabase(server)
+      gitango = Gitango(database.settings())
+      conn = db.open(database.config())
+    })
+
+    after_all(@{
+      if conn != nil {
+        conn.close()
+      }
+
+      if gitango != nil {
+        gitango.stop()
+      }
+
+      database.remove()
+    })
+
+    before_each(@{
+      empty(conn, [
+        'sessions',
+        'settings',
+        'rate_limits',
+        'mail_links',
+        'mails',
+        'held_names',
+        'audit_log',
+        'jobs',
+        'accounts',
+      ])
+
+      context = visitor(conn, with_mail(database))
+      ada = make(context, 'ada')
+      brook = make(context, 'brook')
+      browser = enter('ada')
+    })
+
+    after_each(@{
+      browser.close()
+    })
+
+    it('change limits, which every worker uses within seconds', @{
+      var client = http.HttpClient(gitango.url)
+
+      expect(browser.open('/admin/limits')).to_be(200)
+      expect(
+        browser.send('/admin/limits', {
+          'api.anonymous_limit': '7',
+          'uploads.max_size': '1.5',
+        }),
+      )
+          .to_be(200)
+      expect(browser.path).to_be('/admin/limits')
+      expect(browser.text()).to_contain('Limits saved.')
+      expect(settings.get(context, 'api.anonymous_limit')).to_be(7)
+      expect(settings.get(context, 'uploads.max_size')).to_be(1572864)
+      expect(
+        browser.document
+            .query_selector('#uploads\\.max_size')
+            .get_attribute('value'),
+      )
+          .to_be('1.5')
+
+      # Both web workers answer requests, and each reads the change on its own.
+      for _round in 0..6 {
+        within(@{
+          var answer = client.get('/api/v1/users/ada')
+
+          conn.delete('rate_limits', nil)
+
+          return answer.headers.get('x-ratelimit-limit', '') == '7' ? true : nil
+        })
+      }
+
+      # An empty field uses the config file again.
+      browser.send('/admin/limits', { 'api.anonymous_limit': '' })
+      expect(settings.get(context, 'api.anonymous_limit')).to_be(nil)
+      expect(entries('settings.change').length()).to_be(2)
+      client.close()
+    })
+
+    it('refuse limits that are not numbers', @{
+      browser.open('/admin/limits')
+      browser.send('/admin/limits', { 'git.max_file_size': 'lots' })
+      expect(browser.read('.wrong')).to_be('Enter a number.')
+      expect(settings.get(context, 'git.max_file_size')).to_be(nil)
+
+      browser.send('/admin/limits', {
+        'git.max_file_size': '',
+        'actions.max_log_size': '0',
+      })
+      expect(browser.text()).to_contain('Enter a number above 0.')
+      expect(settings.get(context, 'actions.max_log_size')).to_be(nil)
+    })
+
+    it('rename the server and show its logo', @{
+      browser.open('/admin/appearance')
+      browser.send('/admin/appearance', { name: 'Acme Git' })
+      expect(browser.text()).to_contain('Name saved.')
+      expect(browser.read('.brand span')).to_be('Acme Git')
+      expect(browser.read('title')).to_contain('Acme Git')
+
+      var other = Browser(gitango.url)
+
+      other.open('/sign-in')
+      expect(other.read('.brand span')).to_be('Acme Git')
+
+      browser.send('/admin/appearance', { name: 'x'.lpad(61, 'x') })
+      expect(browser.text())
+          .to_contain('The name can have up to 60 characters.')
+
+      browser.send_file(
+        '/admin/appearance/logo',
+        'logo',
+        'logo.png',
+        imagine.create(600, 120, '#dc3612').to_png(),
+      )
+      expect(browser.text()).to_contain('Logo updated.')
+
+      var logo = browser.document
+          .query_selector('.brand img.logo')
+          .get_attribute('src')
+
+      expect(logo).to_match('/^\\/site\\/logo\\/[0-9a-f]{16}$/')
+
+      var client = http.HttpClient(gitango.url)
+      var image = client.get(logo)
+
+      expect(image.status).to_be(200)
+      expect(image.headers.get('content-type', '')).to_be('image/webp')
+      expect(imagine.probe(image.as_bytes()).width).to_be(480)
+      expect(client.get('/site/logo/0000000000000000').status).to_be(404)
+
+      other.open('/sign-in')
+      expect(
+        other.document.query_selector('.brand img.logo').get_attribute('src'),
+      ).to_be(logo)
+
+      browser.send_file(
+        '/admin/appearance/logo',
+        'logo',
+        'logo.png',
+        'not a picture'.to_bytes(),
+      )
+      expect(browser.read('#logo-wrong')).not.to_be(nil)
+
+      browser.open('/admin/appearance')
+      expect(browser.try_to('/admin/appearance/logo/remove')).to_be(303)
+      browser.open('/')
+      expect(browser.document.query_selector('.brand img.logo')).to_be(nil)
+
+      # An empty name uses the config file again.
+      browser.open('/admin/appearance')
+      browser.send('/admin/appearance', { name: '' })
+      expect(browser.read('.brand span')).to_be('Gitango')
+      other.close()
+      client.close()
+    })
+
+    it('ask people to accept the terms of service', @{
+      browser.open('/admin/terms')
+      browser.send('/admin/terms', {
+        text: '# Rules\n\nBe **kind** to each other.',
+        required: '1',
+      })
+
+      # The administrator who published them has accepted them.
+      expect(browser.path).to_be('/admin/terms')
+      expect(browser.text()).to_contain('Terms saved.')
+      expect(accounts.find(context, ada.id).terms_version).to_be(0)
+
+      var member = enter('brook')
+
+      expect(member.path).to_be('/terms/accept?next=%2F')
+      expect(member.read('h1')).to_be('Terms of service')
+      expect(member.text()).to_contain('Be kind to each other.')
+
+      # Other pages wait, but signing out doesn't.
+      member.open('/settings/profile')
+      expect(member.path).to_be('/terms/accept?next=%2Fsettings%2Fprofile')
+      member.send('/terms/accept')
+      expect(member.path).to_be('/settings/profile')
+      expect(accounts.find(context, brook.id).terms_version).to_be(0)
+      expect(entries('terms.accept').length()).to_be(2)
+
+      # Every page links to the terms, which everyone can read.
+      member.open('/explore')
+      expect(member.document.query_selector('.rail-end a[href="/terms"]')).not
+          .to_be(nil)
+
+      var stranger = Browser(gitango.url)
+
+      expect(stranger.open('/terms')).to_be(200)
+      expect(stranger.read('.terms h1')).to_be('Rules')
+      expect(stranger.document.query_selector('footer a[href="/terms"]')).not
+          .to_be(nil)
+
+      # Asking again raises the version.
+      browser.open('/admin/terms')
+      browser.send('/admin/terms', { again: '1' })
+      expect(browser.text()).to_contain('Everyone has to accept them again.')
+      expect(settings.get(context, 'terms.version')).to_be(1)
+      member.open('/notifications')
+      expect(member.path).to_start_with('/terms/accept')
+      expect(member.read('h1')).to_be('The terms of service changed')
+      member.send('/terms/accept')
+      expect(member.path).to_be('/notifications')
+
+      # Signing up needs the box ticked.
+      stranger.open('/sign-up')
+      stranger.send('/sign-up', {
+        name: 'cleo',
+        email: 'cleo@example.com',
+        password: PASSWORD,
+        terms: nil,
+      })
+      expect(stranger.read('#terms-wrong'))
+          .to_be('Accept the terms of service to sign up.')
+      stranger.send('/sign-up', { password: PASSWORD, terms: '1' })
+      expect(accounts.by_name(context, 'cleo').terms_version).to_be(1)
+
+      # Without the requirement, nobody is stopped.
+      browser.open('/admin/terms')
+      browser.send('/admin/terms', { required: nil, again: '1' })
+      member.open('/notifications')
+      expect(member.path).to_be('/notifications')
+      member.close()
+      stranger.close()
+    })
+
+    it('show a banner that people can hide', @{
+      var stranger = Browser(gitango.url)
+
+      browser.open('/admin/banner')
+      browser.send('/admin/banner', {
+        text: 'Maintenance on **Sunday**, see [the plan](https://example.com/plan)',
+        kind: 'warning',
+      })
+      expect(browser.text()).to_contain('Banner saved.')
+
+      stranger.open('/explore')
+      expect(stranger.read('.notice-bar.warning p'))
+          .to_be('Maintenance on Sunday, see the plan')
+      expect(
+        stranger.document.query_selector('.notice-bar a').get_attribute('href'),
+      ).to_be('https://example.com/plan')
+
+      stranger.send('/site/banner/hide')
+      expect(stranger.path).to_be('/explore')
+      expect(stranger.read('.notice-bar')).to_be(nil)
+
+      # A change shows it again.
+      browser.open('/admin/banner')
+      browser.send('/admin/banner', { text: 'Maintenance on Monday' })
+      stranger.open('/explore')
+      expect(stranger.read('.notice-bar.warning p'))
+          .to_be('Maintenance on Monday')
+
+      # Only for people who are signed in, and it can't be hidden.
+      browser.open('/admin/banner')
+      browser.send('/admin/banner', {
+        audience: 'people',
+        kind: 'critical',
+        can_hide: nil,
+      })
+      stranger.open('/explore')
+      expect(stranger.read('.notice-bar')).to_be(nil)
+      browser.open('/')
+      expect(browser.read('.notice-bar.critical p'))
+          .to_be('Maintenance on Monday')
+      expect(browser.document.query_selector('.notice-bar form')).to_be(nil)
+
+      browser.open('/admin/banner')
+      browser.send('/admin/banner', { text: 'line\none' })
+      expect(browser.text()).to_contain('The banner has to fit on one line.')
+
+      # It goes away at its end.
+      browser.open('/admin/banner')
+      browser.send('/admin/banner', { lasts: '1' })
+      expect(settings.get(context, 'banner.ends_at'))
+          .to_be_greater_than(db.now_ms())
+      settings.change(context.acting(ada), {
+        'banner.ends_at': db.now_ms() - 1000,
+      })
+      browser.open('/')
+      expect(browser.read('.notice-bar')).to_be(nil)
+
+      browser.open('/admin/banner')
+      browser.send('/admin/banner', { lasts: '0' })
+      browser.open('/admin/banner')
+      browser.send('/admin/banner/remove')
+      expect(browser.text()).to_contain('Banner removed.')
+      browser.open('/')
+      expect(browser.read('.notice-bar')).to_be(nil)
+      stranger.close()
+    })
+
+    it('try failed jobs again and delete them', @{
+      var add = @(kind) {
+        # The worker of the server can't take it before it's failed.
+        queue.enqueue(conn, kind, { n: 1 }, { max_attempts: 3, delay: 3600 })
+
+        var job = conn
+            .find(
+              'jobs',
+              { kind },
+              {
+                order: ['id'],
+              },
+            )
+            .rows
+            .last()
+
+        conn.update(
+          'jobs',
+          {
+            state: 'failed',
+            attempts: 3,
+            run_at: db.now_ms(),
+            last_error: 'the receiver hung up',
+          },
+          { id: job.id },
+        )
+
+        return job.id
+      }
+      var first = add('test.unknown')
+
+      add('test.unknown')
+      add('other.unknown')
+
+      expect(browser.open('/admin/jobs')).to_be(200)
+      expect(browser.text()).to_contain('the receiver hung up')
+      expect(browser.read('.box-top h2')).to_be('3 jobs')
+
+      browser.send('/admin/jobs/${first}/retry')
+      expect(browser.text()).to_contain('The job is waiting to run again.')
+      expect(['ready', 'running'])
+          .to_contain(conn.find_one('jobs', { id: first }).state)
+
+      browser.open('/admin/jobs?state=failed&kind=other.unknown')
+      expect(browser.read('.box-top h2')).to_be('1 job of other.unknown')
+      browser.send('/admin/jobs/delete')
+      expect(browser.text()).to_contain('1 failed job deleted.')
+      expect(conn.count('jobs', { kind: 'other.unknown' })).to_be(0)
+      expect(conn.count('jobs', { kind: 'test.unknown', state: 'failed' }))
+          .to_be(1)
+
+      browser.open('/admin/jobs/scheduled')
+      expect(browser.text()).to_contain('Delete failed jobs after 30 days')
+      browser.send('/admin/jobs/scheduled/care.failed/run')
+      expect(browser.text()).to_contain('started')
+      expect(
+        entries('job.retry').length() +
+            entries('jobs.delete').length() +
+            entries('job.run').length(),
+      )
+          .to_be(3)
+
+      # Other people can't see them.
+      var member = enter('brook')
+
+      expect(member.open('/admin/jobs')).to_be(404)
+      member.close()
+    })
+
+    it('export the audit log', @{
+      var acme = organizations.create(context.acting(brook), brook, {
+        name: 'acme',
+      })
+      var row = conn
+          .find('audit_log', nil, {
+            order: ['id'],
+          })
+          .rows
+          .last()
+
+      # Spreadsheets would run this as a formula.
+      conn.update('audit_log', { actor_name: '=1+1' }, { id: row.id })
+
+      var client = http.HttpClient(gitango.url)
+
+      browser.open('/admin/log')
+      expect(
+        browser.document.query_selector(
+          'a[href="/admin/log/export?format=csv"]',
+        ),
+      )
+          .not
+          .to_be(nil)
+      expect(browser.open('/admin/log/export?format=csv')).to_be(200)
+      expect(browser.answer.headers.get('content-type', ''))
+          .to_be('text/csv; charset=utf-8')
+      expect(browser.answer.headers.get('content-disposition', '')).to_match(
+        '/^attachment; filename="audit-log-\\d{4}-\\d{2}-\\d{2}\\.csv"$/',
+      )
+
+      var lines = csv.parse(browser.answer.as_text())
+
+      expect(lines[0]).to_equal([
+        'id',
+        'time',
+        'action',
+        'actor',
+        'account',
+        'text',
+        'address',
+        'details',
+      ])
+      expect(lines.some(@(line) => line[3] == "'=1+1")).to_be(true)
+      expect(lines.some(@(line) => line[2] == 'organization.create'))
+          .to_be(true)
+
+      browser.open('/admin/log?name=brook')
+      expect(
+        browser.document.query_selector(
+          'a[href="/admin/log/export?format=json&name=brook"]',
+        ),
+      )
+          .not
+          .to_be(nil)
+      browser.open('/admin/log/export?format=json&name=brook')
+
+      var records = browser.answer
+          .as_text()
+          .trim()
+          .split('\n')
+          .map(@(line) => json.decode(line))
+
+      expect(records.length()).to_be_greater_than(0)
+      expect(
+        records.every(
+          @(record) => record.account == 'brook' or
+              record.actor == 'brook' or
+              record.actor == '=1+1',
+        ),
+      )
+          .to_be(true)
+      expect(entries('log.export').length()).to_be(2)
+
+      # The owner of an organization exports its log without addresses.
+      var member = enter('brook')
+
+      member.open('/orgs/acme/settings/log')
+      member.open('/orgs/acme/settings/log/export?format=json')
+
+      var own = member.answer
+          .as_text()
+          .trim()
+          .split('\n')
+          .map(@(line) => json.decode(line))
+
+      expect(own.some(@(record) => record.action == 'organization.create'))
+          .to_be(true)
+      expect(own.every(@(record) => record.address == nil)).to_be(true)
+      expect(client.get('/orgs/acme/settings/log/export').status).not.to_be(200)
+      expect(acme.name).to_be('acme')
+      member.close()
+      client.close()
+    })
+  })
+}
