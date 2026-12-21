@@ -42,6 +42,7 @@ For administrators:
 * [Configuration](docs/admin/settings.md)
 * [Databases](docs/admin/databases.md)
 * [File storage](docs/admin/storage.md)
+* [Backups](docs/admin/backup.md)
 * [HTTPS](docs/admin/https.md)
 * [Git over SSH](docs/admin/ssh.md)
 * [Email](docs/admin/mail.md)

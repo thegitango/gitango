@@ -43,9 +43,9 @@ public_port = 22
 ## Host keys
 
 Gitango creates its host keys when it starts for the first time, and stores them
-in the `ssh` folder inside the data folder. Include this folder in your
-[backups](running.md#backups). If the keys change, every SSH client shows a
-warning and refuses to connect.
+in the `ssh` folder inside the data folder. [Backups](backup.md) include this
+folder. If the keys change, every SSH client shows a warning and refuses to
+connect.
 
 Users can compare the fingerprint of the server with the one in
 **Settings > SSH and GPG keys**.

@@ -1,0 +1,276 @@
+/**
+ * @module app.backup.archive
+ *
+ * The tar file of a backup, written and read a piece at a time, so a backup can
+ * be larger than the memory.
+ */
+
+import compress.gzip { GzipEncoder }
+import compress.tar { TarCorruptedError, TarIOError, TarReader, TarWriter }
+import os
+
+import ..errors { BackupError }
+
+# How much of a file is read at once.
+var _PIECE = 1048576
+
+/**
+ * Writes the entries of a backup into a new file.
+ */
+class Writer {
+  /**
+   * The number of bytes written so far.
+   * @type number
+   */
+  var size = 0
+
+  var _file
+  var _tar
+
+  /**
+   * @param string path: a file that doesn't exist. Only its owner can read it.
+   */
+  @new(path: string) {
+    self.size = 0
+    self._file = file(path, 'xb')
+    self._file.open()
+    os.chmod(path, 0c600)
+    self._tar = TarWriter(@(data) {
+      self._file.write(data)
+      self.size += data.length()
+    })
+  }
+
+  /**
+   * Adds a folder.
+   *
+   * @param string name: the path in the archive
+   * @param number mode: permissions, such as `0c750`
+   */
+  add_folder(name: string, mode: number) {
+    self._tar.start({ filename: '${name}/', typeflag: 5, perm: mode })
+  }
+
+  /**
+   * Adds a file with the given content.
+   *
+   * @param string name
+   * @param bytes data
+   * @param number mode
+   */
+  add_bytes(name: string, data: bytes, mode: number) {
+    self._tar.start({ filename: name, size: data.length(), perm: mode })
+    self._tar.write(data)
+  }
+
+  /**
+   * Adds a file whose content comes in pieces.
+   *
+   * @param string name
+   * @param number size: the exact number of bytes that `read` gives
+   * @param number mode
+   * @param function(1) read: receives the most bytes to give, and gives the
+   *    next piece, or an empty one at the end
+   * @throws Error if `read` gives fewer bytes than `size`
+   */
+  add_stream(name: string, size: number, mode: number, read) {
+    self._tar.start({ filename: name, size, perm: mode })
+
+    var left = size
+
+    while left > 0 {
+      var piece = read(left.min(_PIECE))
+
+      if piece.is_empty() {
+        raise BackupError('${name} became shorter while it was read.')
+      }
+
+      left -= piece.length()
+      self._tar.write(piece)
+    }
+  }
+
+  /**
+   * Adds a file from the disk. A file that grows meanwhile is cut off at the
+   * size it had when it was opened.
+   *
+   * @param string name
+   * @param string path
+   * @param number mode
+   */
+  add_file(name: string, path: string, mode: number) {
+    var source = file(path, 'rb')
+
+    source.open()
+
+    catch {
+      var size = source.stats().size
+
+      self.add_stream(name, size, mode, @(most) => source.read(most))
+    } as problem
+
+    source.close()
+
+    if problem != nil {
+      raise problem
+    }
+  }
+
+  /**
+   * Ends the archive and closes the file.
+   */
+  close() {
+    self._tar.close()
+    self._file.close()
+  }
+
+  /**
+   * Closes the file without ending the archive, after an error.
+   */
+  abandon() {
+    catch {
+      self._file.close()
+    } as _closed
+  }
+}
+
+/**
+ * The file isn't a tar file, or it's damaged.
+ */
+class Unreadable < BackupError {}
+
+/**
+ * Reads the entries of a backup in order.
+ *
+ * @param string path
+ * @param dict handlers: `on_entry`, `on_data` and `on_end`, as for `TarReader`
+ * @returns bool: whether the archive ended where a tar file ends
+ * @throws Unreadable
+ */
+def read(path: string, handlers: dict) {
+  var source = file(path, 'rb')
+  var reader = TarReader(handlers)
+
+  source.open()
+
+  catch {
+    while !reader.is_done() {
+      var piece = source.read(_PIECE)
+
+      if piece.is_empty() {
+        break
+      }
+
+      reader.feed(piece)
+    }
+  } as problem
+
+  source.close()
+
+  if problem != nil {
+    if instance_of(problem, TarCorruptedError) or
+        instance_of(problem, TarIOError) {
+      raise Unreadable('${path} is damaged: ${problem.message}.')
+    }
+
+    raise problem
+  }
+
+  return reader.is_done()
+}
+
+/**
+ * Writes text compressed with gzip into a new file.
+ */
+class Packed {
+  var _file
+  var _encoder
+
+  /**
+   * @param string path
+   */
+  @new(path: string) {
+    self._file = file(path, 'wb')
+    self._file.open()
+    self._encoder = GzipEncoder(6)
+  }
+
+  /**
+   * @param string text
+   */
+  write(text: string) {
+    self._encoder.write(text)
+
+    var ready = self._encoder.take()
+
+    if !ready.is_empty() {
+      self._file.write(ready)
+    }
+  }
+
+  /**
+   * Writes the rest and closes the file.
+   */
+  close() {
+    self._file.write(self._encoder.finish())
+    self._file.close()
+  }
+}
+
+/**
+ * Splits text that arrives in pieces into lines.
+ */
+class Lines {
+  var _rest
+  var _body
+
+  /**
+   * @param function(1) body: receives each line as a string, without its line
+   *    break
+   */
+  @new(body) {
+    self._rest = bytes(0)
+    self._body = body
+  }
+
+  /**
+   * @param bytes data
+   */
+  feed(data: bytes) {
+    var all = self._rest
+    var body = self._body
+
+    all.extend(data)
+
+    var start = 0
+
+    while true {
+      var end = all.index_of(10, start)
+
+      if end == -1 {
+        break
+      }
+
+      if end > start {
+        body(all[start, end].to_string())
+      }
+
+      start = end + 1
+    }
+
+    self._rest = all[start,]
+  }
+
+  /**
+   * Gives the last line, if it has no line break.
+   */
+  finish() {
+    if !self._rest.is_empty() {
+      var body = self._rest.to_string()
+      var give = self._body
+
+      self._rest = bytes(0)
+      give(body)
+    }
+  }
+}

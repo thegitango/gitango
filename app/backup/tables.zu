@@ -1,0 +1,436 @@
+/**
+ * @module app.backup.tables
+ *
+ * The rows of the database in a backup. Every database writes them the same way,
+ * so a backup can be restored on another one: booleans as true or false, JSON as
+ * its text, binary data as `{ b }` with base64 and whole numbers that don't fit
+ * into a number as `{ i }` with their digits.
+ */
+
+import base64
+import json
+import sql { Transaction }
+import sql.crud
+
+import ..db.search
+import ..errors { BackupError }
+import .archive { Lines }
+
+# How many rows are inserted at once.
+var _BATCH = 100
+
+# How many rows are read from the database at once.
+var _READ_AT_ONCE = 500
+
+# How much of the file with the keys of the second pass is read at once.
+var _PIECE = 1048576
+
+/**
+ * The tables to back up, each after the tables that it refers to, without the
+ * list of migrations and without the parts of the search index.
+ *
+ * @param Connection conn
+ * @returns list: `{ name, columns, kinds }`. `kinds` has `boolean`, `json`,
+ *    `binary` or `nil` for each column.
+ */
+def listed(conn) {
+  var schema = conn.schema
+  var names = schema
+      .tables(nil)
+      .filter(
+        @(name) => name != 'migrations' and !search.is_index_part(name, nil),
+      )
+
+  names.sort()
+
+  var refers = {}
+
+  for name in names {
+    refers[name] = schema
+        .foreign_keys(name, nil)
+        .map(@(key) => key.references_table)
+        .filter(@(other) => other != name and names.contains(other))
+  }
+
+  var ordered = []
+  var done = {}
+
+  while ordered.length() < names.length() {
+    var waiting = names.filter(@(name) => !done.contains(name))
+    var ready = waiting.filter(
+      @(name) => refers[name].every(@(other) => done.contains(other)),
+    )
+
+    # Tables that refer to each other: the restore sets the keys of the
+    # first one in a second pass.
+    if ready.is_empty() {
+      ready = [waiting[0]]
+    }
+
+    for name in ready {
+      ordered.append(name)
+      done[name] = true
+    }
+  }
+
+  return ordered.map(@(name) {
+    var columns = schema
+        .columns(name, nil)
+        .filter(@(column) => !search.is_index_part(name, column.name))
+
+    return {
+      name,
+      columns: columns.map(@(column) => column.name),
+      kinds: columns.map(@(column) => kind_of(column.type)),
+    }
+  })
+}
+
+/**
+ * What a type of column holds, as far as the values in a backup differ.
+ *
+ * @param ?string type: as the database names it, such as `tinyint(1)`
+ * @returns ?string: `boolean`, `json`, `binary` or `nil` for the others
+ */
+def kind_of(type: ?string) {
+  var name = type == nil ? '' : type.lower()
+
+  if name == 'boolean' or name == 'bool' or name == 'tinyint(1)' {
+    return 'boolean'
+  }
+
+  if name == 'json' or name == 'jsonb' {
+    return 'json'
+  }
+
+  if name == 'blob' or name.ends_with('blob') or name == 'bytea' {
+    return 'binary'
+  }
+
+  return nil
+}
+
+# A value as it's written into a backup.
+def _written(value, kind) {
+  if value == nil {
+    return nil
+  }
+
+  if kind == 'boolean' {
+    return value == true or value == 1
+  }
+
+  # SQLite and MySQL read JSON, the others give its text.
+  if kind == 'json' and !is_string(value) {
+    return json.encode(value)
+  }
+
+  if is_bytes(value) {
+    return { b: base64.encode(value) }
+  }
+
+  if is_bigint(value) {
+    return { i: value.to_string() }
+  }
+
+  return value
+}
+
+/**
+ * Writes the rows of a table as JSON lines: the names of the columns first, and
+ * then each row as a list.
+ *
+ * @param Connection conn: in the transaction of the backup
+ * @param dict table: from `listed()`
+ * @param function(1) write: receives each line with its line break
+ * @returns number: the number of rows
+ */
+def dump(conn, table: dict, write) {
+  var columns = table.columns
+  var kinds = table.kinds
+  var driver = instance_of(conn, Transaction)
+      ? conn.connection.driver()
+      : conn.driver()
+  var built = crud.select(driver, table.name, nil, { columns })
+
+  write(json.encode({ table: table.name, columns }) + '\n')
+
+  # The rows are read a few at a time, since a table can be larger than memory.
+  var cursor = conn.stream(built.sql, built.values, { batch: _READ_AT_ONCE })
+  var count = 0
+
+  catch {
+    while true {
+      var row = cursor.next()
+
+      if row == nil {
+        break
+      }
+
+      var values = []
+
+      for i in 0..(columns.length()) {
+        values.append(_written(row[columns[i]], kinds[i]))
+      }
+
+      write(json.encode(values) + '\n')
+      count++
+    }
+  } as problem
+
+  cursor.close()
+
+  if problem != nil {
+    raise problem
+  }
+
+  return count
+}
+
+/**
+ * Loads the tables of a backup, one after the other, into an empty database
+ * with the same migrations.
+ */
+class Loader {
+  /**
+   * The number of rows by table.
+   * @type dict
+   */
+  var counts = {}
+
+  var _conn
+  var _scratch
+  var _loaded = {}
+  var _table
+  var _columns
+  var _targets
+  var _kinds
+  var _later
+  var _keys
+  var _key_columns
+  var _batch = []
+  var _deferred
+  var _deferred_count = 0
+  var _transaction
+
+  /**
+   * @param Connection conn
+   * @param string scratch: a file for the keys that are set in a second pass
+   */
+  @new(conn, scratch: string) {
+    self.counts = {}
+    self._conn = conn
+    self._scratch = scratch
+    self._loaded = {}
+    self._batch = []
+    self._deferred = file(scratch, 'w')
+    self._deferred.open()
+  }
+
+  /**
+   * Starts a table with the first line of its rows.
+   *
+   * @param string line: with `table` and `columns`
+   * @throws BackupError if the table or a column isn't in this database
+   */
+  start(line: string) {
+    var head = json.decode(line)
+    var name = head.table
+    var schema = self._conn.schema
+
+    if !schema.has_table(name, nil) {
+      raise BackupError(
+        "The backup has the table ${name}, which this database doesn't have.",
+      )
+    }
+
+    var types = {}
+    var nullable = {}
+
+    for column in schema.columns(name, nil) {
+      types[column.name] = column.type
+      nullable[column.name] = column.nullable
+    }
+
+    for column in head.columns {
+      if !types.contains(column) {
+        raise BackupError(
+          "The backup has the column ${name}.${column}, which this database doesn't have.",
+        )
+      }
+    }
+
+    # Keys to tables that aren't loaded yet, or to the same table, are set
+    # when everything is there.
+    var later = {}
+
+    for key in schema.foreign_keys(name, nil) {
+      if key.references_table == name or
+          !self._loaded.contains(key.references_table) {
+        for column in key.columns {
+          if !nullable[column] {
+            raise BackupError(
+              "The backup has the table ${name} before ${key.references_table}, which it can't refer to then.",
+            )
+          }
+
+          later[column] = true
+        }
+      }
+    }
+
+    self._table = name
+    self._columns = head.columns
+    self._kinds = head.columns.map(@(column) => kind_of(types[column]))
+    self._later = later
+    self._key_columns = schema.primary_key_columns(name, nil)
+    self.counts[name] = 0
+
+    self._transaction = self._conn.begin(nil)
+
+    # Migrations can add rows, such as the state of the search.
+    self._conn.delete(name, nil)
+  }
+
+  # A value from a backup as this database takes it.
+  _read(value, kind) {
+    if is_dict(value) {
+      if value.contains('b') {
+        return base64.decode(value.b)
+      }
+
+      return value.i.to_bigint()
+    }
+
+    if kind == 'boolean' and value != nil {
+      return value == true or value == 1
+    }
+
+    return value
+  }
+
+  /**
+   * Adds a row of the current table.
+   *
+   * @param string line: the row as a list
+   */
+  add(line: string) {
+    var values = json.decode(line)
+    var columns = self._columns
+    var row = {}
+    var postponed = {}
+
+    for i in 0..(columns.length()) {
+      var column = columns[i]
+      var value = self._read(values[i], self._kinds[i])
+
+      if self._later.contains(column) and value != nil {
+        postponed[column] = values[i]
+        value = nil
+      }
+
+      row[column] = value
+    }
+
+    var texts = search.INDEXED.get(self._table, nil)
+
+    if texts != nil {
+      row.extend(
+        search.extra(self._conn, texts.map(@(column) => row.get(column, nil))),
+      )
+    }
+
+    if !postponed.is_empty() {
+      var key = {}
+
+      for column in self._key_columns {
+        key[column] = values[self._columns.index_of(column)]
+      }
+
+      self._deferred.write(
+        json.encode({ table: self._table, key, values: postponed }) + '\n',
+      )
+      self._deferred_count++
+    }
+
+    self._batch.append(row)
+    self.counts[self._table] = self.counts[self._table] + 1
+
+    if self._batch.length() >= _BATCH {
+      self._flush()
+    }
+  }
+
+  _flush() {
+    if !self._batch.is_empty() {
+      self._conn.insert_many(self._table, self._batch)
+      self._batch = []
+    }
+  }
+
+  /**
+   * Ends the current table.
+   */
+  finish_table() {
+    self._flush()
+    self._transaction.commit()
+    self._transaction = nil
+    self._loaded[self._table] = true
+  }
+
+  /**
+   * Sets the keys that waited for their tables, and moves the counters of IDs
+   * past the IDs of the backup.
+   *
+   * @returns number: how many keys were set in a second pass
+   */
+  finish() {
+    self._deferred.close()
+
+    var source = file(self._scratch, 'rb')
+    var lines = Lines(@(line) {
+      var change = json.decode(line)
+      var values = {}
+      var key = {}
+
+      for column, value in change.values {
+        values[column] = self._read(value, nil)
+      }
+
+      for column, value in change.key {
+        key[column] = self._read(value, nil)
+      }
+
+      self._conn.update(change.table, values, key)
+    })
+
+    source.open()
+
+    catch {
+      while true {
+        var piece = source.read(_PIECE)
+
+        if piece.is_empty() {
+          break
+        }
+
+        lines.feed(piece)
+      }
+
+      lines.finish()
+    } as problem
+
+    source.close()
+    file(self._scratch).delete()
+
+    if problem != nil {
+      raise problem
+    }
+
+    for name in self._loaded.keys() {
+      self._conn.schema.reset_identity(name)
+    }
+
+    return self._deferred_count
+  }
+}

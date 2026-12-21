@@ -71,5 +71,5 @@ For MySQL before 8.0.30 and for MariaDB, use `innodb_log_file_size` instead of
 
 ## Migrating between databases
 
-Gitango doesn't have a tool to move data from one database to another yet, so
-choose your database before you start using it in production.
+A backup and a restore move Gitango from one database to another, such as from
+SQLite to PostgreSQL. See [Move to another database](backup.md#move-to-another-database).

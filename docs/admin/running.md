@@ -73,10 +73,13 @@ need to back it up.
 
 ## Backups
 
-Stop Gitango and copy the data folder. If you use a database server, back up
-the database at the same time.
+`gitango admin backup` writes the database, repositories, stored files and keys
+into one file while Gitango runs, and `gitango admin restore` puts it on a new
+server. See [Backups](backup.md).
 
-If you keep files in [a bucket](storage.md), back it up at the same time too.
+You can also stop Gitango and copy the data folder. If you use a database
+server, back up the database at the same time, and if you keep files in
+[a bucket](storage.md), the bucket too.
 
 Make sure your backup includes `secret.key` and the `ssh` folder. Gitango uses
 `secret.key` to encrypt the secrets of two factor authentication, webhooks and

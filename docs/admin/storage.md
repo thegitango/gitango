@@ -168,6 +168,8 @@ Even with a bucket, Gitango needs some room in the data folder:
 
 ## Backups
 
-The bucket isn't part of the data folder. Back it up at the same time as the
-database, for example by turning on versioning or replication in the bucket.
-See [Backups](running.md#backups).
+`gitango admin backup` copies the files in the bucket into the backup, and
+`gitango admin restore` puts them in the storage of the new server, on its disk
+or in its bucket. If the bucket has backups of its own, such as versioning or
+replication, leave the files out with `--without-files`. See
+[Backups](backup.md).

@@ -1,0 +1,798 @@
+/**
+ * @module app.backup
+ *
+ * Backups of a whole server in one file: the rows of the database, the
+ * repositories, the stored files and the keys. A backup is made while Gitango
+ * runs, and can be restored on any of the four databases.
+ *
+ * The file is a tar archive:
+ *
+ * - `backup.json`: the format, the version of Gitango, the time, the database
+ *   and its migrations, and whether it has the stored files
+ * - `data/...`: the key, the keys of the SSH server and the certificates
+ * - `database/<table>.jsonl.gz`: the rows of each table, see `app.backup.tables`
+ * - `data/repositories/...` and `data/snippets/...`: the repositories
+ * - `files/<key>`: the stored files
+ * - `end.json`: what the backup has. Without it, the backup is incomplete.
+ */
+
+import json
+import os
+import sql
+
+import ..db
+import ..errors { BackupError }
+import ..git.store
+import ..models { Repository, Snippet }
+import ..secrets
+import ..storage
+import ..storage.keys
+import ..version { VERSION }
+import ..words
+import .archive
+import .archive { Lines, Packed, Writer }
+import .folders
+import .tables
+import .tables { Loader }
+
+/**
+ * The version of the format of a backup.
+ *
+ * @type number
+ */
+var FORMAT = 1
+
+# How many repositories or files go into a backup between two reports.
+var _REPORT_EVERY = 100
+
+/**
+ * The name of a new backup, such as `gitango-backup-2026-12-21-1530.tar`.
+ *
+ * @returns string
+ */
+def file_name() {
+  import date
+
+  return 'gitango-backup-${date.from_time(time()).format("Y-m-d-Hi")}.tar'
+}
+
+# A folder in tmp for the work of a backup or a restore.
+def _scratch(config) {
+  var folder = config.path('tmp', 'backup-${secrets.token()}')
+
+  os.create_dir(folder, 0c700, true)
+
+  return folder
+}
+
+/**
+ * Writes a backup of the server.
+ *
+ * @param Config config
+ * @param string path: where the backup goes. It's written as `<path>.part` and
+ *    renamed when it's complete.
+ * @param bool with_files: whether to add the stored files
+ * @param function(1) report: receives a line about the progress
+ * @returns dict: `tables`, `rows`, `repositories`, `files`, the repositories
+ *    and stored files that were deleted while the backup ran as `deleted` and
+ *    `gone`, whether it has the `key`, and the `size` of the backup
+ * @throws Error if the backup couldn't be written. Nothing is left then.
+ */
+def create(config, path: string, with_files: bool, report) {
+  if file(path).exists() {
+    raise BackupError('${path} exists already.')
+  }
+
+  var part = '${path}.part'
+  var writer = Writer(part)
+  var scratch = _scratch(config)
+  var conn = nil
+  var found = nil
+
+  catch {
+    conn = db.open(config)
+    found = _write(config, conn, writer, scratch, with_files, report)
+    writer.close()
+  } as problem
+
+  if conn != nil {
+    conn.close()
+  }
+
+  os.remove_dir(scratch, true)
+
+  if problem != nil {
+    writer.abandon()
+    file(part).delete()
+
+    raise problem
+  }
+
+  os.rename(part, path)
+  found['size'] = writer.size
+
+  return found
+}
+
+def _write(config, conn, writer, scratch, with_files, report) {
+  var data = config.get('data')
+  var found = {
+    tables: 0,
+    rows: 0,
+    repositories: 0,
+    deleted: 0,
+    files: 0,
+    gone: 0,
+    key: false,
+  }
+  var wanted = {}
+
+  writer.add_bytes(
+    'backup.json',
+    json.encode({
+      format: FORMAT,
+      version: VERSION,
+      created_at: (time() * 1000).floor(),
+      database: conn.driver_name(),
+      migrations: db.applied(conn),
+      files: with_files,
+    }).to_bytes(),
+    0c600,
+  )
+
+  folders.each_kept(data, @(name, full, is_folder) {
+    var mode = os.stat(full).mode & 0c777
+
+    if name == 'secret.key' {
+      found['key'] = true
+    }
+
+    if is_folder {
+      writer.add_folder('data/${name}', mode)
+    } else {
+      writer.add_file('data/${name}', full, mode)
+    }
+  })
+
+  report('Reading the database...')
+
+  # The rows are from one moment, while Gitango goes on writing.
+  var isolation = conn.driver_name() == 'sqlite' ? nil : sql.REPEATABLE_READ
+
+  conn.transaction(@(transaction) {
+    for table in tables.listed(transaction) {
+      var packed_path = os.join_paths(scratch, 'table.jsonl.gz')
+      var packed = Packed(packed_path)
+      var rows = nil
+
+      catch {
+        rows = tables.dump(transaction, table, @(line) => packed.write(line))
+      } as problem
+
+      packed.close()
+
+      if problem != nil {
+        raise problem
+      }
+
+      writer.add_file('database/${table.name}.jsonl.gz', packed_path, 0c600)
+      file(packed_path).delete()
+      found['tables'] = found.tables + 1
+      found['rows'] = found.rows + rows
+    }
+
+    # Only the repositories in the rows. A repository that's created later
+    # would have an ID that the restored server gives to another one.
+    for id in transaction.model(Repository).pluck('id') {
+      wanted[store.path_of(config, id)] = true
+      wanted[store.path_of(config, id, 'wiki')] = true
+    }
+
+    for id in transaction.model(Snippet).pluck('id') {
+      wanted[store.path_of(config, id, 'snippet')] = true
+    }
+  }, isolation)
+
+  var places = folders.repositories(data).filter(@(place) {
+    return wanted.contains(_full_path(config, place))
+  })
+
+  report('Copying the repositories...')
+
+  for place in places {
+    var copy = os.join_paths(scratch, 'repository')
+
+    if !folders.snapshot(_full_path(config, place), copy) {
+      found['deleted'] = found.deleted + 1
+      continue
+    }
+
+    writer.add_folder('data/${place}', 0c750)
+    folders.each_file(copy, @(name, full, is_folder) {
+      var mode = os.stat(full).mode & 0c777
+
+      if is_folder {
+        writer.add_folder('data/${place}/${name}', mode)
+      } else {
+        writer.add_file('data/${place}/${name}', full, mode)
+      }
+    })
+    os.remove_dir(copy, true)
+    found['repositories'] = found.repositories + 1
+
+    if found.repositories % _REPORT_EVERY == 0 {
+      report(
+        '${words.counted(found.repositories, "repository", "repositories")} copied so far.',
+      )
+    }
+  }
+
+  if with_files {
+    _write_files(config, writer, found, report)
+  }
+
+  writer.add_bytes(
+    'end.json',
+    json.encode({
+      tables: found.tables,
+      rows: found.rows,
+      repositories: found.repositories,
+      files: found.files,
+    }).to_bytes(),
+    0c600,
+  )
+
+  return found
+}
+
+# The path of a repository in the data folder, from its name with `/`.
+def _full_path(config, place) {
+  var parts = place.split('/')
+
+  return config.path(parts[0], parts[1], parts[2])
+}
+
+def _write_files(config, writer, found, report) {
+  import ..errors { NotFound }
+
+  var stored = storage.open(config)
+  var items = []
+
+  stored.each('', @(item) => items.append(item))
+  report('Copying the stored files...')
+
+  for item in items {
+    var reader = nil
+
+    catch {
+      reader = stored.open(item.key)
+    } as problem {
+      # Files can be deleted while the backup runs.
+      if !instance_of(problem, NotFound) {
+        raise problem
+      }
+
+      found['gone'] = found.gone + 1
+      continue
+    }
+
+    catch {
+      writer.add_stream(
+        'files/${item.key}',
+        reader.length,
+        0c600,
+        @(most) => reader.read(most),
+      )
+    } as problem
+
+    reader.close()
+
+    if problem != nil {
+      raise problem
+    }
+
+    found['files'] = found.files + 1
+
+    if found.files % (_REPORT_EVERY * 10) == 0 {
+      report('${words.counted(found.files, "stored file")} copied so far.')
+    }
+  }
+}
+
+/**
+ * Whether the database and the data folder of a configuration are empty, which a
+ * restore needs. The stored files are checked by `why_files_not_empty()`.
+ *
+ * @param Config config
+ * @param Connection conn
+ * @returns ?string: why not, or `nil` if they're empty
+ */
+def why_not_empty(config, conn) {
+  var tables = conn.schema.tables(nil)
+
+  if !tables.is_empty() {
+    return 'The database has ${words.counted(tables.length(), "table")} already. Restore into an empty database.'
+  }
+
+  var data = config.get('data')
+
+  if file(os.join_paths(data, 'secret.key')).exists() {
+    return 'The data folder ${data} has a secret.key already. Restore into an empty data folder.'
+  }
+
+  if !folders.repositories(data).is_empty() {
+    return 'The data folder ${data} has repositories already. Restore into an empty data folder.'
+  }
+
+  return nil
+}
+
+/**
+ * Whether the storage of a configuration is empty, which the restore of a backup
+ * with stored files needs.
+ *
+ * @param Config config
+ * @returns ?string: why not, or `nil` if it's empty
+ */
+def why_files_not_empty(config) {
+  catch {
+    storage.open(config).each('', @(_item) {
+      # Ends the walk at the first file.
+      raise _Found()
+    })
+  } as problem {
+    if !instance_of(problem, _Found) {
+      raise problem
+    }
+
+    return storage.is_in_bucket(config)
+        ? 'The bucket has files already. Restore into an empty bucket or another prefix.'
+        : 'The data folder ${config.get("data")} has stored files already. Restore into an empty data folder.'
+  }
+
+  return nil
+}
+
+class _Found < Error {
+  @new() {
+    parent('A stored file was found.')
+  }
+}
+
+/**
+ * Restores a backup into an empty database and data folder.
+ *
+ * @param Config config
+ * @param string path
+ * @param function(1) report: receives a line about the progress
+ * @returns dict: `tables`, `rows`, `repositories`, `files`, `migrations` that
+ *    ran after the rows, and the `version` and `created_at` of the backup
+ * @throws Error if the backup can't be restored here, or is incomplete
+ */
+def restore(config, path: string, report) {
+  if !file(path).exists() {
+    raise BackupError("${path} doesn't exist.")
+  }
+
+  db.prepare(config)
+
+  var conn = db.open(config)
+  var scratch = nil
+  var found = nil
+
+  catch {
+    var why = why_not_empty(config, conn)
+
+    if why != nil {
+      raise BackupError(why)
+    }
+
+    scratch = _scratch(config)
+    found = Restore(config, conn, scratch, report).run(path)
+  } as problem
+
+  conn.close()
+
+  if scratch != nil {
+    os.remove_dir(scratch, true)
+  }
+
+  if problem != nil {
+    raise problem
+  }
+
+  return found
+}
+
+/**
+ * The work of one restore, entry after entry.
+ */
+class Restore {
+  var _config
+  var _conn
+  var _scratch
+  var _report
+  var _about
+  var _loader
+  var _sink
+  var _stored
+  var _found
+  var _is_done = false
+  var _rows_done = false
+
+  /**
+   * @param Config config
+   * @param Connection conn
+   * @param string scratch: a folder for the work
+   * @param function(1) report
+   */
+  @new(config, conn, scratch: string, report) {
+    self._config = config
+    self._conn = conn
+    self._scratch = scratch
+    self._report = report
+    self._found = {
+      tables: 0,
+      rows: 0,
+      repositories: 0,
+      files: 0,
+      migrations: [],
+      version: nil,
+      created_at: nil,
+      with_files: false,
+    }
+  }
+
+  /**
+   * @param string path
+   * @returns dict
+   */
+  run(path: string) {
+    var is_whole = false
+
+    catch {
+      is_whole = archive.read(path, {
+        on_entry: @(header) => self._start(header),
+        on_data: @(piece) => self._sink.write(piece),
+        on_end: @(_header) => self._end(),
+      })
+    } as problem {
+      if self._about == nil and instance_of(problem, archive.Unreadable) {
+        raise BackupError("${path} isn't a backup of Gitango.")
+      }
+
+      raise problem
+    }
+
+    if self._about == nil {
+      raise BackupError("${path} isn't a backup of Gitango.")
+    }
+
+    if !is_whole or !self._is_done {
+      raise BackupError(
+        "${path} ends before the backup is complete. Empty the database and the data folder before you try again with another backup.",
+      )
+    }
+
+    return self._found
+  }
+
+  _start(header) {
+    var name = header.filename
+
+    if self._about == nil and name != 'backup.json' {
+      raise BackupError("This file isn't a backup of Gitango.")
+    }
+
+    if self._is_done {
+      raise BackupError('The backup has more after its end.')
+    }
+
+    if name == 'backup.json' or name == 'end.json' {
+      self._sink = _Collected()
+    } else if name.starts_with('database/') {
+      self._sink = _Rows(self._loader_for())
+    } else if name.starts_with('data/') {
+      self._finish_database()
+      self._sink = self._data_sink(name[5,].rtrim('/'), header)
+    } else if name.starts_with('files/') {
+      self._finish_database()
+      self._sink = self._file_sink(name[6,])
+    } else {
+      raise BackupError(
+        "The backup has ${name}, which a backup of Gitango doesn't have.",
+      )
+    }
+
+    self._sink.name = name
+  }
+
+  _end() {
+    var sink = self._sink
+    var name = sink.name
+
+    if name == 'backup.json' {
+      self._check(json.decode(sink.text()))
+    } else if name == 'end.json' {
+      self._finish_database()
+      self._check_end(json.decode(sink.text()))
+    } else {
+      sink.close()
+    }
+  }
+
+  # Checks the backup and creates the tables of its version.
+  _check(about) {
+    if about.get('format', nil) != FORMAT {
+      raise BackupError(
+        'This backup has format ${about.get("format", "?")}, and this Gitango reads format ${FORMAT}.',
+      )
+    }
+
+    var known = db.known(self._conn)
+    var unknown = about.migrations.filter(@(name) => !known.contains(name))
+
+    if !unknown.is_empty() {
+      raise BackupError(
+        "This backup is from Gitango ${about.version}, which is newer than this one. Its migration ${unknown[0]} isn't known here. Upgrade Gitango first.",
+      )
+    }
+
+    if about.files {
+      var why = why_files_not_empty(self._config)
+
+      if why != nil {
+        raise BackupError(why)
+      }
+
+      self._stored = storage.open(self._config)
+    }
+
+    self._about = about
+    self._found['version'] = about.version
+    self._found['created_at'] = about.created_at
+    self._found['with_files'] = about.files
+    self._report(
+      'Restoring a backup of Gitango ${about.version} from ${words.moment(about.created_at)} UTC...',
+    )
+
+    if !about.migrations.is_empty() {
+      db.migrate(self._config, about.migrations.last())
+    }
+  }
+
+  _loader_for() {
+    if self._about == nil {
+      raise BackupError('The backup has rows before its description.')
+    }
+
+    if self._rows_done {
+      raise BackupError('The backup has rows after the other files.')
+    }
+
+    if self._loader == nil {
+      self._report('Loading the database...')
+      self._loader = Loader(
+        self._conn,
+        os.join_paths(self._scratch, 'second-pass.jsonl'),
+      )
+    }
+
+    return self._loader
+  }
+
+  # Ends the rows, sets the rest of the keys and runs the newer migrations.
+  _finish_database() {
+    if self._loader == nil or self._rows_done {
+      return
+    }
+
+    self._rows_done = true
+
+    self._loader.finish()
+    self._found['tables'] = self._loader.counts.length()
+    self._found['rows'] = self._loader.counts.values().reduce(
+      @(sum, count) => sum + count,
+      0,
+    )
+    self._found['migrations'] = db.migrate(self._config)
+
+    if !self._found.migrations.is_empty() {
+      self._report(
+        'Ran ${words.counted(self._found.migrations.length(), "newer migration")}.',
+      )
+    }
+
+    self._report('Copying the repositories and stored files...')
+  }
+
+  _data_sink(name, header) {
+    if !folders.is_allowed(name) {
+      raise BackupError(
+        "The backup has data/${name}, which a backup of Gitango doesn't have.",
+      )
+    }
+
+    var path = self._config.get('data')
+    var mode = header.perm & 0c777
+
+    for part in name.split('/') {
+      path = os.join_paths(path, part)
+    }
+
+    if header.typeflag == 5 {
+      if !os.dir_exists(path) {
+        os.create_dir(path, 0c700, true)
+      }
+
+      # What's in the folder comes after it.
+      os.chmod(path, mode | 0c700)
+
+      # The folder of a repository itself.
+      if name.split('/').length() == 3 and name.ends_with('.git') {
+        self._found['repositories'] = self._found.repositories + 1
+
+        if self._found.repositories % _REPORT_EVERY == 0 {
+          self._report(
+            '${words.counted(self._found.repositories, "repository", "repositories")} restored so far.',
+          )
+        }
+      }
+
+      return _Skipped()
+    }
+
+    if header.typeflag != 0 {
+      raise BackupError(
+        'The backup has data/${name}, which is neither a file nor a folder.',
+      )
+    }
+
+    return _Written(path, mode, nil)
+  }
+
+  _file_sink(key) {
+    catch {
+      keys.checked(key)
+    } as _invalid {
+      raise BackupError(
+        "The backup has files/${key}, which isn't a name of a stored file.",
+      )
+    }
+
+    if self._stored == nil {
+      raise BackupError(
+        "The backup has files/${key}, and it says it doesn't have stored files.",
+      )
+    }
+
+    var stored = self._stored
+    var path = stored.scratch_path()
+
+    self._found['files'] = self._found.files + 1
+
+    return _Written(path, 0c600, @() => stored.adopt(key, path))
+  }
+
+  _check_end(counts) {
+    for name in ['tables', 'rows', 'repositories', 'files'] {
+      var expected = counts.get(name, 0)
+
+      if self._found[name] != expected {
+        raise BackupError(
+          'The backup says it has ${expected} ${name}, and ${self._found[name]} were restored.',
+        )
+      }
+    }
+
+    self._is_done = true
+  }
+}
+
+# Collects a small entry, such as `backup.json`.
+class _Collected {
+  var name
+  var _data
+
+  @new() {
+    self._data = bytes(0)
+  }
+
+  write(piece) {
+    if self._data.length() + piece.length() > 1048576 {
+      raise BackupError('${self.name} is too large.')
+    }
+
+    self._data.extend(piece)
+  }
+
+  text() {
+    return self._data.to_string()
+  }
+
+  close() {}
+}
+
+# An entry that has nothing to write, such as a folder.
+class _Skipped {
+  var name
+
+  write(_piece) {}
+
+  close() {}
+}
+
+# Writes an entry into a file.
+class _Written {
+  var name
+  var _file
+  var _path
+  var _done
+
+  @new(path, mode, done) {
+    var folder = os.dir_name(path)
+
+    if !os.dir_exists(folder) {
+      os.create_dir(folder, 0c700, true)
+    }
+
+    self._path = path
+    self._file = file(path, 'wb')
+    self._file.open()
+    os.chmod(path, mode)
+    self._done = done
+  }
+
+  write(piece) {
+    self._file.write(piece)
+  }
+
+  close() {
+    self._file.close()
+
+    if self._done != nil {
+      var done = self._done
+
+      done()
+    }
+  }
+}
+
+# Loads the rows of a table.
+class _Rows {
+  var name
+  var _loader
+  var _decoder
+  var _lines
+  var _is_first = true
+
+  @new(loader) {
+    import compress.gzip { GzipDecoder }
+
+    self._loader = loader
+    self._decoder = GzipDecoder(bytes(0))
+    self._is_first = true
+    self._lines = Lines(@(line) {
+      if self._is_first {
+        self._is_first = false
+        loader.start(line)
+      } else {
+        loader.add(line)
+      }
+    })
+  }
+
+  write(piece) {
+    self._lines.feed(self._decoder.feed(piece, nil))
+  }
+
+  close() {
+    self._lines.finish()
+
+    if self._is_first {
+      raise BackupError('${self.name} has no columns.')
+    }
+
+    self._loader.finish_table()
+  }
+}

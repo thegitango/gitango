@@ -1,0 +1,821 @@
+import base64
+import crypto
+import hash
+import http
+import json
+import os
+import test { * }
+
+import ..app.backup
+import ..app.backup.archive
+import ..app.backup.archive { Writer }
+import ..app.backup.folders
+import ..app.backup.tables
+import ..app.backup.tables { Loader }
+import ..app.config
+import ..app.db
+import ..app.domain.access_tokens
+import ..app.domain.issues
+import ..app.domain.organizations
+import ..app.domain.repositories
+import ..app.domain.ssh_keys
+import ..app.domain.totp
+import ..app.domain.two_factor
+import ..app.domain.uploads
+import ..app.domain.webhooks
+import ..app.domain.wiki_pages
+import ..app.errors { BackupError }
+import ..app.models { Account, Issue, Repository, Webhook }
+import ..app.paths
+import ..app.search.everything
+import ..app.secrets
+import ..app.storage
+import ..app.ssh.host_keys
+import ._support.browser { Browser }
+import ._support.databases { TestDatabase, label, servers }
+import ._support.git { Client }
+import ._support.gitango { Gitango, free_port }
+import ._support.people { PASSWORD, make, visitor }
+import ._support.waiting { within }
+
+var _LFS = 'application/vnd.git-lfs+json'
+
+# Runs a command of Gitango and returns its exit code and output.
+def gitango(words) {
+  var process = os.spawn(os.exe_path, ['run', paths.root()] + words, {
+    stdin: 'null',
+    stdout: 'pipe',
+    stderr: 'pipe',
+  })
+  var code = process.wait()
+
+  return {
+    code,
+    said: process.read_stdout().to_string(),
+    complained: process.read_stderr().to_string(),
+  }
+}
+
+# The settings of a database for a command.
+def options_for(database) {
+  var words = []
+
+  for name, value in database.settings() {
+    words.append('-s')
+    words.append('${name}=${value}')
+  }
+
+  return words
+}
+
+# The names in a backup.
+def names_in(path) {
+  var names = []
+
+  archive.read(path, {
+    on_entry: @(header) => names.append(header.filename),
+    on_data: @(_piece) => nil,
+    on_end: @(_header) => nil,
+  })
+
+  return names
+}
+
+# A server, with what people keep in it, that's backed up on one database and
+# restored on another.
+for each in servers() {
+  var server = each
+  var moves = server == nil
+      ? [
+          [nil, nil],
+        ]
+      : [
+          [server, nil],
+          [nil, server],
+        ]
+
+  for move in moves {
+    var from = move[0]
+    var to = move[1]
+
+    describe('A backup from ${label(from)} restored on ${label(to)}', @{
+
+      var source = nil
+      var target = nil
+      var running = nil
+      var restored = nil
+      var conn = nil
+      var client = nil
+      var secret = nil
+      var token = nil
+      var host_keys_before = nil
+      var made = nil
+      var copied = nil
+      var said = nil
+      var restored_said = nil
+
+      # The website and Git of one server.
+      def web(gitango) {
+        return http.HttpClient(gitango.url, { follow_redirects: false })
+      }
+
+      def basic() {
+        return {
+          authorization: 'Basic ${base64.encode("x:${token}".to_bytes())}',
+        }
+      }
+
+      def lfs_batch(gitango, operation, content) {
+        var headers = basic()
+
+        headers['content-type'] = _LFS
+
+        var answer = web(gitango)
+            .request('POST', '/acme/tools.git/info/lfs/objects/batch', {
+              headers,
+              body: json.encode({
+                operation,
+                transfers: ['basic'],
+                objects: [
+                  { oid: hash.sha256(content), size: content.length() },
+                ],
+              }),
+            })
+
+        return json.decode(answer.as_text()).objects[0]
+      }
+
+      def follow(gitango, method, action, body) {
+        var options = { headers: action.header }
+
+        if body != nil {
+          options['body'] = body
+        }
+
+        return web(
+          gitango,
+        ).request(method, action.href.replace(gitango.url, '', false), options)
+      }
+
+      def address(gitango, path) {
+        return '${gitango.url.replace("://", "://x:${token}@")}/${path}'
+      }
+
+      before_all(@{
+        source = TestDatabase(from)
+        client = Client()
+
+        var ssh_port = free_port()
+
+        running = Gitango(source.settings({ 'ssh.port': '${ssh_port}' }))
+
+        var values = source.settings({ url: running.url })
+
+        values['ssh.port'] = '${ssh_port}'
+
+        var settings = config.load({ values })
+
+        conn = db.open(settings)
+
+        var context = visitor(conn, settings)
+        var ada = make(context, 'ada')
+        var ben = make(context, 'ben')
+        var as_ada = context.acting(ada)
+
+        secret = totp.new_secret()
+        two_factor.turn_on(
+          context,
+          ada,
+          secret,
+          totp.code_at(secret, totp.step_at(time()) - 1),
+        )
+
+        var acme = organizations.create(as_ada, ada, { name: 'acme' })
+        var tools = repositories.create(as_ada, {
+          owner: acme,
+          name: 'tools',
+          visibility: 'private',
+          readme: true,
+        })
+
+        token = access_tokens.make(as_ada, ada, {
+          name: 'backup test',
+          scopes: ['repo:write'],
+          days: 30,
+        }).token
+        ssh_keys.add(as_ada, ada, {
+          title: 'laptop',
+          content: client.use_key(),
+        })
+
+        # A commit pushed over HTTP, with a message to search for.
+        client.must([
+          'clone',
+          '--quiet',
+          address(running, 'acme/tools.git'),
+          'tools',
+        ])
+        client.save('tools/build.sh', 'make all\n')
+        client.must(['add', '.'], 'tools')
+        client.must(['commit', '--quiet', '-m', 'Build with make'], 'tools')
+        client.must(['push', '--quiet', 'origin', 'main'], 'tools')
+
+        wiki_pages.save(as_ada, tools, {
+          title: 'Home',
+          content: 'How we build the tools.',
+          message: 'Start the wiki',
+        })
+
+        var lfs_content = crypto.random_bytes(30000)
+        var actions = lfs_batch(running, 'upload', lfs_content).actions
+
+        follow(running, 'PUT', actions.upload, lfs_content)
+        follow(
+          running,
+          'POST',
+          actions.verify,
+          json.encode({
+            oid: hash.sha256(lfs_content),
+            size: lfs_content.length(),
+          }),
+        )
+
+        var notes = client.save('notes.txt', 'The build fails on Fridays.\n')
+        var upload = uploads.add(as_ada, tools, {
+          name: 'notes.txt',
+          type: 'text/plain',
+          size: os.stat(notes).size,
+          path: notes,
+        })
+        var issue = issues.create(as_ada, tools, {
+          title: 'The nightly build breaks',
+          body: 'See ${upload.markdown(settings)}',
+        })
+
+        webhooks.create(as_ada, tools, {
+          url: 'https://hooks.example.com/gitango',
+          secret: 'only the receiver knows',
+          events: ['push'],
+          is_active: false,
+        })
+
+        # A fork refers to a row of its own table.
+        var fork = repositories.fork(as_ada, tools, {})
+
+        within(
+          @() => conn.model(Repository).find(fork.id).state == 'ready'
+              ? true
+              : nil,
+        )
+
+        # The search finds the issue and the commit once the jobs ran.
+        within(@{
+          return everything.find(as_ada, 'issues', 'nightly', 1, 30).total ==
+                      1 and
+                  everything.find(as_ada, 'commits', 'make', 1, 30).total >= 1
+              ? true
+              : nil
+        })
+
+        made = {
+          ada: ada.id,
+          repository: tools.id,
+          fork: fork.id,
+          issue: conn.model(Issue).find(issue.id),
+          lfs: lfs_content,
+          upload: upload.path(),
+        }
+        host_keys_before = host_keys.public(settings).map(@(key) => key.key)
+
+        # The backup is made while Gitango runs.
+        copied = os.join_paths(source.folder(), 'gitango.tar')
+        said = gitango(
+          ['admin', 'backup', '--file', copied] + options_for(source),
+        )
+        conn.close()
+        conn = nil
+        running.stop()
+        running = nil
+
+        target = TestDatabase(to)
+        restored_said = gitango(
+          ['admin', 'restore', copied] + options_for(target),
+        )
+
+        var target_port = free_port()
+
+        restored = Gitango(target.settings({ 'ssh.port': '${target_port}' }))
+
+        var target_values = target.settings({ url: restored.url })
+
+        target_values['ssh.port'] = '${target_port}'
+        settings = config.load({ values: target_values })
+        conn = db.open(settings)
+        made['settings'] = settings
+        made['ssh_port'] = target_port
+      })
+
+      after_all(@{
+        if conn != nil {
+          conn.close()
+        }
+
+        for gitango in [running, restored] {
+          if gitango != nil {
+            gitango.stop()
+          }
+        }
+
+        for database in [source, target] {
+          if database != nil {
+            database.remove()
+          }
+        }
+
+        if client != nil {
+          client.remove()
+        }
+      })
+
+      it('is written and restored by the commands', @{
+        expect(said.complained).to_be('')
+        expect(said.code).to_be(0)
+        expect(said.said).to_contain('Backup written to ${copied}')
+        expect(file('${copied}.part').exists()).to_be_false()
+        expect(os.stat(copied).mode & 0c777).to_be(0c600)
+        expect(restored_said.complained).to_be('')
+        expect(restored_said.code).to_be(0)
+        expect(restored_said.said)
+            .to_contain('3 repositories and 2 stored files.')
+      })
+
+      it('signs in with the password and the authenticator app', @{
+        var browser = Browser(restored.url)
+
+        browser.open('/sign-in')
+        browser.send('/sign-in', { login: 'ada', password: PASSWORD })
+        expect(browser.path).to_be('/sign-in/two-factor')
+        browser.send('/sign-in/two-factor', {
+          code: totp.code_at(secret, totp.step_at(time()) + 1),
+        })
+        expect(browser.path).to_be('/')
+
+        # The attachment of the issue.
+        expect(browser.open(made.upload)).to_be(200)
+        expect(browser.answer.as_text()).to_be('The build fails on Fridays.\n')
+        browser.close()
+      })
+
+      it('clones the repository and its wiki over HTTP', @{
+        client.must([
+          'clone',
+          '--quiet',
+          address(restored, 'acme/tools.git'),
+          'over-http',
+        ])
+        expect(client.read('over-http/build.sh')).to_be('make all\n')
+        expect(client.must(['log', '-1', '--format=%s'], 'over-http').trim())
+            .to_be('Build with make')
+
+        client.must([
+          'clone',
+          '--quiet',
+          address(restored, 'acme/tools.wiki.git'),
+          'wiki',
+        ])
+        expect(client.read('wiki/Home.md')).to_be('How we build the tools.\n')
+        client.must([
+          'clone',
+          '--quiet',
+          address(restored, 'ada/tools.git'),
+          'fork',
+        ])
+        expect(client.read('fork/README.md')).to_be('# tools\n')
+      })
+
+      it('clones over SSH with the same host key', @{
+        expect(host_keys_before.length()).to_be(3)
+        client.trust(
+          host_keys_before.map(@(key) => '[localhost]:${made.ssh_port} ${key}'),
+        )
+        client.must([
+          'clone',
+          '--quiet',
+          'ssh://git@localhost:${made.ssh_port}/acme/tools.git',
+          'over-ssh',
+        ])
+        expect(client.read('over-ssh/build.sh')).to_be('make all\n')
+      })
+
+      it('serves the Git LFS files', @{
+        var download = lfs_batch(
+          restored,
+          'download',
+          made.lfs,
+        ).actions.download
+        var got = follow(restored, 'GET', download)
+
+        expect(got.status).to_be(200)
+        expect(got.body).to_be(made.lfs)
+      })
+
+      it('keeps the rows, the secrets and the search', @{
+        var context = visitor(conn, made.settings)
+        var as_ada = context.acting(conn.model(Account).find(made.ada))
+        var issue = conn.model(Issue).find(made.issue.id)
+
+        expect(issue.title).to_be('The nightly build breaks')
+        expect(issue.author_id).to_be(made.ada)
+        expect(issue.created_at).to_be(made.issue.created_at)
+
+        var hook = conn.model(Webhook).find_by({
+          repository_id: made.repository,
+        })
+
+        expect(context.secrets().open(hook.secret))
+            .to_be('only the receiver knows')
+        expect(everything.find(as_ada, 'issues', 'nightly', 1, 30).total)
+            .to_be(1)
+        expect(everything.find(as_ada, 'commits', 'make', 1, 30).total)
+            .to_be_greater_than(0)
+      })
+
+      it('gives new rows new IDs', @{
+        var as_ada = visitor(
+          conn,
+          made.settings,
+        ).acting(conn.model(Account).find(made.ada))
+        var tools = repositories.by_id(as_ada, made.repository)
+        var later = repositories.create(as_ada, { name: 'later' })
+        var issue = issues.create(as_ada, tools, { title: 'After the move' })
+
+        expect(later.id).to_be_greater_than(made.fork)
+        expect(issue.id).to_be_greater_than(made.issue.id)
+        expect(issue.number).to_be(2)
+      })
+    })
+
+    describe('Values from ${label(from)} on ${label(to)}', @{
+      var source = nil
+      var target = nil
+
+      before_all(@{
+        source = TestDatabase(from)
+        target = TestDatabase(to)
+      })
+
+      after_all(@{
+        for database in [source, target] {
+          if database != nil {
+            database.remove()
+          }
+        }
+      })
+
+      it('keep their kind and their keys', @{
+        var blob = crypto.random_bytes(300)
+        var from_conn = db.open(source.config())
+        var to_conn = db.open(target.config())
+
+        for conn in [from_conn, to_conn] {
+          conn.schema.create_table('backup_kinds', @(table) {
+            table.id()
+            table.boolean('flag')
+            table.json('data').nullable()
+            table.binary('blob').nullable()
+            table.big_integer('big')
+            table.text('note').nullable()
+            table.references('parent_id', 'backup_kinds').nullable()
+          })
+        }
+
+        from_conn.insert('backup_kinds', {
+          flag: true,
+          data: json.encode({
+            list: [1, 'two'],
+            none: nil,
+          }),
+          blob,
+          big: 9007199254740991,
+          note: 'Café ✓\nwith "quotes"',
+        })
+        from_conn.insert('backup_kinds', { flag: false, big: -5, parent_id: 1 })
+        from_conn.insert('backup_kinds', {
+          flag: true,
+          data: '[]',
+          blob: bytes(0),
+          big: 0,
+          note: '',
+          parent_id: 2,
+        })
+
+        var entry = tables
+            .listed(from_conn)
+            .filter(@(table) => table.name == 'backup_kinds')[0]
+        var lines = []
+
+        expect(
+          tables.dump(from_conn, entry, @(line) => lines.append(line.trim())),
+        ).to_be(3)
+
+        var loader = Loader(
+          to_conn,
+          os.join_paths(target.folder(), 'later.jsonl'),
+        )
+
+        loader.start(lines[0])
+
+        for line in lines[1,] {
+          loader.add(line)
+        }
+
+        loader.finish_table()
+
+        # The keys to rows of the same table are set afterwards.
+        expect(loader.finish()).to_be(2)
+
+        var rows = to_conn.find('backup_kinds', nil, {
+          order: ['id'],
+        }).rows
+
+        expect(rows.map(@(row) => row.flag == true or row.flag == 1))
+            .to_be([true, false, true])
+        expect(
+          rows.map(
+            @(row) => is_string(row.data) ? json.decode(row.data) : row.data,
+          ),
+        )
+            .to_be([
+              {
+                list: [1, 'two'],
+                none: nil,
+              },
+              nil,
+              [],
+            ])
+        expect(rows[0].blob).to_be(blob)
+        expect(rows[1].blob).to_be_nil()
+        expect(rows[2].blob.length()).to_be(0)
+        expect(rows.map(@(row) => row.big)).to_be([9007199254740991, -5, 0])
+        expect(rows.map(@(row) => row.note))
+            .to_be(['Café ✓\nwith "quotes"', nil, ''])
+        expect(rows.map(@(row) => row.parent_id)).to_be([nil, 1, 2])
+
+        to_conn.insert('backup_kinds', { flag: false, big: 1 })
+        expect(to_conn.find_one('backup_kinds', { big: 1 }).id).to_be(4)
+        from_conn.close()
+        to_conn.close()
+      })
+    })
+  }
+}
+
+for each in servers() {
+  var server = each
+
+  describe('Restoring on ${label(server)}', @{
+    var source = nil
+    var settings = nil
+    var copied = nil
+    var target = nil
+
+    def quiet(_line) {}
+
+    def restore_into(path) {
+      return backup.restore(target.config(), path, quiet)
+    }
+
+    # The message of the error that a function raises.
+    def refusal(body) {
+      catch {
+        body()
+      } as problem {
+        expect(problem).to_be_instance_of(BackupError)
+
+        return problem.message
+      }
+
+      raise Error('nothing was refused')
+    }
+
+    # Writes a backup with a description and other entries.
+    def written(name, about, entries) {
+      var path = os.join_paths(source.folder(), name)
+      var writer = Writer(path)
+      var conn = db.open(settings)
+      var values = {
+        format: backup.FORMAT,
+        version: '1.0.0',
+        created_at: 0,
+        database: 'sqlite',
+        migrations: db.applied(conn),
+        files: true,
+      }
+
+      conn.close()
+      values.extend(about)
+      writer.add_bytes('backup.json', json.encode(values).to_bytes(), 0c600)
+
+      for entry, content in entries {
+        writer.add_bytes(entry, content.to_bytes(), 0c600)
+      }
+
+      writer.close()
+
+      return path
+    }
+
+    # Puts a file into the storage of a database's configuration.
+    def store_in(database, key, text) {
+      var stored = storage.open(database.config())
+      var scratch = stored.scratch_path()
+
+      file(scratch, 'wb').write(text)
+      stored.adopt(key, scratch)
+    }
+
+    def tables_of(database) {
+      var conn = db.open(database.config())
+      var names = conn.schema.tables(nil)
+
+      conn.close()
+
+      return names
+    }
+
+    before_all(@{
+      source = TestDatabase(nil)
+      settings = source.config()
+      db.migrate(settings)
+
+      var conn = db.open(settings)
+
+      make(visitor(conn, settings), 'ada')
+      conn.close()
+
+      store_in(source, 'uploads/1/kept', 'Kept in the storage.\n')
+      copied = os.join_paths(source.folder(), 'gitango.tar')
+      backup.create(settings, copied, true, quiet)
+    })
+
+    after_all(@{
+      if source != nil {
+        source.remove()
+      }
+    })
+
+    before_each(@{
+      target = TestDatabase(server)
+    })
+
+    after_each(@{
+      target.remove()
+    })
+
+    it('restores into an empty database and data folder', @{
+      var found = restore_into(copied)
+
+      expect(found.with_files).to_be_true()
+      expect(found.files).to_be(1)
+
+      var conn = db.open(target.config())
+
+      expect(conn.count('accounts', { name: 'ada' })).to_be(1)
+      conn.close()
+
+      var reader = storage.open(target.config()).open('uploads/1/kept')
+
+      expect(reader.read(nil).to_string()).to_be('Kept in the storage.\n')
+      reader.close()
+    })
+
+    it('refuses a database with tables', @{
+      target.open().close()
+      expect(refusal(@() => restore_into(copied)))
+          .to_contain('Restore into an empty database.')
+    })
+
+    it('refuses a data folder with a key', @{
+      secrets.open(target.config())
+      expect(refusal(@() => restore_into(copied)))
+          .to_contain('has a secret.key already')
+      expect(tables_of(target)).to_be([])
+    })
+
+    it('refuses stored files that are there already', @{
+      store_in(target, 'uploads/1/other', 'Another file.\n')
+      expect(refusal(@() => restore_into(copied)))
+          .to_contain('has stored files already')
+      expect(tables_of(target)).to_be([])
+    })
+
+    it('refuses a file that is not a backup', @{
+      var path = os.join_paths(source.folder(), 'notes.tar')
+
+      file(path, 'wb').write('Not a backup at all.\n' * 100)
+      expect(refusal(@() => restore_into(path)))
+          .to_contain("isn't a backup of Gitango")
+    })
+
+    it('refuses a backup that ends early', @{
+      var whole = file(copied, 'rb')
+
+      whole.open()
+
+      var start = whole.read((os.stat(copied).size / 2).floor())
+
+      whole.close()
+
+      var path = os.join_paths(source.folder(), 'cut.tar')
+
+      file(path, 'wb').write(start)
+      expect(refusal(@() => restore_into(path)))
+          .to_contain('ends before the backup is complete')
+    })
+
+    it('refuses a backup from a newer Gitango', @{
+      var conn = db.open(settings)
+      var path = written('newer.tar', {
+        version: '99.0.0',
+        migrations: db.known(conn) + ['9999_from_the_future'],
+      }, {})
+
+      conn.close()
+      expect(refusal(@() => restore_into(path)))
+          .to_contain('Upgrade Gitango first')
+      expect(tables_of(target)).to_be([])
+    })
+
+    it('refuses names outside the data folder', @{
+      var path = written(
+        'outside.tar',
+        { migrations: [] },
+        { 'data/../outside.txt': 'Hello' },
+      )
+
+      expect(refusal(@() => restore_into(path))).to_contain(
+        "data/../outside.txt, which a backup of Gitango doesn't have",
+      )
+      expect(file(os.join_paths(source.folder(), 'outside.txt')).exists())
+          .to_be_false()
+    })
+
+    it('refuses to write over a file', @{
+      expect(refusal(@() => backup.create(settings, copied, true, quiet)))
+          .to_contain('exists already')
+    })
+
+    it('leaves out the stored files when asked', @{
+      var path = os.join_paths(source.folder(), 'without-files.tar')
+
+      expect(backup.create(settings, path, false, quiet).files).to_be(0)
+      expect(names_in(path).filter(@(name) => name.starts_with('files/')))
+          .to_be([])
+
+      # The files can be copied there before.
+      store_in(target, 'uploads/1/kept', 'Kept in the storage.\n')
+
+      var found = restore_into(path)
+
+      expect(found.with_files).to_be_false()
+      expect(found.files).to_be(0)
+    })
+  })
+}
+
+describe('A name in a backup', @{
+  it_each(
+    [
+      ['secret.key'],
+      ['ssh/host_ed25519'],
+      ['certificates/sites/example.com/cert.pem'],
+      ['repositories/07/107.git'],
+      ['repositories/07/107.wiki.git/refs/heads/main'],
+      ['snippets/03/3.git/HEAD'],
+    ],
+    'allows $0',
+    @(name) {
+      expect(folders.is_allowed(name)).to_be_true()
+    },
+  )
+
+  it_each(
+    [
+      [''],
+      ['../secret.key'],
+      ['ssh/../../outside'],
+      ['certificates/challenges/token'],
+      ['repositories/07/107'],
+      ['repositories/07/107.git/../../../outside'],
+      ['repositories/web/tools.git'],
+      ['storage/uploads/1/kept'],
+      ['gitango.db'],
+      ['repositories\\07\\107.git'],
+      ['C:/outside'],
+    ],
+    'refuses $0',
+    @(name) {
+      expect(folders.is_allowed(name)).to_be_false()
+    },
+  )
+})
