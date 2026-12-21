@@ -134,6 +134,13 @@ ruleset. Repositories can add stricter rules, but they can't turn these off. See
 They can also [require workflows](rules.md#required-workflows), which then run for every pull
 request.
 
+## Security overview
+
+**Security** in the sidebar of the organization shows the open alerts of all repositories and the
+security tools that each one uses. Members see the repositories that they can write to. Owners
+choose the security settings of all repositories in **Settings > Security**. See
+[Security overview](security-overview.md).
+
 ## Webhooks
 
 In **Settings > Webhooks** of the organization, owners can send the events of all

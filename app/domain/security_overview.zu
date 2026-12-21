@@ -1,0 +1,280 @@
+/**
+ * @module app.domain.security_overview
+ *
+ * The alerts of all repositories of an organization together. Owners see every repository. Other
+ * members see the ones they can write to, as on the pages of each repository, which also means
+ * that they only see the secrets that they pushed themselves where they aren't administrators.
+ */
+
+import ..models { CodeAlert, CodeSource, DependencyAlert, Repository }
+import .access
+import .secret_alerts
+import .security_settings
+
+/**
+ * The repositories of an organization whose alerts the current user can see.
+ *
+ * @param Context context
+ * @param Account organization
+ * @returns dict: the `organization`, its `repositories` that the user can see the alerts of,
+ *    sorted by name, the `levels` of the user by the ID of each, and the IDs of the ones where
+ *    they're an administrator, `admin`, and of the ones where they can only write, `write`
+ * @throws NotFound if the user isn't a member
+ */
+def reach_of(context, organization) {
+  access.check_member(context, organization)
+
+  var all = context.db
+      .model(Repository)
+      .where({ owner_id: organization.id, deleted_at: nil })
+      .order('lower_name')
+      .all()
+  var levels = access.levels_of(context, all)
+  var found = {
+    organization,
+    repositories: [],
+    levels: {},
+    admin: [],
+    write: [],
+  }
+
+  for i, repository in all {
+    var level = levels[i]
+
+    if access.includes(level, 'admin') {
+      found.admin.append(repository.id)
+    } else if access.includes(level, 'write') {
+      found.write.append(repository.id)
+    } else {
+      continue
+    }
+
+    repository.owner = organization
+    found.repositories.append(repository)
+    found.levels[repository.id] = level
+  }
+
+  return found
+}
+
+/**
+ * The same for a single repository, for its own overview. It's empty for people who can't write to
+ * it.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns dict: as from `reach_of()`, without the `organization`
+ */
+def reach_in(context, repository) {
+  var level = context.actor == nil ? nil : access.level_of(context, repository)
+  var found = {
+    organization: nil,
+    repositories: [],
+    levels: {},
+    admin: [],
+    write: [],
+  }
+
+  if access.includes(level, 'write') {
+    found.repositories.append(repository)
+    found.levels[repository.id] = level
+    found[access.includes(level, 'admin') ? 'admin' : 'write'].append(
+      repository.id,
+    )
+  }
+
+  return found
+}
+
+# A count for each level of severity, from 0 to 4.
+def _levels() {
+  return [0, 0, 0, 0, 0]
+}
+
+/**
+ * The open alerts and the settings of each repository that the current user can see, with the
+ * totals.
+ *
+ * @param Context context
+ * @param dict reach: from `reach_of()`
+ * @returns dict: `rows`, one for each repository, and `totals`. A row has the `repository`, the
+ *    user's `level`, the number of open alerts about `secrets`, the ones about `packages` and
+ *    `code` as a list with the number for each level of severity from 0 to 4, as in
+ *    `advisories.level_of()` and `code_alerts.LEVELS`, the private `reports` that wait for
+ *    administrators, `settings` from `security_settings.of()`, `is_scanned`, whether a code
+ *    scanner sent results, and `total`, all open alerts. `totals` has the sums of `secrets`,
+ *    `packages`, `code` and `reports`, the number of `affected` repositories with open alerts, and
+ *    how many repositories have each of `finds_secrets`, `stops_secrets`, `finds_packages`,
+ *    `takes_reports` and `is_scanned`.
+ */
+def summary_of(context, reach) {
+  var rows = {}
+  var totals = {
+    secrets: 0,
+    packages: _levels(),
+    code: _levels(),
+    reports: 0,
+    affected: 0,
+    finds_secrets: 0,
+    stops_secrets: 0,
+    finds_packages: 0,
+    takes_reports: 0,
+    is_scanned: 0,
+  }
+
+  if reach.repositories.is_empty() {
+    return { rows: [], totals }
+  }
+
+  var settings = security_settings.of_each(context, reach.repositories)
+
+  for i, repository in reach.repositories {
+    rows[repository.id] = {
+      repository,
+      level: reach.levels[repository.id],
+      secrets: 0,
+      packages: _levels(),
+      code: _levels(),
+      reports: 0,
+      settings: settings[i],
+      is_scanned: false,
+      total: 0,
+    }
+  }
+
+  var ids = reach.admin + reach.write
+
+  for id in secret_alerts
+      .visible_among(context, reach)
+      .where({ state: 'open' })
+      .pluck('repository_id') {
+    var row = rows[id]
+
+    row.secrets = row.secrets + 1
+  }
+
+  for kind, table in { packages: 'dependency_alerts', code: 'code_alerts' } {
+    var filter = { repository_id: ids, state: 'open' }
+
+    if kind == 'code' {
+      filter['is_in_default'] = true
+    }
+
+    for found in context.db.find(table, filter, {
+      columns: ['repository_id', 'level'],
+    }) {
+      var counts = rows[found.repository_id][kind]
+      var level = found.level == nil ? 0 : found.level
+
+      counts[level] = counts[level] + 1
+    }
+  }
+
+  if !reach.admin.is_empty() {
+    for found in context.db.find(
+      'repo_advisories',
+      { repository_id: reach.admin, state: 'triage' },
+      {
+        columns: ['repository_id'],
+      },
+    ) {
+      var row = rows[found.repository_id]
+
+      row.reports = row.reports + 1
+    }
+  }
+
+  for id in context.db
+      .model(CodeSource)
+      .where({ repository_id: ids })
+      .where_not({ scan_id: nil })
+      .pluck('repository_id')
+      .unique() {
+    rows[id].is_scanned = true
+  }
+
+  var shown = reach.repositories.map(@(repository) => rows[repository.id])
+
+  for row in shown {
+    var sum = @(counts) => counts.reduce(@(all, count) => all + count, 0)
+
+    row.total = row.secrets + sum(row.packages) + sum(row.code)
+    totals.secrets = totals.secrets + row.secrets
+    totals.reports = totals.reports + row.reports
+
+    for level in 0..5 {
+      totals.packages[level] = totals.packages[level] + row.packages[level]
+      totals.code[level] = totals.code[level] + row.code[level]
+    }
+
+    if row.total > 0 {
+      totals.affected = totals.affected + 1
+    }
+
+    for name in [
+      'finds_secrets',
+      'stops_secrets',
+      'finds_packages',
+      'takes_reports',
+    ] {
+      if row.settings[name] {
+        totals[name] = totals[name] + 1
+      }
+    }
+
+    if row.is_scanned {
+      totals.is_scanned = totals.is_scanned + 1
+    }
+  }
+
+  return { rows: shown, totals }
+}
+
+/**
+ * The repositories with alerts of a kind, for a filter.
+ *
+ * @param Context context
+ * @param dict reach: from `reach_of()`
+ * @param string kind: `secrets`, `packages` or `code`
+ * @returns list: of `Repository`, sorted by name
+ */
+def having(context, reach, kind: string) {
+  var ids = reach.admin + reach.write
+
+  if ids.is_empty() {
+    return []
+  }
+
+  var found = kind == 'secrets'
+      ? secret_alerts.visible_among(context, reach)
+      : kind == 'packages'
+      ? context.db.model(DependencyAlert).where({ repository_id: ids })
+      : context.db.model(CodeAlert).where({
+          repository_id: ids,
+          is_in_default: true,
+        })
+  var used = {}
+
+  for id in found.pluck('repository_id') {
+    used[id] = true
+  }
+
+  return reach.repositories.filter(
+    @(repository) => used.contains(repository.id),
+  )
+}
+
+/**
+ * Finds a repository among the ones that the current user can see the alerts of.
+ *
+ * @param dict reach: from `reach_of()`
+ * @param string name
+ * @returns ?Repository
+ */
+def repository_named(reach, name: string) {
+  var lower = name.lower()
+
+  return reach.repositories.find(
+    @(repository) => repository.lower_name == lower,
+  )
+}

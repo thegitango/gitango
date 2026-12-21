@@ -103,6 +103,12 @@ the same API and the webhook `repository_advisory`. Some things are different:
 * Published advisories warn the repositories on this server, and only if their own repository
   isn't private. They don't go to GitHub's advisory database.
 
+The [security overview](security-overview.md) of an organization and its lists of alerts are open
+to all members, for the repositories that they can write to. There is no separate role of
+security manager. The API for the alerts of an organization is the same as on GitHub, and
+`security_and_analysis` of a repository has `secret_scanning` and `secret_scanning_push_protection`.
+Other tools in it, such as `advanced_security`, are ignored.
+
 ## Pages
 
 [Pages](pages.md) works like on GitHub, if your administrator has turned it on. Create the

@@ -118,5 +118,6 @@ If you turn it off, the alerts stay in the list, but Gitango doesn't update them
 ## Use the API
 
 List and dismiss alerts, export the packages and compare the ones of two commits with the
-[API](api.md). [Webhooks](webhooks.md#events) can tell another program about new alerts with the
-event `dependabot_alert`.
+[API](api.md). The alerts of all repositories of an organization are in
+[one list](security-overview.md#use-the-api). [Webhooks](webhooks.md#events) can tell another
+program about new alerts with the event `dependabot_alert`.

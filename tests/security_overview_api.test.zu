@@ -1,0 +1,400 @@
+import json
+import test { * }
+
+import ..app.dependencies.osv
+import ..app.domain.access_tokens
+import ..app.domain.advisories
+import ..app.domain.code_scans
+import ..app.domain.collaborators
+import ..app.domain.dependency_alerts
+import ..app.domain.members
+import ..app.domain.organizations
+import ..app.domain.repositories
+import ..app.domain.security_settings
+import ..app.domain.webhooks
+import ..app.payloads.chat
+import ._support.actions { Workbench }
+import ._support.advisories { advisory }
+import ._support.api { Api }
+import ._support.databases { empty, label, servers }
+import ._support.scans { packed, result, scan_file }
+import ._support.secrets { github_token }
+
+var _ORG = '/orgs/northlight'
+
+for each in servers() {
+  var server = each
+
+  describe('The API of the security overview on ${label(server)}', @{
+    var api = nil
+    var bench = nil
+    var by = nil
+    var org = nil
+    var places = nil
+
+    before_all(@{
+      bench = Workbench(server, true)
+      bench.serve({ 'api.limit': '0', 'api.anonymous_limit': '0' })
+    })
+
+    after_all(@{
+      api.close()
+      bench.close()
+    })
+
+    before_each(@{
+      empty(bench.conn, ['security_settings', 'advisories', 'advisory_sources'])
+      bench.reset()
+      by = bench.by
+      org = organizations.create(by.ada, by.ada.actor, { name: 'northlight' })
+      places = {}
+
+      for name, visibility in {
+        web: 'private',
+        api: 'internal',
+        docs: 'public',
+      } {
+        places[name] = repositories.create(by.ada, {
+          name,
+          owner: org,
+          visibility,
+          readme: true,
+        })
+      }
+
+      members.put(by.ada, org, by.ben.actor, 'member')
+      members.put(by.ada, org, by.cy.actor, 'member')
+      collaborators.put(by.ada, places.web, by.ben.actor, 'write', by.ada.actor)
+      security_settings.change(by.ada, org, { stops_secrets: false })
+      bench.work()
+
+      if api != nil {
+        api.close()
+      }
+
+      api = Api(bench.server)
+
+      for name in ['ada', 'ben', 'cy', 'dee'] {
+        api.tokens[name] = access_tokens.make(by[name], by[name].actor, {
+          name: 'Test',
+          scopes: [name == 'ada' ? 'repo:admin' : 'repo:write'],
+          days: 7,
+        }).token
+      }
+
+      api.tokens['reader'] = access_tokens.make(by.ada, by.ada.actor, {
+        name: 'Reading',
+        scopes: ['repo:read'],
+        days: 7,
+      }).token
+    })
+
+    # Adds an alert of each kind: secrets in web, a package in api and code in docs.
+    def add_alerts() {
+      bench.commit(
+        'ada',
+        'main',
+        { 'one.txt': github_token() },
+        { 'in': places.web },
+      )
+      bench.commit(
+        'ben',
+        'main',
+        { 'two.txt': github_token() },
+        { 'in': places.web },
+      )
+      bench.commit(
+        'ada',
+        'main',
+        {
+          'package-lock.json': json.encode({
+            lockfileVersion: 3,
+            packages: {
+              '': {
+                dependencies: { left: '^1.0.0' },
+              },
+              'node_modules/left': { version: '1.1.0' },
+            },
+          }),
+        },
+        { 'in': places.api },
+      )
+      dependency_alerts.check_later(
+        bench.conn,
+        advisories.save(bench.conn, [
+          osv.read(
+            advisory('GHSA-left', 'npm', 'left', [
+              { introduced: '1.0.0' },
+              { fixed: '1.2.0' },
+            ]),
+          ),
+        ], true),
+      )
+      bench.commit(
+        'ada',
+        'main',
+        { 'src/a.js': 'eval(x)\n' },
+        { 'in': places.docs },
+      )
+      code_scans.receive(by.ada, places.docs, {
+        commit_id: bench.tip('main', places.docs),
+        ref: 'refs/heads/main',
+        content: packed(
+          scan_file({
+            tool: {
+              driver: {
+                name: 'Lint',
+                rules: [
+                  {
+                    id: 'no-eval',
+                    shortDescription: { text: 'Code runs text from outside' },
+                    properties: { 'security-severity': '9.5' },
+                  },
+                ],
+              },
+            },
+            results: [result('src/a.js', 1)],
+          }),
+        ),
+      })
+      bench.work()
+    }
+
+    # The events that a webhook got, with the repository and the tools after the change.
+    def delivered(hook) {
+      var found = []
+
+      for row in bench.conn.find(
+        'webhook_deliveries',
+        { webhook_id: hook.id },
+        {
+          order: ['id'],
+        },
+      ) {
+        if row.event == 'ping' {
+          continue
+        }
+
+        var body = json.decode(row.payload)
+        var now = body.repository.security_and_analysis
+        var before = body.changes.from.security_and_analysis
+
+        found.append([
+          row.event,
+          body.repository.full_name,
+          '${before.secret_scanning.status} ${before.secret_scanning_push_protection.status}',
+          '${now.secret_scanning.status} ${now.secret_scanning_push_protection.status}',
+        ])
+      }
+
+      return found
+    }
+
+    it('list the alerts of all repositories of an organization', @{
+      add_alerts()
+
+      var secrets = api.got('ada', 'GET', '${_ORG}/secret-scanning/alerts')
+
+      expect(secrets.map(@(alert) => alert.repository.full_name))
+          .to_equal(['northlight/web', 'northlight/web'])
+      expect(secrets[0].secret).to_start_with('ghp_')
+      expect(secrets[0].repository.owner.login).to_be('northlight')
+      expect(
+        api
+            .got(
+              'ada',
+              'GET',
+              '${_ORG}/secret-scanning/alerts?hide_secret=true&direction=asc',
+            )[0]
+            .contains('secret'),
+      )
+          .to_be_false()
+      expect(api.got('ben', 'GET', '${_ORG}/secret-scanning/alerts').length())
+          .to_be(1)
+      expect(api.got('cy', 'GET', '${_ORG}/secret-scanning/alerts'))
+          .to_equal([])
+      api.refused(404, 'dee', 'GET', '${_ORG}/secret-scanning/alerts')
+      api.refused(401, nil, 'GET', '${_ORG}/secret-scanning/alerts')
+      api.refused(403, 'reader', 'GET', '${_ORG}/secret-scanning/alerts')
+
+      var packages = api.got('ada', 'GET', '${_ORG}/dependabot/alerts')
+
+      expect(packages.length()).to_be(1)
+      expect(packages[0].repository.full_name).to_be('northlight/api')
+      expect(packages[0].security_advisory.ghsa_id).to_be('GHSA-left')
+      expect(
+        api.got('ada', 'GET', '${_ORG}/dependabot/alerts?severity=critical'),
+      ).to_equal([])
+      expect(
+        api
+            .got(
+              'ada',
+              'GET',
+              '${_ORG}/dependabot/alerts?ecosystem=npm&state=open',
+            )
+            .length(),
+      )
+          .to_be(1)
+      expect(api.got('ben', 'GET', '${_ORG}/dependabot/alerts')).to_equal([])
+
+      var code = api.got('ada', 'GET', '${_ORG}/code-scanning/alerts')
+
+      expect(code.length()).to_be(1)
+      expect(code[0].repository.full_name).to_be('northlight/docs')
+      expect(code[0].rule.security_severity_level).to_be('critical')
+      expect(code[0].most_recent_instance.location.path).to_be('src/a.js')
+      expect(code[0].most_recent_instance.ref).to_be('refs/heads/main')
+      expect(
+        api.got('ada', 'GET', '${_ORG}/code-scanning/alerts?state=dismissed'),
+      ).to_equal([])
+      expect(
+        api
+            .got('ada', 'GET', '${_ORG}/code-scanning/alerts?tool_name=Lint')
+            .length(),
+      )
+          .to_be(1)
+      api.refused(
+        422,
+        'ada',
+        'GET',
+        '${_ORG}/code-scanning/alerts?severity=huge',
+      )
+
+      # The lists of a repository don't repeat it.
+      expect(
+        api
+            .got('ada', 'GET', '/repos/northlight/docs/code-scanning/alerts')[0]
+            .contains('repository'),
+      )
+          .to_be_false()
+    })
+
+    it('show administrators the security tools of a repository', @{
+      var web = api.got('ada', 'GET', '/repos/northlight/web')
+
+      expect(web.security_and_analysis)
+          .to_equal({
+            secret_scanning: { status: 'enabled' },
+            secret_scanning_push_protection: { status: 'disabled' },
+          })
+      expect(
+        api
+            .got('ben', 'GET', '/repos/northlight/web')
+            .contains('security_and_analysis'),
+      )
+          .to_be_false()
+
+      var changed = api.got('ada', 'PATCH', '/repos/northlight/web', {
+        security_and_analysis: {
+          secret_scanning_push_protection: { status: 'enabled' },
+          advanced_security: { status: 'enabled' },
+        },
+      })
+
+      expect(changed.security_and_analysis.secret_scanning_push_protection)
+          .to_equal({ status: 'enabled' })
+      expect(security_settings.own(by.ada, places.web).stops_secrets)
+          .to_be_true()
+      expect(security_settings.own(by.ada, places.web).finds_secrets)
+          .to_be_nil()
+      expect(bench.last_entry()[0]).to_be('security.settings')
+      expect(
+        api.refused(422, 'ada', 'PATCH', '/repos/northlight/web', {
+          description: 'Never saved',
+          security_and_analysis: {
+            secret_scanning: { status: 'on' },
+          },
+        }),
+      ).to_be('security_and_analysis: security_and_analysis.secret_scanning.status must be enabled or disabled.')
+      expect(repositories.by_id(by.ada, places.web.id).description).to_be_nil()
+
+      security_settings.change(by.ada, org, { is_fixed: true })
+      api.refused(409, 'ada', 'PATCH', '/repos/northlight/web', {
+        security_and_analysis: {
+          secret_scanning: { status: 'disabled' },
+        },
+      })
+    })
+
+    it('tell webhooks when security tools are turned on or off', @{
+      var hook = webhooks.create(by.ada, places.web, {
+        url: bench.receiver.url + '/hook',
+        events: ['security_and_analysis'],
+      })
+      var everywhere = webhooks.create(by.ada, org, {
+        url: bench.receiver.url + '/hook',
+        events: ['security_and_analysis'],
+      })
+
+      api.got('ada', 'PATCH', '/repos/northlight/web', {
+        security_and_analysis: {
+          secret_scanning_push_protection: { status: 'enabled' },
+        },
+      })
+      bench.work()
+
+      # Nothing that webhooks know about changes.
+      security_settings.change(by.ada, places.web, { takes_reports: true })
+      security_settings.change(by.ada, org, { finds_packages: false })
+      bench.work()
+
+      security_settings.change(by.ada, org, { finds_secrets: false })
+      bench.work()
+      expect(delivered(hook)).to_equal([
+        [
+          'security_and_analysis',
+          'northlight/web',
+          'enabled disabled',
+          'enabled enabled',
+        ],
+        [
+          'security_and_analysis',
+          'northlight/web',
+          'enabled enabled',
+          'disabled disabled',
+        ],
+      ])
+      # Several events of one change can be sent in any order.
+      expect(delivered(everywhere).map(@(event) => event[1]).sort()).to_equal([
+        'northlight/api',
+        'northlight/docs',
+        'northlight/web',
+        'northlight/web',
+      ])
+
+      var row = bench.conn.find_one(
+        'webhook_deliveries',
+        { webhook_id: hook.id, event: 'security_and_analysis' },
+        {
+          order: ['id'],
+        },
+      )
+      var body = json.decode(row.payload)
+
+      expect(row.action).to_be_nil()
+      expect(body.sender.login).to_be('ada')
+      expect(body.organization.login).to_be('northlight')
+      expect(body.repository.name).to_be('web')
+      expect(chat.message('slack', 'security_and_analysis', body).text)
+          .to_contain('turned on push protection in')
+
+      # The settings of the server reach repositories that don't choose for themselves.
+      var mine = webhooks.create(by.ada, bench.engine, {
+        url: bench.receiver.url + '/hook',
+        events: ['security_and_analysis'],
+      })
+
+      security_settings.change(by.zoe, nil, { stops_secrets: false })
+      bench.work()
+      expect(delivered(mine)).to_equal([
+        [
+          'security_and_analysis',
+          'ada/engine',
+          'enabled enabled',
+          'enabled disabled',
+        ],
+      ])
+      expect(delivered(everywhere).length()).to_be(4)
+    })
+  })
+}

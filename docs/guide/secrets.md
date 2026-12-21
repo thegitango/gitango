@@ -60,8 +60,9 @@ next to the message.
 
 ## Alerts
 
-Go to **Security** in the repository. Each secret has one alert with all the places where it
-was found.
+Go to **Security > Secrets** in the repository. Each secret has one alert with all the places
+where it was found. Owners of an organization see the secrets of all its repositories in the
+[security overview](security-overview.md#all-alerts-of-the-organization).
 
 Administrators of the repository see all alerts. Others with write access see the ones about
 secrets that they added. Both get a [notification](notifications.md) and an email.
@@ -138,10 +139,12 @@ Administrators have the same settings for the server in **Administration > Secur
 
 A repository uses the settings of its organization unless it has its own, and an organization
 the ones of the server. With **Use these settings everywhere**, the levels below can't change
-them.
+them. See [Settings for many repositories](security-overview.md#settings-for-many-repositories).
 
 ## Use the API
 
-List and close alerts, and change the settings and formats, with the [API](api.md).
-[Webhooks](webhooks.md#events) can tell another program about new alerts with the event
-`secret_scanning_alert`. They never contain the secret itself.
+List and close alerts, and change the settings and formats, with the [API](api.md). The alerts
+of all repositories of an organization are in
+[one list](security-overview.md#use-the-api). [Webhooks](webhooks.md#events) can tell another
+program about new alerts with the event `secret_scanning_alert`. They never contain the secret
+itself.

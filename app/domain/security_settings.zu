@@ -7,7 +7,8 @@
 
 import ..db
 import ..errors { Conflict, Invalid }
-import ..models { Account, SecuritySettings }
+import ..jobs.queue
+import ..models { Account, Repository, SecuritySettings, Webhook }
 import .action_settings
 import .audit
 
@@ -47,6 +48,9 @@ var FAILS_AT = {
   low: 'All problems, also low ones',
   never: 'Nothing, the check only shows problems',
 }
+
+# How many repositories are looked at at once.
+var _AT_ONCE = 200
 
 var _USUAL = {
   finds_secrets: true,
@@ -151,6 +155,49 @@ def of(context, place) {
 }
 
 /**
+ * The settings that apply to several repositories, with three queries.
+ *
+ * @param Context context
+ * @param list repositories
+ * @returns list: as from `of()`, one for each repository
+ */
+def of_each(context, repositories: list) {
+  if repositories.is_empty() {
+    return []
+  }
+
+  var server = own(context, nil)
+  var owners = {}
+  var places = {}
+
+  for found in context.db.model(SecuritySettings).where({
+    owner_id: repositories.map(@(repository) => repository.owner_id).unique(),
+  }).all() {
+    owners[found.owner_id] = found
+  }
+
+  for found in context.db.model(SecuritySettings).where({
+    repository_id: repositories.map(@(repository) => repository.id),
+  }).all() {
+    places[found.repository_id] = found
+  }
+
+  return repositories.map(@(repository) {
+    var mine = places.get(repository.id, SecuritySettings())
+
+    return _for_fork(
+      repository,
+      mine,
+      _combined([
+        server,
+        owners.get(repository.owner_id, SecuritySettings()),
+        mine,
+      ]),
+    )
+  })
+}
+
+/**
  * What applies to a place that sets nothing itself.
  *
  * @param Context context
@@ -210,10 +257,12 @@ def change(context, place, given: dict) {
 
   values['updated_at'] = db.now_ms()
 
+  var is_place = place != nil and !instance_of(place, Account)
+  var before = is_place ? of(context, place) : nil
+  var old = is_place ? nil : _values_of(own(context, place))
+
   return db.write(context.db, @(conn) {
     db.put(conn, 'security_settings', key_of(place), values)
-
-    var is_place = place != nil and !instance_of(place, Account)
 
     audit.record(
       context,
@@ -232,6 +281,167 @@ def change(context, place, given: dict) {
       dependency_checks.start_required_in(conn, place)
     }
 
+    if is_place {
+      _announce(context, place, before, of(context, place))
+    } else {
+      queue.enqueue(conn, 'security.announce', {
+        owner: place == nil ? nil : place.id,
+        old,
+        actor: context.actor == nil ? nil : context.actor.id,
+      })
+    }
+
     return own(context, place)
   })
+}
+
+/**
+ * The security tools of a repository as GitHub names them in `security_and_analysis`.
+ *
+ * @param dict settings: from `of()`
+ * @returns dict: `secret_scanning` and `secret_scanning_push_protection`, each with a `status`,
+ *    `enabled` or `disabled`
+ */
+def analysis_of(settings: dict) {
+  var status = @(is_on) => { status: is_on ? 'enabled' : 'disabled' }
+
+  return {
+    secret_scanning: status(settings.finds_secrets),
+    secret_scanning_push_protection: status(settings.stops_secrets),
+  }
+}
+
+def _values_of(level) {
+  var found = {}
+
+  for name in _USUAL.keys() + ['is_fixed'] {
+    found[name] = getprop(level, name)
+  }
+
+  return found
+}
+
+def _level_from(values: dict) {
+  var found = SecuritySettings()
+
+  for name, value in values {
+    setprop(found, name, value)
+  }
+
+  return found
+}
+
+# Tells webhooks when the tools of a repository were turned on or off.
+def _announce(context, repository, before, after) {
+  import .events
+
+  if before.finds_secrets != after.finds_secrets or
+      before.stops_secrets != after.stops_secrets {
+    events.announce(context, 'security_and_analysis', nil, repository, {
+      from: analysis_of(before),
+      to: analysis_of(after),
+    })
+  }
+}
+
+/**
+ * Tells webhooks about the repositories whose tools were turned on or off when the settings of an
+ * organization or of the server changed. This is a job.
+ *
+ * @param Context context
+ * @param dict payload: the ID of the `owner`, or `nil` for the server, the `old` values of that
+ *    level, and the `actor` who changed them
+ */
+def announce_later(context, payload: dict) {
+  import .accounts
+  import .events
+
+  var owner = payload.owner == nil ? nil : accounts.find(context, payload.owner)
+  var hooks = context.db
+      .model(Webhook)
+      .where({ is_active: true })
+      .all()
+      .filter(@(hook) => hook.wants('security_and_analysis'))
+
+  if (payload.owner != nil and owner == nil) or hooks.is_empty() {
+    return
+  }
+
+  # The repositories that someone waits for, or all of them for webhooks of the server.
+  var is_everywhere = hooks.some(
+    @(hook) => hook.repository_id == nil and hook.owner_id == nil,
+  )
+  var awaited = {}
+
+  for hook in hooks {
+    if hook.owner_id != nil {
+      awaited['owner ${hook.owner_id}'] = true
+    }
+
+    if hook.repository_id != nil {
+      awaited['repository ${hook.repository_id}'] = true
+    }
+  }
+
+  var acting = context.acting(
+    payload.actor == nil ? nil : accounts.find(context, payload.actor),
+  )
+  var old = _level_from(payload.old)
+  var server = own(context, nil)
+  var last = 0
+
+  while true {
+    var found = context.db.model(Repository).where({ deleted_at: nil })
+
+    if owner != nil {
+      found = found.where({ owner_id: owner.id })
+    }
+
+    var batch = found.where('id > ?', [last]).order('id').limit(_AT_ONCE).all()
+
+    if batch.is_empty() {
+      return
+    }
+
+    last = batch.last().id
+
+    var owners = {}
+    var places = {}
+
+    for level in context.db.model(SecuritySettings).where({
+      owner_id: batch.map(@(repository) => repository.owner_id).unique(),
+    }).all() {
+      owners[level.owner_id] = level
+    }
+
+    for level in context.db.model(SecuritySettings).where({
+      repository_id: batch.map(@(repository) => repository.id),
+    }).all() {
+      places[level.repository_id] = level
+    }
+
+    db.write(context.db, @(_conn) {
+      for repository in batch {
+        if !is_everywhere and
+            !awaited.contains('owner ${repository.owner_id}') and
+            !awaited.contains('repository ${repository.id}') {
+          continue
+        }
+
+        var mine = places.get(repository.id, SecuritySettings())
+        var above = owners.get(repository.owner_id, SecuritySettings())
+
+        _announce(
+          acting,
+          repository,
+          _combined([
+            owner == nil ? old : server,
+            owner == nil ? above : old,
+            mine,
+          ]),
+          _combined([server, above, mine]),
+        )
+      }
+    })
+  }
 }

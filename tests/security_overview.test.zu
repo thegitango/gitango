@@ -1,0 +1,420 @@
+import json
+import test { * }
+
+import ..app.dependencies.osv
+import ..app.domain.advisories
+import ..app.domain.code_alerts
+import ..app.domain.code_scans
+import ..app.domain.collaborators
+import ..app.domain.dependency_alerts
+import ..app.domain.members
+import ..app.domain.organizations
+import ..app.domain.repositories
+import ..app.domain.secret_alerts
+import ..app.domain.security_overview
+import ..app.domain.security_settings
+import ..app.errors { Conflict, NotFound }
+import ._support.actions { Workbench }
+import ._support.advisories { advisory }
+import ._support.browser { Browser }
+import ._support.databases { empty, label, servers }
+import ._support.people { PASSWORD }
+import ._support.scans { packed, result, scan_file }
+import ._support.secrets { github_token }
+
+def lock_file(versions) {
+  var packages = {
+    '': { dependencies: {} },
+  }
+
+  for name, version in versions {
+    packages[''].dependencies[name] = '^1.0.0'
+    packages['node_modules/${name}'] = { version }
+  }
+
+  return json.encode({ lockfileVersion: 3, packages })
+}
+
+for each in servers() {
+  var server = each
+
+  describe('The security overview on ${label(server)}', @{
+    var bench = nil
+    var by = nil
+    var conn = nil
+    var org = nil
+    var places = nil
+
+    before_all(@{
+      bench = Workbench(server)
+      bench.serve()
+      conn = bench.conn
+    })
+
+    after_all(@{
+      bench.close()
+    })
+
+    def browser(name) {
+      var found = Browser(bench.server.url)
+
+      if name != nil {
+        found.open('/sign-in')
+        found.send('/sign-in', { login: name, password: PASSWORD })
+      }
+
+      return found
+    }
+
+    # Names of repositories.
+    def names(list) {
+      return list.map(@(repository) => repository.name)
+    }
+
+    before_each(@{
+      empty(conn, ['security_settings', 'advisories', 'advisory_sources'])
+      bench.reset()
+      by = bench.by
+      org = organizations.create(by.ada, by.ada.actor, { name: 'northlight' })
+      places = {}
+
+      for name, visibility in {
+        web: 'private',
+        api: 'internal',
+        docs: 'public',
+      } {
+        places[name] = repositories.create(by.ada, {
+          name,
+          owner: org,
+          visibility,
+          readme: true,
+        })
+      }
+
+      members.put(by.ada, org, by.ben.actor, 'member')
+      members.put(by.ada, org, by.cy.actor, 'member')
+      collaborators.put(by.ada, places.web, by.ben.actor, 'write', by.ada.actor)
+
+      # Secrets are found but not stopped, so that they can be pushed.
+      security_settings.change(by.ada, org, { stops_secrets: false })
+      bench.work()
+
+      bench.commit(
+        'ada',
+        'main',
+        { 'one.txt': github_token() },
+        { 'in': places.web },
+      )
+      bench.commit(
+        'ben',
+        'main',
+        { 'two.txt': github_token() },
+        { 'in': places.web },
+      )
+      bench.commit(
+        'ada',
+        'main',
+        {
+          'package-lock.json': lock_file({ left: '1.1.0' }),
+        },
+        { 'in': places.api },
+      )
+      dependency_alerts.check_later(
+        conn,
+        advisories.save(conn, [
+          osv.read(
+            advisory('GHSA-left', 'npm', 'left', [
+              { introduced: '1.0.0' },
+              { fixed: '1.2.0' },
+            ]),
+          ),
+        ], true),
+      )
+      bench.commit(
+        'ada',
+        'main',
+        { 'src/a.js': 'eval(x)\n' },
+        { 'in': places.docs },
+      )
+      code_scans.receive(by.ada, places.docs, {
+        commit_id: bench.tip('main', places.docs),
+        ref: 'refs/heads/main',
+        content: packed(
+          scan_file({
+            tool: {
+              driver: {
+                name: 'Lint',
+                rules: [
+                  {
+                    id: 'no-eval',
+                    shortDescription: { text: 'Code runs text from outside' },
+                    properties: { 'security-severity': '9.5' },
+                  },
+                ],
+              },
+            },
+            results: [result('src/a.js', 1)],
+          }),
+        ),
+      })
+      bench.work()
+    })
+
+    it('show owners all repositories and members the ones they can write to', @{
+      var all = security_overview.reach_of(by.ada, org)
+
+      expect(names(all.repositories)).to_equal(['api', 'docs', 'web'])
+      expect(all.admin.length()).to_be(3)
+      expect(all.write).to_be_empty()
+
+      var ben = security_overview.reach_of(by.ben, org)
+
+      expect(names(ben.repositories)).to_equal(['web'])
+      expect(ben.write).to_equal([places.web.id])
+      expect(security_overview.reach_of(by.cy, org).repositories).to_be_empty()
+      expect(@() => security_overview.reach_of(by.dee, org))
+          .to_raise_instance_of(NotFound)
+    })
+
+    it('count the open alerts and the tools of each repository', @{
+      var summary = security_overview.summary_of(
+        by.ada,
+        security_overview.reach_of(by.ada, org),
+      )
+      var rows = {}
+
+      for row in summary.rows {
+        rows[row.repository.name] = row
+      }
+
+      expect(rows.web.secrets).to_be(2)
+      expect(rows.api.packages).to_equal([0, 0, 0, 1, 0])
+      expect(rows.docs.code).to_equal([0, 0, 0, 0, 1])
+      expect(rows.docs.is_scanned).to_be_true()
+      expect(rows.web.is_scanned).to_be_false()
+      expect(rows.web.total).to_be(2)
+      expect(summary.totals.secrets).to_be(2)
+      expect(summary.totals.affected).to_be(3)
+      expect(summary.totals.finds_secrets).to_be(3)
+      expect(summary.totals.stops_secrets).to_be(0)
+      expect(summary.totals.finds_packages).to_be(3)
+      expect(summary.totals.is_scanned).to_be(1)
+      expect(summary.totals.takes_reports).to_be(0)
+
+      # Without administrator access, only the secrets that they pushed themselves.
+      var ben = security_overview.summary_of(
+        by.ben,
+        security_overview.reach_of(by.ben, org),
+      )
+
+      expect(ben.rows.length()).to_be(1)
+      expect(ben.rows[0].secrets).to_be(1)
+      expect(ben.rows[0].reports).to_be(0)
+    })
+
+    it('list the alerts of all repositories with filters', @{
+      var reach = security_overview.reach_of(by.ada, org)
+      var secrets = secret_alerts.listed_in(by.ada, reach, { state: 'open' })
+
+      expect(secrets.total).to_be(2)
+      expect(secrets.records[0].repository.name).to_be('web')
+      expect(
+        secret_alerts
+            .listed_in(by.ben, security_overview.reach_of(by.ben, org), {})
+            .total,
+      )
+          .to_be(1)
+
+      var packages = dependency_alerts.listed_in(by.ada, reach, {})
+
+      expect(packages.total).to_be(1)
+      expect(packages.records[0].repository.name).to_be('api')
+      expect(packages.records[0].advisory.code).to_be('GHSA-left')
+      expect(
+        dependency_alerts.listed_in(by.ada, reach, {
+          repositories: places.docs.id,
+        }).total,
+      )
+          .to_be(0)
+      expect(
+        dependency_alerts.listed_in(by.ada, reach, {
+          severity: 'critical',
+        }).total,
+      )
+          .to_be(0)
+
+      var code = code_alerts.listed_in(by.ada, reach, { level: 4 })
+
+      expect(code.total).to_be(1)
+      expect(code.records[0].repository.name).to_be('docs')
+      expect(code_alerts.listed_in(by.ada, reach, { state: 'fixed' }).total)
+          .to_be(0)
+      expect(code_alerts.listed_in(by.ada, reach, { word: 'outside' }).total)
+          .to_be(1)
+      expect(code_alerts.tools_among(by.ada, reach)).to_equal(['Lint'])
+      expect(dependency_alerts.ecosystems_among(by.ada, reach))
+          .to_equal(['npm'])
+      expect(secret_alerts.kinds_among(by.ada, reach).keys())
+          .to_equal(['github_personal_access_token'])
+      expect(names(security_overview.having(by.ada, reach, 'code')))
+          .to_equal(['docs'])
+      expect(
+        dependency_alerts
+            .listed_in(by.cy, security_overview.reach_of(by.cy, org), {})
+            .total,
+      )
+          .to_be(0)
+    })
+
+    it('give new repositories the settings of the organization', @{
+      security_settings.change(by.ada, org, {
+        finds_packages: false,
+        takes_reports: true,
+      })
+
+      var made = repositories.create(by.ada, {
+        name: 'later',
+        owner: org,
+        visibility: 'private',
+      })
+      var found = security_settings.of(by.ada, made)
+
+      expect(found.finds_packages).to_be_false()
+      expect(found.takes_reports).to_be_true()
+      expect(found.stops_secrets).to_be_false()
+
+      # A repository can still choose for itself, until the organization fixes the settings.
+      security_settings.change(by.ada, made, { finds_packages: true })
+      expect(security_settings.of(by.ada, made).finds_packages).to_be_true()
+      security_settings.change(by.ada, org, { is_fixed: true })
+      expect(security_settings.of(by.ada, made).finds_packages).to_be_false()
+      expect(
+        @() => security_settings.change(by.ada, made, { finds_packages: true }),
+      ).to_raise_instance_of(Conflict)
+
+      var each = security_settings.of_each(by.ada, [made, places.web])
+
+      expect(each.map(@(settings) => settings.fixed_at))
+          .to_equal(['owner', 'owner'])
+    })
+
+    it('have a page for the members of an organization', @{
+      var ada = browser('ada')
+
+      ada.open('/orgs/northlight/security')
+      expect(ada.answer.status).to_be(200)
+      expect(ada.text()).to_contain('Security overview')
+      expect(ada.read('.figures div:first-child dd')).to_be('4')
+      expect(
+        ada.document
+            .query_selector_all('.alert-table tbody tr')
+            .map(@(row) => row.query_selector('a.name').text_content()),
+      )
+          .to_equal(['web', 'docs', 'api'])
+      expect(ada.text()).to_contain('1 critical')
+      expect(ada.text()).to_contain('Push protection')
+      expect(ada.text()).to_contain('1 of 3 repositories')
+      ada.open('/orgs/northlight/security?q=we')
+      expect(ada.document.query_selector_all('.alert-table tbody tr').length())
+          .to_be(1)
+      ada.open('/orgs/northlight/security?show=unscanned')
+      expect(ada.document.query_selector_all('.alert-table tbody tr').length())
+          .to_be(2)
+      ada.open('/orgs/northlight/security?show=secrets_off')
+      expect(ada.text()).to_contain('No repositories match')
+
+      var ben = browser('ben')
+
+      ben.open('/orgs/northlight/security')
+      expect(ben.text()).to_contain('that you can write to')
+      expect(ben.document.query_selector_all('.alert-table tbody tr').length())
+          .to_be(1)
+      expect(ben.document.query_selector_all('.alert-table th').length())
+          .to_be(4)
+
+      var cy = browser('cy')
+
+      cy.open('/orgs/northlight/security')
+      expect(cy.text()).to_contain('No repositories to show')
+      expect(
+        cy.document.query_selector('a[href="/orgs/northlight/security"]'),
+      ).not.to_be_nil()
+
+      var dee = browser('dee')
+
+      dee.open('/orgs/northlight/security')
+      expect(dee.answer.status).to_be(404)
+      dee.open('/northlight')
+      expect(dee.document.query_selector('a[href="/orgs/northlight/security"]'))
+          .to_be_nil()
+    })
+
+    it('list the alerts of all repositories on pages', @{
+      var ada = browser('ada')
+
+      ada.open('/orgs/northlight/security/secrets')
+      expect(
+        ada.document
+            .query_selector_all('a[href="/northlight/web/security/secrets/1"]')
+            .length(),
+      )
+          .to_be(1)
+      expect(ada.text()).to_contain('GitHub personal access token')
+      ada.open('/orgs/northlight/security/secrets?repo=docs')
+      expect(ada.document.query_selector_all('.item').length()).to_be(2)
+      ada.open('/orgs/northlight/security/secrets?state=resolved')
+      expect(ada.text()).to_contain('No closed alerts')
+      ada.open('/orgs/northlight/security/dependencies')
+      expect(ada.text()).to_contain('Problem in left')
+      expect(ada.text()).to_contain('left 1.1.0')
+      ada.open('/orgs/northlight/security/dependencies?repo=web')
+      expect(ada.text()).to_contain('Problem in left')
+      ada.open('/orgs/northlight/security/dependencies?severity=low')
+      expect(ada.text()).to_contain('No alerts match')
+      ada.open('/orgs/northlight/security/code')
+      expect(ada.text()).to_contain('Code runs text from outside')
+      expect(ada.text()).to_contain('src/a.js:1')
+      expect(ada.read('.rail a[aria-current="page"]')).to_be('Code alerts')
+
+      var ben = browser('ben')
+
+      ben.open('/orgs/northlight/security/secrets')
+      expect(ben.document.query_selector_all('.item').length()).to_be(1)
+      ben.open('/orgs/northlight/security/code')
+      expect(ben.text()).to_contain('No problems found')
+    })
+
+    it('show each repository what it has', @{
+      var ada = browser('ada')
+
+      ada.open('/northlight/docs/security')
+      expect(ada.read('[data-part="code"] .end')).to_be('1 critical 1 open')
+      expect(ada.read('[data-part="secrets"] .end')).to_be('None open')
+      expect(ada.read('[data-part="policy"] .end')).to_be('Not set up')
+      expect(ada.read('[data-part="reports"] .end')).to_be('Off')
+      ada.open('/northlight/api/security')
+      expect(ada.read('[data-part="packages"] .end')).to_be('1 high 1 open')
+      expect(ada.read('[data-part="code"] .end')).to_be('Not set up')
+      security_settings.change(by.ada, places.api, { takes_reports: true })
+      ada.open('/northlight/api/security')
+      expect(ada.read('[data-part="reports"] .end')).to_be('On')
+      expect(ada.text()).to_contain('Report a problem')
+      expect(ada.read('.rail a[aria-current="page"]')).to_be('Overview')
+
+      for name in ['cy', nil] {
+        var visitor = browser(name)
+
+        visitor.open('/northlight/docs/security')
+        expect(visitor.answer.status).to_be(200)
+        expect(visitor.document.query_selector('[data-part="code"]'))
+            .to_be_nil()
+        expect(visitor.text()).to_contain('shown to people who can write')
+      }
+
+      var ben = browser('ben')
+
+      ben.open('/northlight/web/security')
+      expect(ben.read('[data-part="secrets"] .end')).to_be('1 open')
+    })
+  })
+}

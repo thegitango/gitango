@@ -146,6 +146,7 @@ leaves out the rest, and says so on the page **Scans**.
 ## Use the API
 
 List, dismiss and reopen alerts, send results and delete scans with the [API](api.md). The
-endpoints are the same as GitHub's, so tools that send results to GitHub work here too.
+endpoints are the same as GitHub's, so tools that send results to GitHub work here too. The
+alerts of all repositories of an organization are in [one list](security-overview.md#use-the-api).
 [Webhooks](webhooks.md#events) can tell another program about alerts with the event
 `code_scanning_alert`.
