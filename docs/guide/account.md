@@ -69,6 +69,21 @@ Go to **Settings > Password and security** and select **Add passkey**. Add
 passkeys on more than one device, so you can still sign in if you lose one of
 them.
 
+## Company accounts
+
+If your administrator set up sign in with your company's account, you can link
+it to your account in **Settings > Password and security**, under **Company
+accounts**. Select **Link**, and sign in there or enter your username and
+password for the directory. Then you can sign in with it instead of your
+password.
+
+When your account is linked to a directory, you sign in with your password
+for the directory, also on the usual sign in page. If you leave the directory,
+or the group that has access, your account is suspended.
+
+To remove a link, select **Remove link**. You need another way to sign in
+first, such as a password or a passkey.
+
 ## SSH keys
 
 Add an SSH key to push and pull without entering your password. If you don't

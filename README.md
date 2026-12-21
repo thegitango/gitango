@@ -44,6 +44,7 @@ For administrators:
 * [Git over SSH](docs/admin/ssh.md)
 * [Email](docs/admin/mail.md)
 * [Managing users](docs/admin/users.md)
+* [Company sign in](docs/admin/sign-in.md)
 * [Managing organizations](docs/admin/organizations.md)
 * [Managing repositories](docs/admin/repositories.md)
 * [Actions for the server](docs/admin/actions.md)
@@ -125,6 +126,13 @@ wait
 The tests for jobs in containers run if Docker has the images `alpine:latest` and
 `gitango/ubuntu:24.04`. The runner builds the second one for its first job. Set
 `GITANGO_TEST_IMAGE` to use another image with Git, Node.js and Python.
+
+The tests for LDAP directories run an OpenLDAP server in Docker. Build its image
+first, or they're skipped:
+
+```sh
+docker build -t gitango-test-ldap tests/_support/ldap
+```
 
 One test pushes and pulls images with Docker. Docker Desktop needs the image
 `node:24-alpine` for it. Without Docker or that image, the test is skipped.

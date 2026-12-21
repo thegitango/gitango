@@ -1,0 +1,497 @@
+import test { * }
+
+import ..app.db
+import ..app.domain.accounts
+import ..app.domain.auth_sources
+import ..app.domain.directories
+import ..app.domain.identities
+import ..app.domain.passwords
+import ..app.domain.people
+import ..app.domain.sign_in
+import ..app.errors { Conflict, Forbidden, Invalid, Unreachable }
+import ..app.jobs.worker { JobContext }
+import ..app.models { ExternalIdentity }
+import ._support.browser { Browser }
+import ._support.databases { TestDatabase, empty, label, servers }
+import ._support.directory {
+  Directory,
+  PASSWORDS,
+  SERVICE_DN,
+  SERVICE_PASSWORD,
+  is_available,
+}
+import ._support.gitango { Gitango }
+import ._support.people { PASSWORD, make, visitor, with_mail }
+
+# Collects what a job logs.
+class Notes {
+  var lines = []
+
+  info(message, details) {
+    self.lines.append(message)
+  }
+
+  warn(message, details) {
+    self.lines.append(message)
+  }
+}
+
+if !is_available() {
+  describe_skip(
+    'LDAP directories need Docker with the gitango-test-ldap image',
+    @{
+      it('sign people in', @{})
+    },
+  )
+} else {
+  describe('LDAP directories', @{
+    var directory = nil
+
+    before_all(@{
+      directory = Directory()
+    })
+
+    after_all(@{
+      if directory != nil {
+        directory.stop()
+      }
+    })
+
+    for each in servers() {
+      var server = each
+
+      describe('on ${label(server)}', @{
+
+        var database = nil
+        var conn = nil
+        var context = nil
+        var root = nil
+        var admin = nil
+
+        before_all(@{
+          database = TestDatabase(server)
+          conn = database.open()
+        })
+
+        after_all(@{
+          if conn != nil {
+            conn.close()
+          }
+
+          database.remove()
+        })
+
+        # Kim is the administrator, and isn't in the directory.
+        before_each(@{
+          empty(conn, [
+            'external_identities',
+            'auth_sources',
+            'mails',
+            'jobs',
+            'settings',
+            'rate_limits',
+            'mail_links',
+            'held_names',
+            'audit_log',
+            'accounts',
+          ])
+
+          context = visitor(conn, with_mail(database))
+          root = make(context, 'kim')
+          admin = context.acting(root)
+        })
+
+        def source(more) {
+          var given = {
+            name: 'Example directory',
+            secret: SERVICE_PASSWORD,
+            settings: {
+              address: directory.address,
+              bind_dn: SERVICE_DN,
+              base_dn: 'ou=people,dc=example,dc=com',
+              allowed_filter: '(memberOf=cn=developers,ou=groups,dc=example,dc=com)',
+              admin_filter: '(memberOf=cn=admins,ou=groups,dc=example,dc=com)',
+            },
+          }
+
+          for name, value in more == nil ? {} : more {
+            if name == 'settings' {
+              given.settings.extend(value)
+            } else {
+              given[name] = value
+            }
+          }
+
+          return auth_sources.create(admin, 'ldap', given)
+        }
+
+        def enter(login, password) {
+          return sign_in.with_password(context, login, password)
+        }
+
+        def fresh(account) {
+          return accounts.find(context, account.id)
+        }
+
+        def link_of(account) {
+          return conn.model(ExternalIdentity).where({
+            account_id: account.id,
+          }).first()
+        }
+
+        describe('when people sign in', @{
+          it('creates an account for someone from the directory', @{
+            source(nil)
+
+            var ben = enter('ben', PASSWORDS.ben)
+
+            expect([ben.name, ben.display_name, ben.is_admin])
+                .to_equal(['ben', 'Ben Okafor', false])
+            expect(passwords.has_one(context, ben)).to_be(false)
+            expect(link_of(ben).dn).to_be('uid=ben,ou=people,dc=example,dc=com')
+            expect(link_of(ben).subject.length()).to_be(36)
+            expect(enter('ben@example.com', PASSWORDS.ben).id).to_be(ben.id)
+            expect(@{
+              enter('ben', 'wrong password')
+            }).to_raise_with_message('Incorrect username or password.')
+          })
+
+          it('keeps names with accents and commas', @{
+            source(nil)
+
+            var zoe = enter('zoe', PASSWORDS.zoe)
+
+            expect([zoe.name, zoe.display_name])
+                .to_equal(['zoe', 'Zoë Smith, Jr.'])
+          })
+
+          it('turns away people the allowed filter leaves out', @{
+            source(nil)
+
+            expect(@{
+              enter('cy', PASSWORDS.cy)
+            }).to_raise_instance_of(Forbidden)
+            expect(accounts.by_name(admin, 'cy')).to_be_nil()
+          })
+
+          it('makes people the administrator filter finds administrators', @{
+            source(nil)
+
+            var ada = enter('ada', PASSWORDS.ada)
+
+            expect(ada.is_admin).to_be(true)
+            expect(link_of(ada).made_admin).to_be(true)
+          })
+
+          it('finds nobody when the username is a filter', @{
+            source(nil)
+
+            for login in ['*', 'a*', 'ben)(uid=*', '\\2a'] {
+              expect(@{
+                enter(login, PASSWORDS.ben)
+              }).to_raise_with_message('Incorrect username or password.')
+            }
+          })
+
+          it('refuses a username that several people have', @{
+            source({
+              settings: {
+                user_filter: '(|(uid={login})(objectClass=inetOrgPerson))',
+              },
+            })
+
+            expect(@{
+              enter('ben', PASSWORDS.ben)
+            }).to_raise_instance_of(Conflict)
+          })
+
+          it('checks the password of linked people only in the directory', @{
+            var ada = make(context, 'ada')
+
+            source({ links_by_email: true })
+
+            expect(enter('ada', PASSWORD).id).to_be(ada.id)
+            expect(enter('ada', PASSWORDS.ada).id).to_be(ada.id)
+            expect(link_of(ada).login).to_be('ada')
+            expect(@{
+              enter('ada', PASSWORD)
+            }).to_raise_with_message('Incorrect username or password.')
+          })
+
+          it('lets administrators use their password while it is down', @{
+            var ada = make(context, 'ada')
+            var made = source({ links_by_email: true })
+
+            enter('ada', PASSWORDS.ada)
+            enter('ben', PASSWORDS.ben)
+            auth_sources.edit(admin, made, {
+              settings: { address: 'ldap://127.0.0.1:1' },
+            })
+
+            expect(enter('ada', PASSWORD).id).to_be(ada.id)
+            expect(@{
+              enter('ben', PASSWORDS.ben)
+            }).to_raise_instance_of(Unreachable)
+          })
+
+          it('says why it cannot reach the directory', @{
+            var made = source({ secret: 'wrong password' })
+
+            expect(@{
+              enter('ben', PASSWORDS.ben)
+            }).to_raise_instance_of(Unreachable)
+            expect(@{
+              directories.test(admin, made)
+            }).to_raise_instance_of(Unreachable)
+          })
+
+          it('connects with StartTLS and LDAPS', @{
+            var plain = source(nil)
+            var started = source({
+              name: 'StartTLS',
+              settings: { start_tls: true, ca_pem: directory.ca_pem },
+            })
+            var secure = source({
+              name: 'LDAPS',
+              settings: {
+                address: directory.secure_address,
+                ca_pem: directory.ca_pem,
+              },
+            })
+            var untrusted = source({
+              name: 'Untrusted',
+              settings: { address: directory.secure_address },
+            })
+
+            expect(directories.test(admin, plain))
+                .to_contain('without encryption')
+            expect(directories.test(admin, started)).to_contain('over TLS')
+            expect(directories.test(admin, secure)).to_contain('over TLS')
+            expect(@{
+              directories.test(admin, untrusted)
+            }).to_raise_instance_of(Unreachable)
+
+            expect(enter('ben', PASSWORDS.ben).name).to_be('ben')
+          })
+        })
+
+        describe('from the settings', @{
+          it('links an account with the password of the directory', @{
+            var made = source(nil)
+            var mine = make(context, 'benjamin')
+            var as_mine = context.acting(mine)
+
+            expect(@{
+              directories.link_with_password(as_mine, made, 'ben', 'wrong')
+            }).to_raise_with_message('Incorrect username or password for Example directory.')
+
+            directories.link_with_password(as_mine, made, 'ben', PASSWORDS.ben)
+            expect(link_of(mine).login).to_be('ben')
+            expect(enter('ben', PASSWORDS.ben).id).to_be(mine.id)
+          })
+        })
+
+        describe('every hour', @{
+          after_each(@{
+            directory.set_member('developers', 'zoe', true)
+            directory.set_member('developers', 'ada', true)
+          })
+
+          it('suspends people who are no longer allowed and lets them back', @{
+            var made = source(nil)
+            var zoe = enter('zoe', PASSWORDS.zoe)
+
+            enter('ben', PASSWORDS.ben)
+            directory.set_member('developers', 'zoe', false)
+
+            var counts = directories.check_accounts(context, made)
+
+            expect([counts.checked, counts.suspended, counts.restored])
+                .to_equal([2, 1, 0])
+            expect(fresh(zoe).is_suspended()).to_be(true)
+            expect(@{
+              enter('zoe', PASSWORDS.zoe)
+            }).to_raise_instance_of(Forbidden)
+
+            directory.set_member('developers', 'zoe', true)
+            counts = directories.check_accounts(context, made)
+            expect([counts.suspended, counts.restored]).to_equal([0, 1])
+            expect(fresh(zoe).is_suspended()).to_be(false)
+          })
+
+          it('leaves accounts alone that an administrator suspended', @{
+            var made = source(nil)
+            var ben = enter('ben', PASSWORDS.ben)
+
+            people.suspend(admin, ben)
+            expect(directories.check_accounts(context, made).restored).to_be(0)
+            expect(fresh(ben).is_suspended()).to_be(true)
+          })
+
+          it('suspends people whose entry is gone', @{
+            var made = source(nil)
+            var gone = make(context, 'gone')
+
+            conn.model(ExternalIdentity).create({
+              source_id: made.id,
+              account_id: gone.id,
+              subject: '00000000-0000-0000-0000-000000000000',
+              login: 'gone',
+              made_admin: false,
+              suspended_by_source: false,
+              created_at: db.now_ms(),
+            })
+
+            expect(directories.check_accounts(context, made).suspended).to_be(1)
+            expect(fresh(gone).is_suspended()).to_be(true)
+          })
+
+          it("doesn't suspend most accounts at once", @{
+            var made = source(nil)
+
+            for i in [1, 2, 3, 4, 5, 6] {
+              var gone = make(context, 'gone${i}')
+
+              conn.model(ExternalIdentity).create({
+                source_id: made.id,
+                account_id: gone.id,
+                subject: 'dn:uid=gone${i},ou=people,dc=example,dc=com',
+                login: 'gone${i}',
+                made_admin: false,
+                suspended_by_source: false,
+                created_at: db.now_ms(),
+              })
+            }
+
+            expect(@{
+              directories.check_accounts(context, made)
+            }).to_raise_instance_of(Conflict)
+            expect(conn.count('accounts', { suspended_at: nil })).to_be(7)
+          })
+
+          it('keeps the last administrator', @{
+            var made = source(nil)
+            var ada = enter('ada', PASSWORDS.ada)
+
+            people.set_admin(context.acting(ada), root, false)
+            directory.set_member('developers', 'ada', false)
+
+            var counts = directories.check_accounts(context, made)
+
+            expect([counts.suspended, counts.kept])
+                .to_equal([
+                  0,
+                  ['ada'],
+                ])
+            expect(fresh(ada).is_suspended()).to_be(false)
+          })
+
+          it('notes the result of the scheduled job', @{
+            var made = source(nil)
+            var away = source({
+              name: 'Away',
+              settings: { address: 'ldap://127.0.0.1:1' },
+            })
+            var notes = Notes()
+            var job = JobContext(conn, context.config, notes, nil, 60)
+
+            directories.check_all(job, {})
+            expect(auth_sources.find(admin, made.id).check_problem).to_be_nil()
+            expect(auth_sources.find(admin, made.id).checked_at).not.to_be_nil()
+            expect(auth_sources.find(admin, away.id).check_problem).not
+                .to_be_nil()
+            expect(notes.lines)
+                .to_contain('checking the accounts of a directory failed')
+          })
+        })
+      })
+    }
+
+    describe('on the website', @{
+      var database = nil
+      var gitango = nil
+      var conn = nil
+      var context = nil
+      var root = nil
+      var made = nil
+
+      before_all(@{
+        database = TestDatabase(servers()[0])
+        gitango = Gitango(database.settings())
+        conn = db.open(database.config())
+      })
+
+      after_all(@{
+        if conn != nil {
+          conn.close()
+        }
+
+        if gitango != nil {
+          gitango.stop()
+        }
+
+        database.remove()
+      })
+
+      before_each(@{
+        empty(conn, [
+          'external_identities',
+          'auth_sources',
+          'sessions',
+          'settings',
+          'rate_limits',
+          'mails',
+          'held_names',
+          'audit_log',
+          'jobs',
+          'accounts',
+        ])
+
+        context = visitor(conn, with_mail(database, { url: gitango.url }))
+        root = make(context, 'kim')
+        made = auth_sources.create(context.acting(root), 'ldap', {
+          name: 'Example directory',
+          secret: SERVICE_PASSWORD,
+          settings: {
+            address: directory.address,
+            bind_dn: SERVICE_DN,
+            base_dn: 'ou=people,dc=example,dc=com',
+          },
+        })
+      })
+
+      it('signs people in with their directory password', @{
+        var browser = Browser(gitango.url)
+
+        browser.open('/sign-in')
+        expect(browser.text()).to_contain('Use your Example directory account.')
+        browser.send('/sign-in', { login: 'zoe', password: PASSWORDS.zoe })
+        expect(browser.path).to_be('/')
+        browser.close()
+      })
+
+      it('links an account from the settings', @{
+        make(context, 'benjamin')
+
+        var browser = Browser(gitango.url)
+
+        browser.open('/sign-in')
+        browser.send('/sign-in', { login: 'benjamin', password: PASSWORD })
+        browser.open('/settings/security')
+
+        var action = '/settings/security/directories/${made.id}/link'
+
+        browser.send(action, { login: 'ben', password: 'wrong' })
+        expect(browser.read('.flash.bad'))
+            .to_be('Incorrect username or password for Example directory.')
+
+        browser.send(action, { login: 'ben', password: PASSWORDS.ben })
+        expect(browser.text())
+            .to_contain('Your account is linked to Example directory.')
+        expect(browser.read('[data-source="example-directory"]'))
+            .to_contain("You're ben there")
+        browser.close()
+      })
+    })
+  })
+}

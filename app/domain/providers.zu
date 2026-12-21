@@ -1,0 +1,186 @@
+/**
+ * @module app.domain.providers
+ *
+ * Signing in with OpenID Connect providers. Zuri's OAuth client does the
+ * protocol: discovery, state, nonce, PKCE and the checks of the ID token.
+ * This module turns what the provider says into a profile, as
+ * `app.domain.identities` describes it.
+ */
+
+import ..errors { Unreachable }
+import .auth_sources
+
+# Clients by source, address to return to and version of the settings. Each
+# isolate keeps its own, and fetches the provider's metadata again after this
+# many seconds.
+var _clients = {}
+var _KEEP = 600
+
+# Seconds to wait for the provider.
+var _CONNECT = 10000
+var _READ = 15000
+
+/**
+ * A client for a provider, with its metadata fetched.
+ *
+ * @param Context context
+ * @param AuthSource source
+ * @param string back: the address the provider sends people back to
+ * @returns Client
+ * @throws Unreachable when the provider can't be reached
+ */
+def client_for(context, source, back: string) {
+  var key = '${source.id} ${source.updated_at} ${back}'
+  var kept = _clients.get(key, nil)
+
+  if kept != nil and time() - kept.at < _KEEP {
+    return kept.client
+  }
+
+  var client = _discover(context, source, back)
+
+  # A changed source has a new key, so the old clients are dropped.
+  for name in _clients.keys() {
+    if name.starts_with('${source.id} ') {
+      _clients.remove(name)
+    }
+  }
+
+  _clients[key] = { client, at: time() }
+
+  return client
+}
+
+/**
+ * Checks that a provider can be reached and publishes what sign in needs.
+ *
+ * @param Context context
+ * @param AuthSource source
+ * @returns string: what was found, for administrators
+ * @throws Unreachable
+ */
+def test(context, source) {
+  var client = _discover(context, source, 'http://localhost/')
+  var found = client.metadata()
+
+  return 'Found ${client.issuer}, which signs people in at ${found.get("authorization_endpoint", "an unknown address")}.'
+}
+
+/**
+ * The profile of someone the provider sent back, from the claims of the ID
+ * token and, for claims that are missing there, from the userinfo endpoint.
+ *
+ * @param AuthSource source
+ * @param Client client
+ * @param Token token: as `Client.callback()` returned it
+ * @returns dict
+ * @throws Unreachable when the userinfo endpoint fails
+ */
+def profile_of(source, client, token) {
+  var claims = (token.claims or {}).clone()
+  var wanted = [
+    source.setting('username_claim'),
+    source.setting('email_claim'),
+    source.setting('name_claim'),
+  ]
+  var groups_claim = source.setting('groups_claim')
+  var needs_groups = !source.setting('allowed_groups').is_empty() or
+      !source.setting('admin_groups').is_empty()
+
+  if needs_groups {
+    wanted.append(groups_claim)
+  }
+
+  var missing = wanted.some(@(name) => !claims.contains(name))
+
+  if missing and client.metadata().get('userinfo_endpoint', nil) != nil {
+    catch {
+      for name, value in client.userinfo(token) {
+        if !claims.contains(name) {
+          claims[name] = value
+        }
+      }
+    } as problem {
+      raise Unreachable(
+        "${source.name} didn't answer with your details. Try again, or ask your administrator.",
+        problem.message,
+      )
+    }
+  }
+
+  var subject = claims.get('sub', nil)
+  var email = _text(claims.get(source.setting('email_claim'), nil))
+  var login = _text(claims.get(source.setting('username_claim'), nil)) or email
+  var groups = _list(claims.get(groups_claim, nil))
+  var allowed = source.setting('allowed_groups')
+  var admins = source.setting('admin_groups')
+  var verified = claims.get('email_verified', nil)
+
+  return {
+    subject: is_string(subject) ? subject : nil,
+    login: login or (is_string(subject) ? subject : nil),
+    email,
+    is_email_verified: verified == true or verified == 'true',
+    name: _text(claims.get(source.setting('name_claim'), nil)),
+    dn: nil,
+    is_allowed:
+        allowed.is_empty() or allowed.some(@(group) => groups.contains(group)),
+    is_admin: admins.is_empty()
+        ? nil
+        : admins.some(@(group) => groups.contains(group)),
+  }
+}
+
+def _discover(context, source, back) {
+  import http.client { HttpClient }
+  import http.oauth2
+
+  var secret = auth_sources.secret_of(context, source)
+  var options = {
+    client_id: source.setting('client_id'),
+    redirect_uri: back,
+    scopes: source.setting('scopes').split(' '),
+    http_client: HttpClient(nil, {
+      follow_redirects: false,
+      connect_timeout: _CONNECT,
+      read_timeout: _READ,
+      write_timeout: _READ,
+    }),
+  }
+
+  if secret != nil {
+    options['client_secret'] = secret
+  }
+
+  catch {
+    return oauth2.discover(source.setting('issuer'), options)
+  } as problem {
+    raise Unreachable(
+      "${context.config.get('name')} can't reach ${source.name} right now. Try again in a few minutes, or ask your administrator.",
+      problem.message,
+    )
+  }
+}
+
+def _text(value) {
+  if !is_string(value) {
+    return nil
+  }
+
+  var text = value.trim()
+
+  return text.is_empty() ? nil : text
+}
+
+# Groups as a list of text. Some providers send a single group as text.
+def _list(value) {
+  if is_string(value) {
+    return [value]
+  }
+
+  if !is_list(value) {
+    return []
+  }
+
+  return value.filter(@(each) => is_string(each))
+}

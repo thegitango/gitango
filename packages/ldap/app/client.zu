@@ -1,0 +1,611 @@
+/**
+ * @module ldap.client
+ *
+ * A connection to an LDAP server (RFC 4511) for checking who someone is:
+ * simple bind, search, StartTLS and unbind.
+ *
+ * ```zuri,ignore
+ * import ldap
+ *
+ * var directory = ldap.connect('ldap://ldap.example.com', { start_tls: true })
+ *
+ * directory.bind('cn=gitango,ou=services,dc=example,dc=com', service_password)
+ *
+ * var found = directory.search('ou=people,dc=example,dc=com', {
+ *   filter: '(uid=${ldap.escape_filter(typed)})',
+ *   attributes: ['uid', 'mail', 'cn'],
+ *   size_limit: 2,
+ * })
+ *
+ * directory.close()
+ * ```
+ *
+ * One request is sent at a time, and each waits for its answer.
+ */
+
+import net.tcp { TcpStream }
+import net.tls { TlsConfig, TlsStream }
+
+import .ber
+import .filters
+
+/** The bind or the password was wrong. */
+var INVALID_CREDENTIALS = 49
+
+/** The base of a search doesn't exist. */
+var NO_SUCH_OBJECT = 32
+
+/** A search found more entries than its size limit. */
+var SIZE_LIMIT_EXCEEDED = 4
+
+# Names of the result codes in RFC 4511, appendix A, for messages.
+var _RESULTS = {
+  1: 'operations error',
+  2: 'protocol error',
+  3: 'time limit exceeded',
+  4: 'size limit exceeded',
+  7: 'authentication method not supported',
+  8: 'stronger authentication required',
+  10: 'referral',
+  11: 'administrative limit exceeded',
+  12: 'unavailable critical extension',
+  13: 'confidentiality required',
+  16: 'no such attribute',
+  17: 'undefined attribute type',
+  18: 'inappropriate matching',
+  21: 'invalid attribute syntax',
+  32: 'no such object',
+  34: 'invalid DN syntax',
+  48: 'inappropriate authentication',
+  49: 'invalid credentials',
+  50: 'insufficient access rights',
+  51: 'busy',
+  52: 'unavailable',
+  53: 'unwilling to perform',
+  54: 'loop detected',
+  80: 'other',
+}
+
+var _SCOPES = { base: 0, one: 1, subtree: 2 }
+var _DEREF = { never: 0, searching: 1, finding: 2, always: 3 }
+
+var _START_TLS = '1.3.6.1.4.1.1466.20037'
+var _DISCONNECTION = '1.3.6.1.4.1.1466.20036'
+
+# Ten seconds for connecting and for each answer.
+var _TIMEOUT = 10000
+
+# The largest message read, so that a server can't fill the memory.
+var _LARGEST = 16 * 1024 * 1024
+
+/**
+ * A failed request or a connection that broke.
+ */
+class LdapError < Error {
+  /**
+   * The result code from the server, or `nil` when the request never got an
+   * answer.
+   * @type ?number
+   */
+  var code
+
+  /**
+   * What the server said about the problem, which can be empty.
+   * @type string
+   */
+  var diagnostic = ''
+
+  /**
+   * @param string message
+   * @param ?number code
+   * @param ?string diagnostic
+   */
+  @new(message: string, code: ?number, diagnostic: ?string) {
+    parent(message)
+    self.code = code
+    self.diagnostic = diagnostic or ''
+  }
+}
+
+/**
+ * An entry that a search found.
+ */
+class Entry {
+  /**
+   * Its distinguished name.
+   * @type string
+   */
+  var dn
+
+  # Values by the attribute's name in lowercase.
+  var _values = {}
+  var _names = {}
+
+  /**
+   * @param string dn
+   */
+  @new(dn: string) {
+    self.dn = dn
+  }
+
+  /**
+   * Adds the values of an attribute. Text values are strings and others,
+   * such as `objectGUID`, are bytes.
+   *
+   * @param string name
+   * @param list values
+   */
+  add(name: string, values: list) {
+    var key = name.lower()
+
+    self._names[key] = name
+    self._values[key] = self._values.get(key, []) + values
+  }
+
+  /**
+   * All values of an attribute. Names are compared without case.
+   *
+   * @param string name
+   * @returns list
+   */
+  values(name: string) {
+    return self._values.get(name.lower(), []).clone()
+  }
+
+  /**
+   * The first value of an attribute.
+   *
+   * @param string name
+   * @returns ?string|bytes
+   */
+  first(name: string) {
+    var found = self._values.get(name.lower(), [])
+
+    return found.is_empty() ? nil : found[0]
+  }
+
+  /**
+   * The attribute names, as the server wrote them.
+   *
+   * @returns list
+   */
+  names() {
+    return self._names.values()
+  }
+}
+
+/**
+ * Opens a connection.
+ *
+ * @param string address: `ldap://host`, `ldaps://host` or either with a
+ *    port, which is 389 and 636 when left out
+ * @param ?dict options: `start_tls`, whether to turn on TLS before anything
+ *    else on an `ldap://` connection, `ca_pem`, certificates of authorities
+ *    to trust besides the system's, `timeout` in milliseconds for connecting
+ *    and for each answer, and `tls`, a whole `TlsConfig` to use instead
+ * @returns LdapClient
+ * @throws LdapError when the server can't be reached or TLS fails
+ */
+def connect(address: string, options: ?dict) {
+  var given = options or {}
+  var found = address.trim().match(
+    '/^(ldaps?):\\/\\/(\\[[0-9A-Fa-f:.]+\\]|[A-Za-z0-9.-]+)(?::([0-9]{1,5}))?\\/?$/',
+  )
+
+  if !found {
+    raise LdapError(
+      "'${address}' isn't an LDAP address. Use ldap://host or ldaps://host.",
+    )
+  }
+
+  var scheme = found[1]
+  var host = found[2]
+  var port = found.length() > 3 and found[3] != nil and !found[3].is_empty()
+      ? found[3].to_number()
+      : scheme == 'ldaps'
+      ? 636
+      : 389
+  var timeout = given.get('timeout', _TIMEOUT)
+  var config = given.get('tls', nil)
+
+  if config == nil {
+    config = TlsConfig()
+
+    var pem = given.get('ca_pem', nil)
+
+    if pem != nil and !pem.trim().is_empty() {
+      config.add_ca_pem(pem)
+    }
+  }
+
+  # The name a certificate has to match is without the brackets of an IPv6
+  # address.
+  var name = host.starts_with('[') ? host[1, host.length() - 1] : host
+  var socket = TcpStream()
+
+  catch {
+    socket.connect('${host}:${port}', timeout)
+    socket.set_read_timeout(timeout)
+    socket.set_write_timeout(timeout)
+  } as problem {
+    raise LdapError("Can't connect to ${host}:${port}: ${problem.message}")
+  }
+
+  if scheme == 'ldaps' {
+    return LdapClient(socket, { config, name })
+  }
+
+  var client = LdapClient(socket)
+
+  if given.get('start_tls', false) {
+    client.start_tls(config, name)
+  }
+
+  return client
+}
+
+/**
+ * A connection to one server. Make one with `connect()`.
+ */
+class LdapClient {
+  var _stream
+  var _next_id = 1
+  var _is_secure = false
+  var _is_open = true
+
+  /**
+   * @param TcpStream stream: a connected stream, or any object with
+   *    `read_exact()`, `write_all()` and `close()`
+   * @param ?dict tls: `config` and `name`, to start TLS on the stream before
+   *    anything else, as for `ldaps://`
+   */
+  @new(stream, tls: ?dict) {
+    self._stream = stream
+
+    if tls != nil {
+      self._secure(tls.config, tls.name)
+    }
+  }
+
+  /**
+   * Whether the connection is encrypted.
+   *
+   * @returns bool
+   */
+  is_secure() {
+    return self._is_secure
+  }
+
+  _secure(config, name) {
+    catch {
+      self._stream = TlsStream.connect(self._stream, config, name)
+    } as problem {
+      self._close_quietly()
+      raise LdapError('TLS with ${name} failed: ${problem.message}')
+    }
+
+    self._is_secure = true
+  }
+
+  /**
+   * Turns on TLS with the StartTLS operation (RFC 4511, section 4.14).
+   *
+   * @param TlsConfig config
+   * @param string name: the name the server's certificate has to match
+   * @throws LdapError when the server refuses or the handshake fails
+   */
+  start_tls(config, name: string) {
+    if self._is_secure {
+      raise LdapError('The connection already uses TLS.')
+    }
+
+    var id = self._send(ber.constructed(0x77, [ber.octets(_START_TLS, 0x80)]))
+    var answer = self._receive(id)
+
+    _check(answer, 0x78, 'StartTLS')
+    self._secure(config, name)
+  }
+
+  /**
+   * Signs in with a distinguished name and a password (a simple bind).
+   *
+   * An empty password is refused here and never sent, because many servers
+   * take a bind with a name and no password as an anonymous one that
+   * succeeds (RFC 4513, section 5.1.2).
+   *
+   * @param string dn
+   * @param string password
+   * @throws LdapError with the code `INVALID_CREDENTIALS` when the name or
+   *    password is wrong, and another code for other problems
+   */
+  bind(dn: string, password: string) {
+    if password.is_empty() {
+      raise LdapError(
+        'An empty password is never sent to the server.',
+        INVALID_CREDENTIALS,
+      )
+    }
+
+    if dn.is_empty() {
+      raise LdapError('A bind needs a distinguished name.', INVALID_CREDENTIALS)
+    }
+
+    var id = self._send(
+      ber.constructed(0x60, [
+        ber.integer(3),
+        ber.octets(dn),
+        ber.octets(password, 0x80),
+      ]),
+    )
+
+    _check(self._receive(id), 0x61, 'The bind')
+  }
+
+  /**
+   * Finds entries.
+   *
+   * @param string base: where to search, such as `ou=people,dc=example,dc=com`
+   * @param ?dict options: `filter` (`(objectClass=*)` when left out),
+   *    `scope` (`subtree`, `one` or `base`), `attributes` to return (all
+   *    when left out), `size_limit` (no limit when 0 or left out), `time_limit`
+   *    in seconds, and `deref` for aliases (`never`, `searching`, `finding`
+   *    or `always`)
+   * @returns list: each an `Entry`. When the size limit is reached, the
+   *    entries up to it.
+   * @throws LdapError
+   * @throws FilterError when the filter can't be read
+   */
+  search(base: string, options: ?dict) {
+    var given = options or {}
+    var scope = _SCOPES.get(given.get('scope', 'subtree'), nil)
+    var deref = _DEREF.get(given.get('deref', 'never'), nil)
+
+    if scope == nil {
+      raise LdapError('The scope has to be subtree, one or base.')
+    }
+
+    if deref == nil {
+      raise LdapError('deref has to be never, searching, finding or always.')
+    }
+
+    var filter = filters.encode_filter(given.get('filter', '(objectClass=*)'))
+    var wanted = given.get('attributes', []).map(@(name) => ber.octets(name))
+    var id = self._send(
+      ber.constructed(0x63, [
+        ber.octets(base),
+        ber.enumerated(scope),
+        ber.enumerated(deref),
+        ber.integer(given.get('size_limit', 0)),
+        ber.integer(given.get('time_limit', 0)),
+        ber.boolean(false),
+        filter,
+        ber.sequence(wanted),
+      ]),
+    )
+    var found = []
+
+    while true {
+      var answer = self._receive(id)
+
+      using answer.tag {
+        when 0x64 {
+          found.append(_entry(answer))
+        }
+        when 0x73 {
+          # A reference to another server, which isn't followed.
+        }
+        when 0x65 {
+          var result = _result(answer)
+
+          if result.code == SIZE_LIMIT_EXCEEDED {
+            return found
+          }
+
+          _check(answer, 0x65, 'The search')
+
+          return found
+        }
+        default {
+          raise LdapError(
+            'The server answered a search with an unexpected message.',
+          )
+        }
+      }
+    }
+  }
+
+  /**
+   * Says goodbye and closes the connection. It's safe to call more than once.
+   */
+  close() {
+    if !self._is_open {
+      return
+    }
+
+    catch {
+      self._send(bytes([0x42, 0x00]))
+    }
+
+    self._close_quietly()
+  }
+
+  _close_quietly() {
+    self._is_open = false
+
+    catch {
+      self._stream.close()
+    }
+  }
+
+  _send(operation) {
+    if !self._is_open {
+      raise LdapError('The connection is closed.')
+    }
+
+    var id = self._next_id
+
+    self._next_id++
+
+    catch {
+      self._stream.write_all(ber.sequence([ber.integer(id), operation]))
+    } as problem {
+      self._close_quietly()
+      raise LdapError('Writing to the server failed: ${problem.message}')
+    }
+
+    return id
+  }
+
+  # Reads messages until one for `id`, and returns its operation.
+  _receive(id) {
+    while true {
+      var message = self._read_message()
+      var parts = message.children()
+
+      if parts.length() < 2 or parts[0].tag != ber.INTEGER {
+        self._close_quietly()
+        raise LdapError('The server sent a message LDAP doesn\'t have.')
+      }
+
+      var number = parts[0].number()
+      var operation = parts[1]
+
+      if number == 0 {
+        # A notice of disconnection, or another unsolicited message, ends
+        # the connection.
+        self._close_quietly()
+
+        var result = operation.tag == 0x78 ? _result(operation) : nil
+        var said = result == nil or result.diagnostic.is_empty()
+            ? ''
+            : ': ${result.diagnostic}'
+
+        raise LdapError(
+          'The server closed the connection${said}',
+          result == nil ? nil : result.code,
+        )
+      }
+
+      if number == id {
+        return operation
+      }
+    }
+  }
+
+  _read_message() {
+    var head
+
+    catch {
+      head = self._read(2)
+
+      if head[0] != ber.SEQUENCE {
+        raise LdapError('The server sent something that isn\'t LDAP.')
+      }
+
+      var size = head[1]
+
+      if size >= 0x80 {
+        var count = size - 0x80
+
+        if count == 0 or count > 4 {
+          raise LdapError('The server sent a length LDAP doesn\'t allow.')
+        }
+
+        size = 0
+
+        for byte in self._read(count) {
+          size = size * 256 + byte
+        }
+      }
+
+      if size > _LARGEST {
+        raise LdapError('The server sent a message larger than 16 MiB.')
+      }
+
+      return ber.Node(ber.SEQUENCE, size == 0 ? bytes([]) : self._read(size), 0)
+    } as problem {
+      self._close_quietly()
+
+      if instance_of(problem, LdapError) {
+        raise problem
+      }
+
+      raise LdapError('Reading from the server failed: ${problem.message}')
+    }
+  }
+
+  _read(count) {
+    return self._stream.read_exact(count)
+  }
+}
+
+# The result of a response: `code`, `matched` and `diagnostic`.
+def _result(operation) {
+  var parts = operation.children()
+
+  if parts.length() < 3 or parts[0].tag != ber.ENUMERATED {
+    raise LdapError('The server sent a result without a result code.')
+  }
+
+  return {
+    code: parts[0].number(),
+    matched: parts[1].text(),
+    diagnostic: parts[2].text(),
+  }
+}
+
+# Raises an `LdapError` unless the response has the right kind and succeeded.
+def _check(operation, tag, what) {
+  if operation.tag != tag {
+    raise LdapError('The server answered with an unexpected message.')
+  }
+
+  var result = _result(operation)
+
+  if result.code == 0 {
+    return
+  }
+
+  var name = _RESULTS.get(result.code, 'result ${result.code}')
+  var said = result.diagnostic.is_empty() ? '' : ': ${result.diagnostic}'
+
+  raise LdapError(
+    '${what} failed with ${name}${said}',
+    result.code,
+    result.diagnostic,
+  )
+}
+
+def _entry(operation) {
+  var parts = operation.children()
+
+  if parts.length() < 2 {
+    raise LdapError('The server sent an entry without attributes.')
+  }
+
+  var entry = Entry(parts[0].text())
+
+  for attribute in parts[1].children() {
+    var inside = attribute.children()
+
+    if inside.length() < 2 {
+      continue
+    }
+
+    entry.add(
+      inside[0].text(),
+      inside[1].children().map(@(value) {
+        return _value(value.content)
+      }),
+    )
+  }
+
+  return entry
+}
+
+# Text when the bytes are UTF-8, and the bytes otherwise.
+def _value(content) {
+  var text = content.to_string()
+
+  return text.to_bytes() == content ? text : content
+}

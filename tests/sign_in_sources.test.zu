@@ -1,0 +1,641 @@
+import test { * }
+
+import ..app.domain.accounts
+import ..app.domain.auth_sources
+import ..app.domain.emails
+import ..app.domain.identities
+import ..app.domain.keychain
+import ..app.domain.passwords
+import ..app.domain.people
+import ..app.domain.recovery
+import ..app.domain.settings
+import ..app.domain.sign_in
+import ..app.errors { Conflict, Forbidden, Invalid, NotFound }
+import ..app.jobs.queue
+import ..app.models { ExternalIdentity, Job }
+import ._support.databases { TestDatabase, empty, label, servers }
+import ._support.people {
+  PASSWORD,
+  make,
+  problems_of,
+  sent_mail,
+  visitor,
+  with_mail,
+}
+
+for each in servers() {
+  var server = each
+
+  describe('Sign in sources on ${label(server)}', @{
+
+    var database = nil
+    var conn = nil
+    var context = nil
+    var ada = nil
+    var admin = nil
+
+    before_all(@{
+      database = TestDatabase(server)
+      conn = database.open()
+    })
+
+    after_all(@{
+      if conn != nil {
+        conn.close()
+      }
+
+      database.remove()
+    })
+
+    # Ada is the administrator.
+    before_each(@{
+      empty(conn, [
+        'external_identities',
+        'auth_sources',
+        'mails',
+        'jobs',
+        'settings',
+        'rate_limits',
+        'mail_links',
+        'held_names',
+        'audit_log',
+        'accounts',
+      ])
+
+      context = visitor(conn, with_mail(database))
+      ada = make(context, 'ada')
+      admin = context.acting(ada)
+    })
+
+    def provider(more) {
+      var given = {
+        name: 'Acme',
+        settings: { issuer: 'https://login.example.com', client_id: 'gitango' },
+      }
+
+      if more != nil {
+        given.extend(more)
+      }
+
+      return auth_sources.create(admin, 'oidc', given)
+    }
+
+    def directory(more) {
+      var given = {
+        name: 'Acme directory',
+        secret: 'service-password',
+        settings: {
+          address: 'ldaps://ldap.example.com',
+          bind_dn: 'cn=gitango,ou=services,dc=example,dc=com',
+          base_dn: 'ou=people,dc=example,dc=com',
+        },
+      }
+
+      if more != nil {
+        given.extend(more)
+      }
+
+      return auth_sources.create(admin, 'ldap', given)
+    }
+
+    def person(more) {
+      var profile = {
+        subject: 'grace-1906',
+        login: 'grace',
+        email: 'grace@example.com',
+        name: 'Grace Hopper',
+        is_email_verified: true,
+        is_allowed: true,
+        is_admin: nil,
+      }
+
+      if more != nil {
+        profile.extend(more)
+      }
+
+      return profile
+    }
+
+    def fresh(account) {
+      return accounts.find(context, account.id)
+    }
+
+    def link_of(account) {
+      return conn.model(ExternalIdentity).where({
+        account_id: account.id,
+      }).first()
+    }
+
+    describe('as an administrator', @{
+      it('adds a provider with the defaults and seals its secret', @{
+        var made = provider({ secret: 'client-secret' })
+
+        expect(made.slug).to_be('acme')
+        expect(made.is_active).to_be(true)
+        expect(made.makes_accounts).to_be(true)
+        expect(made.links_by_email).to_be(false)
+        expect(made.setting('scopes')).to_be('openid profile email')
+        expect(made.setting('username_claim')).to_be('preferred_username')
+        expect(made.secret).not.to_contain('client-secret')
+        expect(auth_sources.secret_of(admin, made)).to_be('client-secret')
+        expect(conn.count('audit_log', { action: 'sign_in_source.create' }))
+            .to_be(1)
+      })
+
+      it('checks the settings of a provider', @{
+        var many = []
+
+        while many.length() < 101 {
+          many.append('group-${many.length()}')
+        }
+
+        var problems = problems_of(@{
+          auth_sources.create(admin, 'oidc', {
+            name: 'Acme',
+            slug: 'Acme Login',
+            settings: {
+              issuer: 'http://login.example.com',
+              client_id: '',
+              email_claim: 'e mail',
+              allowed_groups: many,
+            },
+          })
+        })
+
+        expect(problems.keys().sort()).to_equal([
+          'allowed_groups',
+          'client_id',
+          'email_claim',
+          'issuer',
+          'slug',
+        ])
+        expect(problems.issuer).to_contain('https')
+      })
+
+      it('accepts a provider on this machine over plain HTTP', @{
+        var made = provider({
+          settings: { issuer: 'http://127.0.0.1:8080', client_id: 'gitango' },
+        })
+
+        expect(made.setting('issuer')).to_be('http://127.0.0.1:8080')
+      })
+
+      it('always asks a provider for openid and reads groups from text', @{
+        var made = provider({
+          settings: {
+            issuer: 'https://login.example.com',
+            client_id: 'gitango',
+            scopes: 'email profile',
+            allowed_groups: 'developers, testers\nadmins',
+          },
+        })
+
+        expect(made.setting('scopes').split(' ')).to_contain('openid')
+        expect(made.setting('allowed_groups'))
+            .to_equal(['developers', 'testers', 'admins'])
+      })
+
+      it('checks the settings of a directory', @{
+        var problems = problems_of(@{
+          auth_sources.create(admin, 'ldap', {
+            name: 'Directory',
+            skips_two_factor: true,
+            settings: {
+              address: 'ldaps://ldap.example.com',
+              start_tls: true,
+              ca_pem: 'not a certificate',
+              bind_dn: 'cn=gitango,dc=example,dc=com',
+              base_dn: '',
+              user_filter: '(uid=ada)',
+              allowed_filter: '(memberOf=cn=developers',
+              id_attribute: 'entry uuid',
+            },
+          })
+        })
+
+        expect(problems.keys().sort()).to_equal([
+          'allowed_filter',
+          'base_dn',
+          'ca_pem',
+          'id_attribute',
+          'secret',
+          'skips_two_factor',
+          'start_tls',
+          'user_filter',
+        ])
+        expect(problems.user_filter).to_contain('{login}')
+      })
+
+      it('seals the secret again when the encryption key changes', @{
+        var made = provider({ secret: 'client-secret' })
+
+        expect(keychain.change(context)).to_equal({ done: 1, lost: 0 })
+
+        var later = visitor(conn, context.config).acting(ada)
+        var again = auth_sources.find(later, made.id)
+
+        expect(again.secret).not.to_be(made.secret)
+        expect(auth_sources.secret_of(later, again)).to_be('client-secret')
+      })
+
+      it('keeps the secret until it is changed or removed', @{
+        var made = directory(nil)
+
+        auth_sources.edit(admin, made, { name: 'Directory' })
+        made = auth_sources.find(admin, made.id)
+        expect(made.name).to_be('Directory')
+        expect(made.slug).to_be('acme-directory')
+        expect(auth_sources.secret_of(admin, made)).to_be('service-password')
+
+        auth_sources.edit(admin, made, {
+          secret: '',
+          settings: { bind_dn: '' },
+        })
+        expect(auth_sources.find(admin, made.id).secret).to_be_nil()
+      })
+
+      it('refuses a short name that is taken', @{
+        provider(nil)
+
+        expect(
+          problems_of(@{
+            provider(nil)
+          }).slug,
+        ).to_contain('Another sign in source')
+      })
+
+      it('puts sources in the order chosen', @{
+        var first = provider(nil)
+        var second = provider({ name: 'Second' })
+        var third = directory(nil)
+
+        auth_sources.move(admin, third, 0)
+        expect(auth_sources.listed(admin).map(@(each) => each.id))
+            .to_equal([third.id, first.id, second.id])
+
+        auth_sources.move(admin, third, 9)
+        expect(auth_sources.listed(admin).map(@(each) => each.id))
+            .to_equal([first.id, second.id, third.id])
+      })
+
+      it('lists only active sources for signing in', @{
+        var on = provider(nil)
+
+        provider({ name: 'Off', is_active: false })
+        directory(nil)
+
+        expect(auth_sources.active(context, 'oidc').map(@(each) => each.id))
+            .to_equal([on.id])
+        expect(auth_sources.active(context, nil).length()).to_be(2)
+        expect(@{
+          auth_sources.active_named(context, 'off')
+        }).to_raise_instance_of(NotFound)
+      })
+
+      it('only lets administrators manage sources', @{
+        var ben = context.acting(make(context, 'ben'))
+
+        expect(@{
+          auth_sources.create(ben, 'oidc', { name: 'Mine' })
+        }).to_raise_instance_of(Forbidden)
+        expect(@{
+          auth_sources.listed(ben)
+        }).to_raise_instance_of(Forbidden)
+      })
+
+      it('removes the links of people when a source is deleted', @{
+        var made = provider(nil)
+
+        identities.arrive(context, made, person(nil))
+        expect(conn.count('external_identities', nil)).to_be(1)
+
+        auth_sources.delete(admin, made)
+        expect(conn.count('external_identities', nil)).to_be(0)
+        expect(conn.count('audit_log', { action: 'sign_in_source.delete' }))
+            .to_be(1)
+      })
+    })
+
+    describe('when someone arrives', @{
+      it('creates an account without a password for someone new', @{
+        var source = provider(nil)
+        var account = identities.arrive(context, source, person(nil))
+
+        expect(account.name).to_be('grace')
+        expect(account.display_name).to_be('Grace Hopper')
+        expect(account.is_admin).to_be(false)
+        expect(passwords.has_one(context, account)).to_be(false)
+        expect(emails.primary(context, account).is_confirmed()).to_be(true)
+        expect(link_of(account).login).to_be('grace')
+        expect(auth_sources.people_of(admin, [source])[source.id]).to_be(1)
+      })
+
+      it('finds the same account after the person is renamed there', @{
+        var source = provider(nil)
+        var first = identities.arrive(context, source, person(nil))
+        var again = identities.arrive(
+          context,
+          source,
+          person({ login: 'grace.hopper', email: 'g.hopper@example.com' }),
+        )
+
+        expect(again.id).to_be(first.id)
+        expect(link_of(again).login).to_be('grace.hopper')
+        expect(link_of(again).email).to_be('g.hopper@example.com')
+        expect(conn.count('accounts', { kind: 'person' })).to_be(2)
+      })
+
+      it('picks a free username', @{
+        var source = provider(nil)
+
+        make(context, 'grace')
+
+        expect(
+          identities
+              .arrive(context, source, person({ email: 'grace.h@example.com' }))
+              .name,
+        )
+            .to_be('grace-2')
+        expect(
+          identities
+              .arrive(
+                context,
+                source,
+                person({
+                  subject: 'someone else',
+                  login: 'Mary Ann@example.com',
+                  email: 'mary@example.com',
+                }),
+              )
+              .name,
+        )
+            .to_be('Mary-Ann')
+      })
+
+      it('refuses someone the source does not let in', @{
+        expect(@{
+          identities.arrive(
+            context,
+            provider(nil),
+            person({ is_allowed: false }),
+          )
+        }).to_raise_with_message("Acme doesn't let you sign in to this server. Ask your administrator for access.")
+      })
+
+      it('needs an email address for a new account', @{
+        expect(@{
+          identities.arrive(context, provider(nil), person({ email: nil }))
+        }).to_raise_instance_of(Invalid)
+      })
+
+      it('needs a subject and a username', @{
+        expect(@{
+          identities.arrive(context, provider(nil), person({ subject: '' }))
+        }).to_raise_instance_of(Invalid)
+        expect(@{
+          identities.arrive(context, provider(nil), person({ login: nil }))
+        }).to_raise_instance_of(Invalid)
+      })
+
+      it('does not take over an account with the same address', @{
+        make(context, 'grace')
+
+        expect(@{
+          identities.arrive(context, provider(nil), person(nil))
+        }).to_raise_instance_of(Conflict)
+      })
+
+      it('links an account with the same verified address when allowed', @{
+        var grace = make(context, 'grace')
+        var source = provider({ links_by_email: true })
+
+        expect(@{
+          identities.arrive(
+            context,
+            source,
+            person({ is_email_verified: false }),
+          )
+        }).to_raise_instance_of(Conflict)
+
+        expect(identities.arrive(context, source, person(nil)).id)
+            .to_be(grace.id)
+        expect(link_of(grace).subject).to_be('grace-1906')
+        expect(conn.count('audit_log', { action: 'identity.link' })).to_be(1)
+      })
+
+      it('only creates accounts when the source does', @{
+        expect(@{
+          identities.arrive(
+            context,
+            provider({ makes_accounts: false }),
+            person(nil),
+          )
+        }).to_raise_instance_of(Forbidden)
+        expect(conn.count('accounts', { kind: 'person' })).to_be(1)
+      })
+
+      it('gives and takes back administrator access', @{
+        var source = provider(nil)
+        var grace = identities.arrive(
+          context,
+          source,
+          person({ is_admin: true }),
+        )
+
+        expect(grace.is_admin).to_be(true)
+        expect(link_of(grace).made_admin).to_be(true)
+
+        identities.arrive(context, source, person({ is_admin: false }))
+        expect(fresh(grace).is_admin).to_be(false)
+        expect(conn.count('audit_log', { action: 'account.source_not_admin' }))
+            .to_be(1)
+      })
+
+      it("leaves administrator access alone that it didn't give", @{
+        var source = provider({ links_by_email: true })
+
+        identities.arrive(
+          context,
+          source,
+          person({
+            subject: 'ada-1815',
+            login: 'ada',
+            email: 'ada@example.com',
+            is_admin: false,
+          }),
+        )
+        expect(fresh(ada).is_admin).to_be(true)
+      })
+
+      it('keeps the last administrator', @{
+        var source = provider(nil)
+        var grace = identities.arrive(
+          context,
+          source,
+          person({ is_admin: true }),
+        )
+
+        people.set_admin(context.acting(grace), ada, false)
+        identities.arrive(context, source, person({ is_admin: false }))
+        expect(fresh(grace).is_admin).to_be(true)
+      })
+
+      it('refuses an account that an administrator suspended', @{
+        var source = provider(nil)
+        var grace = identities.arrive(context, source, person(nil))
+
+        people.suspend(admin, grace)
+        expect(@{
+          identities.arrive(context, source, person(nil))
+        }).to_raise_with_message('Your account is suspended. Contact your administrator.')
+      })
+
+      it('lets someone back in that the source shut out', @{
+        var source = directory(nil)
+        var grace = identities.arrive(
+          context,
+          source,
+          person({ dn: 'uid=grace,ou=people,dc=example,dc=com' }),
+        )
+
+        identities.shut_out(context, source, link_of(grace), grace)
+        expect(fresh(grace).is_suspended()).to_be(true)
+        expect(link_of(grace).suspended_by_source).to_be(true)
+
+        identities.arrive(context, source, person(nil))
+        expect(fresh(grace).is_suspended()).to_be(false)
+        expect(link_of(grace).suspended_by_source).to_be(false)
+        expect(conn.count('audit_log', { action: 'account.source_restore' }))
+            .to_be(1)
+      })
+    })
+
+    describe('from the settings', @{
+      it('links an account to someone in a source once', @{
+        var source = provider(nil)
+        var ben = make(context, 'ben')
+        var as_ben = context.acting(ben)
+        var made = identities.link(as_ben, source, person(nil))
+
+        expect(identities.link(as_ben, source, person(nil)).id).to_be(made.id)
+        expect(@{
+          identities.link(as_ben, source, person({ subject: 'other' }))
+        }).to_raise_instance_of(Conflict)
+        expect(@{
+          identities.link(
+            context.acting(make(context, 'cleo')),
+            source,
+            person(nil),
+          )
+        }).to_raise_with_message('grace in Acme is linked to another account here.')
+      })
+
+      it("doesn't remove the last way to sign in", @{
+        var source = provider(nil)
+        var grace = identities.arrive(context, source, person(nil))
+        var mine = context.acting(grace)
+        var link = link_of(grace)
+
+        expect(@{
+          identities.unlink(mine, grace, link.id)
+        }).to_raise_instance_of(Conflict)
+        expect(@{
+          identities.unlink(
+            context.acting(make(context, 'ben')),
+            grace,
+            link.id,
+          )
+        }).to_raise_instance_of(NotFound)
+
+        passwords.set(mine, grace, PASSWORD, 'password.set')
+        identities.unlink(mine, grace, link.id)
+        expect(identities.of(context, grace)).to_equal([])
+        expect(conn.count('audit_log', { action: 'identity.unlink' })).to_be(1)
+      })
+
+      it('lets an administrator remove any link', @{
+        var source = provider(nil)
+        var grace = identities.arrive(context, source, person(nil))
+
+        identities.unlink(admin, grace, link_of(grace).id)
+        expect(identities.of(context, grace)).to_equal([])
+      })
+
+      it('lets people remove their password when they have a link', @{
+        var source = provider(nil)
+        var ben = make(context, 'ben')
+        var as_ben = context.acting(ben)
+
+        identities.link(as_ben, source, person(nil))
+        passwords.remove(as_ben, ben)
+        expect(passwords.has_one(context, ben)).to_be(false)
+      })
+    })
+
+    describe('with passwords turned off', @{
+      before_each(@{
+        settings.change(admin, { 'signin.passwords': false })
+      })
+
+      it('only lets administrators use one', @{
+        make(context, 'ben')
+
+        expect(sign_in.with_password(context, 'ada', PASSWORD).id).to_be(ada.id)
+        expect(@{
+          sign_in.with_password(context, 'ben', PASSWORD)
+        }).to_raise_with_message('Passwords are turned off on this server. Sign in with your company account instead.')
+      })
+
+      it('lets nobody sign up with a password', @{
+        expect(@{
+          people.sign_up(context, {
+            name: 'dan',
+            email: 'dan@example.com',
+            password: PASSWORD,
+          })
+        }).to_raise_instance_of(Forbidden)
+      })
+    })
+
+    describe('with a password reset', @{
+      def ask(login) {
+        recovery.ask(context, login)
+
+        var job = conn
+            .model(Job)
+            .where({ kind: 'mail.reset' })
+            .order('id desc')
+            .first()
+
+        recovery.send_link(context, job.payload)
+
+        return sent_mail(conn, 'reset').last()
+      }
+
+      it('tells people without a password how they sign in', @{
+        identities.arrive(context, provider(nil), person(nil))
+
+        var message = ask('grace')
+
+        expect(message.subject).to_contain('How to sign in to')
+        expect(message.body_text).to_contain('Acme')
+        expect(message.body_text).not.to_contain('reset-password/')
+      })
+
+      it('still sends a link to people with a password', @{
+        var ben = make(context, 'ben')
+
+        identities.link(context.acting(ben), provider(nil), person(nil))
+        expect(ask('ben').body_text).to_contain('reset-password/')
+      })
+
+      it('sends no link when passwords are turned off', @{
+        make(context, 'ben')
+        settings.change(admin, { 'signin.passwords': false })
+
+        expect(ask('ben').body_text).not.to_contain('reset-password/')
+        expect(ask('ada').body_text).to_contain('reset-password/')
+      })
+    })
+  })
+}

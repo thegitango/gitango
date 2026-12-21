@@ -1,0 +1,417 @@
+/**
+ * @module app.domain.identities
+ *
+ * Links between accounts and the people in sign in sources, and what happens
+ * when someone arrives from a source.
+ *
+ * A source describes someone with a profile, a dictionary with:
+ *
+ * - `subject`: what never changes for them in the source
+ * - `login`, `email`, `name`: their name, address and full name there
+ * - `is_email_verified`: whether the source vouches for the address
+ * - `dn`: their entry, for LDAP directories
+ * - `is_allowed`: whether the source lets them sign in here
+ * - `is_admin`: whether they should be an administrator, or `nil` when the
+ *   source has no rule for it
+ */
+
+import ..db
+import ..errors { Conflict, Forbidden, Invalid, NotFound }
+import ..models { AuthSource, ExternalIdentity }
+import .accounts
+import .audit
+import .emails
+import .names
+import .passkeys
+import .passwords
+import .people
+
+# How many numbers to try after a username that's taken.
+var _TRIES = 50
+
+/**
+ * The links of an account, each with its source.
+ *
+ * @param Context context
+ * @param Account account
+ * @returns list: of `{ identity, source }`
+ */
+def of(context, account) {
+  var found = context.db
+      .model(ExternalIdentity)
+      .where({ account_id: account.id })
+      .order('id')
+      .all()
+  var sources = {}
+
+  for source in context.db.model(AuthSource).all() {
+    sources[source.id] = source
+  }
+
+  return found.map(@(identity) {
+    return { identity, source: sources[identity.source_id] }
+  })
+}
+
+/**
+ * The link of an account to a source.
+ *
+ * @param Context context
+ * @param Account account
+ * @param AuthSource source
+ * @returns ?ExternalIdentity
+ */
+def in_source(context, account, source) {
+  return context.db.model(ExternalIdentity).where({
+    account_id: account.id,
+    source_id: source.id,
+  }).first()
+}
+
+/**
+ * The account of someone who signs in with a source. It links an account
+ * with the same verified email address when the source allows it, and
+ * creates one when the source makes accounts.
+ *
+ * @param Context context
+ * @param AuthSource source
+ * @param dict profile
+ * @returns Account
+ * @throws Forbidden when the source doesn't let them in, or when they have no
+ *    account and the source doesn't make them
+ * @throws Conflict when their email address belongs to another account
+ * @throws Invalid when the source didn't say who they are
+ */
+def arrive(context, source, profile: dict) {
+  _check_profile(source, profile)
+
+  if !profile.is_allowed {
+    raise Forbidden(
+      "${source.name} doesn't let you sign in to this server. Ask your administrator for access.",
+    )
+  }
+
+  var identity = context.db.model(ExternalIdentity).where({
+    source_id: source.id,
+    subject: profile.subject,
+  }).first()
+
+  if identity != nil {
+    var account = accounts.find(context, identity.account_id)
+
+    settle(context, source, identity, account, profile)
+    _check_open(account)
+
+    return account
+  }
+
+  var address = profile.get('email', nil)
+
+  if source.links_by_email and address != nil and profile.is_email_verified {
+    var owner = emails.owner_of(context, address)
+
+    if owner != nil and owner.is_person() {
+      if in_source(context, owner, source) != nil {
+        raise Conflict(
+          'The account with ${address} is linked to someone else in ${source.name}. Ask your administrator.',
+        )
+      }
+
+      _check_open(owner)
+
+      var linked = _link(context, source, owner, profile)
+
+      settle(context, source, linked, owner, profile)
+
+      return owner
+    }
+  }
+
+  if !source.makes_accounts {
+    raise Forbidden(
+      "There's no account on this server for you yet. Ask an administrator for one, or sign in another way and link ${source.name} in your settings.",
+    )
+  }
+
+  if address == nil {
+    raise Invalid(
+      "${source.name} didn't share your email address, and every account needs one. Ask your administrator.",
+    )
+  }
+
+  if emails.owner_of(context, address) != nil {
+    raise Conflict(
+      'An account with ${address} already exists. Sign in to it another way, then link ${source.name} in your settings.',
+    )
+  }
+
+  return db.write(context.db, @(conn) {
+    var account = people.create_external(context, {
+      name: _free_name(context, profile),
+      email: address,
+      display_name: profile.get('name', nil),
+      is_confirmed: profile.is_email_verified,
+    })
+    var made = _link(context.acting(account), source, account, profile)
+
+    settle(context, source, made, account, profile)
+
+    return account
+  })
+}
+
+/**
+ * Links the signed in person to someone in a source, from their settings.
+ *
+ * @param Context context
+ * @param AuthSource source
+ * @param dict profile
+ * @returns ExternalIdentity
+ * @throws Conflict when the person in the source is linked to another
+ *    account, or the account already has a link to the source
+ * @throws Forbidden when the source doesn't let them in
+ */
+def link(context, source, profile: dict) {
+  var account = context.actor
+
+  _check_profile(source, profile)
+
+  if !profile.is_allowed {
+    raise Forbidden("${source.name} doesn't let you sign in to this server.")
+  }
+
+  var taken = context.db.model(ExternalIdentity).where({
+    source_id: source.id,
+    subject: profile.subject,
+  }).first()
+
+  if taken != nil {
+    if taken.account_id == account.id {
+      return taken
+    }
+
+    raise Conflict(
+      '${profile.login} in ${source.name} is linked to another account here.',
+    )
+  }
+
+  if in_source(context, account, source) != nil {
+    raise Conflict(
+      'Your account is linked to someone else in ${source.name}. Remove that link first.',
+    )
+  }
+
+  var made = _link(context, source, account, profile)
+
+  settle(context, source, made, account, profile)
+
+  return made
+}
+
+/**
+ * Removes a link of the signed in person, or of anyone for an administrator.
+ * A person can't remove their last way to sign in.
+ *
+ * @param Context context
+ * @param Account account
+ * @param number id: the id of the link
+ * @throws NotFound
+ * @throws Conflict when it's the last way to sign in
+ */
+def unlink(context, account, id: number) {
+  var actor = context.actor
+  var is_admin = actor != nil and
+      actor.is_admin and
+      (context.token == nil or context.token.allows('server:admin'))
+
+  if actor == nil or (actor.id != account.id and !is_admin) {
+    raise NotFound('Link not found.')
+  }
+
+  var identity = context.db.model(ExternalIdentity).where({
+    id,
+    account_id: account.id,
+  }).first()
+
+  if identity == nil {
+    raise NotFound('Link not found.')
+  }
+
+  var source = context.db.model(AuthSource).find(identity.source_id)
+  var others = context.db.count('external_identities', {
+    account_id: account.id,
+  })
+
+  if actor.id == account.id and
+      others == 1 and
+      !passwords.has_one(context, account) and
+      passkeys.of(context, account).is_empty() {
+    raise Conflict(
+      "You'd have no way left to sign in. Set a password or add a passkey first.",
+    )
+  }
+
+  db.write(context.db, @(conn) {
+    conn.delete('external_identities', { id: identity.id })
+    audit.record(context, 'identity.unlink', account, {
+      source: source.name,
+      login: identity.login,
+    })
+  })
+}
+
+/**
+ * Brings an account in line with what its source says now: the name and
+ * address in the source, administrator access the source gave or takes back,
+ * and a suspension the source made, which it lifts when the person is allowed
+ * in again.
+ *
+ * @param Context context
+ * @param AuthSource source
+ * @param ExternalIdentity identity
+ * @param Account account
+ * @param dict profile
+ */
+def settle(context, source, identity, account, profile: dict) {
+  db.write(context.db, @(conn) {
+    var values = {
+      login: _cut(profile.login, 255),
+      email: profile.get('email', nil) == nil ? nil : _cut(profile.email, 255),
+      used_at: db.now_ms(),
+    }
+
+    if profile.get('dn', nil) != nil {
+      values['dn'] = _cut(profile.dn, 1000)
+    }
+
+    if identity.suspended_by_source and profile.is_allowed {
+      people.restore(context, account, source.name)
+      values['suspended_by_source'] = false
+    }
+
+    var is_admin = profile.get('is_admin', nil)
+
+    if is_admin == true and !account.is_admin {
+      people.set_admin(context, account, true, source.name)
+      values['made_admin'] = true
+    } else if is_admin == false and account.is_admin and identity.made_admin {
+      # The last administrator keeps their access, so the server always has
+      # one.
+      catch {
+        people.set_admin(context, account, false, source.name)
+        values['made_admin'] = false
+      } as problem {
+        if !instance_of(problem, Conflict) {
+          raise problem
+        }
+      }
+    }
+
+    db.change(conn, identity, values)
+  })
+}
+
+/**
+ * Suspends an account because its source doesn't let the person in anymore.
+ *
+ * @param Context context
+ * @param AuthSource source
+ * @param ExternalIdentity identity
+ * @param Account account
+ * @returns bool: whether it was suspended now
+ * @throws Conflict when it's the last administrator
+ */
+def shut_out(context, source, identity, account) {
+  if account.is_suspended() {
+    return false
+  }
+
+  db.write(context.db, @(conn) {
+    people.suspend(context, account, source.name)
+    db.change(conn, identity, { suspended_by_source: true })
+  })
+
+  return true
+}
+
+def _link(context, source, account, profile) {
+  return db.write(context.db, @(conn) {
+    var made = conn.model(ExternalIdentity).create({
+      source_id: source.id,
+      account_id: account.id,
+      subject: profile.subject,
+      dn: profile.get('dn', nil) == nil ? nil : _cut(profile.dn, 1000),
+      login: _cut(profile.login, 255),
+      email: profile.get('email', nil) == nil ? nil : _cut(profile.email, 255),
+      made_admin: false,
+      suspended_by_source: false,
+      created_at: db.now_ms(),
+    })
+
+    audit.record(context, 'identity.link', account, {
+      source: source.name,
+      login: made.login,
+    })
+
+    return made
+  })
+}
+
+def _check_profile(source, profile) {
+  var subject = profile.get('subject', nil)
+
+  if !is_string(subject) or subject.is_empty() or subject.length() > 255 {
+    raise Invalid(
+      "${source.name} didn't say who you are. Ask your administrator.",
+    )
+  }
+
+  if !is_string(profile.get('login', nil)) or profile.login.is_empty() {
+    raise Invalid(
+      "${source.name} didn't share a username. Ask your administrator.",
+    )
+  }
+}
+
+def _check_open(account) {
+  if account.is_suspended() {
+    raise Forbidden('Your account is suspended. Contact your administrator.')
+  }
+}
+
+def _cut(text, longest) {
+  return text.length() > longest ? text[0, longest] : text
+}
+
+# A free username from the name in the source, or from the address: `ada`,
+# then `ada-2` and so on.
+def _free_name(context, profile) {
+  var wanted = profile.login.contains('@')
+      ? profile.login.split('@')[0]
+      : profile.login
+
+  var base = wanted
+      .replace('/[^A-Za-z0-9-]+/', '-')
+      .replace('/-{2,}/', '-')
+      .replace('/^-+|-+$/', '')
+
+  if base.length() > names.LONGEST - 4 {
+    base = base[0, names.LONGEST - 4].replace('/-+$/', '')
+  }
+
+  if base.is_empty() {
+    base = 'user'
+  }
+
+  iter var i = 1; i <= _TRIES; i++ {
+    var name = i == 1 ? base : '${base}-${i}'
+
+    if names.problem_with(name) == nil and names.is_free(context.db, name) {
+      return name
+    }
+  }
+
+  raise Conflict(
+    'No username based on ${profile.login} is free. Ask an administrator to create your account.',
+  )
+}

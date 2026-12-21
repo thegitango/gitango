@@ -1,0 +1,378 @@
+/**
+ * A small OpenID Connect provider over plain HTTP on 127.0.0.1, which OAuth
+ * clients accept on a loopback address. It signs ID tokens with RS256, checks
+ * the client secret, the redirect URI and PKCE, and lets tests choose who
+ * signs in next.
+ *
+ * Tests start it in its own process with `OidcProvider`.
+ */
+
+import base64
+import crypto
+import hash
+import http
+import jwt
+import os
+import url
+
+import .gitango { free_port }
+
+var _BITS = 2048
+
+# Where the modulus and the exponent start in the public key of a 2048 bit
+# RSA key, counted from the start and from the end.
+var _MODULUS = 33
+var _EXPONENT = 3
+
+def _encoded(data) {
+  return base64
+      .encode(data)
+      .replace('+', '-', false)
+      .replace('/', '_', false)
+      .replace('=', '', false)
+}
+
+def _random() {
+  return _encoded(crypto.random_bytes(24))
+}
+
+# `address` with the values added to its query.
+def _with_query(address, values) {
+  var parts = []
+
+  for name, value in values {
+    parts.append('${name}=${url.encode(value, false, false)}')
+  }
+
+  return address + (address.contains('?') ? '&' : '?') + '&'.join(parts)
+}
+
+class Provider {
+  var issuer
+  var client_id = 'gitango'
+  var client_secret = 'provider-secret'
+
+  # The claims of the person who signs in next. Claims named in
+  # `only_userinfo` are left out of the ID token. `refuse` is an error code
+  # the next sign in ends with, such as `access_denied`.
+  var plan = {
+    person: {
+      sub: 'ada-1815',
+      preferred_username: 'ada',
+      email: 'ada@example.com',
+      email_verified: true,
+      name: 'Ada Lovelace',
+      groups: ['developers'],
+    },
+    only_userinfo: [],
+    refuse: nil,
+  }
+
+  var seen = { sign_ins: 0, tokens: 0, userinfo: 0 }
+
+  var _pair = crypto.rsa.generate(_BITS)
+  var _codes = {}
+  var _access = {}
+
+  @new(issuer: string) {
+    self.issuer = issuer
+  }
+
+  metadata() {
+    return {
+      issuer: self.issuer,
+      authorization_endpoint: '${self.issuer}/authorize',
+      token_endpoint: '${self.issuer}/token',
+      userinfo_endpoint: '${self.issuer}/userinfo',
+      jwks_uri: '${self.issuer}/jwks',
+      response_types_supported: ['code'],
+      subject_types_supported: ['public'],
+      id_token_signing_alg_values_supported: ['RS256'],
+      code_challenge_methods_supported: ['S256'],
+      token_endpoint_auth_methods_supported: ['client_secret_basic'],
+      authorization_response_iss_parameter_supported: true,
+    }
+  }
+
+  keys() {
+    var lines = self._pair.public_pem.split('\n').filter(@(line) {
+      return !line.starts_with('-----')
+    })
+    var data = base64.decode(''.join(lines).trim())
+    var end = data.length()
+
+    return {
+      keys: [
+        {
+          kty: 'RSA',
+          use: 'sig',
+          alg: 'RS256',
+          kid: 'test-key',
+          n: _encoded(data[_MODULUS, _MODULUS + _BITS // 8]),
+          e: _encoded(data[end - _EXPONENT, end]),
+        },
+      ],
+    }
+  }
+
+  # Where the browser goes after the sign in, or `nil` when the request is
+  # wrong.
+  authorize(request) {
+    var redirect = request.query_param('redirect_uri', '')
+
+    if request.query_param('client_id', '') != self.client_id or
+        request.query_param('response_type', '') != 'code' or
+        redirect.is_empty() or
+        request.query_param('code_challenge_method', '') != 'S256' {
+      return nil
+    }
+
+    var state = request.query_param('state', '')
+    var refuse = self.plan.refuse
+
+    self.seen.sign_ins++
+
+    if refuse != nil {
+      self.plan.refuse = nil
+
+      return _with_query(redirect, { error: refuse, state, iss: self.issuer })
+    }
+
+    var code = _random()
+
+    self._codes[code] = {
+      redirect,
+      challenge: request.query_param('code_challenge', ''),
+      nonce: request.query_param('nonce', nil),
+      person: self.plan.person.clone(),
+      hidden: self.plan.only_userinfo.clone(),
+    }
+
+    return _with_query(redirect, { code, state, iss: self.issuer })
+  }
+
+  _client_is_known(request) {
+    var header = request.header('authorization', '')
+
+    if !header.starts_with('Basic ') {
+      return false
+    }
+
+    var pair = base64.decode(header[6, header.length()]).to_string().split(':')
+
+    return pair.length() == 2 and
+        url.decode(pair[0]) == self.client_id and
+        url.decode(pair[1]) == self.client_secret
+  }
+
+  # The status and the body of the answer to a token request.
+  token(request) {
+    var form = request.form()
+
+    if !self._client_is_known(request) {
+      return [
+        401,
+        { error: 'invalid_client' },
+      ]
+    }
+
+    var code = form.get('code', '')
+    var pending = self._codes.remove(code)
+    var verifier = form.get('code_verifier', '')
+
+    if form.get('grant_type', '') != 'authorization_code' or
+        pending == nil or
+        form.get('redirect_uri', '') != pending.redirect or
+        _encoded(hash.sha256(verifier, true)) != pending.challenge {
+      return [
+        400,
+        { error: 'invalid_grant' },
+      ]
+    }
+
+    self.seen.tokens++
+
+    var claims = { aud: self.client_id }
+
+    for name, value in pending.person {
+      if !pending.hidden.contains(name) {
+        claims[name] = value
+      }
+    }
+
+    if pending.nonce != nil {
+      claims['nonce'] = pending.nonce
+    }
+
+    var access = _random()
+
+    self._access[access] = pending.person
+
+    return [
+      200,
+      {
+        access_token: access,
+        token_type: 'Bearer',
+        expires_in: 300,
+        id_token: jwt.sign(claims, self._pair.private_pem, {
+          algorithm: jwt.RS256,
+          header: { kid: 'test-key' },
+          issuer: self.issuer,
+          expires_in: 300,
+        }),
+      },
+    ]
+  }
+
+  # The status and the body of the answer to a userinfo request.
+  userinfo(request) {
+    var person = self._access.get(request.bearer_token() or '', nil)
+
+    if person == nil {
+      return [
+        401,
+        { error: 'invalid_token' },
+      ]
+    }
+
+    self.seen.userinfo++
+
+    return [200, person]
+  }
+}
+
+/**
+ * Starts the provider in its own process.
+ */
+class OidcProvider {
+  /** The issuer, for the settings of a source. */
+  var issuer
+
+  /** The client ID and secret it knows. */
+  var client_id = 'gitango'
+  var client_secret = 'provider-secret'
+
+  var _process
+  var _http
+
+  @new() {
+    var port = free_port()
+
+    self.issuer = 'http://127.0.0.1:${port}'
+    self._http = http.client(nil, { follow_redirects: false })
+    self._process = os.spawn(
+      os.exe_path,
+      ['run', __file__, '${port}'],
+      { stdin: 'null', stdout: 'null' },
+    )
+
+    var give_up_at = time() + 20
+
+    while time() < give_up_at and self._process.try_wait() == nil {
+      catch {
+        self._http.get('${self.issuer}/.well-known/openid-configuration')
+
+        return
+      } as _starting
+
+      os.sleep(0.02)
+    }
+
+    raise Error('the OpenID provider did not start')
+  }
+
+  /**
+   * Chooses who signs in next, and how.
+   *
+   * @param dict changes: any of `person`, the claims, `only_userinfo`, the
+   *    claims to leave out of the ID token, and `refuse`, an error code for
+   *    the next sign in
+   */
+  plan(changes: dict) {
+    self._http.put('${self.issuer}/plan', changes).raise_for_status()
+  }
+
+  /**
+   * Signs in at the address Gitango sent the browser to, and returns the
+   * address the provider sends it back to.
+   *
+   * @param string address
+   * @returns string
+   */
+  approve(address: string) {
+    var answer = self._http.get(address)
+
+    if !answer.is_redirect() {
+      raise Error('the provider refused ${address}: ${answer.as_text()}')
+    }
+
+    return answer.headers.get('location', '')
+  }
+
+  /**
+   * @returns dict: the number of `sign_ins`, `tokens` and `userinfo` requests
+   */
+  seen() {
+    return self._http.get('${self.issuer}/seen').as_dict()
+  }
+
+  stop() {
+    if self._process.try_wait() == nil {
+      self._process.kill(15)
+    }
+
+    self._process.wait()
+  }
+}
+
+if __root__ == __file__ {
+  var port = os.args[2].to_number()
+  var server = http.server(port, '127.0.0.1')
+  var provider = Provider('http://127.0.0.1:${port}')
+
+  server.get('/.well-known/openid-configuration', @(request, response) {
+    response.json(provider.metadata())
+  })
+
+  server.get('/jwks', @(request, response) {
+    response.json(provider.keys())
+  })
+
+  server.get('/authorize', @(request, response) {
+    var back = provider.authorize(request)
+
+    if back == nil {
+      response.text('That sign in request is wrong.', 400)
+
+      return
+    }
+
+    response.redirect(back)
+  })
+
+  server.post('/token', @(request, response) {
+    var answer = provider.token(request)
+
+    response.json(answer[1], answer[0])
+  })
+
+  server.get('/userinfo', @(request, response) {
+    var answer = provider.userinfo(request)
+
+    response.json(answer[1], answer[0])
+  })
+
+  server.put('/plan', @(request, response) {
+    for name, value in request.json_body() {
+      provider.plan[name] = value
+    }
+
+    response.json(provider.plan)
+  })
+
+  server.get('/seen', @(request, response) {
+    response.json(provider.seen)
+  })
+
+  server.listen()
+}

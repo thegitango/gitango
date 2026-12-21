@@ -32,7 +32,7 @@
 
   for (const button of document.querySelectorAll('[data-passkey]')) {
     button.addEventListener('click', () =>
-      attempt(button.closest('form'), button, async () => {
+      attempt(button.closest('form, .form'), button, async () => {
         const options = await site.send('/sign-in/passkey/ask', {
           purpose: button.dataset.passkey,
         });

@@ -1,0 +1,394 @@
+/**
+ * @module ldap.filters
+ *
+ * Search filters written as text (RFC 4515), such as
+ * `(&(objectClass=person)(uid=ada))`, and the escaping that keeps a value
+ * from changing a filter or a DN (RFC 4515 and RFC 4514).
+ */
+
+import .ber
+
+/**
+ * Raised for a filter that can't be read.
+ */
+class FilterError < Error {}
+
+# The longest filter accepted, and how deep `&`, `|` and `!` can nest.
+var _LONGEST = 16384
+var _DEEPEST = 32
+
+/**
+ * Escapes a value for use inside a filter, so that `*`, `(`, `)`, `\` and
+ * the NUL character are taken as themselves.
+ *
+ * ```zuri,ignore
+ * import ldap
+ *
+ * var filter = '(uid=${ldap.escape_filter(typed)})'
+ * ```
+ *
+ * @param string value
+ * @returns string
+ */
+def escape_filter(value: string) {
+  var out = ''
+
+  for character in value {
+    using character {
+      when '*' {
+        out += '\\2a'
+      }
+      when '(' {
+        out += '\\28'
+      }
+      when ')' {
+        out += '\\29'
+      }
+      when '\\' {
+        out += '\\5c'
+      }
+      when '\0' {
+        out += '\\00'
+      }
+      default {
+        out += character
+      }
+    }
+  }
+
+  return out
+}
+
+/**
+ * Escapes a value for use in a distinguished name, such as the `ada` in
+ * `uid=ada,ou=people,dc=example,dc=com`.
+ *
+ * @param string value
+ * @returns string
+ */
+def escape_dn(value: string) {
+  var out = ''
+  var last = value.length() - 1
+
+  iter var i = 0; i <= last; i++ {
+    var character = value[i]
+
+    if '"+,;<>\\='.contains(character) {
+      out += '\\' + character
+    } else if character == '\0' {
+      out += '\\00'
+    } else if i == 0 and (character == ' ' or character == '#') {
+      out += '\\' + character
+    } else if i == last and character == ' ' {
+      out += '\\ '
+    } else {
+      out += character
+    }
+  }
+
+  return out
+}
+
+/**
+ * Turns a filter written as text into the BER that a search sends.
+ *
+ * Every kind of filter is understood: `&`, `|`, `!`, equality, `~=`, `>=`,
+ * `<=`, presence (`=*`), substrings and extensible matches such as
+ * `(memberOf:1.2.840.113556.1.4.1941:=cn=admins,dc=example,dc=com)`.
+ * Values are written with `\XX` escapes for special bytes.
+ *
+ * @param string text
+ * @returns bytes
+ * @throws FilterError when `text` isn't a filter
+ */
+def encode_filter(text: string) {
+  var given = text.trim()
+
+  if given.is_empty() {
+    raise FilterError('the filter is empty')
+  }
+
+  if given.length() > _LONGEST {
+    raise FilterError('the filter is longer than ${_LONGEST} characters')
+  }
+
+  # A filter without parentheses around it, such as `uid=ada`, is common in
+  # settings, and means the same.
+  if !given.starts_with('(') {
+    given = '(${given})'
+  }
+
+  var reader = _Reader(given)
+  var encoded = reader.filter(0)
+
+  if !reader.is_done() {
+    raise FilterError('the filter goes on after its last parenthesis')
+  }
+
+  return encoded
+}
+
+class _Reader {
+  var _text
+  var _at = 0
+
+  @new(text) {
+    self._text = text
+  }
+
+  is_done() {
+    return self._at >= self._text.length()
+  }
+
+  _peek() {
+    return self.is_done() ? '' : self._text[self._at]
+  }
+
+  _expect(character) {
+    if self._peek() != character {
+      var found = self.is_done() ? 'the end' : "'${self._peek()}'"
+
+      raise FilterError(
+        "expected '${character}' at position ${self._at + 1}, found ${found}",
+      )
+    }
+
+    self._at++
+  }
+
+  filter(depth) {
+    if depth > _DEEPEST {
+      raise FilterError('the filter nests more than ${_DEEPEST} levels deep')
+    }
+
+    self._expect('(')
+
+    var encoded
+
+    using self._peek() {
+      when '&' {
+        self._at++
+        encoded = ber.constructed(0xa0, self._list(depth))
+      }
+      when '|' {
+        self._at++
+        encoded = ber.constructed(0xa1, self._list(depth))
+      }
+      when '!' {
+        self._at++
+        encoded = ber.constructed(0xa2, [self.filter(depth + 1)])
+      }
+      default {
+        encoded = self._item()
+      }
+    }
+
+    self._expect(')')
+
+    return encoded
+  }
+
+  _list(depth) {
+    var found = []
+
+    while self._peek() == '(' {
+      found.append(self.filter(depth + 1))
+    }
+
+    if found.is_empty() {
+      raise FilterError('& and | need at least one filter inside them')
+    }
+
+    return found
+  }
+
+  # Everything up to the closing parenthesis of an item.
+  _item() {
+    var start = self._at
+    var end = self._text.index_of(')', start)
+
+    if end < 0 {
+      raise FilterError('a filter is missing its closing parenthesis')
+    }
+
+    var item = self._text[start, end]
+
+    self._at = end
+
+    if item.contains('(') {
+      raise FilterError("'(' has to be written as \\28 inside a value")
+    }
+
+    var equals = item.index_of('=')
+
+    if equals <= 0 {
+      raise FilterError("'${item}' has no attribute and value")
+    }
+
+    var before = item[0, equals]
+    var value = item[equals + 1, item.length()]
+
+    if before.ends_with(':') {
+      return self._extensible(before[0, before.length() - 1], value)
+    }
+
+    var last = before[before.length() - 1]
+
+    if last == '~' or last == '>' or last == '<' {
+      var attribute = _attribute(before[0, before.length() - 1])
+      var tag = last == '~' ? 0xa8 : last == '>' ? 0xa5 : 0xa6
+
+      return ber.constructed(tag, [
+        ber.octets(attribute),
+        ber.octets(_value(value)),
+      ])
+    }
+
+    var attribute = _attribute(before)
+
+    if value == '*' {
+      return ber.octets(attribute, 0x87)
+    }
+
+    if value.contains('*') {
+      return _substrings(attribute, value)
+    }
+
+    return ber.constructed(0xa3, [
+      ber.octets(attribute),
+      ber.octets(_value(value)),
+    ])
+  }
+
+  # `attr:dn:rule` before `:=`, with every part optional except that there
+  # has to be an attribute or a rule.
+  _extensible(before, value) {
+    var parts = before.split(':')
+    var attribute = parts.is_empty() ? '' : parts[0]
+    var rule = nil
+    var dn = false
+
+    iter var i = 1; i < parts.length(); i++ {
+      var part = parts[i]
+
+      if part.lower() == 'dn' and !dn and rule == nil {
+        dn = true
+      } else if rule == nil and _is_rule(part) {
+        rule = part
+      } else {
+        raise FilterError("'${before}:=' isn't an extensible match")
+      }
+    }
+
+    if attribute.is_empty() and rule == nil {
+      raise FilterError('an extensible match needs an attribute or a rule')
+    }
+
+    var inside = []
+
+    if rule != nil {
+      inside.append(ber.octets(rule, 0x81))
+    }
+
+    if !attribute.is_empty() {
+      inside.append(ber.octets(_attribute(attribute), 0x82))
+    }
+
+    inside.append(ber.octets(_value(value), 0x83))
+
+    if dn {
+      inside.append(ber.boolean(true, 0x84))
+    }
+
+    return ber.constructed(0xa9, inside)
+  }
+}
+
+def _substrings(attribute, value) {
+  var pieces = value.split('*')
+  var inside = []
+  var last = pieces.length() - 1
+
+  for i, piece in pieces {
+    if piece.is_empty() {
+      if i > 0 and i < last {
+        raise FilterError("'**' isn't allowed in a value")
+      }
+
+      continue
+    }
+
+    var tag = i == 0 ? 0x80 : i == last ? 0x82 : 0x81
+
+    inside.append(ber.octets(_value(piece), tag))
+  }
+
+  return ber.constructed(0xa4, [ber.octets(attribute), ber.sequence(inside)])
+}
+
+# An attribute description: a name or a numeric OID, with options after
+# semicolons, such as `cn;lang-de`.
+def _attribute(text) {
+  if !text.match(
+    '/^([A-Za-z][A-Za-z0-9-]*|[0-9]+(\\.[0-9]+)+)(;[A-Za-z0-9-]+)*$/',
+  ) {
+    raise FilterError("'${text}' isn't an attribute name")
+  }
+
+  return text
+}
+
+def _is_rule(text) {
+  return text.match('/^([A-Za-z][A-Za-z0-9-]*|[0-9]+(\\.[0-9]+)+)$/')
+}
+
+# The bytes of a value, with `\XX` escapes read.
+def _value(text) {
+  var out = bytes([])
+  var raw = text.to_bytes()
+  var i = 0
+
+  while i < raw.length() {
+    var byte = raw[i]
+
+    if byte == 0x5c {
+      if i + 2 >= raw.length() {
+        raise FilterError(
+          'a \\ in a value needs two hexadecimal digits after it',
+        )
+      }
+
+      var high = _hex(raw[i + 1])
+      var low = _hex(raw[i + 2])
+
+      out.append(high * 16 + low)
+      i += 3
+      continue
+    }
+
+    if byte == 0x2a or byte == 0x28 or byte == 0x29 or byte == 0 {
+      raise FilterError('a value has a character that has to be escaped')
+    }
+
+    out.append(byte)
+    i++
+  }
+
+  return out
+}
+
+def _hex(byte) {
+  if byte >= 0x30 and byte <= 0x39 {
+    return byte - 0x30
+  }
+
+  if byte >= 0x61 and byte <= 0x66 {
+    return byte - 0x61 + 10
+  }
+
+  if byte >= 0x41 and byte <= 0x46 {
+    return byte - 0x41 + 10
+  }
+
+  raise FilterError('a \\ in a value needs two hexadecimal digits after it')
+}

@@ -4,16 +4,21 @@
  * Sign up, sign in and password reset.
  */
 
+import url
+
 import .. ..domain.accounts
+import .. ..domain.auth_sources
 import .. ..domain.emails
+import .. ..domain.identities
 import .. ..domain.passkeys
 import .. ..domain.passwords
 import .. ..domain.people
+import .. ..domain.providers
 import .. ..domain.recovery
 import .. ..domain.settings
 import .. ..domain.sign_in
 import .. ..domain.two_factor
-import .. ..errors { Invalid }
+import .. ..errors { Invalid, NotFound, Unreachable }
 import .. ..mail
 import ..client
 import ..visit { Redirect, safe_path }
@@ -39,6 +44,8 @@ def register(server, site) {
   server.post('/sign-up', site.page(create_account))
   server.get('/sign-in', site.page(form))
   server.post('/sign-in', site.page(sign_in_with_password))
+  server.get('/sign-in/with/:slug', site.page(start_with_provider))
+  server.get('/sign-in/with/:slug/done', site.page(back_from_provider))
   server.get('/sign-in/two-factor', site.page(code_form))
   server.post('/sign-in/two-factor', site.page(sign_in_with_code))
   server.post('/sign-in/passkey/ask', site.page(ask_passkey))
@@ -64,11 +71,37 @@ def _only_strangers(visit) {
   }
 }
 
+# What the sign in and sign up pages say about sign in sources: buttons for
+# the providers, and the names of the directories.
+def _sources(visit) {
+  var active = auth_sources.active(visit.context(), nil)
+  var next = visit.next()
+  var after = next == '/' ? '' : '?next=${url.encode(next, false, false)}'
+  var providers = active.filter(@(source) => source.is_oidc()).map(@(source) {
+    return {
+      name: source.name,
+      slug: source.slug,
+      href: '/sign-in/with/${source.slug}${after}',
+      joins: source.makes_accounts,
+    }
+  })
+
+  return {
+    providers,
+    joining: providers.filter(@(provider) => provider.joins),
+    directories: active.filter(@(source) => source.is_ldap()).map(@(source) {
+      return source.name
+    }),
+    joins: active.some(@(source) => source.makes_accounts),
+  }
+}
+
 def _show_new_account(visit, given, wrong) {
   var context = visit.context()
   var token = given.get('invitation', nil)
   var invitation = people.invitation_for(context, token)
   var domains = settings.get(context, 'signup.domains')
+  var is_first = people.is_empty(context)
 
   if invitation != nil and !given.contains('email') {
     given['email'] = invitation.address
@@ -87,6 +120,8 @@ def _show_new_account(visit, given, wrong) {
             url: '/sign-in',
           },
     closed: people.closed_because(context, invitation),
+    passwords: is_first or settings.get(context, 'signin.passwords'),
+    sources: is_first ? nil : _sources(visit),
     domains: (invitation != nil and invitation.lets_in) or domains.is_empty()
         ? nil
         : ' or '.join(domains),
@@ -127,15 +162,35 @@ def create_account(visit) {
   )
 }
 
-def _show_form(visit, login, wrong) {
-  var can_join = people.closed_because(visit.context()) == nil
+def _show_form(visit, login, wrong, status: ?number) {
+  var context = visit.context()
+  var sources = _sources(visit)
+  var passwords = settings.get(context, 'signin.passwords')
+  var can_join = people.closed_because(context) == nil and
+      (passwords or sources.joins)
+  var app = oauth.app_in(visit, visit.next())
+  var whose = sources.directories.is_empty()
+      ? visit.site.config.get('name')
+      : ' or '.join(sources.directories)
 
   visit.show('auth/sign-in.html', {
+    intro: app == nil
+        ? 'Use your ${whose} account.'
+        : 'Use your ${whose} account to continue to ${app.name}.',
     login,
     wrong,
     next: visit.next(),
-    app: oauth.app_in(visit, visit.next()),
     has_passkeys: passkeys.is_possible(visit.site.config),
+    sources,
+
+    # With passwords turned off and no directory, the form is only for
+    # administrators, and stays closed until they open it.
+    shows_form:
+        passwords or
+        !sources.directories.is_empty() or
+        sources.providers.is_empty() or
+        visit.query('with') == 'password' or
+        !(login or '').is_empty(),
     can_join,
     aside: can_join
         ? {
@@ -144,7 +199,7 @@ def _show_form(visit, login, wrong) {
             url: '/sign-up',
           }
         : nil,
-  })
+  }, status)
 }
 
 /**
@@ -172,29 +227,223 @@ def sign_in_with_password(visit) {
 
   visit.attempt(
     @{
-      var context = visit.context()
-      var account = sign_in.with_password(
-        context,
+      var found = sign_in.checked_password(
+        visit.context(),
         login,
         given.get('password', ''),
       )
 
-      if !two_factor.is_on(context, account) {
-        visit.sign_in(account, 'a password')
-        visit.go(visit.next())
-
-        return
-      }
-
-      visit.session().set('halfway', {
-        account: account.id,
-        since: time(),
-        next: visit.next(),
-      })
-      visit.go('/sign-in/two-factor')
+      _arrived(visit, found.account, found.source, visit.next())
     },
     @(wrong) {
       _show_form(visit, login, wrong)
+    },
+  )
+}
+
+# Signs someone in who gave their password or came back from a provider, or
+# asks for their two factor code first. A source can leave two factor
+# authentication to the provider.
+def _arrived(visit, account, source, next) {
+  var context = visit.context()
+  var skips = source != nil and source.skips_two_factor
+
+  if skips or !two_factor.is_on(context, account) {
+    visit.sign_in(account, source == nil ? 'a password' : source.name)
+    visit.go(next)
+
+    return
+  }
+
+  visit.session().set('halfway', {
+    account: account.id,
+    since: time(),
+    next,
+    via: source == nil ? nil : source.name,
+  })
+  visit.go('/sign-in/two-factor')
+}
+
+def _provider_named(visit) {
+  var source = auth_sources.active_named(visit.context(), visit.param('slug'))
+
+  if !source.is_oidc() {
+    raise NotFound('Sign in source not found.')
+  }
+
+  return source
+}
+
+def _back_from(visit, source) {
+  return visit.site.config.url('/sign-in/with/${source.slug}/done')
+}
+
+# Shows the sign in page with a problem, and writes the details to the log.
+def _show_problem(visit, source, problem, linking: ?bool) {
+  var detail = hasprop(problem, 'detail') and problem.detail != nil
+      ? problem.detail
+      : problem.message
+
+  visit.site.log.warn('sign in with a provider failed', {
+    source: source.name,
+    problem: detail,
+  })
+  _fail(
+    visit,
+    problem.message,
+    hasprop(problem, 'status') ? problem.status : 502,
+    linking,
+  )
+}
+
+# Shows why a sign in with a provider failed on the sign in page, or on the
+# security settings when someone was linking it.
+def _fail(visit, message, status, linking: ?bool) {
+  if linking == true {
+    visit.session().flash('problem', message)
+
+    raise Redirect('/settings/security')
+  }
+
+  _show_form(visit, nil, { form: message }, status)
+}
+
+/**
+ * Sends someone to a provider to sign in, or to link it to their account
+ * with `?link=1`.
+ */
+def start_with_provider(visit) {
+  var source = _provider_named(visit)
+  var linking = visit.query('link') == '1'
+
+  if linking {
+    visit.careful_person('/settings/security')
+  } else {
+    _only_strangers(visit)
+  }
+
+  catch {
+    var client = providers.client_for(
+      visit.context(),
+      source,
+      _back_from(visit, source),
+    )
+
+    visit.session().set('provider', {
+      source: source.id,
+      next: linking ? '/settings/security' : visit.next(),
+      account: linking ? visit.account.id : nil,
+    })
+    client.redirect(visit.request, visit.response)
+  } as problem {
+    if !instance_of(problem, Unreachable) {
+      raise problem
+    }
+
+    _show_problem(visit, source, problem, linking)
+  }
+}
+
+/**
+ * Where providers send people back to. Signs them in, or links the provider
+ * to their account.
+ */
+def back_from_provider(visit) {
+  import http.oauth2
+
+  var source = _provider_named(visit)
+  var session = visit.session()
+  var started = session.get('provider', nil)
+
+  session.remove('provider')
+
+  if started == nil or started.source != source.id {
+    _show_form(visit, nil, {
+      form: 'This sign in took too long or was started elsewhere. Try again.',
+    }, 400)
+
+    return
+  }
+
+  var profile = nil
+  var linking = started.account != nil
+
+  catch {
+    var client = providers.client_for(
+      visit.context(),
+      source,
+      _back_from(visit, source),
+    )
+
+    profile = providers.profile_of(
+      source,
+      client,
+      client.callback(visit.request),
+    )
+  } as problem {
+    if instance_of(problem, oauth2.AuthorizationError) {
+      _fail(
+        visit,
+        problem.error == 'access_denied'
+            ? 'Signing in with ${source.name} was canceled.'
+            : '${source.name} refused the sign in. Try again, or ask your administrator.',
+        403,
+        linking,
+      )
+
+      return
+    }
+
+    if instance_of(problem, oauth2.OAuthError) {
+      problem = Unreachable(
+        'Signing in with ${source.name} failed. Try again, or ask your administrator.',
+        problem.message,
+      )
+    } else if !instance_of(problem, Unreachable) {
+      raise problem
+    }
+
+    _show_problem(visit, source, problem, linking)
+
+    return
+  }
+
+  if linking {
+    var person = visit.careful_person('/settings/security')
+
+    if person.id != started.account {
+      raise Redirect('/settings/security')
+    }
+
+    visit.attempt(
+      @{
+        identities.link(visit.own_context(), source, profile)
+        visit.go(started.next, 'Your account is linked to ${source.name}.')
+      },
+      @(wrong) {
+        var first = wrong.values()
+
+        _fail(
+          visit,
+          wrong.get('form', first.is_empty() ? 'Linking failed.' : first[0]),
+          422,
+          true,
+        )
+      },
+    )
+
+    return
+  }
+
+  _only_strangers(visit)
+  visit.attempt(
+    @{
+      var account = identities.arrive(visit.context(), source, profile)
+
+      _arrived(visit, account, source, safe_path(started.next))
+    },
+    @(wrong) {
+      _show_form(visit, nil, wrong)
     },
   )
 }
@@ -214,7 +463,7 @@ def _halfway(visit) {
     raise Redirect('/sign-in')
   }
 
-  return { account, next: halfway.next }
+  return { account, next: halfway.next, via: halfway.get('via', nil) }
 }
 
 def _show_code_form(visit, account, wrong) {
@@ -250,7 +499,14 @@ def sign_in_with_code(visit) {
         visit.form().get('code', ''),
       )
 
-      visit.sign_in(halfway.account, _HOW[how])
+      visit.sign_in(
+        halfway.account,
+        halfway.via == nil
+            ? _HOW[how]
+            : how == 'app'
+            ? '${halfway.via} and an authentication code'
+            : '${halfway.via} and a recovery code',
+      )
       visit.go(halfway.next)
     },
     @(wrong) {

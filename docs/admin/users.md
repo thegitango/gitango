@@ -13,6 +13,9 @@ Go to **Administration > Sign up** to choose who can create an account:
 
 Administrators can always create accounts and send invitations.
 
+People can also sign in with their company account, and get an account the
+first time they do. See [Company sign in](sign-in.md).
+
 You can also limit sign ups to certain email domains. Users then need to
 confirm their email address before they can use their account.
 

@@ -1,0 +1,311 @@
+# The client against a stream that plays back what a server answers. The
+# requests are compared with the bytes RFC 4511 describes for them.
+
+import test { * }
+
+import ..app { connect, INVALID_CREDENTIALS, LdapClient, LdapError }
+import ..app.ber
+
+# Reads from the answers it's given and keeps what the client writes.
+class FakeStream {
+  var waiting = bytes([])
+  var sent = []
+  var is_closed = false
+
+  answer(message) {
+    self.waiting.extend(message)
+  }
+
+  read_exact(count) {
+    if count > self.waiting.length() {
+      raise Error('the stream ended')
+    }
+
+    var out = self.waiting[0, count]
+
+    self.waiting = self.waiting[count, self.waiting.length()]
+
+    return out
+  }
+
+  write_all(data) {
+    self.sent.append(data)
+  }
+
+  close() {
+    self.is_closed = true
+  }
+}
+
+def message(id, operation) {
+  return ber.sequence([ber.integer(id), operation])
+}
+
+def result(tag, code, diagnostic) {
+  return ber.constructed(tag, [
+    ber.enumerated(code),
+    ber.octets(''),
+    ber.octets(diagnostic),
+  ])
+}
+
+def entry(dn, attributes) {
+  var parts = []
+
+  for name, values in attributes {
+    parts.append(
+      ber.sequence([
+        ber.octets(name),
+        ber.constructed(0x31, values.map(@(value) => ber.octets(value))),
+      ]),
+    )
+  }
+
+  return ber.constructed(0x64, [ber.octets(dn), ber.sequence(parts)])
+}
+
+describe('binding', @{
+  it('sends a simple bind with version 3', @{
+    var stream = FakeStream()
+
+    stream.answer(message(1, result(0x61, 0, '')))
+    LdapClient(stream).bind('uid=ada,dc=test', 'secret')
+
+    expect(stream.sent[0]).to_equal(
+      message(
+        1,
+        ber.constructed(0x60, [
+          ber.integer(3),
+          ber.octets('uid=ada,dc=test'),
+          ber.octets('secret', 0x80),
+        ]),
+      ),
+    )
+  })
+
+  it('raises with the result code when the password is wrong', @{
+    var stream = FakeStream()
+
+    stream.answer(message(1, result(0x61, 49, 'AcceptSecurityContext error')))
+
+    catch {
+      LdapClient(stream).bind('uid=ada,dc=test', 'wrong')
+    } as problem
+
+    expect(problem).to_be_instance_of(LdapError)
+    expect(problem.code).to_be(INVALID_CREDENTIALS)
+    expect(problem.diagnostic).to_be('AcceptSecurityContext error')
+    expect(problem.message).to_contain('invalid credentials')
+  })
+
+  it('never sends an empty password', @{
+    var stream = FakeStream()
+
+    catch {
+      LdapClient(stream).bind('uid=ada,dc=test', '')
+    } as problem
+
+    expect(problem.code).to_be(INVALID_CREDENTIALS)
+    expect(stream.sent).to_equal([])
+    expect(@() => LdapClient(stream).bind('', 'secret'))
+        .to_raise_instance_of(LdapError)
+    expect(stream.sent).to_equal([])
+  })
+})
+
+describe('searching', @{
+  it('sends the base, scope, limits, filter and attributes', @{
+    var stream = FakeStream()
+
+    stream.answer(message(1, result(0x65, 0, '')))
+    LdapClient(stream)
+        .search('dc=test', {
+          filter: '(uid=ada)',
+          attributes: ['mail', 'cn'],
+          size_limit: 2,
+          time_limit: 5,
+        })
+
+    expect(stream.sent[0]).to_equal(
+      message(
+        1,
+        ber.constructed(0x63, [
+          ber.octets('dc=test'),
+          ber.enumerated(2),
+          ber.enumerated(0),
+          ber.integer(2),
+          ber.integer(5),
+          ber.boolean(false),
+          bytes([0xa3, 0x0a, 0x04, 0x03]) +
+              'uid'.to_bytes() +
+              bytes([0x04, 0x03]) +
+              'ada'.to_bytes(),
+          ber.sequence([ber.octets('mail'), ber.octets('cn')]),
+        ]),
+      ),
+    )
+  })
+
+  it('returns entries and skips references to other servers', @{
+    var stream = FakeStream()
+    var guid = bytes([0xff, 0x00, 0xfe])
+
+    stream.answer(
+      message(
+        1,
+        entry('uid=ada,dc=test', {
+          UID: ['ada'],
+          mail: ['ada@example.com', 'a@example.com'],
+          objectGUID: [guid],
+        }),
+      ),
+    )
+    stream.answer(
+      message(
+        1,
+        ber.constructed(0x73, [ber.octets('ldap://elsewhere/dc=test')]),
+      ),
+    )
+    stream.answer(
+      message(
+        1,
+        entry('uid=bo,dc=test', {
+          uid: ['bo'],
+        }),
+      ),
+    )
+    stream.answer(message(1, result(0x65, 0, '')))
+
+    var found = LdapClient(stream).search('dc=test', nil)
+
+    expect(found.length()).to_be(2)
+    expect(found[0].dn).to_be('uid=ada,dc=test')
+    expect(found[0].first('uid')).to_be('ada')
+    expect(found[0].values('MAIL'))
+        .to_equal(['ada@example.com', 'a@example.com'])
+    expect(found[0].first('objectguid')).to_equal(guid)
+    expect(found[0].first('missing')).to_be_nil()
+    expect(found[1].first('uid')).to_be('bo')
+  })
+
+  it('returns what it found when the size limit is reached', @{
+    var stream = FakeStream()
+
+    stream.answer(message(1, entry('uid=ada,dc=test', {})))
+    stream.answer(message(1, entry('uid=ada,ou=old,dc=test', {})))
+    stream.answer(message(1, result(0x65, 4, '')))
+
+    expect(LdapClient(stream).search('dc=test', { size_limit: 2 }).length())
+        .to_be(2)
+  })
+
+  it('raises when the base does not exist', @{
+    var stream = FakeStream()
+
+    stream.answer(message(1, result(0x65, 32, '')))
+
+    catch {
+      LdapClient(stream).search('ou=gone,dc=test', nil)
+    } as problem
+
+    expect(problem.code).to_be(32)
+    expect(problem.message).to_contain('no such object')
+  })
+
+  it('refuses a scope it does not know', @{
+    expect(@() => LdapClient(FakeStream()).search('dc=test', { scope: 'all' }))
+        .to_raise_instance_of(LdapError)
+  })
+})
+
+describe('the connection', @{
+  it('numbers each request', @{
+    var stream = FakeStream()
+    var client = LdapClient(stream)
+
+    stream.answer(message(1, result(0x61, 0, '')))
+    stream.answer(message(2, result(0x65, 0, '')))
+    client.bind('cn=service', 'secret')
+    client.search('dc=test', nil)
+
+    expect(ber.parse(stream.sent[1]).children()[0].number()).to_be(2)
+  })
+
+  it('ends when the server sends a notice of disconnection', @{
+    var stream = FakeStream()
+    var client = LdapClient(stream)
+
+    stream.answer(
+      message(
+        0,
+        ber.constructed(0x78, [
+          ber.enumerated(52),
+          ber.octets(''),
+          ber.octets('shutting down'),
+          ber.octets('1.3.6.1.4.1.1466.20036', 0x8a),
+        ]),
+      ),
+    )
+
+    catch {
+      client.bind('cn=service', 'secret')
+    } as problem
+
+    expect(problem.code).to_be(52)
+    expect(problem.message).to_contain('shutting down')
+    expect(stream.is_closed).to_be(true)
+    expect(@() => client.search('dc=test', nil)).to_raise_instance_of(LdapError)
+  })
+
+  it('raises when the server stops answering', @{
+    var stream = FakeStream()
+
+    catch {
+      LdapClient(stream).bind('cn=service', 'secret')
+    } as problem
+
+    expect(problem).to_be_instance_of(LdapError)
+    expect(problem.code).to_be_nil()
+  })
+
+  it('refuses a message larger than 16 MiB', @{
+    var stream = FakeStream()
+
+    stream.answer(bytes([0x30, 0x84, 0x02, 0x00, 0x00, 0x00]))
+
+    catch {
+      LdapClient(stream).bind('cn=service', 'secret')
+    } as problem
+
+    expect(problem.message).to_contain('16 MiB')
+  })
+
+  it('says goodbye with an unbind when it closes', @{
+    var stream = FakeStream()
+    var client = LdapClient(stream)
+
+    client.close()
+    client.close()
+
+    expect(stream.sent)
+        .to_equal([
+          message(1, bytes([0x42, 0x00])),
+        ])
+    expect(stream.is_closed).to_be(true)
+  })
+
+  it('refuses addresses that are not LDAP', @{
+    for address in ['http://ldap.test', 'ldap.test', 'ldap://', 'ldap://a b'] {
+      expect(@() => connect(address, nil)).to_raise_instance_of(LdapError)
+    }
+  })
+
+  it('raises when nothing listens at the address', @{
+    catch {
+      connect('ldap://127.0.0.1:1', { timeout: 2000 })
+    } as problem
+
+    expect(problem).to_be_instance_of(LdapError)
+    expect(problem.message).to_contain("Can't connect to 127.0.0.1:1")
+  })
+})

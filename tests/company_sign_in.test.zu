@@ -1,0 +1,594 @@
+import json
+import test { * }
+
+import ..app.db
+import ..app.domain.access_tokens
+import ..app.domain.accounts
+import ..app.domain.auth_sources
+import ..app.domain.settings
+import ..app.domain.totp
+import ..app.domain.two_factor
+import ..app.models { ExternalIdentity }
+import ._support.api { Api }
+import ._support.browser { Browser }
+import ._support.databases { TestDatabase, empty, label, servers }
+import ._support.gitango { Gitango }
+import ._support.oidc_provider { OidcProvider }
+import ._support.people { PASSWORD, make, visitor, with_mail }
+
+for each in servers() {
+  var server = each
+
+  describe('Company sign in on ${label(server)}', @{
+
+    var database = nil
+    var gitango = nil
+    var provider = nil
+    var api = nil
+    var conn = nil
+    var context = nil
+    var ada = nil
+    var admin = nil
+    var source = nil
+
+    before_all(@{
+      database = TestDatabase(server)
+      gitango = Gitango(database.settings({ 'api.limit': '0' }))
+      provider = OidcProvider()
+      api = Api(gitango)
+      conn = db.open(database.config())
+    })
+
+    after_all(@{
+      if api != nil {
+        api.close()
+      }
+
+      if conn != nil {
+        conn.close()
+      }
+
+      if gitango != nil {
+        gitango.stop()
+      }
+
+      if provider != nil {
+        provider.stop()
+      }
+
+      database.remove()
+    })
+
+    def grace(more) {
+      var person = {
+        sub: 'grace-1906',
+        preferred_username: 'grace',
+        email: 'grace@example.com',
+        email_verified: true,
+        name: 'Grace Hopper',
+        groups: ['developers'],
+      }
+
+      if more != nil {
+        person.extend(more)
+      }
+
+      return person
+    }
+
+    # Ada is the administrator, and Acme is the provider.
+    before_each(@{
+      empty(conn, [
+        'external_identities',
+        'auth_sources',
+        'sessions',
+        'settings',
+        'rate_limits',
+        'mail_links',
+        'mails',
+        'held_names',
+        'audit_log',
+        'jobs',
+        'accounts',
+      ])
+
+      context = visitor(conn, with_mail(database, { url: gitango.url }))
+      ada = make(context, 'ada')
+      admin = context.acting(ada)
+      source = auth_sources.create(admin, 'oidc', {
+        name: 'Acme',
+        secret: provider.client_secret,
+        settings: { issuer: provider.issuer, client_id: provider.client_id },
+      })
+      provider.plan({ person: grace(nil), only_userinfo: [], refuse: nil })
+    })
+
+    def enter(name) {
+      var browser = Browser(gitango.url)
+
+      browser.open('/sign-in')
+      browser.send('/sign-in', { login: name, password: PASSWORD })
+
+      return browser
+    }
+
+    # Opens `path`, which sends the browser to the provider, signs in there
+    # and comes back.
+    def through(browser, path) {
+      browser.open(path)
+
+      var away = browser.leaves_to()
+
+      expect(away).to_contain('${provider.issuer}/authorize?')
+      browser.open(provider.approve(away))
+
+      return browser
+    }
+
+    def account(name) {
+      return accounts.by_name(admin, name)
+    }
+
+    def link_of(name) {
+      return conn.model(ExternalIdentity).where({
+        account_id: account(name).id,
+      }).first()
+    }
+
+    describe('with a provider', @{
+      it('signs someone new in and creates their account', @{
+        var browser = Browser(gitango.url)
+
+        browser.open('/sign-in?next=%2Fsettings%2Fprofile')
+        expect(browser.read('[data-provider="acme"]'))
+            .to_be('Sign in with Acme')
+        expect(
+          browser.document
+              .query_selector('[data-provider="acme"]')
+              .get_attribute('href'),
+        )
+            .to_be('/sign-in/with/acme?next=%2Fsettings%2Fprofile')
+
+        through(browser, '/sign-in/with/acme?next=%2Fsettings%2Fprofile')
+        expect(browser.path).to_be('/settings/profile')
+        expect(account('grace').display_name).to_be('Grace Hopper')
+        expect(link_of('grace').subject).to_be('grace-1906')
+        browser.close()
+      })
+
+      it('reads what the ID token leaves out from the userinfo endpoint', @{
+        provider.plan({
+          only_userinfo: ['email', 'email_verified', 'name'],
+        })
+
+        var browser = through(Browser(gitango.url), '/sign-in/with/acme')
+
+        expect(browser.path).to_be('/')
+        expect(account('grace').display_name).to_be('Grace Hopper')
+        browser.close()
+      })
+
+      it('asks for the code of the authenticator app afterwards', @{
+        through(Browser(gitango.url), '/sign-in/with/acme').close()
+
+        var secret = totp.new_secret()
+        var step = totp.step_at(time())
+
+        two_factor.turn_on(
+          context,
+          account('grace'),
+          secret,
+          totp.code_at(secret, step - 1),
+        )
+
+        var browser = through(Browser(gitango.url), '/sign-in/with/acme')
+
+        expect(browser.path).to_be('/sign-in/two-factor')
+        browser.send('/sign-in/two-factor', {
+          code: totp.code_at(secret, step),
+        })
+        expect(browser.path).to_be('/')
+        browser.close()
+
+        auth_sources.edit(admin, source, { skips_two_factor: true })
+        browser = through(Browser(gitango.url), '/sign-in/with/acme')
+        expect(browser.path).to_be('/')
+        browser.close()
+      })
+
+      it('says when someone canceled', @{
+        provider.plan({ refuse: 'access_denied' })
+
+        var browser = through(Browser(gitango.url), '/sign-in/with/acme')
+
+        expect(browser.answer.status).to_be(403)
+        expect(browser.text()).to_contain('Signing in with Acme was canceled.')
+        expect(account('grace')).to_be_nil()
+        browser.close()
+      })
+
+      it('turns away people outside the allowed groups', @{
+        auth_sources.edit(admin, source, {
+          settings: {
+            allowed_groups: ['admins'],
+          },
+        })
+
+        var browser = through(Browser(gitango.url), '/sign-in/with/acme')
+
+        expect(browser.text())
+            .to_contain("Acme doesn't let you sign in to this server.")
+        expect(account('grace')).to_be_nil()
+        browser.close()
+      })
+
+      it('makes members of the administrator groups administrators', @{
+        auth_sources.edit(admin, source, {
+          settings: { admin_groups: 'admins' },
+        })
+        provider.plan({
+          person: grace({
+            groups: ['developers', 'admins'],
+          }),
+        })
+        through(Browser(gitango.url), '/sign-in/with/acme').close()
+        expect(account('grace').is_admin).to_be(true)
+
+        provider.plan({ person: grace(nil) })
+        through(Browser(gitango.url), '/sign-in/with/acme').close()
+        expect(account('grace').is_admin).to_be(false)
+      })
+
+      it('shows a problem with the provider without the details', @{
+        var away = auth_sources.create(admin, 'oidc', {
+          name: 'Gone',
+          settings: { issuer: 'http://127.0.0.1:1', client_id: 'gitango' },
+        })
+        var browser = Browser(gitango.url)
+
+        browser.open('/sign-in/with/${away.slug}')
+        expect(browser.answer.status).to_be(502)
+        expect(browser.text()).to_contain('Gone')
+        expect(browser.text()).not.to_contain('127.0.0.1')
+        browser.close()
+      })
+    })
+
+    describe('from the settings', @{
+      it('links a provider and removes the link again', @{
+        make(context, 'ben')
+
+        var browser = enter('ben')
+
+        browser.open('/settings/security')
+        expect(browser.read('[data-source="acme"]')).to_contain('Link')
+
+        through(browser, '/sign-in/with/acme?link=1')
+        expect(browser.path).to_be('/settings/security')
+        expect(browser.text()).to_contain('Your account is linked to Acme.')
+        expect(browser.read('[data-source="acme"]'))
+            .to_contain("You're grace there")
+
+        var link = link_of('ben')
+
+        browser.send('/settings/security/links/${link.id}/remove')
+        expect(browser.text()).to_contain('Link removed.')
+        expect(link_of('ben')).to_be_nil()
+        browser.close()
+      })
+
+      it('says why a link failed', @{
+        through(Browser(gitango.url), '/sign-in/with/acme').close()
+        make(context, 'ben')
+
+        var browser = enter('ben')
+
+        through(browser, '/sign-in/with/acme?link=1')
+        expect(browser.path).to_be('/settings/security')
+        expect(browser.read('.flash.bad'))
+            .to_be('grace in Acme is linked to another account here.')
+        expect(link_of('ben')).to_be_nil()
+
+        provider.plan({ refuse: 'access_denied' })
+        through(browser, '/sign-in/with/acme?link=1')
+        expect(browser.read('.flash.bad'))
+            .to_be('Signing in with Acme was canceled.')
+        browser.close()
+      })
+    })
+
+    describe('with passwords turned off', @{
+      before_each(@{
+        settings.change(admin, { 'signin.passwords': false })
+        make(context, 'ben')
+      })
+
+      it('shows the provider and lets only administrators use a password', @{
+        var browser = Browser(gitango.url)
+
+        browser.open('/sign-in')
+        expect(browser.document.query_selector('form[action="/sign-in"]'))
+            .to_be_nil()
+        expect(browser.text())
+            .to_contain('Administrators can also sign in with a password')
+
+        browser.open('/sign-in?with=password')
+        browser.send('/sign-in', { login: 'ben', password: PASSWORD })
+        expect(browser.text())
+            .to_contain('Passwords are turned off on this server.')
+        browser.send('/sign-in', { login: 'ada', password: PASSWORD })
+        expect(browser.path).to_be('/')
+        browser.close()
+      })
+
+      it('offers to sign up with the provider', @{
+        var browser = Browser(gitango.url)
+
+        browser.open('/sign-up')
+        expect(browser.read('[data-provider="acme"]'))
+            .to_be('Sign up with Acme')
+        expect(browser.document.query_selector('form[action="/sign-up"]'))
+            .to_be_nil()
+        browser.close()
+      })
+    })
+
+    describe('for administrators', @{
+      it('adds, tests, changes and deletes a provider', @{
+        auth_sources.delete(admin, source)
+
+        var browser = enter('ada')
+
+        browser.open('/admin/sign-in')
+        expect(browser.text()).to_contain('No sign in sources yet')
+
+        browser.open('/admin/sign-in/new?kind=oidc')
+        browser.send('/admin/sign-in/new', {
+          name: 'Okta',
+          issuer: provider.issuer,
+          client_id: provider.client_id,
+          secret: provider.client_secret,
+        })
+        expect(browser.text()).to_contain('Okta added.')
+
+        var made = auth_sources.listed(admin)[0]
+        var page = '/admin/sign-in/${made.id}'
+
+        expect(browser.path).to_be(page)
+        expect(made.makes_accounts).to_be(true)
+        expect(auth_sources.secret_of(admin, made))
+            .to_be(provider.client_secret)
+
+        browser.send('${page}/test')
+        expect(browser.text()).to_contain('Found ${provider.issuer}')
+
+        browser.send(page, { name: 'Okta login', is_active: nil, secret: '' })
+        expect(browser.text()).to_contain('Changes saved.')
+        made = auth_sources.find(admin, made.id)
+        expect(made.is_active).to_be(false)
+        expect(auth_sources.secret_of(admin, made))
+            .to_be(provider.client_secret)
+
+        browser.open('/admin/sign-in')
+        expect(browser.read('[data-source="okta"]')).to_contain('Off')
+
+        browser.open(page)
+        browser.send('${page}/delete')
+        expect(browser.text()).to_contain('Okta login deleted.')
+        expect(auth_sources.listed(admin)).to_equal([])
+        browser.close()
+      })
+
+      it('shows why a test failed', @{
+        var away = auth_sources.create(admin, 'oidc', {
+          name: 'Gone',
+          settings: { issuer: 'http://127.0.0.1:1', client_id: 'gitango' },
+        })
+        var browser = enter('ada')
+        var page = '/admin/sign-in/${away.id}'
+
+        browser.open(page)
+        browser.send('${page}/test')
+        expect(browser.read('.flash.bad')).to_contain('The test failed: ')
+        browser.close()
+      })
+
+      it('checks the settings of a new directory and warns about plain LDAP', @{
+        var browser = enter('ada')
+
+        browser.open('/admin/sign-in/new?kind=ldap')
+        browser.send('/admin/sign-in/new', {
+          name: 'Directory',
+          address: 'ldap://ldap.example.com',
+          user_filter: '(uid=ada)',
+        })
+        expect(browser.answer.status).to_be(422)
+        expect(browser.text()).to_contain('{login}')
+
+        browser.send('/admin/sign-in/new', {
+          base_dn: 'ou=people,dc=example,dc=com',
+          user_filter: '(uid={login})',
+        })
+        expect(browser.text()).to_contain('Directory added.')
+        expect(browser.text())
+            .to_contain('Passwords travel to the directory without encryption.')
+        expect(browser.text()).to_contain('Not checked yet.')
+
+        browser.send('${browser.path}/check')
+        expect(browser.text())
+            .to_contain('The accounts of Directory are being checked.')
+        browser.close()
+      })
+
+      it('moves sources up on the sign in page', @{
+        var second = auth_sources.create(admin, 'oidc', {
+          name: 'Second',
+          settings: { issuer: provider.issuer, client_id: 'other' },
+        })
+        var browser = enter('ada')
+
+        browser.open('/admin/sign-in')
+        browser.send('/admin/sign-in/${second.id}/move')
+        expect(auth_sources.listed(admin).map(@(each) => each.slug))
+            .to_equal(['second', 'acme'])
+        browser.close()
+      })
+
+      it('turns passwords off for everyone but administrators', @{
+        var browser = enter('ada')
+
+        browser.open('/admin/sign-in')
+        browser.send('/admin/sign-in', { passwords: nil })
+        expect(browser.text())
+            .to_contain('Only administrators can sign in with a password now.')
+        expect(settings.get(context, 'signin.passwords')).to_be(false)
+
+        browser.send('/admin/sign-in', { passwords: '1' })
+        expect(settings.get(context, 'signin.passwords')).to_be(true)
+        browser.close()
+      })
+
+      it('shows the links of a user and removes them', @{
+        through(Browser(gitango.url), '/sign-in/with/acme').close()
+
+        var person = account('grace')
+        var page = '/admin/users/${person.id}'
+        var browser = enter('ada')
+
+        browser.open(page)
+        expect(browser.read('[data-source="acme"] .title'))
+            .to_contain('grace in Acme')
+
+        browser.send('${page}/links/${link_of("grace").id}/remove')
+        expect(browser.text()).to_contain('Link removed.')
+        expect(link_of('grace')).to_be_nil()
+        browser.close()
+      })
+    })
+
+    describe('through the API', @{
+      before_each(@{
+        api.tokens['ada'] = access_tokens.make(admin, ada, {
+          name: 'Test',
+          scopes: ['server:admin'],
+          days: 7,
+        }).token
+      })
+
+      it('manages sign in sources', @{
+        var listed = api.got('ada', 'GET', '/admin/sign-in-sources')
+
+        expect(listed.map(@(each) => each.slug)).to_equal(['acme'])
+        expect(listed[0].has_secret).to_be(true)
+        expect(listed[0].redirect_uri)
+            .to_be('${gitango.url}/sign-in/with/acme/done')
+        expect(json.encode(listed)).not.to_contain(provider.client_secret)
+
+        var made = api.got('ada', 'POST', '/admin/sign-in-sources', {
+          kind: 'ldap',
+          name: 'Directory',
+          secret: 'service-password',
+          settings: {
+            address: 'ldap://127.0.0.1:1',
+            bind_dn: 'cn=gitango,ou=services,dc=example,dc=com',
+            base_dn: 'ou=people,dc=example,dc=com',
+          },
+        })
+
+        expect([made.kind, made.slug, made.position, made.sign_in_url])
+            .to_equal(['ldap', 'directory', 1, nil])
+        expect(made.settings.user_filter).to_contain('{login}')
+        expect(api.got('ada', 'GET', '/admin/sign-in-sources/${made.id}').name)
+            .to_be('Directory')
+
+        var changed = api.got(
+          'ada',
+          'PATCH',
+          '/admin/sign-in-sources/${made.id}',
+          {
+            name: 'Old directory',
+            active: false,
+            position: 0,
+            settings: {
+              allowed_filter: '(memberOf=cn=developers,ou=groups,dc=example,dc=com)',
+            },
+          },
+        )
+
+        expect(
+          [changed.name, changed.active, changed.position, changed.has_secret],
+        ).to_equal(['Old directory', false, 0, true])
+
+        var tested = api.got(
+          'ada',
+          'POST',
+          '/admin/sign-in-sources/${made.id}/tests',
+        )
+
+        expect(tested.ok).to_be(false)
+        expect(
+          api
+              .got('ada', 'POST', '/admin/sign-in-sources/${source.id}/tests')
+              .ok,
+        )
+            .to_be(true)
+
+        api.got('ada', 'POST', '/admin/sign-in-sources/${made.id}/checks')
+        expect(
+          api.refused(
+            422,
+            'ada',
+            'POST',
+            '/admin/sign-in-sources/${source.id}/checks',
+            nil,
+          ),
+        )
+            .to_contain('directory')
+        expect(
+          api.refused(422, 'ada', 'POST', '/admin/sign-in-sources', {
+            kind: 'oidc',
+            name: 'Broken',
+            settings: { issuer: 'ftp://login.example.com', client_id: 'x' },
+          }),
+        ).to_contain('issuer')
+
+        api.got('ada', 'DELETE', '/admin/sign-in-sources/${made.id}')
+        api.refused(404, 'ada', 'GET', '/admin/sign-in-sources/${made.id}', nil)
+      })
+
+      it('lists and removes the links of a user', @{
+        through(Browser(gitango.url), '/sign-in/with/acme').close()
+
+        var links = api.got('ada', 'GET', '/admin/users/grace/identities')
+
+        expect([links.length(), links[0].login, links[0].source.slug])
+            .to_equal([1, 'grace', 'acme'])
+
+        api.got('ada', 'DELETE', '/admin/users/grace/identities/${links[0].id}')
+        expect(api.got('ada', 'GET', '/admin/users/grace/identities'))
+            .to_equal([])
+      })
+
+      it('turns passwords off', @{
+        expect(
+          api.got('ada', 'PATCH', '/admin/settings', {
+            password_sign_in: false,
+          }).password_sign_in,
+        )
+            .to_be(false)
+      })
+
+      it('only answers administrators', @{
+        var ben = make(context, 'ben')
+
+        api.tokens['ben'] = access_tokens.make(context.acting(ben), ben, {
+          name: 'Test',
+          scopes: ['account:write'],
+          days: 7,
+        }).token
+        expect(api.refused(403, 'ben', 'GET', '/admin/sign-in-sources', nil))
+            .to_contain('server:admin')
+      })
+    })
+  })
+}

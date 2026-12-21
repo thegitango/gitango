@@ -1,0 +1,686 @@
+/**
+ * @module app.domain.auth_sources
+ *
+ * The company directories and identity providers that people sign in with:
+ * OpenID Connect providers and LDAP directories. Only administrators manage
+ * them, and everyone sees the active ones on the sign in page.
+ */
+
+import net.tls { TlsConfig }
+import sql { UniqueViolation }
+
+import ..db
+import ..errors { Forbidden, Invalid, NotFound }
+import ..models { AuthSource, ExternalIdentity }
+import .audit
+import .checks { Checks }
+
+/**
+ * The kinds of sources.
+ *
+ * @type list
+ */
+var KINDS = ['oidc', 'ldap']
+
+/**
+ * The name of each kind, for pages.
+ *
+ * @type dict
+ */
+var KIND_NAMES = { oidc: 'OpenID Connect', ldap: 'LDAP' }
+
+/**
+ * The settings of an OpenID Connect provider and their defaults.
+ *
+ * @type dict
+ */
+var OIDC_DEFAULTS = {
+  issuer: '',
+  client_id: '',
+  scopes: 'openid profile email',
+  username_claim: 'preferred_username',
+  email_claim: 'email',
+  name_claim: 'name',
+  groups_claim: 'groups',
+  allowed_groups: [],
+  admin_groups: [],
+}
+
+/**
+ * The settings of an LDAP directory and their defaults. `{login}` in the
+ * user filter is what someone typed, escaped.
+ *
+ * @type dict
+ */
+var LDAP_DEFAULTS = {
+  address: '',
+  start_tls: false,
+  ca_pem: '',
+  bind_dn: '',
+  base_dn: '',
+  user_filter: '(&(objectClass=inetOrgPerson)(|(uid={login})(mail={login})))',
+  allowed_filter: '',
+  admin_filter: '',
+  username_attribute: 'uid',
+  email_attribute: 'mail',
+  name_attribute: 'cn',
+  id_attribute: 'entryUUID',
+}
+
+var _NOT_FOUND = 'Sign in source not found.'
+
+# Settings that take a list of groups, and how many there can be.
+var _GROUPS = ['allowed_groups', 'admin_groups']
+var _MOST_GROUPS = 100
+
+var _OIDC_NAMES = [
+  'username_claim',
+  'email_claim',
+  'name_claim',
+  'groups_claim',
+]
+var _LDAP_NAMES = [
+  'username_attribute',
+  'email_attribute',
+  'name_attribute',
+  'id_attribute',
+]
+var _LDAP_FILTERS = ['user_filter', 'allowed_filter', 'admin_filter']
+
+# Only administrators manage sources. Commands on the server have no user and
+# can do everything.
+def _check_admin(context) {
+  if context.actor == nil and context.program != nil {
+    return
+  }
+
+  if context.actor == nil or
+      !context.actor.is_admin or
+      (context.token != nil and !context.token.allows('server:admin')) {
+    raise Forbidden('Only administrators can do this.')
+  }
+}
+
+/**
+ * The settings of a kind with their defaults.
+ *
+ * @param string kind
+ * @returns dict
+ */
+def defaults_of(kind: string) {
+  return (kind == 'ldap' ? LDAP_DEFAULTS : OIDC_DEFAULTS).clone()
+}
+
+/**
+ * All sources, for administrators.
+ *
+ * @param Context context
+ * @returns list: each an `AuthSource`
+ */
+def listed(context) {
+  _check_admin(context)
+
+  return context.db.model(AuthSource).order(['position', 'id']).all()
+}
+
+/**
+ * The sources that people can sign in with now.
+ *
+ * @param Context context
+ * @param ?string kind: only this kind
+ * @returns list: each an `AuthSource`
+ */
+def active(context, kind: ?string) {
+  var filter = { is_active: true }
+
+  if kind != nil {
+    filter['kind'] = kind
+  }
+
+  return context.db.model(AuthSource).where(filter).order([
+    'position',
+    'id',
+  ]).all()
+}
+
+/**
+ * @param Context context
+ * @param number id
+ * @returns AuthSource
+ * @throws NotFound
+ */
+def find(context, id: number) {
+  _check_admin(context)
+
+  var found = context.db.model(AuthSource).where({ id }).first()
+
+  if found == nil {
+    raise NotFound(_NOT_FOUND)
+  }
+
+  return found
+}
+
+/**
+ * An active source by its short name, for signing in.
+ *
+ * @param Context context
+ * @param string slug
+ * @returns AuthSource
+ * @throws NotFound
+ */
+def active_named(context, slug: string) {
+  var found = context.db.model(AuthSource).where({
+    slug: slug.lower(),
+    is_active: true,
+  }).first()
+
+  if found == nil {
+    raise NotFound(_NOT_FOUND)
+  }
+
+  return found
+}
+
+/**
+ * A source by id, for code that already knows it exists, such as a job.
+ *
+ * @param Context context
+ * @param number id
+ * @returns ?AuthSource
+ */
+def by_id(context, id: number) {
+  return context.db.model(AuthSource).where({ id }).first()
+}
+
+/**
+ * How many people are linked to each source.
+ *
+ * @param Context context
+ * @param list sources
+ * @returns dict: counts by the id of the source
+ */
+def people_of(context, sources: list) {
+  _check_admin(context)
+
+  var counts = {}
+
+  for source in sources {
+    counts[source.id] = context.db.count('external_identities', {
+      source_id: source.id,
+    })
+  }
+
+  return counts
+}
+
+/**
+ * The secret of a source: the client secret or the password of the service
+ * account.
+ *
+ * @param Context context
+ * @param AuthSource source
+ * @returns ?string
+ */
+def secret_of(context, source) {
+  return source.secret == nil ? nil : context.secrets().open(source.secret)
+}
+
+/**
+ * Adds a source.
+ *
+ * @param Context context
+ * @param string kind: `oidc` or `ldap`
+ * @param dict given: `name`, `slug`, `is_active`, `makes_accounts`,
+ *    `links_by_email`, `skips_two_factor`, `secret` and `settings`, a
+ *    dictionary with the settings of the kind. Missing ones get their
+ *    defaults.
+ * @returns AuthSource
+ * @throws Invalid
+ */
+def create(context, kind: string, given: dict) {
+  _check_admin(context)
+
+  if !KINDS.contains(kind) {
+    raise Invalid('Choose OpenID Connect or LDAP.', 'kind')
+  }
+
+  var read = _read(context, kind, given, nil)
+  var now = db.now_ms()
+
+  return _saving(read, @{
+    return db.write(context.db, @(conn) {
+      read.values.extend({
+        kind,
+        position: conn.count('auth_sources', nil),
+        created_at: now,
+        updated_at: now,
+      })
+
+      var made = conn.model(AuthSource).create(read.values)
+
+      audit.record(context, 'sign_in_source.create', nil, { source: made.name })
+
+      return made
+    })
+  })
+}
+
+/**
+ * Changes a source. Missing values stay as they are, and so does the secret
+ * when `secret` is missing. An empty `secret` removes it.
+ *
+ * @param Context context
+ * @param AuthSource source
+ * @param dict given: as for `create()`
+ * @throws Invalid
+ */
+def edit(context, source, given: dict) {
+  _check_admin(context)
+
+  var read = _read(context, source.kind, given, source)
+
+  read.values['updated_at'] = db.now_ms()
+  _saving(read, @{
+    db.write(context.db, @(conn) {
+      db.change(conn, source, read.values)
+      audit.record(context, 'sign_in_source.edit', nil, { source: source.name })
+    })
+  })
+}
+
+/**
+ * Puts a source in another place on the sign in page.
+ *
+ * @param Context context
+ * @param AuthSource source
+ * @param number position: from 0
+ */
+def move(context, source, position: number) {
+  _check_admin(context)
+
+  db.write(context.db, @(conn) {
+    var others = conn
+        .model(AuthSource)
+        .order(['position', 'id'])
+        .all()
+        .filter(@(other) => other.id != source.id)
+    var at = position.int()
+
+    at = at < 0 ? 0 : at > others.length() ? others.length() : at
+    others.insert(source, at)
+
+    for index, each in others {
+      if each.position != index {
+        db.change(conn, each, { position: index })
+      }
+    }
+  })
+}
+
+/**
+ * Deletes a source and every link to it. People who only signed in with it
+ * can't sign in anymore until they get a password or another link.
+ *
+ * @param Context context
+ * @param AuthSource source
+ */
+def delete(context, source) {
+  _check_admin(context)
+
+  db.write(context.db, @(conn) {
+    conn.delete('external_identities', { source_id: source.id })
+    conn.delete('auth_sources', { id: source.id })
+    audit.record(context, 'sign_in_source.delete', nil, { source: source.name })
+  })
+}
+
+/**
+ * Records the result of checking the accounts of a directory.
+ *
+ * @param Context context
+ * @param AuthSource source
+ * @param ?string problem: `nil` when it went well
+ */
+def note_check(context, source, problem: ?string) {
+  db.write(context.db, @(conn) {
+    db.change(conn, source, { checked_at: db.now_ms(), check_problem: problem })
+  })
+}
+
+# Turns a unique key on the short name into a message for its field.
+def _saving(read, body) {
+  catch {
+    return body()
+  } as problem {
+    if instance_of(problem, UniqueViolation) {
+      raise Invalid('Another sign in source uses this short name.', 'slug')
+    }
+
+    raise problem
+  }
+}
+
+# Checks what was given and returns `values` for the table.
+def _read(context, kind, given, source) {
+  var checks = Checks(given)
+  var values = {}
+
+  if source == nil or given.contains('name') {
+    values['name'] = checks.line('name', 'The name', 100, 'Enter a name.')
+  }
+
+  if source == nil or given.contains('slug') {
+    var typed = given.get('slug', nil)
+    var slug = typed == nil or (is_string(typed) and typed.trim().is_empty())
+        ? _slug_from(
+            values.get('name', nil) or (source == nil ? '' : source.name),
+          )
+        : checks.line('slug', 'The short name', 40)
+
+    if slug != nil and !slug.match('/^[a-z0-9]+(-[a-z0-9]+)*$/') {
+      checks.add(
+        'slug',
+        'Use lowercase letters, numbers and single hyphens for the short name.',
+      )
+    } else if slug == nil or slug.is_empty() {
+      checks.add('slug', 'Enter a short name for the address.')
+    } else {
+      values['slug'] = slug
+    }
+  }
+
+  for name in [
+    'is_active',
+    'makes_accounts',
+    'links_by_email',
+    'skips_two_factor',
+  ] {
+    if given.contains(name) {
+      if !is_bool(given[name]) {
+        checks.add(name, 'Choose yes or no.')
+      } else {
+        values[name] = given[name]
+      }
+    }
+  }
+
+  if kind == 'ldap' and values.get('skips_two_factor', false) {
+    checks.add(
+      'skips_two_factor',
+      'Only OpenID Connect providers can take over two factor authentication.',
+    )
+  }
+
+  var settings = defaults_of(kind)
+
+  if source != nil {
+    settings.extend(source.settings or {})
+  }
+
+  var changed = given.get('settings', nil) or {}
+
+  if !is_dict(changed) {
+    checks.add('settings', 'The settings have to be an object.')
+    changed = {}
+  }
+
+  for name, value in changed {
+    if !settings.contains(name) {
+      checks.add(name, 'Unknown setting: ${name}.')
+    } else {
+      settings[name] = value
+    }
+  }
+
+  var secret = given.get('secret', nil)
+
+  if secret != nil {
+    if !is_string(secret) {
+      checks.add('secret', 'The secret must be text.')
+    } else if secret.length() > 1000 {
+      checks.add('secret', "The secret can't be longer than 1000 characters.")
+    } else {
+      values['secret'] = secret.is_empty()
+          ? nil
+          : context.secrets().seal(secret)
+    }
+  }
+
+  var has_secret = values.contains('secret')
+      ? values['secret'] != nil
+      : source != nil and source.secret != nil
+
+  if kind == 'oidc' {
+    values['settings'] = _oidc(checks, settings)
+  } else {
+    values['settings'] = _ldap(checks, settings, has_secret)
+  }
+
+  checks.done()
+
+  return { values }
+}
+
+def _oidc(checks, settings) {
+  var issuer = _text(checks, settings, 'issuer', 'The issuer', 500)
+
+  if issuer == nil {
+    checks.add('issuer', "Enter the issuer, the provider's address.")
+  } else if !_is_https(issuer) {
+    checks.add(
+      'issuer',
+      'The issuer has to start with https://, unless it runs on this machine.',
+    )
+  }
+
+  if _text(checks, settings, 'client_id', 'The client ID', 255) == nil {
+    checks.add('client_id', 'Enter the client ID.')
+  }
+
+  var scopes = _text(checks, settings, 'scopes', 'The scopes', 500) or ''
+  var wanted = scopes.split('/[\\s,]+/').filter(@(scope) => !scope.is_empty())
+
+  if !wanted.contains('openid') {
+    wanted.insert('openid', 0)
+  }
+
+  settings['scopes'] = ' '.join(wanted)
+
+  for name in _OIDC_NAMES {
+    var value = _text(checks, settings, name, 'The claim', 100)
+
+    if value == nil {
+      checks.add(name, 'Enter the name of a claim.')
+    } else if !value.match('/^[A-Za-z0-9_:.\\/-]+$/') {
+      checks.add(name, '${value} is not the name of a claim.')
+    }
+  }
+
+  for name in _GROUPS {
+    settings[name] = _groups(checks, settings, name)
+  }
+
+  return settings
+}
+
+def _ldap(checks, settings, has_secret) {
+  var address = _text(checks, settings, 'address', 'The address', 255)
+
+  if address == nil {
+    checks.add('address', 'Enter the address of the directory.')
+  } else if !address.match(
+    '/^ldaps?:\\/\\/(\\[[0-9A-Fa-f:.]+\\]|[A-Za-z0-9.-]+)(:[0-9]{1,5})?\\/?$/',
+  ) {
+    checks.add('address', 'Use an address such as ldaps://ldap.example.com.')
+  }
+
+  if !is_bool(settings.start_tls) {
+    checks.add('start_tls', 'Choose yes or no.')
+  } else if settings.start_tls and
+      address != nil and
+      address.starts_with('ldaps:') {
+    checks.add(
+      'start_tls',
+      'ldaps:// addresses use TLS already. StartTLS is for ldap:// ones.',
+    )
+  }
+
+  var pem = _text(checks, settings, 'ca_pem', 'The certificate', 100000)
+
+  settings['ca_pem'] = pem or ''
+
+  if pem != nil {
+    catch {
+      TlsConfig().add_ca_pem(pem)
+    } as problem {
+      checks.add('ca_pem', 'Paste one or more certificates in PEM format.')
+    }
+  }
+
+  var bind_dn = _text(checks, settings, 'bind_dn', 'The DN', 1000)
+
+  settings['bind_dn'] = bind_dn or ''
+
+  if bind_dn != nil and !has_secret {
+    checks.add('secret', 'Enter the password of the service account.')
+  }
+
+  if _text(checks, settings, 'base_dn', 'The base DN', 1000) == nil {
+    checks.add(
+      'base_dn',
+      'Enter where to look for people, such as ou=people,dc=example,dc=com.',
+    )
+  }
+
+  for name in _LDAP_FILTERS {
+    var filter = _text(checks, settings, name, 'The filter', 2000)
+
+    settings[name] = filter or ''
+
+    if filter == nil {
+      if name == 'user_filter' {
+        checks.add(name, 'Enter a filter that finds someone by {login}.')
+      }
+
+      continue
+    }
+
+    if name == 'user_filter' and !filter.contains('{login}') {
+      checks.add(name, 'The filter needs {login}, where what people type goes.')
+      continue
+    }
+
+    _check_filter(checks, name, filter.replace('{login}', 'test', false))
+  }
+
+  for name in _LDAP_NAMES {
+    var value = _text(checks, settings, name, 'The attribute', 100)
+
+    if value == nil {
+      checks.add(name, 'Enter the name of an attribute.')
+    } else if !value.match('/^([A-Za-z][A-Za-z0-9-]*|[0-9]+(\\.[0-9]+)+)$/') {
+      checks.add(name, '${value} is not the name of an attribute.')
+    }
+  }
+
+  return settings
+}
+
+def _check_filter(checks, name, filter) {
+  import ldap
+
+  catch {
+    ldap.encode_filter(filter)
+  } as problem {
+    checks.add(name, 'The filter is not valid: ${problem.message}.')
+  }
+}
+
+# Reads a text setting and trims it.
+def _text(checks, settings, name, about, longest) {
+  var value = settings.get(name, nil)
+
+  if value == nil {
+    settings[name] = ''
+
+    return nil
+  }
+
+  if !is_string(value) {
+    checks.add(name, '${about} must be text.')
+
+    return nil
+  }
+
+  var text = value.replace('\r\n', '\n', false).trim()
+
+  settings[name] = text
+
+  if text.length() > longest {
+    checks.add(name, "${about} can't be longer than ${longest} characters.")
+  }
+
+  return text.is_empty() ? nil : text
+}
+
+# Groups as a list, or as text with one group on each line or separated by
+# commas.
+def _groups(checks, settings, name) {
+  var value = settings.get(name, [])
+  var found = []
+
+  if is_string(value) {
+    value = value.split('/[\\n,]+/')
+  }
+
+  if !is_list(value) {
+    checks.add(name, 'List the groups.')
+
+    return []
+  }
+
+  for each in value {
+    if !is_string(each) {
+      checks.add(name, 'Each group must be text.')
+
+      return []
+    }
+
+    var group = each.trim()
+
+    if group.is_empty() or found.contains(group) {
+      continue
+    }
+
+    if group.length() > 255 {
+      checks.add(name, "A group can't be longer than 255 characters.")
+    }
+
+    found.append(group)
+  }
+
+  if found.length() > _MOST_GROUPS {
+    checks.add(name, "There can't be more than ${_MOST_GROUPS} groups.")
+  }
+
+  return found
+}
+
+# The same rule as Zuri's OAuth client: https, or http on this machine.
+def _is_https(address) {
+  if address.match('/^https:\\/\\/[^\\s\\/?#@]+/i') {
+    return true
+  }
+
+  return address.match(
+    '/^http:\\/\\/(localhost|127\\.0\\.0\\.1|\\[::1\\])(:[0-9]+)?(\\/|$)/i',
+  )
+}
+
+# A short name from the name, such as `acme-sso` from `Acme SSO`.
+def _slug_from(name) {
+  var slug = name.lower().replace('/[^a-z0-9]+/', '-').replace('/^-+|-+$/', '')
+
+  return slug.length() > 40 ? slug[0, 40].replace('/-+$/', '') : slug
+}

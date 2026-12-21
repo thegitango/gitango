@@ -1,0 +1,527 @@
+/**
+ * @module app.domain.directories
+ *
+ * Signing in with LDAP directories, and the regular check that suspends
+ * accounts whose entries are gone or no longer allowed.
+ *
+ * Gitango looks people up as the service account, checks the filters for
+ * who's allowed and who's an administrator, and only then binds as the
+ * person with the password they typed. A failed bind leaves the connection
+ * anonymous, so nothing is looked up after it.
+ */
+
+import ldap
+
+import ..errors { Conflict, Invalid, Unreachable }
+import ..jobs.queue
+import ..models { ExternalIdentity }
+import .auth_sources
+import .identities
+
+# Ten seconds for connecting and for each answer.
+var _TIMEOUT = 10000
+
+# The check doesn't suspend anyone when it would suspend more than this many
+# accounts and more than half of them, because that's more likely a wrong
+# setting than people leaving.
+var _MOST_AT_ONCE = 5
+
+# Binary values, such as `objectGUID`, are kept as hexadecimal after this.
+var _BYTES = 'bytes:'
+
+/**
+ * Checks a username and password against a directory.
+ *
+ * @param Context context
+ * @param AuthSource source
+ * @param string login: what the person typed
+ * @param string password
+ * @returns ?dict: `nil` when the directory has nobody by that name,
+ *    otherwise `is_right`, whether the password is right, and `profile`, as
+ *    `app.domain.identities` describes it
+ * @throws Unreachable when the directory can't be reached or the service
+ *    account can't sign in
+ */
+def check_password(context, source, login: string, password: string) {
+  return _with(context, source, @(client) {
+    var entry = _person(client, source, login)
+
+    if entry == nil {
+      return nil
+    }
+
+    var profile = _profile(client, source, entry)
+
+    if password.is_empty() {
+      return { is_right: false, profile }
+    }
+
+    catch {
+      client.bind(entry.dn, password)
+    } as problem {
+      if instance_of(problem, ldap.LdapError) and
+          problem.code == ldap.INVALID_CREDENTIALS {
+        return { is_right: false, profile }
+      }
+
+      raise problem
+    }
+
+    return { is_right: true, profile }
+  })
+}
+
+/**
+ * Checks the password of someone who's linked to a directory. Their entry is
+ * found by the attribute that never changes, so it still works after they
+ * were renamed or moved there.
+ *
+ * @param Context context
+ * @param AuthSource source
+ * @param ExternalIdentity identity
+ * @param string password
+ * @returns ?dict: `nil` when their entry is gone, otherwise as for
+ *    `check_password()`
+ * @throws Unreachable
+ */
+def check_linked(context, source, identity, password: string) {
+  return _with(context, source, @(client) {
+    var entry = _again(client, source, identity)
+
+    if entry == nil {
+      return nil
+    }
+
+    var profile = _profile(client, source, entry)
+
+    catch {
+      client.bind(entry.dn, password)
+    } as problem {
+      if instance_of(problem, ldap.LdapError) and
+          problem.code == ldap.INVALID_CREDENTIALS {
+        return { is_right: false, profile }
+      }
+
+      raise problem
+    }
+
+    return { is_right: true, profile }
+  })
+}
+
+/**
+ * Links the signed in person to their entry in a directory, after checking
+ * their password there.
+ *
+ * @param Context context
+ * @param AuthSource source
+ * @param string login
+ * @param string password
+ * @returns ExternalIdentity
+ * @throws Invalid when the username or password is wrong
+ * @throws TooMany after too many failed attempts
+ * @throws Unreachable
+ */
+def link_with_password(context, source, login: string, password: string) {
+  import .limits
+
+  var name = 'link of ${context.actor.id} to ${source.id}'
+
+  if login.trim().is_empty() or password.is_empty() {
+    raise Invalid('Enter your username and password for ${source.name}.')
+  }
+
+  limits.check_mistakes(context, name)
+
+  var result = check_password(context, source, login, password)
+
+  if result == nil or !result.is_right {
+    limits.add_mistake(context, name)
+
+    raise Invalid('Incorrect username or password for ${source.name}.')
+  }
+
+  limits.clear(context, name)
+
+  return identities.link(context, source, result.profile)
+}
+
+/**
+ * Checks that a directory can be reached with its settings, and that the
+ * base DN exists.
+ *
+ * @param Context context
+ * @param AuthSource source
+ * @returns string: what was found, for administrators
+ * @throws Unreachable
+ */
+def test(context, source) {
+  return _with(context, source, @(client) {
+    client.search(source.setting('base_dn'), {
+      scope: 'base',
+      attributes: ['1.1'],
+    })
+
+    var how = client.is_secure() ? 'over TLS' : 'without encryption'
+
+    return 'Connected ${how} and found ${source.setting("base_dn")}.'
+  })
+}
+
+/**
+ * Checks every account linked to a directory. People whose entry is gone or
+ * who no longer match the filter for who's allowed are suspended, and
+ * suspensions the check made are lifted when they're allowed again.
+ * Administrator access follows the filter for administrators.
+ *
+ * @param Context context
+ * @param AuthSource source
+ * @returns dict: `checked`, `suspended`, `restored`, and `kept`, the names of
+ *    administrators who stay because they're the last one
+ * @throws Unreachable when the directory can't be reached
+ * @throws Conflict when it would suspend too many accounts at once
+ */
+def check_accounts(context, source) {
+  var linked = context.db
+      .model(ExternalIdentity)
+      .where({ source_id: source.id })
+      .order('id')
+      .all()
+  var found = _with(context, source, @(client) {
+    return linked.map(@(identity) {
+      var entry = _again(client, source, identity)
+
+      return entry == nil ? nil : _profile(client, source, entry)
+    })
+  })
+  var leaving = []
+
+  for i, identity in linked {
+    var profile = found[i]
+
+    if profile == nil or !profile.is_allowed {
+      leaving.append(identity)
+    }
+  }
+
+  var open = leaving.filter(@(identity) {
+    return !identity.suspended_by_source
+  })
+
+  if open.length() > _MOST_AT_ONCE and open.length() * 2 > linked.length() {
+    raise Conflict(
+      'The check would suspend ${open.length()} of ${linked.length()} accounts, so it suspended none. Check the settings of ${source.name}.',
+    )
+  }
+
+  var counts = { checked: linked.length(), suspended: 0, restored: 0, kept: [] }
+
+  for i, identity in linked {
+    var account = _account(context, identity.account_id)
+    var profile = found[i]
+
+    if account == nil {
+      continue
+    }
+
+    if profile == nil or !profile.is_allowed {
+      catch {
+        if identities.shut_out(context, source, identity, account) {
+          counts.suspended++
+        }
+      } as problem {
+        # The last administrator stays, so the server always has one.
+        if !instance_of(problem, Conflict) {
+          raise problem
+        }
+
+        counts.kept.append(account.name)
+      }
+
+      continue
+    }
+
+    var was_out = identity.suspended_by_source and account.is_suspended()
+
+    identities.settle(context, source, identity, account, profile)
+
+    if was_out {
+      counts.restored++
+    }
+  }
+
+  return counts
+}
+
+/**
+ * Checks the accounts of a directory in the background now, instead of at the
+ * next hour.
+ *
+ * @param Context context: of an administrator
+ * @param AuthSource source
+ * @throws Invalid when the source isn't a directory
+ */
+def check_soon(context, source) {
+  var found = auth_sources.find(context, source.id)
+
+  if !found.is_ldap() {
+    raise Invalid('Only the accounts of a directory can be checked.')
+  }
+
+  queue.enqueue(context.db, 'sign_in.directories', { source: found.id })
+}
+
+/**
+ * The scheduled job that checks the accounts of every active directory, or
+ * of one when the payload names it.
+ *
+ * @param Context context
+ * @param dict payload: `source`, the id of one source
+ */
+def check_all(context, payload) {
+  var only = payload.get('source', nil)
+  var sources = only == nil
+      ? auth_sources.active(context, 'ldap')
+      : [auth_sources.by_id(context, only)].filter(@(found) {
+          return found != nil and found.is_ldap()
+        })
+
+  for source in sources {
+    var problem = nil
+
+    catch {
+      var counts = check_accounts(context, source)
+
+      for name in counts.kept {
+        context.log.warn('the last administrator is no longer allowed in', {
+          source: source.name,
+          account: name,
+        })
+      }
+
+      if counts.suspended > 0 or counts.restored > 0 {
+        context.log.info('checked the accounts of a directory', {
+          source: source.name,
+          checked: counts.checked,
+          suspended: counts.suspended,
+          restored: counts.restored,
+        })
+      }
+    } as failed {
+      if !instance_of(failed, Unreachable) and !instance_of(failed, Conflict) {
+        raise failed
+      }
+
+      problem = failed.message
+      context.log.warn('checking the accounts of a directory failed', {
+        source: source.name,
+        problem: hasprop(failed, 'detail') and failed.detail != nil
+            ? failed.detail
+            : problem,
+      })
+    }
+
+    auth_sources.note_check(context, source, problem)
+  }
+}
+
+def _account(context, id) {
+  import .accounts
+
+  return accounts.find(context, id)
+}
+
+# Opens a connection as the service account, runs `body` and closes it.
+# Problems with the directory become `Unreachable`.
+def _with(context, source, body) {
+  var client = nil
+
+  catch {
+    client = ldap.connect(source.setting('address'), {
+      start_tls: source.setting('start_tls') == true,
+      ca_pem: source.setting('ca_pem') or '',
+      timeout: _TIMEOUT,
+    })
+
+    var bind_dn = source.setting('bind_dn') or ''
+
+    if !bind_dn.is_empty() {
+      client.bind(bind_dn, auth_sources.secret_of(context, source) or '')
+    }
+
+    var result = body(client)
+
+    client.close()
+
+    return result
+  } as problem {
+    if client != nil {
+      client.close()
+    }
+
+    if instance_of(problem, ldap.LdapError) {
+      raise Unreachable(_reason(source, problem), problem.message)
+    }
+
+    if instance_of(problem, ldap.FilterError) {
+      raise Unreachable(
+        'A filter of ${source.name} is not valid: ${problem.message}.',
+        problem.message,
+      )
+    }
+
+    raise problem
+  }
+}
+
+# What went wrong, without anything from the directory that could help
+# someone guess its contents.
+def _reason(source, problem) {
+  if problem.code == ldap.INVALID_CREDENTIALS {
+    return "Gitango can't sign in to ${source.name} with its service account. Ask your administrator."
+  }
+
+  return "Gitango can't reach ${source.name} right now. Try again in a few minutes, or ask your administrator."
+}
+
+# The entry of someone by what they typed, or `nil`.
+def _person(client, source, login) {
+  var filter = source
+      .setting('user_filter')
+      .replace('{login}', ldap.escape_filter(login.trim()), false)
+  var found = client.search(source.setting('base_dn'), {
+    filter,
+    attributes: _wanted(source),
+    size_limit: 2,
+  })
+
+  if found.length() > 1 {
+    raise Conflict(
+      'More than one person in ${source.name} matches ${login.trim()}. Ask your administrator.',
+    )
+  }
+
+  return found.is_empty() ? nil : found[0]
+}
+
+# The entry of someone who's linked, found by the attribute that never
+# changes, or by their DN when the directory has no such attribute.
+def _again(client, source, identity) {
+  var options = {
+    filter: '(${source.setting("id_attribute")}=${_escaped(identity.subject)})',
+    attributes: _wanted(source),
+    size_limit: 2,
+  }
+  var base = source.setting('base_dn')
+
+  # Entries without the ID attribute are linked by their DN.
+  if identity.subject.starts_with('dn:') {
+    base = identity.dn or identity.subject[3, identity.subject.length()]
+    options['scope'] = 'base'
+    options['filter'] = '(objectClass=*)'
+  }
+
+  catch {
+    var found = client.search(base, options)
+
+    return found.length() == 1 ? found[0] : nil
+  } as problem {
+    if instance_of(problem, ldap.LdapError) and
+        problem.code == ldap.NO_SUCH_OBJECT {
+      return nil
+    }
+
+    raise problem
+  }
+}
+
+def _wanted(source) {
+  return [
+    source.setting('username_attribute'),
+    source.setting('email_attribute'),
+    source.setting('name_attribute'),
+    source.setting('id_attribute'),
+  ]
+}
+
+# What the directory says about someone, checked as the service account.
+def _profile(client, source, entry) {
+  var id = entry.first(source.setting('id_attribute'))
+  var subject = id == nil
+      ? 'dn:${entry.dn.lower()}'
+      : is_bytes(id)
+      ? _BYTES + _hex(id)
+      : id
+  var login = _text(entry.first(source.setting('username_attribute')))
+  var allowed = source.setting('allowed_filter') or ''
+  var admins = source.setting('admin_filter') or ''
+
+  if subject.length() > 255 {
+    subject = 'dn:${entry.dn.lower()}'[0, 255]
+  }
+
+  return {
+    subject,
+    login: login == nil ? entry.dn : login,
+    email: _text(entry.first(source.setting('email_attribute'))),
+    is_email_verified: true,
+    name: _text(entry.first(source.setting('name_attribute'))),
+    dn: entry.dn,
+    is_allowed: allowed.is_empty() or _matches(client, entry.dn, allowed),
+    is_admin: admins.is_empty() ? nil : _matches(client, entry.dn, admins),
+  }
+}
+
+def _matches(client, dn, filter) {
+  return !client.search(dn, {
+    scope: 'base',
+    filter,
+    attributes: ['1.1'],
+  }).is_empty()
+}
+
+def _text(value) {
+  if value == nil or is_bytes(value) {
+    return nil
+  }
+
+  var text = value.trim()
+
+  return text.is_empty() ? nil : text
+}
+
+# Every byte of a subject escaped, which works for text and binary values.
+def _escaped(subject) {
+  var data = subject.starts_with(_BYTES)
+      ? _unhex(subject[_BYTES.length(), subject.length()])
+      : subject.to_bytes()
+  var out = ''
+
+  for byte in data {
+    out += '\\' + _HEX[(byte / 16).int()] + _HEX[byte % 16]
+  }
+
+  return out
+}
+
+var _HEX = '0123456789abcdef'
+
+def _hex(data) {
+  var out = ''
+
+  for byte in data {
+    out += _HEX[(byte / 16).int()] + _HEX[byte % 16]
+  }
+
+  return out
+}
+
+def _unhex(text) {
+  var out = bytes([])
+
+  iter var i = 0; i + 1 < text.length(); i += 2 {
+    out.append(_HEX.index_of(text[i]) * 16 + _HEX.index_of(text[i + 1]))
+  }
+
+  return out
+}
