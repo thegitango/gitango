@@ -5,7 +5,9 @@
  */
 
 import base64
+import hash
 import http
+import http.body { StreamedBody }
 import http.h1
 import http.request { HttpRequest }
 import http.stream
@@ -16,6 +18,7 @@ import url
 import .errors { GitangoError }
 import .networks { Networks, read_address }
 import .version { VERSION }
+import .words
 
 # Addresses that aren't on the public internet, and ones that can stand for
 # them, such as IPv4 addresses inside IPv6.
@@ -59,14 +62,26 @@ var _TIMEOUT = 15000
 # How long a server can take to accept the connection, in milliseconds.
 var _CONNECT_TIMEOUT = 5000
 
+# How long a download can wait for the next part, in milliseconds.
+var _PATIENCE = 60000
+
 /**
  * Raised when a request to another server fails.
  */
 class Unreachable < GitangoError {
-  @new(message: string) {
+
+  /**
+   * Whether trying again can't help, such as for an address on a private
+   * network.
+   * @type bool
+   */
+  var is_final = false
+
+  @new(message: string, is_final: ?bool) {
     parent(message)
     self.status = 502
     self.code = 'unreachable'
+    self.is_final = is_final == true
   }
 }
 
@@ -89,8 +104,17 @@ def is_allowed(config, address: string) {
           Networks(config.get('outgoing.allowed_networks')).contains(parsed))
 }
 
-# The first allowed address of a host.
-def _address_of(config, host, port) {
+/**
+ * The address that Gitango connects to for a host that a user chose. It's the
+ * first address of the host that Gitango may connect to.
+ *
+ * @param Config config
+ * @param string host: a name or an IP address, without brackets
+ * @param number port
+ * @returns string: an IP address
+ * @throws Unreachable
+ */
+def address_of(config, host: string, port: number) {
   var found = []
 
   catch {
@@ -109,6 +133,7 @@ def _address_of(config, host, port) {
     found.is_empty()
         ? "${host} doesn't exist."
         : '${host} is on a private network. Your administrator has to allow it first.',
+    !found.is_empty(),
   )
 }
 
@@ -166,6 +191,81 @@ def send(config, method: string, target: string, options: dict) {
   given['is_cut'] = true
 
   return _try(config, method, _parsed(target), given, until)
+}
+
+/**
+ * Downloads a file from an address that a user chose, with the same checks as
+ * `fetch()`. Redirects are followed, but the headers only go to the host of
+ * `target`, because they can contain credentials.
+ *
+ * @param Config config
+ * @param string target: an `http` or `https` URL
+ * @param string path: where the file is written. It's deleted if the download
+ *    fails.
+ * @param dict options: `headers`, and `limit`, the largest size in bytes
+ * @returns dict: `size`, and `sha256`, the digest of the content in hex
+ * @throws Unreachable
+ */
+def save(config, target: string, path: string, options: dict) {
+  var current = target
+  var host = _parsed(target).host
+
+  for _ in 0..(_REDIRECTS + 1) {
+    var parsed = _parsed(current)
+    var into = { path }
+    var response = _try(config, 'GET', parsed, {
+      headers: parsed.host == host ? options.get('headers', {}) : {},
+      limit: options.limit,
+      timeout: _PATIENCE,
+      into,
+    }, time() + _PATIENCE / 1000)
+    var next = response.headers.get('location', nil)
+
+    if response.is_redirect() and next != nil {
+      current = parsed.resolve(next.trim()).to_string()
+      continue
+    }
+
+    if !into.contains('size') {
+      raise Unreachable(
+        '${parsed.host} answered ${response.status} ${response.reason_phrase()}.',
+      )
+    }
+
+    return { size: into.size, sha256: into.sha256 }
+  }
+
+  raise Unreachable('Too many redirects.')
+}
+
+/**
+ * Uploads a file to an address that a user chose, with the same checks as
+ * `fetch()`, and returns the response. Redirects aren't followed. Only a
+ * pause that is too long stops it, so large files can take as long as they
+ * need.
+ *
+ * @param Config config
+ * @param string method: such as `PUT`
+ * @param string target: an `http` or `https` URL
+ * @param string path: the file to send
+ * @param dict headers
+ * @returns HttpResponse
+ * @throws Unreachable
+ */
+def upload(
+  config,
+  method: string,
+  target: string,
+  path: string,
+  headers: dict,
+) {
+  return _try(config, method, _parsed(target), {
+    headers,
+    body: StreamedBody(file(path)),
+    limit: 1048576,
+    is_cut: true,
+    timeout: _PATIENCE,
+  }, nil)
 }
 
 def _parsed(target) {
@@ -226,7 +326,7 @@ def _send(config, method, parsed, options, until) {
       ? 443
       : 80
   var host = parsed.host.ltrim('[').rtrim(']')
-  var address = _address_of(config, host, port)
+  var address = address_of(config, host, port)
   var trust = nil
 
   if secure {
@@ -280,7 +380,10 @@ def _send(config, method, parsed, options, until) {
     }
 
     if payload != nil {
-      request.headers.set('Content-Length', '${payload.length()}')
+      request.headers.set(
+        'Content-Length',
+        '${instance_of(payload, StreamedBody) ? payload.length : payload.length()}',
+      )
     }
 
     for name, value in options.get('headers', {}) {
@@ -289,12 +392,20 @@ def _send(config, method, parsed, options, until) {
 
     h1.write_request(connection, request, { body: payload })
     response = h1.read_response(connection, request, { stream: true })
-    response.body = _read_body(
-      response,
-      options.limit,
-      until,
-      options.get('is_cut', false),
-    )
+
+    var into = options.get('into', nil)
+
+    if into != nil and response.status == 200 {
+      _save_body(response, into, options.limit)
+      response.body = bytes(0)
+    } else {
+      response.body = _read_body(
+        response,
+        options.limit,
+        until,
+        options.get('is_cut', false),
+      )
+    }
   } as problem
 
   connection.close()
@@ -327,10 +438,53 @@ def _read_body(response, limit, until, is_cut) {
       raise Unreachable('The response is too large.')
     }
 
-    if time() > until {
+    if until != nil and time() > until {
       raise Unreachable('The server took too long to respond.')
     }
   }
+}
+
+# Writes the body to the file `into.path`, and adds its `size` and `sha256` to
+# `into`. Only a pause that is too long stops it, so large files can take as
+# long as they need.
+def _save_body(response, into, limit) {
+  var target = file(into.path, 'wb')
+  var hasher = hash.Hasher('sha256')
+  var size = 0
+
+  catch {
+    while true {
+      var piece = response.body_reader.read()
+
+      if piece.is_empty() {
+        break
+      }
+
+      size += piece.length()
+
+      if size > limit {
+        # It's as large the next time.
+        raise Unreachable(
+          'The file is larger than ${words.file_size(limit)}.',
+          true,
+        )
+      }
+
+      hasher.update(piece)
+      target.write(piece)
+    }
+  } as problem
+
+  target.close()
+
+  if problem != nil {
+    file(into.path).delete()
+
+    raise problem
+  }
+
+  into['size'] = size
+  into['sha256'] = hasher.digest()
 }
 
 /**

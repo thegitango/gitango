@@ -29,8 +29,9 @@ this.
 
 ## Moving from GitHub
 
-Push your repository as it is. Its workflows, code owners, issue and pull request
-templates and language settings work without changes. See
+Import your repository with its issues, pull requests and releases, or push it
+as it is. Its workflows, code owners, issue and pull request templates and
+language settings work without changes. See
 [Move from GitHub](docs/guide/move-from-github.md).
 
 ## Documentation
@@ -58,6 +59,7 @@ For administrators:
 For users:
 
 * [Move from GitHub](docs/guide/move-from-github.md)
+* [Import a repository](docs/guide/import.md)
 * [Clone and push](docs/guide/git.md)
 * [Your account](docs/guide/account.md)
 * [Home page and activity](docs/guide/activity.md)
@@ -69,6 +71,7 @@ For users:
 * [Search](docs/guide/search.md)
 * [Releases](docs/guide/releases.md)
 * [Wikis](docs/guide/wikis.md)
+* [Mirrors](docs/guide/mirrors.md)
 * [Snippets](docs/guide/snippets.md)
 * [Projects](docs/guide/projects.md)
 * [Issues](docs/guide/issues.md)

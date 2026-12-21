@@ -1,0 +1,1711 @@
+/**
+ * @module app.domain.imports
+ *
+ * Repositories copied from another server: from any Git server, or from
+ * GitHub with its issues, pull requests, labels, milestones, releases and
+ * wiki.
+ *
+ * A background job does the work in steps. Each page of a step is saved
+ * together with the address of the next page, so a job that stops resumes
+ * where it was, and a rate limit of GitHub only makes it wait.
+ *
+ * Imported issues and comments don't notify anyone, start workflows or send
+ * webhooks, because they happened before.
+ */
+
+import uuid
+
+import ..db
+import ..errors { Conflict, Invalid }
+import ..git
+import ..git.commits
+import ..git.refs
+import ..git.remote
+import ..git.remote { Remote, RemoteError }
+import ..git.store
+import ..jobs.queue
+import ..models {
+  Comment,
+  Issue,
+  Label,
+  Milestone,
+  Mirror,
+  Pull,
+  Release,
+  ReleaseFile,
+  RepoImport,
+  Review,
+  ReviewComment,
+  ReviewThread,
+}
+import ..outgoing
+import ..outgoing { Unreachable }
+import ..search.issue_texts
+import ..storage
+import .access
+import .accounts
+import .audit
+import .emails
+import .github_api
+import .github_api { GitHubApi, RateLimited }
+import .pulls
+import .remote_lfs
+import .repositories
+import .review_threads
+
+/**
+ * Where an import copies from.
+ *
+ * @type dict
+ */
+var KINDS = {
+  git: 'Any Git server',
+  github: 'GitHub or GitHub Enterprise Server',
+}
+
+/**
+ * What else an import can copy, besides branches and tags. Labels and
+ * milestones come with issues and pull requests.
+ *
+ * @type dict
+ */
+var PARTS = {
+  lfs: 'Files in Git LFS',
+  wiki: 'Wiki',
+  issues: 'Issues, with labels and milestones',
+  pulls: 'Pull requests and reviews',
+  releases: 'Releases and their files',
+}
+
+# The parts that need the API of GitHub.
+var _GITHUB_ONLY = ['wiki', 'issues', 'pulls', 'releases']
+
+# The steps in order, and the parts that each one needs. `nil` means always.
+var _STEPS = [
+  ['code', nil],
+  [
+    'lfs',
+    ['lfs'],
+  ],
+  [
+    'wiki',
+    ['wiki'],
+  ],
+  [
+    'labels',
+    ['issues', 'pulls'],
+  ],
+  [
+    'milestones',
+    ['issues', 'pulls'],
+  ],
+  [
+    'issues',
+    ['issues', 'pulls'],
+  ],
+  [
+    'pulls',
+    ['pulls'],
+  ],
+  [
+    'comments',
+    ['issues', 'pulls'],
+  ],
+  [
+    'reviews',
+    ['pulls'],
+  ],
+  [
+    'releases',
+    ['releases'],
+  ],
+  ['done', nil],
+]
+
+/**
+ * What each step shows while it runs.
+ *
+ * @type dict
+ */
+var STEP_NAMES = {
+  code: 'Copying branches and tags',
+  lfs: 'Copying files in Git LFS',
+  wiki: 'Copying the wiki',
+  labels: 'Copying labels',
+  milestones: 'Copying milestones',
+  issues: 'Copying issues and pull requests',
+  pulls: 'Copying the branches of pull requests',
+  comments: 'Copying comments',
+  reviews: 'Copying reviews',
+  releases: 'Copying releases',
+  done: 'Done',
+}
+
+# How many items GitHub sends on each page.
+var _PAGE = 100
+
+# The longest title of an issue.
+var _LONGEST_TITLE = 255
+
+# How many times a job can fail before the import does.
+var _ATTEMPTS = 5
+
+var _BRANCHES = 'refs/heads/'
+
+# How GitHub names the reasons, and the names here.
+var _CLOSE_REASONS = {
+  completed: 'completed',
+  not_planned: 'not_planned',
+  duplicate: 'duplicate',
+}
+
+var _LOCK_REASONS = {
+  'off-topic': 'off_topic',
+  'too heated': 'too_heated',
+  resolved: 'resolved',
+  spam: 'spam',
+}
+
+var _REVIEW_STATES = {
+  APPROVED: 'approved',
+  CHANGES_REQUESTED: 'changes_requested',
+  COMMENTED: 'commented',
+  DISMISSED: 'dismissed',
+}
+
+/**
+ * The import of a repository, if it was imported.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns ?RepoImport
+ */
+def of(context, repository) {
+  return context.db.model(RepoImport).where({
+    repository_id: repository.id,
+  }).first()
+}
+
+/**
+ * Starts to import a repository. The repository is created at once, and a
+ * background job copies the rest.
+ *
+ * @param Context context
+ * @param dict given: `owner`, an `Account`, `name`, `description` and
+ *    `visibility`, as for a new repository, `kind`, one of `KINDS`, `address`,
+ *    `username` and `password`, `parts`, a list of `PARTS`, and `is_mirror`
+ *    with `interval` in seconds, to keep copying new commits
+ * @returns Repository
+ * @throws Invalid
+ */
+def start(context, given: dict) {
+  import .mirrors
+
+  var kind = given.get('kind', 'git')
+  var place = nil
+  var source = nil
+  var credentials = nil
+  var parts = []
+  var is_mirror = given.get('is_mirror', false) == true
+  var interval = nil
+
+  return repositories.add_imported(
+    context,
+    given,
+    @(checks) {
+      if !KINDS.contains(kind) {
+        checks.add('kind', 'Select where the repository is.')
+
+        return {}
+      }
+
+      catch {
+        source = remote.read(given.get('address', ''))
+      } as problem {
+        checks.add('address', problem.message)
+
+        return {}
+      }
+
+      credentials = _credentials_in(given, source)
+
+      for part in given.get('parts', []) {
+        if !PARTS.contains(part) {
+          checks.add('parts', 'Select what to copy.')
+        } else if kind != 'github' and _GITHUB_ONLY.contains(part) {
+          checks.add(
+            'parts',
+            'Only an import from GitHub can copy ${PARTS[part].lower()}.',
+          )
+        } else if !parts.contains(part) {
+          parts.append(part)
+        }
+      }
+
+      if kind == 'github' {
+        catch {
+          place = github_api.place_of(source.address)
+        } as problem {
+          checks.add('address', problem.message)
+        }
+      }
+
+      if is_mirror {
+        if !mirrors.are_enabled(context.config) {
+          checks.add('is_mirror', 'Mirrors are turned off on this server.')
+        }
+
+        if kind == 'github' and parts.some(@(part) => part != 'lfs') {
+          checks.add(
+            'is_mirror',
+            'A mirror only copies branches, tags and files in Git LFS. Choose Any Git server.',
+          )
+        }
+
+        interval = mirrors.read_interval(context, checks, given)
+      }
+
+      if checks.is_fine('address') {
+        catch {
+          _check_host(context, source.address)
+        } as problem {
+          checks.add('address', problem.message)
+        }
+      }
+
+      return {
+        is_mirror,
+
+        # Issues about a mirror usually belong to the other server.
+        has_issues: kind == 'github' ? parts.contains('issues') : !is_mirror,
+        has_wiki: !is_mirror or kind == 'github',
+      }
+    },
+    @(conn, repository) {
+      var now = db.now_ms()
+      var secret = credentials.password == nil
+          ? nil
+          : context.secrets().seal(credentials.password)
+
+      conn.model(RepoImport).create({
+        repository_id: repository.id,
+        kind,
+        source: kind == 'github' ? place.web : source.address,
+        api: kind == 'github' ? place.api : nil,
+        remote_path: kind == 'github' ? place.path : nil,
+        username: credentials.username,
+        secret,
+        parts,
+        step: 'code',
+        next_page: nil,
+        counts: {},
+        problem: nil,
+        started_by: context.actor.id,
+        created_at: now,
+        finished_at: nil,
+      })
+
+      if is_mirror {
+        mirrors.add_pull(context, conn, repository, {
+          address: source.address,
+          username: credentials.username,
+          secret,
+          interval,
+          copies_lfs: parts.contains('lfs'),
+        })
+      }
+
+      audit.record(context, 'repository.import', repository.owner, {
+        repository: repository.path(),
+        source: kind == 'github' ? place.web : source.address,
+      })
+      _enqueue(conn, repository.id, 0)
+    },
+  )
+}
+
+# The username and password from the form, or else from the address.
+def _credentials_in(given, source) {
+  var username = given.get('username', '').trim()
+  var password = given.get('password', '')
+
+  return {
+    username: username.is_empty() ? source.username : username,
+    password: password.is_empty() ? source.password : password,
+  }
+}
+
+# Checks that Gitango may connect to the host of an address.
+def _check_host(context, address) {
+  var found = Remote(address, nil, nil)
+
+  outgoing.address_of(context.config, found.host(), found.port())
+}
+
+def _enqueue(conn, id, delay) {
+  queue.enqueue(
+    conn,
+    'repos.import',
+    { id },
+    { key: 'repos.import:${id}', delay, priority: 3, max_attempts: _ATTEMPTS },
+  )
+}
+
+/**
+ * Starts an import again after it failed. It goes on from where it stopped.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param dict given: `username` and `password`, to replace the ones it had.
+ *    Empty values keep them.
+ * @throws Conflict if the import didn't fail
+ */
+def retry(context, repository, given: dict) {
+  import .mirrors
+
+  access.check(context, repository, 'admin')
+
+  var found = of(context, repository)
+
+  if found == nil or repository.state != 'failed' {
+    raise Conflict("This repository isn't an import that failed.")
+  }
+
+  var changes = { problem: nil }
+  var username = given.get('username', '').trim()
+  var password = given.get('password', '')
+
+  if !username.is_empty() {
+    changes['username'] = username
+  }
+
+  if !password.is_empty() {
+    changes['secret'] = context.secrets().seal(password)
+  }
+
+  # A mirror signs in with the same credentials.
+  var mirror = mirrors.pull_of(context, repository)
+  var signs_in = {}
+
+  for name in ['username', 'secret'] {
+    if changes.contains(name) {
+      signs_in[name] = changes[name]
+    }
+  }
+
+  db.write(context.db, @(conn) {
+    db.change(conn, found, changes)
+
+    if mirror != nil and !signs_in.is_empty() {
+      db.change(conn, mirror, signs_in)
+    }
+
+    db.change(conn, repository, { state: 'preparing' })
+    _enqueue(conn, repository.id, 0)
+  })
+}
+
+/**
+ * Everything a job needs while it imports a repository.
+ */
+class Work {
+  var context
+  var repository
+  var record
+  var remote
+  var api
+  var folder
+  var _people = {}
+  var _about
+
+  @new(context, repository, record) {
+    self.context = context
+    self.repository = repository
+    self.record = record
+    self.folder = store.path_of(context.config, repository.id)
+
+    var password = record.secret == nil
+        ? nil
+        : context.secrets().open(record.secret)
+    var address = record.is_github()
+        ? record.source.rtrim('/') + '.git'
+        : record.source
+
+    self.remote = Remote(address, record.username, password)
+    self.api = record.is_github()
+        ? GitHubApi(context.config, record.api, password)
+        : nil
+  }
+
+  /**
+   * The repository on GitHub.
+   *
+   * @returns dict
+   */
+  about() {
+    if self._about == nil {
+      var found = self.api.get('/repos/${self.record.remote_path}').data
+
+      if found == nil {
+        raise RemoteError(
+          "There's no repository at ${self.record.source}, or the token can't see it.",
+          'missing',
+        )
+      }
+
+      self._about = found
+    }
+
+    return self._about
+  }
+
+  /**
+   * The account here of someone on GitHub: the one with their public email
+   * address, or else the user with their username.
+   *
+   * @param ?dict user: as GitHub describes them
+   * @returns ?Account
+   */
+  person(user: ?dict) {
+    var login = user == nil ? nil : user.get('login', nil)
+
+    if login == nil {
+      return nil
+    }
+
+    if self._people.contains(login) {
+      return self._people[login]
+    }
+
+    var found = nil
+    var details = user.get('type', 'User') == 'User'
+        ? self.api.get('/users/${login}').data
+        : nil
+    var email = details == nil ? nil : details.get('email', nil)
+
+    if is_string(email) and !email.is_empty() {
+      found = emails.owner_of(self.context, email)
+    }
+
+    if found == nil {
+      found = accounts.by_name(self.context, login)
+
+      if found != nil and found.is_organization() {
+        found = nil
+      }
+    }
+
+    self._people[login] = found
+
+    return found
+  }
+
+  /**
+   * The author for a row, and the text with a line about who wrote it when
+   * nobody here is them.
+   *
+   * @param ?dict user
+   * @param ?string text
+   * @returns dict: `author_id` and `body`
+   */
+  written(user: ?dict, text: ?string) {
+    var found = self.person(user)
+    var body = text == nil ? '' : text.replace('/\\r\\n/', '\n')
+
+    if found != nil {
+      return { author_id: found.id, body }
+    }
+
+    var login = user == nil ? nil : user.get('login', nil)
+    var line = login == nil
+        ? '_Written by a deleted user on GitHub._'
+        : '_Written by [${login}](${self.profile(login)}) on GitHub._'
+
+    return {
+      author_id: self.record.started_by == nil
+          ? self.repository.owner_id
+          : self.record.started_by,
+      body: body.is_empty() ? line : '${line}\n\n${body}',
+    }
+  }
+
+  /**
+   * The address of a profile on the GitHub server.
+   *
+   * @param string login
+   * @returns string
+   */
+  profile(login: string) {
+    var parts = self.record.source.split('/')
+
+    return '${"/".join(parts[0, 3])}/${login}'
+  }
+
+  /**
+   * Saves rows and moves on to the next page, or to the next step after the
+   * last page. Call this in `db.write()`.
+   *
+   * @param Connection conn
+   * @param ?string next: the address of the next page
+   * @param dict added: how many of each kind were added
+   */
+  advance(conn, next: ?string, added: dict) {
+    var counts = self.record.counts.clone()
+
+    for name, number in added {
+      counts[name] = counts.get(name, 0) + number
+    }
+
+    var changes = { counts, next_page: next }
+
+    if next == nil {
+      changes['step'] = next_step(self.record.parts, self.record.step)
+    }
+
+    db.change(conn, self.record, changes)
+  }
+}
+
+/**
+ * The step after another one, for the parts of an import.
+ *
+ * @param list parts
+ * @param string step
+ * @returns string
+ */
+def next_step(parts: list, step: string) {
+  var is_after = false
+
+  for each in _STEPS {
+    if is_after and
+        (each[1] == nil or each[1].some(@(part) => parts.contains(part))) {
+      return each[0]
+    }
+
+    if each[0] == step {
+      is_after = true
+    }
+  }
+
+  return 'done'
+}
+
+/**
+ * The job that imports a repository.
+ *
+ * @param JobContext context
+ * @param dict payload: the `id` of the repository
+ */
+def run(context, payload: dict) {
+  var repository = repositories.by_id(context, payload.id)
+
+  if repository == nil or repository.state != 'preparing' {
+    return
+  }
+
+  var record = of(context, repository)
+
+  if record == nil or record.is_done() {
+    return
+  }
+
+  var work = Work(context, repository, record)
+
+  catch {
+    while record.step != 'done' {
+      _RUNNERS[record.step](work)
+      context.renew()
+    }
+
+    _finish(work)
+  } as problem
+
+  if problem == nil {
+    return
+  }
+
+  if instance_of(problem, RateLimited) {
+    db.write(context.db, @(conn) {
+      _enqueue(conn, repository.id, problem.seconds + 1)
+    })
+
+    return
+  }
+
+  var is_final = instance_of(problem, Unreachable) and problem.is_final
+
+  if !is_final and !context.is_last_try() {
+    raise problem
+  }
+
+  db.write(context.db, @(conn) {
+    db.change(conn, record, {
+      problem: instance_of(problem, Unreachable) or
+              instance_of(problem, Invalid)
+          ? problem.message
+          : 'Something went wrong on this server. An administrator can find out more in the log.',
+    })
+    db.change(conn, repository, { state: 'failed' })
+  })
+
+  if !instance_of(problem, Unreachable) {
+    context.log.error(
+      'the import of repository ${repository.id} failed: ${problem.message}',
+    )
+  }
+}
+
+# Copies the branches and tags, and the commits of pull requests from GitHub.
+def _copy_code(work) {
+  var context = work.context
+  var repository = work.repository
+  var refspecs = ['+refs/heads/*:refs/heads/*', '+refs/tags/*:refs/tags/*']
+
+  if work.record.has('pulls') {
+    refspecs.append('+refs/pull/*/head:refs/pull/*/head')
+  }
+
+  if !store.exists(context.config, repository.id) {
+    store.create(context.config, repository.id, repository.default_branch)
+  }
+
+  remote.fetch(context.config, work.folder, work.remote, refspecs, {
+    prune: true,
+    on_wait: @{
+      context.renew()
+    },
+  })
+
+  var home = work.api == nil
+      ? remote.default_branch(context.config, work.remote)
+      : work.about().get('default_branch', nil)
+  var branches = refs.branches(work.folder).map(@(branch) => branch.name)
+
+  if home == nil or !branches.contains(home) {
+    home = branches.contains(repository.default_branch)
+        ? repository.default_branch
+        : branches.is_empty()
+        ? repository.default_branch
+        : branches.sort()[0]
+  }
+
+  store.set_head(context.config, repository.id, home)
+
+  var changes = { default_branch: home }
+
+  if work.api != nil {
+    var about = work.about()
+    var website = about.get('homepage', nil)
+
+    if repository.description == nil or repository.description.is_empty() {
+      changes['description'] = _cut(about.get('description', nil), 350)
+    }
+
+    if is_string(website) and website.match('/^https?:\\/\\//') {
+      changes['website'] = _cut(website, 255)
+    }
+  }
+
+  db.write(context.db, @(conn) {
+    db.change(conn, repository, changes)
+    work.advance(conn, nil, {})
+  })
+}
+
+def _cut(text, longest) {
+  return is_string(text) ? text[0, text.length().min(longest)] : nil
+}
+
+# Copies the files in Git LFS.
+def _copy_lfs(work) {
+  var tips = git
+      .lines(
+        ['for-each-ref', '--format=%(objectname)'],
+        { folder: work.folder },
+      )
+      .unique()
+  var found = remote_lfs.copy(
+    work.context,
+    work.repository,
+    work.remote,
+    remote_lfs.pointers(work.folder, tips, []),
+    @{
+      work.context.renew()
+    },
+  )
+
+  db.write(work.context.db, @(conn) {
+    work.advance(conn, nil, {
+      lfs: found.copied,
+      lfs_missing: found.missing.length(),
+    })
+  })
+}
+
+# Copies the wiki, if the repository on GitHub has one.
+def _copy_wiki(work) {
+  var context = work.context
+  var repository = work.repository
+  var wiki = Remote(
+    work.record.source.rtrim('/') + '.wiki.git',
+    work.remote.username,
+    work.remote.password,
+  )
+  var home = nil
+
+  catch {
+    home = remote.default_branch(context.config, wiki)
+  } as problem {
+    if !instance_of(problem, RemoteError) or problem.kind != 'missing' {
+      raise problem
+    }
+  }
+
+  if home != nil {
+    store.create_if_missing(context.config, repository.id, home, 'wiki')
+
+    var folder = store.path_of(context.config, repository.id, 'wiki')
+
+    remote.fetch(
+      context.config,
+      folder,
+      wiki,
+      ['+refs/heads/*:refs/heads/*'],
+      {
+        prune: true,
+        on_wait: @{
+          context.renew()
+        },
+      },
+    )
+    store.set_head(context.config, repository.id, home, 'wiki')
+  }
+
+  db.write(context.db, @(conn) {
+    if home != nil {
+      db.change(conn, repository, {
+        has_wiki: true,
+        wiki_branch: home,
+        wiki_pushed_at: db.now_ms(),
+      })
+      queue.enqueue(
+        conn,
+        'wikis.process',
+        { id: repository.id },
+        { key: 'wikis.process:${repository.id}', priority: 3 },
+      )
+    }
+
+    work.advance(conn, nil, { wiki: home == nil ? 0 : 1 })
+  })
+}
+
+# The first page of a step, or the one it stopped at.
+def _page_of(work, first: string) {
+  var next = work.record.next_page
+
+  return work.api.get(next == nil ? first : next)
+}
+
+def _copy_labels(work) {
+  var context = work.context
+  var repository = work.repository
+  var page = _page_of(
+    work,
+    '/repos/${work.record.remote_path}/labels?per_page=${_PAGE}',
+  )
+
+  db.write(context.db, @(conn) {
+    # The labels that every new repository starts with make way.
+    if work.record.next_page == nil {
+      conn.delete('labels', { repository_id: repository.id })
+    }
+
+    var added = 0
+
+    for each in page.data == nil ? [] : page.data {
+      var name = _cut(each.get('name', nil), 50)
+
+      if name == nil or name.trim().is_empty() {
+        continue
+      }
+
+      var color = each.get('color', '')
+
+      if db.add_if_missing(conn, 'labels', {
+        repository_id: repository.id,
+        name,
+        lower_name: name.lower(),
+        color: is_string(color) and color.match('/^[0-9a-fA-F]{6}$/')
+            ? color.lower()
+            : 'ededed',
+        description: _cut(each.get('description', nil), 100),
+        created_at: db.now_ms(),
+      }) {
+        added++
+      }
+    }
+
+    work.advance(conn, page.next, { labels: added })
+  })
+}
+
+def _copy_milestones(work) {
+  var context = work.context
+  var repository = work.repository
+  var page = _page_of(
+    work,
+    '/repos/${work.record.remote_path}/milestones?state=all&sort=due_on&direction=asc&per_page=${_PAGE}',
+  )
+  var items = page.data == nil ? [] : page.data
+  var written = items.map(
+    @(each) => work.written(each.get('creator', nil), nil),
+  )
+
+  db.write(context.db, @(conn) {
+    var added = 0
+
+    for position, each in items {
+      var due = each.get('due_on', nil)
+      var created_at = _moment(each.get('created_at', nil))
+
+      if db.add_if_missing(conn, 'milestones', {
+        repository_id: repository.id,
+        number: each.number,
+        title: _cut(each.get('title', ''), 255),
+        description: each.get('description', nil),
+        due_on: is_string(due) ? due[0, 10] : nil,
+        closed_at: each.get('state', 'open') == 'closed'
+            ? _moment(each.get('closed_at', nil)) or created_at
+            : nil,
+        author_id: written[position].author_id,
+        created_at,
+        updated_at: _moment(each.get('updated_at', nil)) or created_at,
+      }) {
+        added++
+      }
+    }
+
+    work.advance(conn, page.next, { milestones: added })
+  })
+}
+
+# A moment from GitHub in milliseconds, or `nil`.
+def _moment(text) {
+  import ..dates
+
+  return is_string(text) ? dates.moment(text) : nil
+}
+
+def _copy_issues(work) {
+  var context = work.context
+  var repository = work.repository
+  var page = _page_of(
+    work,
+    '/repos/${work.record.remote_path}/issues?state=all&sort=created&direction=asc&per_page=${_PAGE}',
+  )
+  var items = (page.data == nil ? [] : page.data).filter(
+    @(each) => work.record.has(
+      each.get('pull_request', nil) == nil ? 'issues' : 'pulls',
+    ),
+  )
+  var written = items.map(
+    @(each) => work.written(each.get('user', nil), each.get('body', nil)),
+  )
+  var assignees = items.map(
+    @(each) => each
+        .get('assignees', [])
+        .map(@(user) => work.person(user))
+        .compact()
+        .map(@(account) => account.id)
+        .unique(),
+  )
+
+  db.write(context.db, @(conn) {
+    var labels = {}
+    var milestones = {}
+    var known = conn
+        .model(Issue)
+        .where({
+          repository_id: repository.id,
+          number: items.map(@(each) => each.number),
+        })
+        .pluck('number')
+
+    for label in conn.model(Label).where({
+      repository_id: repository.id,
+    }).all() {
+      labels[label.lower_name] = label.id
+    }
+
+    for milestone in conn.model(Milestone).where({
+      repository_id: repository.id,
+    }).all() {
+      milestones[milestone.number] = milestone.id
+    }
+
+    var ids = []
+    var events = []
+    var counts = { issues: 0, pulls: 0 }
+
+    for position, each in items {
+      if known.contains(each.number) {
+        continue
+      }
+
+      var is_pull = each.get('pull_request', nil) != nil
+      var created_at = _moment(each.get('created_at', nil)) or db.now_ms()
+      var is_closed = each.get('state', 'open') == 'closed'
+      var closed_at = is_closed
+          ? _moment(each.get('closed_at', nil)) or created_at
+          : nil
+      var milestone = each.get('milestone', nil)
+      var locked = each.get('locked', false) == true
+      var issue = conn.model(Issue).create({
+        repository_id: repository.id,
+        kind: is_pull ? 'pull' : 'issue',
+        number: each.number,
+        title: _title_of(each.get('title', nil)),
+        body: written[position].body,
+        author_id: written[position].author_id,
+        state: is_closed ? 'closed' : 'open',
+        reason: is_closed and !is_pull
+            ? _CLOSE_REASONS.get(each.get('state_reason', nil), 'completed')
+            : nil,
+        milestone_id: is_dict(milestone)
+            ? milestones.get(milestone.get('number', nil), nil)
+            : nil,
+        locked_at: locked
+            ? _moment(each.get('updated_at', nil)) or created_at
+            : nil,
+        lock_reason: locked
+            ? _LOCK_REASONS.get(each.get('active_lock_reason', nil), nil)
+            : nil,
+        closed_at,
+        created_at,
+        updated_at: _moment(each.get('updated_at', nil)) or created_at,
+      })
+
+      ids.append(issue.id)
+      counts[is_pull ? 'pulls' : 'issues']++
+
+      var chosen = each
+          .get('labels', [])
+          .map(@(label) => is_dict(label) ? label.get('name', '') : '${label}')
+          .map(@(name) => labels.get(name.lower(), nil))
+          .compact()
+          .unique()
+
+      if !chosen.is_empty() {
+        conn.insert_many(
+          'issue_labels',
+          chosen.map(@(label_id) => { issue_id: issue.id, label_id }),
+        )
+      }
+
+      if !assignees[position].is_empty() {
+        conn.insert_many(
+          'issue_assignees',
+          assignees[position].map(
+            @(account_id) => { issue_id: issue.id, account_id },
+          ),
+        )
+      }
+
+      if is_closed and !is_pull {
+        events.append({
+          issue_id: issue.id,
+          actor_id: nil,
+          kind: 'closed',
+          details: { reason: issue.reason },
+          source_id: nil,
+          source_key: nil,
+          created_at: closed_at,
+        })
+      }
+    }
+
+    if !events.is_empty() {
+      conn.insert_many('timeline_events', events)
+    }
+
+    if !ids.is_empty() {
+      issue_texts.put_issues(conn, ids)
+    }
+
+    work.advance(conn, page.next, counts)
+  })
+}
+
+def _title_of(text) {
+  var title = is_string(text) ? text.replace('/\\s+/', ' ').trim() : ''
+
+  if title.is_empty() {
+    return 'Untitled'
+  }
+
+  return title[0, title.length().min(_LONGEST_TITLE)]
+}
+
+# Adds the branches and commits of pull requests to the issues that are
+# pull requests.
+def _copy_pulls(work) {
+  var context = work.context
+  var repository = work.repository
+  var page = _page_of(
+    work,
+    '/repos/${work.record.remote_path}/pulls?state=all&sort=created&direction=asc&per_page=${_PAGE}',
+  )
+  var items = page.data == nil ? [] : page.data
+  var found = {}
+
+  for issue in context.db.model(Issue).where({
+    repository_id: repository.id,
+    kind: 'pull',
+    number: items.map(@(each) => each.number),
+  }).all() {
+    found[issue.number] = issue
+  }
+
+  var done = context.db
+      .model(Pull)
+      .where({ issue_id: found.values().map(@(issue) => issue.id) })
+      .pluck('issue_id')
+  var rows = []
+
+  for each in items {
+    var issue = found.get(each.number, nil)
+
+    if issue == nil or done.contains(issue.id) {
+      continue
+    }
+
+    rows.append(_pull_row(work, issue, each))
+  }
+
+  db.write(context.db, @(conn) {
+    var events = []
+
+    for row in rows {
+      conn.model(Pull).create(row.values)
+
+      if row.values.merged_at != nil {
+        conn.update('issues', { reason: 'merged' }, { id: row.issue.id })
+      }
+
+      if row.issue.state == 'closed' {
+        events.append({
+          issue_id: row.issue.id,
+          actor_id: row.values.merged_by,
+          kind: row.values.merged_at == nil ? 'closed' : 'merged',
+          details: row.values.merged_at == nil
+              ? { reason: nil }
+              : {
+                  commit: row.values.merge_commit,
+                  method: row.values.method,
+                  base: row.values.base_branch,
+                },
+          source_id: nil,
+          source_key: nil,
+          created_at: row.issue.closed_at,
+        })
+      }
+    }
+
+    if !events.is_empty() {
+      conn.insert_many('timeline_events', events)
+    }
+
+    work.advance(conn, page.next, {})
+  })
+}
+
+# The values of a pull request from what GitHub says about it.
+def _pull_row(work, issue, each) {
+  var folder = work.folder
+  var head = each.get('head', {})
+  var base = each.get('base', {})
+  var base_branch = base.get('ref', work.repository.default_branch)
+  var head_commit = _known(folder, head.get('sha', nil))
+  var base_commit = _known(folder, base.get('sha', nil))
+
+  if base_commit == nil {
+    var branch = refs.branch(folder, base_branch)
+
+    base_commit = branch == nil ? head_commit : branch.commit
+  }
+
+  if head_commit == nil {
+    head_commit = base_commit
+  }
+
+  var values = head_commit == nil
+      ? { start_commit: nil, commits: 0, files: 0, additions: 0, deletions: 0 }
+      : pulls.measure(folder, base_commit, head_commit)
+  var from = head.get('repo', nil)
+  var is_here = is_dict(from) and
+      '${from.get("full_name", "")}'.lower() == work.record.remote_path.lower()
+  var owner = is_dict(from)
+      ? from.get('owner', {}).get('login', nil)
+      : head.get('user', {}).get('login', nil)
+  var merged_at = _moment(each.get('merged_at', nil))
+  var merger = nil
+  var merge_commit = nil
+
+  if merged_at != nil {
+    merge_commit = _known(folder, each.get('merge_commit_sha', nil))
+
+    var details = work.api
+        .get('/repos/${work.record.remote_path}/pulls/${each.number}')
+        .data
+
+    merger = details == nil ? nil : work.person(details.get('merged_by', nil))
+  }
+
+  values.extend({
+    issue_id: issue.id,
+    base_branch,
+    head_repository_id: is_here ? work.repository.id : nil,
+    head_owner: owner == nil ? 'ghost' : owner,
+    head_branch: head.get('ref', 'unknown'),
+    base_commit,
+    head_commit,
+    is_draft: each.get('draft', false) == true,
+    allows_edits: false,
+    pushed_at: _moment(each.get('updated_at', nil)),
+    merged_at,
+    merged_by: merger == nil ? nil : merger.id,
+    merged_onto: merged_at == nil ? nil : base_commit,
+    merge_commit,
+    method: merged_at == nil ? nil : _method_of(folder, merge_commit),
+  })
+
+  return { issue, values }
+}
+
+# The commit, if this repository has it.
+def _known(folder, commit) {
+  if !(is_string(commit)) or !commit.match('/^[0-9a-f]{40}$/') {
+    return nil
+  }
+
+  return git.objects(folder, [commit])[0] == nil ? nil : commit
+}
+
+# A merge commit has two parents. Squashed and rebased changes can't be told
+# apart afterwards.
+def _method_of(folder, commit) {
+  if commit == nil {
+    return 'merge'
+  }
+
+  var found = commits.one(folder, commit)
+
+  return found != nil and found.parents.length() > 1 ? 'merge' : 'squash'
+}
+
+def _copy_comments(work) {
+  var context = work.context
+  var repository = work.repository
+  var page = _page_of(
+    work,
+    '/repos/${work.record.remote_path}/issues/comments?sort=created&direction=asc&per_page=${_PAGE}',
+  )
+  var items = page.data == nil ? [] : page.data
+  var numbers = items.map(@(each) => _number_in(each.get('issue_url', nil)))
+  var issues_by_number = {}
+
+  for issue in context.db.model(Issue).where({
+    repository_id: repository.id,
+    number: numbers.compact().unique(),
+  }).all() {
+    issues_by_number[issue.number] = issue
+  }
+
+  var written = items.map(
+    @(each) => work.written(each.get('user', nil), each.get('body', nil)),
+  )
+
+  db.write(context.db, @(conn) {
+    var ids = []
+
+    for position, each in items {
+      var issue = issues_by_number.get(numbers[position], nil)
+
+      if issue == nil {
+        continue
+      }
+
+      var created_at = _moment(each.get('created_at', nil)) or db.now_ms()
+      var updated_at = _moment(each.get('updated_at', nil))
+      var comment = conn.model(Comment).create({
+        issue_id: issue.id,
+        author_id: written[position].author_id,
+        body: written[position].body,
+        via: 'web',
+        created_at,
+        edited_at: updated_at != nil and updated_at > created_at + 1000
+            ? updated_at
+            : nil,
+      })
+
+      ids.append(comment.id)
+    }
+
+    if !ids.is_empty() {
+      issue_texts.put_comments(conn, ids)
+    }
+
+    work.advance(conn, page.next, { comments: ids.length() })
+  })
+}
+
+# The number at the end of an address, such as of an issue.
+def _number_in(address) {
+  var found = is_string(address) ? address.match('/\\/(\\d+)$/') : false
+
+  return found ? found[1].to_number() : nil
+}
+
+# Copies the reviews and comments on the changes of each pull request. The
+# number of the last one that is done is kept in place of a page.
+def _copy_reviews(work) {
+  var context = work.context
+  var repository = work.repository
+  var after = work.record.next_page == nil
+      ? 0
+      : work.record.next_page.to_number()
+  var issue = context.db
+      .model(Issue)
+      .where({ repository_id: repository.id, kind: 'pull' })
+      .where('number > ?', [after])
+      .order('number')
+      .first()
+
+  if issue == nil {
+    db.write(context.db, @(conn) {
+      work.advance(conn, nil, {})
+    })
+
+    return
+  }
+
+  var pull = context.db.model(Pull).where({ issue_id: issue.id }).first()
+  var path = '/repos/${work.record.remote_path}/pulls/${issue.number}'
+  # Reviews need a commit, which a pull request without commits doesn't have.
+  var has_reviews = pull != nil and pull.head_commit != nil
+  var reviews = !has_reviews
+      ? []
+      : work.api.all('${path}/reviews?per_page=${_PAGE}')
+  var comments = !has_reviews
+      ? []
+      : work.api.all(
+          '${path}/comments?sort=created&direction=asc&per_page=${_PAGE}',
+        )
+  var reviewed = reviews.map(
+    @(each) => work.written(each.get('user', nil), each.get('body', nil)),
+  )
+  var commented = comments.map(
+    @(each) => work.written(each.get('user', nil), each.get('body', nil)),
+  )
+
+  db.write(context.db, @(conn) {
+    var by_review = {}
+    var added = 0
+
+    for position, each in reviews {
+      var state = _REVIEW_STATES.get(each.get('state', ''), nil)
+
+      if state == nil {
+        continue
+      }
+
+      var at = _moment(each.get('submitted_at', nil)) or issue.created_at
+      var review = conn.model(Review).create({
+        issue_id: issue.id,
+        author_id: reviewed[position].author_id,
+        state,
+        body: each.get('body', '') == '' and
+                work.person(each.get('user', nil)) != nil
+            ? nil
+            : reviewed[position].body,
+        commit_id:
+            _known(work.folder, each.get('commit_id', nil)) or pull.head_commit,
+        via: 'web',
+        created_at: at,
+        submitted_at: at,
+      })
+
+      by_review[each.id] = review.id
+      added++
+    }
+
+    var threads = {}
+    var replies = 0
+
+    for position, each in comments {
+      var at = _moment(each.get('created_at', nil)) or issue.created_at
+      var review_id = by_review.get(
+        each.get('pull_request_review_id', nil),
+        nil,
+      )
+
+      # A comment whose review GitHub didn't list gets a review of its own.
+      if review_id == nil {
+        review_id = conn.model(Review).create({
+          issue_id: issue.id,
+          author_id: commented[position].author_id,
+          state: 'commented',
+          body: nil,
+          commit_id:
+              _known(work.folder, each.get('commit_id', nil)) or
+              pull.head_commit,
+          via: 'web',
+          created_at: at,
+          submitted_at: at,
+        }).id
+      }
+
+      var root = each.get('in_reply_to_id', nil)
+      var thread_id = root == nil ? nil : threads.get(root, nil)
+
+      if thread_id == nil {
+        thread_id = conn
+            .model(ReviewThread)
+            .create(_thread_place(work, issue, each, at))
+            .id
+      } else {
+        replies++
+      }
+
+      threads[each.id] = thread_id
+      conn.model(ReviewComment).create({
+        thread_id,
+        issue_id: issue.id,
+        review_id,
+        author_id: commented[position].author_id,
+        body: commented[position].body,
+        via: 'web',
+        created_at: at,
+      })
+    }
+
+    work.advance(conn, '${issue.number}', {
+      reviews: added,
+      review_comments: comments.length(),
+    })
+  })
+}
+
+# Where a conversation about changes is.
+def _thread_place(work, issue, each, at) {
+  var line = each.get('line', nil)
+  var start = each.get('start_line', nil)
+  var first_line = each.get('original_line', nil)
+  var first_start = each.get('original_start_line', nil)
+  var commit = _known(work.folder, each.get('commit_id', nil)) or
+      _known(work.folder, each.get('original_commit_id', nil))
+  var is_file = each.get('subject_type', 'line') == 'file' or
+      (line == nil and first_line == nil)
+
+  return {
+    issue_id: issue.id,
+    path: each.get('path', ''),
+    side: each.get('side', 'RIGHT') == 'LEFT' ? 'old' : 'new',
+    start_line: is_file or start == line ? nil : start,
+    line: is_file ? nil : line,
+    is_outdated: !is_file and line == nil,
+    commit_id: commit,
+    first_path: each.get('path', ''),
+    first_start: is_file or first_start == first_line ? nil : first_start,
+    first_line: is_file ? nil : first_line,
+    excerpt: is_file
+        ? ''
+        : review_threads.excerpt_of_hunk(
+            each.get('diff_hunk', nil),
+            first_start == nil or first_line == nil
+                ? 1
+                : first_line - first_start + 1,
+          ),
+    created_at: at,
+  }
+}
+
+def _copy_releases(work) {
+  var context = work.context
+  var repository = work.repository
+  var page = _page_of(
+    work,
+    '/repos/${work.record.remote_path}/releases?per_page=${_PAGE}',
+  )
+  var items = page.data == nil ? [] : page.data
+  var tags = context.db
+      .model(Release)
+      .where({ repository_id: repository.id })
+      .pluck('tag')
+  var counts = { releases: 0, release_files: 0 }
+
+  # Each release is saved with its files, so one that is half done is copied
+  # again.
+  for each in items {
+    var tag = each.get('tag_name', nil)
+
+    if !(is_string(tag)) or tag.is_empty() or tags.contains(tag) {
+      continue
+    }
+
+    var stored = _download_files(work, each.get('assets', []))
+    var written = work.written(each.get('author', nil), each.get('body', nil))
+
+    catch {
+      db.write(context.db, @(conn) {
+        var created_at = _moment(each.get('created_at', nil)) or db.now_ms()
+        var release = conn.model(Release).create({
+          repository_id: repository.id,
+          tag,
+          target: _cut(each.get('target_commitish', nil), 255),
+          title: _cut(each.get('name', nil), 255),
+          notes: written.body,
+          is_draft: each.get('draft', false) == true,
+          is_prerelease: each.get('prerelease', false) == true,
+          is_latest: false,
+          author_id: written.author_id,
+          published_at: each.get('draft', false) == true
+              ? nil
+              : _moment(each.get('published_at', nil)) or created_at,
+          created_at,
+          updated_at: created_at,
+        })
+
+        for found in stored {
+          conn.model(ReleaseFile).create({
+            release_id: release.id,
+            name: found.name,
+            type: found.type,
+            size: found.size,
+            sha256: found.sha256,
+            storage_key: found.key,
+            downloads: found.downloads,
+            account_id: release.author_id,
+            created_at,
+          })
+        }
+      })
+    } as problem {
+      var files = storage.open(context.config)
+
+      for found in stored {
+        files.delete(found.key)
+      }
+
+      raise problem
+    }
+
+    tags.append(tag)
+    counts.releases++
+    counts.release_files += stored.length()
+    context.renew()
+  }
+
+  db.write(context.db, @(conn) {
+    work.advance(conn, page.next, counts)
+  })
+}
+
+# Downloads the files of a release into the storage.
+def _download_files(work, assets) {
+  var context = work.context
+  var files = storage.open(context.config)
+  var limit = remote_lfs.largest_file(context.config)
+  var stored = []
+  var names = []
+
+  catch {
+    for asset in assets {
+      var name = releases_name(asset.get('name', nil))
+
+      if name == nil or names.contains(name.lower()) {
+        continue
+      }
+
+      var path = files.scratch_path()
+      var saved = outgoing.save(
+        context.config,
+        '${work.api.api}/repos/${work.record.remote_path}/releases/assets/${asset.id}',
+        path,
+        { headers: work.api.headers('application/octet-stream'), limit },
+      )
+      var key = 'releases/import-${uuid.v4()}'
+
+      files.adopt(key, path)
+      names.append(name.lower())
+      stored.append({
+        name,
+        key,
+        type: _cut(asset.get('content_type', nil), 255),
+        size: saved.size,
+        sha256: saved.sha256,
+        downloads: asset.get('download_count', 0),
+      })
+      context.renew()
+    }
+  } as problem {
+    for found in stored {
+      files.delete(found.key)
+    }
+
+    raise instance_of(problem, Unreachable)
+        ? Unreachable(
+            "A file of a release couldn't be downloaded: ${problem.message}",
+            problem.is_final,
+          )
+        : problem
+  }
+
+  return stored
+}
+
+# The name of a file of a release, or `nil` if it can't be used.
+def releases_name(name) {
+  import .releases
+
+  if !(is_string(name)) {
+    return nil
+  }
+
+  catch {
+    return releases.file_name(name)
+  } as _invalid {
+    return nil
+  }
+}
+
+# Makes the repository ready.
+def _finish(work) {
+  var context = work.context
+  var repository = work.repository
+  var record = work.record
+  var highest = context.db
+      .model(Issue)
+      .where({ repository_id: repository.id })
+      .max('number')
+
+  _count_comments(context, repository)
+
+  if record.has('releases') {
+    _choose_latest(context, repository)
+  }
+
+  repositories.finish_import(
+    context,
+    repository,
+    highest == nil ? {} : { next_number: highest + 1 },
+  )
+
+  db.write(context.db, @(conn) {
+    db.change(conn, record, {
+      secret: nil,
+      next_page: nil,
+      finished_at: db.now_ms(),
+    })
+
+    if repository.is_mirror {
+      import .mirrors
+
+      mirrors.after_import(conn, repository)
+    }
+  })
+}
+
+# Sets how many comments each imported issue has.
+def _count_comments(context, repository) {
+  var ids = context.db
+      .model(Issue)
+      .where({ repository_id: repository.id })
+      .pluck('id')
+
+  iter var start = 0; start < ids.length(); start += 500 {
+    var some = ids[start, (start + 500).min(ids.length())]
+    var counts = {}
+
+    for id in context.db
+        .model(Comment)
+        .where({ issue_id: some, deleted_at: nil })
+        .pluck('issue_id') {
+      counts[id] = counts.get(id, 0) + 1
+    }
+
+    db.write(context.db, @(conn) {
+      for id, number in counts {
+        conn.update('issues', { comments: number }, { id })
+      }
+    })
+  }
+}
+
+# The newest published release that isn't a pre-release is the latest one.
+def _choose_latest(context, repository) {
+  var latest = context.db
+      .model(Release)
+      .where({
+        repository_id: repository.id,
+        is_draft: false,
+        is_prerelease: false,
+      })
+      .order('published_at desc')
+      .first()
+
+  if latest != nil {
+    context.db.update('releases', { is_latest: true }, { id: latest.id })
+  }
+}
+
+var _RUNNERS = {
+  code: _copy_code,
+  lfs: _copy_lfs,
+  wiki: _copy_wiki,
+  labels: _copy_labels,
+  milestones: _copy_milestones,
+  issues: _copy_issues,
+  pulls: _copy_pulls,
+  comments: _copy_comments,
+  reviews: _copy_reviews,
+  releases: _copy_releases,
+}
+
+/**
+ * How far an import got, for its page.
+ *
+ * @param RepoImport record
+ * @returns dict: `step`, the words for the current step, and `copied`, a
+ *    list of what was copied so far, such as `12 issues`
+ */
+def progress(record) {
+  import ..words
+
+  var copied = []
+  var counts = record.counts
+
+  for name, words_of in {
+    lfs: ['file in Git LFS', 'files in Git LFS'],
+    labels: ['label', 'labels'],
+    milestones: ['milestone', 'milestones'],
+    issues: ['issue', 'issues'],
+    pulls: ['pull request', 'pull requests'],
+    comments: ['comment', 'comments'],
+    reviews: ['review', 'reviews'],
+    releases: ['release', 'releases'],
+  } {
+    var number = counts.get(name, 0)
+
+    if number > 0 {
+      copied.append(words.counted(number, words_of[0], words_of[1]))
+    }
+  }
+
+  return {
+    step: STEP_NAMES.get(record.step, record.step),
+    copied,
+    missing_lfs: counts.get('lfs_missing', 0),
+  }
+}

@@ -1,0 +1,444 @@
+/**
+ * A small GitHub for tests of imports: the REST API under `/api/v3`, as
+ * GitHub Enterprise Server has it, files of releases, the batch API of Git
+ * LFS, and Git over plain HTTP from bare repositories.
+ *
+ * The test writes what the API returns to `github.json` in a folder, and the
+ * repositories to `git/<owner>/<name>.git` in it, then starts `FakeGitHub`
+ * with that folder.
+ */
+
+import base64
+import http
+import http.util
+import json
+import os
+
+import .gitango { free_port }
+
+# Builds the address of another page of a list, with the same query.
+def _page_address(base, request, page) {
+  var query = []
+
+  for name, values in request.query {
+    if name != 'page' {
+      for value in values {
+        query.append('${name}=${util.percent_encode(value)}')
+      }
+    }
+  }
+
+  query.append('page=${page}')
+
+  return '${base}${request.path}?${"&".join(query)}'
+}
+
+# Sends bytes as a file.
+def _send_bytes(response, content: bytes) {
+  response.header('content-type', 'application/octet-stream')
+  response.write(content)
+}
+
+class GitHub {
+  var base
+  var folder
+  var state
+  var plan = { limit_after: nil, is_down: false }
+  var seen = { api: 0, git: 0, assets: 0, lfs: 0, users: 0 }
+
+  @new(base: string, folder: string) {
+    self.base = base
+    self.folder = folder
+    self.state = json.decode(file(os.join_paths(folder, 'github.json')).read())
+  }
+
+  # Whether the request has the token, when the repositories need one.
+  is_allowed(request) {
+    var token = self.state.get('token', nil)
+
+    if token == nil {
+      return true
+    }
+
+    var given = request.header('authorization', '')
+
+    if given.starts_with('Basic ') {
+      var words = base64.decode(given[6,]).to_string().split(':')
+
+      return words.length() == 2 and words[1] == token
+    }
+
+    return given == 'token ${token}' or given == 'Bearer ${token}'
+  }
+
+  # Answers when the API can't be used, and returns whether it did.
+  refused(request, response) {
+    if !self.is_allowed(request) {
+      response.json({ message: 'Bad credentials' }, 401)
+
+      return true
+    }
+
+    self.seen.api++
+
+    var limit = self.plan.limit_after
+
+    if limit != nil and self.seen.api > limit {
+      self.plan.limit_after = nil
+      response.headers.set('x-ratelimit-remaining', '0')
+      response.headers.set('x-ratelimit-reset', '${(time() + 1).floor()}')
+      response.json({ message: 'API rate limit exceeded' }, 403)
+
+      return true
+    }
+
+    if self.plan.is_down {
+      response.json({ message: 'Server Error' }, 502)
+
+      return true
+    }
+
+    response.headers.set('x-ratelimit-remaining', '4999')
+
+    return false
+  }
+
+  repository(request) {
+    return self.state.repos.get(
+      '${request.param("owner")}/${request.param("repo")}',
+      nil,
+    )
+  }
+
+  # Sends a page of a list, with a link to the next one.
+  page(request, response, items: list) {
+    var size = request.query_param('per_page', '30').to_number()
+    var number = request.query_param('page', '1').to_number()
+    var start = (number - 1) * size
+
+    if start + size < items.length() {
+      response.headers.set(
+        'link',
+        '<${_page_address(self.base, request, number + 1)}>; rel="next"',
+      )
+    }
+
+    response.json(
+      start >= items.length()
+          ? []
+          : items[start, (start + size).min(items.length())],
+    )
+  }
+
+  # A list of a repository, such as its labels.
+  answer_list(request, response, name: string, chosen) {
+    if self.refused(request, response) {
+      return
+    }
+
+    var found = self.repository(request)
+
+    if found == nil {
+      response.json({ message: 'Not Found' }, 404)
+
+      return
+    }
+
+    var items = found.get(name, [])
+
+    self.page(request, response, chosen == nil ? items : items.filter(chosen))
+  }
+}
+
+/**
+ * Runs the fake GitHub in its own process.
+ */
+class FakeGitHub {
+
+  /** The address of the server, such as `http://127.0.0.1:41234`. */
+  var address
+
+  var _process
+  var _http
+
+  /**
+   * @param string folder: with `github.json` and the `git` folder
+   */
+  @new(folder: string) {
+    var port = free_port()
+
+    self.address = 'http://127.0.0.1:${port}'
+    self._http = http.client(nil, { follow_redirects: false })
+    self._process = os.spawn(
+      os.exe_path,
+      ['run', __file__, '${port}', folder],
+      { stdin: 'null', stdout: 'null' },
+    )
+
+    var give_up_at = time() + 20
+
+    while time() < give_up_at and self._process.try_wait() == nil {
+      catch {
+        self._http.get('${self.address}/seen')
+
+        return
+      } as _starting
+
+      os.sleep(0.02)
+    }
+
+    raise Error('the fake GitHub did not start')
+  }
+
+  /**
+   * Changes how it answers.
+   *
+   * @param dict changes: `limit_after`, how many requests to the API are
+   *    answered before one is refused for the rate limit, and `is_down`
+   */
+  plan(changes: dict) {
+    self._http.put('${self.address}/plan', changes).raise_for_status()
+  }
+
+  /**
+   * @returns dict: how many requests it had for the `api`, `git`, `assets`,
+   *    `lfs` and `users`
+   */
+  seen() {
+    return self._http.get('${self.address}/seen').as_dict()
+  }
+
+  stop() {
+    if self._process.try_wait() == nil {
+      self._process.kill(15)
+    }
+
+    self._process.wait()
+  }
+}
+
+if __root__ == __file__ {
+  var port = os.args[2].to_number()
+  var github = GitHub('http://127.0.0.1:${port}', os.args[3])
+  var server = http.server(port, '127.0.0.1')
+  var repos = '/api/v3/repos/:owner/:repo'
+
+  server.get(repos, @(request, response) {
+    if github.refused(request, response) {
+      return
+    }
+
+    var found = github.repository(request)
+
+    if found == nil {
+      response.json({ message: 'Not Found' }, 404)
+
+      return
+    }
+
+    response.json(found.repo)
+  })
+
+  server.get(repos + '/labels', @(request, response) {
+    github.answer_list(request, response, 'labels', nil)
+  })
+
+  server.get(repos + '/milestones', @(request, response) {
+    github.answer_list(request, response, 'milestones', nil)
+  })
+
+  server.get(repos + '/issues', @(request, response) {
+    github.answer_list(request, response, 'issues', nil)
+  })
+
+  server.get(repos + '/issues/comments', @(request, response) {
+    github.answer_list(request, response, 'comments', nil)
+  })
+
+  server.get(repos + '/pulls', @(request, response) {
+    github.answer_list(request, response, 'pulls', nil)
+  })
+
+  # The comments on the changes of one pull request.
+  server.get(repos + '/pulls/:number/comments', @(request, response) {
+    var ending = '/pulls/${request.param("number")}'
+
+    github.answer_list(
+      request,
+      response,
+      'review_comments',
+      @(comment) => comment.get('pull_request_url', '').ends_with(ending),
+    )
+  })
+
+  server.get(repos + '/pulls/:number', @(request, response) {
+    if github.refused(request, response) {
+      return
+    }
+
+    var number = request.param('number').to_number()
+    var found = github
+        .repository(request)
+        .pulls
+        .find(@(pull) => pull.number == number)
+
+    response.json(
+      found == nil ? { message: 'Not Found' } : found,
+      found == nil ? 404 : 200,
+    )
+  })
+
+  server.get(repos + '/pulls/:number/reviews', @(request, response) {
+    if github.refused(request, response) {
+      return
+    }
+
+    var found = github.repository(request)
+
+    github.page(
+      request,
+      response,
+      found.get('reviews', {}).get(request.param('number'), []),
+    )
+  })
+
+  server.get(repos + '/releases', @(request, response) {
+    github.answer_list(request, response, 'releases', nil)
+  })
+
+  server.get(repos + '/releases/assets/:id', @(request, response) {
+    if github.refused(request, response) {
+      return
+    }
+
+    if request.header('accept', '') != 'application/octet-stream' {
+      response.json({ message: 'Wrong Accept' }, 415)
+
+      return
+    }
+
+    # GitHub sends the file from another host.
+    response.redirect('${github.base}/files/assets/${request.param("id")}')
+  })
+
+  server.get('/files/assets/:id', @(request, response) {
+    var content = github.state.get('assets', {}).get(request.param('id'), nil)
+
+    github.seen.assets++
+
+    if content == nil {
+      response.text('Not Found', 404)
+
+      return
+    }
+
+    _send_bytes(response, content.to_bytes())
+  })
+
+  server.get('/api/v3/users/:login', @(request, response) {
+    if github.refused(request, response) {
+      return
+    }
+
+    github.seen.users++
+
+    var found = github.state.get('users', {}).get(request.param('login'), nil)
+
+    response.json(
+      found == nil ? { message: 'Not Found' } : found,
+      found == nil ? 404 : 200,
+    )
+  })
+
+  server.post('/:owner/:repo/info/lfs/objects/batch', @(request, response) {
+    if !github.is_allowed(request) {
+      response.json({ message: 'Bad credentials' }, 401)
+
+      return
+    }
+
+    var objects = []
+    var stored = github.state.get('lfs', {})
+
+    for each in request.json_body().objects {
+      if stored.contains(each.oid) {
+        objects.append({
+          oid: each.oid,
+          size: each.size,
+          actions: {
+            download: {
+              href: '${github.base}/files/lfs/${each.oid}',
+              header: { authorization: 'RemoteAuth lfs-${each.oid[0, 8]}' },
+            },
+          },
+        })
+      } else {
+        objects.append({
+          oid: each.oid,
+          size: each.size,
+          error: { code: 404, message: 'Object does not exist' },
+        })
+      }
+    }
+
+    response.headers.set('content-type', 'application/vnd.git-lfs+json')
+    response.text(json.encode({ transfer: 'basic', objects }))
+  })
+
+  server.get('/files/lfs/:oid', @(request, response) {
+    var oid = request.param('oid')
+
+    if request.header('authorization', '') != 'RemoteAuth lfs-${oid[0, 8]}' {
+      response.text('Forbidden', 403)
+
+      return
+    }
+
+    github.seen.lfs++
+    _send_bytes(response, github.state.lfs[oid].to_bytes())
+  })
+
+  # Git over plain HTTP: the files of the bare repository as they are.
+  server.get('/:owner/:repo/' + '*path', @(request, response) {
+    if !github.is_allowed(request) {
+      response.headers.set('www-authenticate', 'Basic realm="GitHub"')
+      response.text('Unauthorized', 401)
+
+      return
+    }
+
+    var path = os.join_paths(
+      github.folder,
+      'git',
+      request.param('owner'),
+      request.param('repo'),
+      request.param('path'),
+    )
+
+    github.seen.git++
+
+    if request.param('path').contains('..') or
+        !file(path).exists() or
+        os.is_dir(path) {
+      response.text('Not Found', 404)
+
+      return
+    }
+
+    response.file(path)
+  })
+
+  server.put('/plan', @(request, response) {
+    for name, value in request.json_body() {
+      github.plan[name] = value
+    }
+
+    response.json(github.plan)
+  })
+
+  server.get('/seen', @(request, response) {
+    response.json(github.seen)
+  })
+
+  server.listen()
+}

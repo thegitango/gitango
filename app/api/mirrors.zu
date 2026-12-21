@@ -1,0 +1,450 @@
+/**
+ * @module app.api.mirrors
+ *
+ * Endpoints to import repositories from other servers, and for pull and push
+ * mirrors. The import endpoints have the paths and field names of GitHub's
+ * source imports, but create the repository themselves.
+ */
+
+import ..domain.access
+import ..domain.accounts
+import ..domain.imports
+import ..domain.mirrors
+import ..errors { Conflict, Invalid, NotFound }
+import .endpoint { Endpoint }
+import .repositories { repository_in, visibility_in }
+import .shapes { moment, Shape }
+
+# The state of an import in the words of GitHub's API.
+def _status_of(repository) {
+  return repository.state == 'ready'
+      ? 'complete'
+      : repository.state == 'failed'
+      ? 'error'
+      : 'importing'
+}
+
+var _COUNTS = Shape('ImportCounts', {
+  '*': ['integer', 'Number copied'],
+}, @(_call, counts) => counts)
+
+/**
+ * An import. The record is `{ copy, repository }`.
+ *
+ * @type Shape
+ */
+var IMPORT = Shape(
+  'Import',
+  {
+    vcs: ['string', 'git, or github for GitHub and GitHub Enterprise Server'],
+    vcs_url: ['uri', 'Address of the repository that is copied'],
+    vcs_username: ['string?', 'Username for the other server'],
+    use_lfs: ['boolean', 'Whether files in Git LFS are copied'],
+    parts: [
+      ['string'],
+      'What is copied besides branches and tags: lfs, wiki, issues, pulls and releases',
+    ],
+    status: ['string', 'importing, complete or error'],
+    status_text: ['string', 'What it does now, or why it stopped'],
+    step: [
+      'string',
+      'code, lfs, wiki, labels, milestones, issues, pulls, comments, reviews, releases or done',
+    ],
+    counts: [_COUNTS, 'How many of each were copied, such as {"issues": 120}'],
+    error_message: ['string?', 'Why it stopped, or null'],
+    repository_url: ['uri', 'API URL of the repository'],
+    html_url: ['uri', 'URL of the page that shows the progress'],
+    url: ['uri', 'API URL of the import'],
+    created_at: ['date-time', 'Date started'],
+    finished_at: ['date-time?', 'Date finished, or null'],
+  },
+  @(call, record) {
+    var copy = record.copy
+    var repository = record.repository
+    var status = _status_of(repository)
+    var counts = {}
+
+    for name, number in copy.counts {
+      if name != 'lfs_missing' {
+        counts[name] = number
+      }
+    }
+
+    return {
+      vcs: copy.kind,
+      vcs_url: copy.source,
+      vcs_username: copy.username,
+      use_lfs: copy.has('lfs'),
+      parts: copy.parts,
+      status,
+      status_text: status != 'error'
+          ? imports.progress(copy).step
+          : copy.problem == nil
+          ? 'Something went wrong on this server.'
+          : copy.problem,
+      step: copy.step,
+      counts: _COUNTS.of(call, counts),
+      error_message: status == 'error' ? copy.problem : nil,
+      repository_url: call.url('/repos/${repository.path()}'),
+      html_url: call.page_url('/${repository.path()}'),
+      url: call.url('/repos/${repository.path()}/import'),
+      created_at: moment(copy.created_at),
+      finished_at: moment(copy.finished_at),
+    }
+  },
+)
+
+/**
+ * A pull or push mirror. The record is `{ mirror, repository }`. The password
+ * is never shown.
+ *
+ * @type Shape
+ */
+var MIRROR = Shape(
+  'Mirror',
+  {
+    id: ['integer', 'ID'],
+    direction: [
+      'string',
+      'pull for a mirror of another repository, push for one that gets the branches and tags of this one',
+    ],
+    url: ['uri', 'Address of the other repository'],
+    username: ['string?', 'Username for the other server'],
+    has_password: ['boolean', 'Whether it signs in with a password or token'],
+    interval: [
+      'integer?',
+      'Seconds between updates of a pull mirror, null for a push mirror',
+    ],
+    lfs: ['boolean', 'Whether files in Git LFS are copied'],
+    last_update_at: ['date-time?', 'Date of the last update that worked'],
+    last_attempt_at: ['date-time?', 'Date of the last try'],
+    last_error: ['string?', 'Why the last try failed, or null'],
+    failures: ['integer', 'Number of tries in a row that failed'],
+    next_update_at: ['date-time?', 'When a pull mirror is updated next'],
+    created_at: ['date-time', 'Date added'],
+    updated_at: ['date-time', 'Date changed'],
+  },
+  @(call, record) {
+    var mirror = record.mirror
+
+    return {
+      id: mirror.id,
+      direction: mirror.direction,
+      url: mirror.address,
+      username: mirror.username,
+      has_password: mirror.has_credentials(),
+      interval: mirror.interval,
+      lfs: mirror.copies_lfs,
+      last_update_at: moment(mirror.synced_at),
+      last_attempt_at: moment(mirror.tried_at),
+      last_error: mirror.problem,
+      failures: mirror.failures,
+      next_update_at: moment(mirror.next_at),
+      created_at: moment(mirror.created_at),
+      updated_at: moment(mirror.updated_at),
+    }
+  },
+)
+
+# The fields that a pull or push mirror has in requests.
+var _REMOTE = {
+  url: {
+    type: 'string',
+    about: 'Address of the other repository. Only HTTPS and HTTP work.',
+    known_as: 'address',
+  },
+  username: { type: 'string', about: 'Username for the other server' },
+  password: {
+    type: 'string',
+    about: 'Password or token for the other server. Leave it out to keep the one it has.',
+  },
+  lfs: {
+    type: 'boolean',
+    about: 'Set to true to copy files in Git LFS',
+    known_as: 'copies_lfs',
+  },
+}
+
+def _give_import(call, repository, status: ?number) {
+  var copy = imports.of(call.context(), repository)
+
+  if copy == nil {
+    raise NotFound("This repository wasn't imported.")
+  }
+
+  call.give({ copy, repository }, status)
+}
+
+def _start(call) {
+  var context = call.context()
+  var owner = accounts.by_name(context, call.param('owner'))
+
+  if owner == nil {
+    raise NotFound('${call.param("owner")} not found.')
+  }
+
+  var given = call.given.clone()
+
+  given.extend({
+    owner,
+    name: call.param('repo'),
+    visibility: visibility_in(call.given),
+    parts: given.get('parts', given.get('use_lfs', false) ? ['lfs'] : []),
+  })
+
+  if given.get('use_lfs', false) and !given.parts.contains('lfs') {
+    given['parts'] = given.parts + ['lfs']
+  }
+
+  _give_import(call, imports.start(context, given), 201)
+}
+
+def _pull_mirror_in(call, repository) {
+  var found = mirrors.pull_of(call.context(), repository)
+
+  if found == nil {
+    raise NotFound("This repository isn't a mirror.")
+  }
+
+  return found
+}
+
+def _give_mirror(call, repository, mirror) {
+  call.give({ mirror, repository })
+}
+
+# The fields of a pull mirror in requests.
+var _PULL = _REMOTE.clone()
+
+_PULL['interval'] = {
+  type: 'integer',
+  about: 'Seconds between updates: 600, 3600, 28800 or 86400',
+}
+
+/**
+ * The endpoints of this module.
+ *
+ * @type list
+ */
+var ENDPOINTS = [
+  Endpoint('PUT', '/repos/:owner/:repo/import', {
+    about: 'Create a repository and copy another one into it, from any Git server or from GitHub. The copy is made in the background.',
+    scope: 'repo:write',
+    takes: {
+      vcs_url: {
+        type: 'string',
+        about: 'Address of the repository, such as https://github.com/ada/engine.git',
+        needed: true,
+        known_as: 'address',
+      },
+      vcs: {
+        type: 'string',
+        about: 'git for any Git server, or github to copy issues, pull requests and more from GitHub. Defaults to git.',
+        known_as: 'kind',
+      },
+      vcs_username: {
+        type: 'string',
+        about: 'Username for the other server',
+        known_as: 'username',
+      },
+      vcs_password: {
+        type: 'string',
+        about: 'Password or token for the other server',
+        known_as: 'password',
+      },
+      parts: {
+        type: 'string[]',
+        about: 'What to copy besides branches and tags: lfs, and from GitHub also wiki, issues, pulls and releases',
+      },
+      use_lfs: {
+        type: 'boolean',
+        about: 'Set to true to copy files in Git LFS, the same as lfs in parts',
+      },
+      mirror: {
+        type: 'boolean',
+        about: 'Set to true to keep copying new commits on a schedule. Only for git.',
+        known_as: 'is_mirror',
+      },
+      mirror_interval: {
+        type: 'integer',
+        about: 'Seconds between updates of a mirror: 600, 3600, 28800 or 86400. Defaults to 28800.',
+        known_as: 'interval',
+      },
+      description: { type: 'string', about: 'Description' },
+      visibility: {
+        type: 'string',
+        about: 'private, internal or public. Defaults to private.',
+      },
+      private: {
+        type: 'boolean',
+        about: 'Set to true for private, or false for public. Ignored if visibility is set.',
+      },
+    },
+    gives: IMPORT,
+    status: 201,
+    run: _start,
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/import', {
+    about: 'Get the progress of an import',
+    scope: 'repo:read',
+    gives: IMPORT,
+    run: @(call) => _give_import(call, repository_in(call)),
+  }),
+
+  Endpoint('PATCH', '/repos/:owner/:repo/import', {
+    about: 'Start an import that failed again. It goes on from where it stopped.',
+    scope: 'repo:admin',
+    takes: {
+      vcs_username: {
+        type: 'string',
+        about: 'Another username for the other server',
+        known_as: 'username',
+      },
+      vcs_password: {
+        type: 'string',
+        about: 'Another password or token for the other server',
+        known_as: 'password',
+      },
+    },
+    gives: IMPORT,
+    run: @(call) {
+      var repository = repository_in(call)
+
+      imports.retry(call.context(), repository, call.given)
+      _give_import(call, repository)
+    },
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/mirror', {
+    about: 'Get the settings of a mirror',
+    scope: 'repo:admin',
+    gives: MIRROR,
+    run: @(call) {
+      var repository = repository_in(call)
+
+      access.check(call.context(), repository, 'admin')
+      _give_mirror(call, repository, _pull_mirror_in(call, repository))
+    },
+  }),
+
+  Endpoint('PATCH', '/repos/:owner/:repo/mirror', {
+    about: 'Change the settings of a mirror',
+    scope: 'repo:admin',
+    takes: _PULL,
+    gives: MIRROR,
+    run: @(call) {
+      var repository = repository_in(call)
+      var before = _pull_mirror_in(call, repository)
+      var given = {
+        address: before.address,
+        username: before.username,
+        interval: before.interval,
+        copies_lfs: before.copies_lfs,
+      }
+
+      given.extend(call.given)
+      _give_mirror(
+        call,
+        repository,
+        mirrors.edit_pull(call.context(), repository, given),
+      )
+    },
+  }),
+
+  Endpoint('POST', '/repos/:owner/:repo/mirror/sync', {
+    about: 'Copy new commits into a mirror now, instead of at the next scheduled time',
+    scope: 'repo:write',
+    status: 202,
+    run: @(call) {
+      mirrors.sync_now(call.context(), repository_in(call))
+      call.give_nothing(202)
+    },
+  }),
+
+  Endpoint('DELETE', '/repos/:owner/:repo/mirror', {
+    about: 'Stop mirroring. The repository keeps its branches and tags, and people with write access can push to it.',
+    scope: 'repo:admin',
+    status: 204,
+    run: @(call) {
+      var repository = repository_in(call)
+
+      _pull_mirror_in(call, repository)
+      mirrors.stop(call.context(), repository)
+      call.give_nothing()
+    },
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/push-mirrors', {
+    about: 'List the push mirrors of a repository',
+    scope: 'repo:admin',
+    gives: MIRROR,
+    is_list: true,
+    run: @(call) {
+      var repository = repository_in(call)
+
+      access.check(call.context(), repository, 'admin')
+      call.give(
+        mirrors.pushes_of(call.context(), repository).map(@(mirror) {
+          return { mirror, repository }
+        }),
+      )
+    },
+  }),
+
+  Endpoint('POST', '/repos/:owner/:repo/push-mirrors', {
+    about: 'Add a push mirror. Branches and tags go to it after each push, and the ones it has that this repository has not are deleted.',
+    scope: 'repo:admin',
+    takes: _REMOTE,
+    gives: MIRROR,
+    status: 201,
+    run: @(call) {
+      var repository = repository_in(call)
+
+      if call.given.get('address', nil) == nil {
+        raise Invalid('url is required.', 'url')
+      }
+
+      call.give({
+        mirror: mirrors.add_push(call.context(), repository, call.given),
+        repository,
+      })
+    },
+  }),
+
+  Endpoint('GET', '/repos/:owner/:repo/push-mirrors/:id', {
+    about: 'Get a push mirror',
+    scope: 'repo:admin',
+    gives: MIRROR,
+    run: @(call) {
+      var repository = repository_in(call)
+
+      access.check(call.context(), repository, 'admin')
+      _give_mirror(
+        call,
+        repository,
+        mirrors.find_push(call.context(), repository, call.id('id')),
+      )
+    },
+  }),
+
+  Endpoint('POST', '/repos/:owner/:repo/push-mirrors/:id/push', {
+    about: 'Send the branches and tags to a push mirror now',
+    scope: 'repo:admin',
+    status: 202,
+    run: @(call) {
+      mirrors.push_now(call.context(), repository_in(call), call.id('id'))
+      call.give_nothing(202)
+    },
+  }),
+
+  Endpoint('DELETE', '/repos/:owner/:repo/push-mirrors/:id', {
+    about: 'Delete a push mirror. Nothing is deleted on the other server.',
+    scope: 'repo:admin',
+    status: 204,
+    run: @(call) {
+      mirrors.remove_push(call.context(), repository_in(call), call.id('id'))
+      call.give_nothing()
+    },
+  }),
+]

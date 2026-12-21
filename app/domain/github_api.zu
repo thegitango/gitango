@@ -1,0 +1,285 @@
+/**
+ * @module app.domain.github_api
+ *
+ * Reads a repository from the REST API of GitHub or GitHub Enterprise Server,
+ * for imports.
+ */
+
+import json
+import url
+
+import ..errors { GitangoError }
+import ..git.remote { RemoteError }
+import ..outgoing
+
+# The largest page that is read, in bytes.
+var _LONGEST_PAGE = 33554432
+
+# How long GitHub can take to answer, in milliseconds.
+var _TIMEOUT = 60000
+
+# How many times a moved repository is followed to its new address.
+var _MOVES = 3
+
+/**
+ * Raised when the rate limit of GitHub is used up.
+ */
+class RateLimited < GitangoError {
+
+  /**
+   * How many seconds to wait.
+   * @type number
+   */
+  var seconds
+
+  @new(seconds: number) {
+    parent('GitHub asks to wait ${seconds} seconds.')
+    self.seconds = seconds
+  }
+}
+
+/**
+ * Where a repository on GitHub is.
+ *
+ * @param string address: of the repository, such as
+ *    `https://github.com/ada/engine` or `https://git.acme.com/ada/engine.git`
+ * @returns dict: `api`, the address of the API, `path`, the owner and name,
+ *    such as `ada/engine`, and `web`, the address of its page
+ * @throws RemoteError
+ */
+def place_of(address: string) {
+  var parsed = url.parse(address)
+  var parts = (parsed.path == nil ? '' : parsed.path)
+      .trim('/')
+      .split('/')
+      .filter(@(part) => !part.is_empty())
+
+  if parts.length() != 2 {
+    raise RemoteError(
+      'Enter the address of a repository on GitHub, such as https://github.com/ada/engine.',
+      'invalid',
+    )
+  }
+
+  var name = parts[1].ends_with('.git')
+      ? parts[1][0, parts[1].length() - 4]
+      : parts[1]
+  var host = parsed.host.contains(':')
+      ? '[${parsed.host.lower()}]'
+      : parsed.host.lower()
+  var port = parsed.port != nil and parsed.port != 0 ? ':${parsed.port}' : ''
+  var server = '${parsed.scheme}://${host}${port}'
+
+  return {
+    api: host == 'github.com' or host == 'www.github.com'
+        ? 'https://api.github.com'
+        : '${server}/api/v3',
+    path: '${parts[0]}/${name}',
+    web: host == 'www.github.com'
+        ? 'https://github.com/${parts[0]}/${name}'
+        : '${server}/${parts[0]}/${name}',
+  }
+}
+
+/**
+ * The address of the next page, from the `Link` header.
+ *
+ * @param ?string header
+ * @returns ?string
+ */
+def next_page(header: ?string) {
+  if header == nil {
+    return nil
+  }
+
+  for part in header.split(',') {
+    var found = part.trim().match('/^<([^>]+)>;\\s*rel="next"$/')
+
+    if found {
+      return found[1]
+    }
+  }
+
+  return nil
+}
+
+/**
+ * Reads the API of one GitHub server.
+ */
+class GitHubApi {
+
+  /**
+   * The address of the API, such as `https://api.github.com`.
+   * @type string
+   */
+  var api
+
+  var _config
+  var _token
+
+  /**
+   * @param Config config
+   * @param string api
+   * @param ?string token
+   */
+  @new(config, api: string, token: ?string) {
+    self.api = api.rtrim('/')
+    self._config = config
+    self._token = token == nil or token.is_empty() ? nil : token
+  }
+
+  /**
+   * The headers of a request.
+   *
+   * @param ?string accept
+   * @returns dict
+   */
+  headers(accept: ?string) {
+    var found = {
+      Accept: accept == nil ? 'application/vnd.github+json' : accept,
+      'X-GitHub-Api-Version': '2022-11-28',
+    }
+
+    if self._token != nil {
+      found['Authorization'] = 'Bearer ${self._token}'
+    }
+
+    return found
+  }
+
+  /**
+   * Reads one page or one object.
+   *
+   * @param string target: a path, such as `/repos/ada/engine/labels`, or the
+   *    address of a page from `next`
+   * @returns dict: `data`, and `next`, the address of the next page or `nil`.
+   *    `data` is `nil` if GitHub doesn't have it.
+   * @throws RateLimited
+   * @throws RemoteError
+   */
+  get(target: string) {
+    var address = target.starts_with('/') ? self.api + target : target
+
+    # The address of a page comes from GitHub, and only its own API may get the
+    # token.
+    if !address.starts_with(self.api + '/') {
+      raise RemoteError(
+        'GitHub sent an address on another server: ${address}',
+        'redirect',
+      )
+    }
+
+    for _ in 0..(_MOVES + 1) {
+      var response = outgoing.send(self._config, 'GET', address, {
+        headers: self.headers(nil),
+        limit: _LONGEST_PAGE,
+        timeout: _TIMEOUT,
+      })
+      var status = response.status
+
+      if [301, 302, 307, 308].contains(status) {
+        var moved = response.headers.get('location', '')
+
+        if !moved.starts_with(self.api + '/') {
+          raise RemoteError(
+            'GitHub moved ${address} to another server: ${moved}',
+            'redirect',
+          )
+        }
+
+        address = moved
+        continue
+      }
+
+      if status == 200 {
+        if response.body.length() >= _LONGEST_PAGE {
+          raise RemoteError('GitHub sent a page that is too large.', 'broken')
+        }
+
+        return {
+          data: json.decode(response.as_text()),
+          next: next_page(response.headers.get('link', nil)),
+        }
+      }
+
+      if status == 404 or status == 410 {
+        return { data: nil, next: nil }
+      }
+
+      _check_limit(response)
+
+      raise RemoteError(
+        _refusal(response, self._token != nil),
+        response.status == 401 or response.status == 403 ? 'refused' : 'other',
+      )
+    }
+
+    raise RemoteError('GitHub moved ${target} too many times.', 'redirect')
+  }
+
+  /**
+   * Reads every page of a list.
+   *
+   * @param string target: as in `get()`
+   * @returns list
+   */
+  all(target: string) {
+    var found = []
+    var next = target
+
+    while next != nil {
+      var page = self.get(next)
+
+      if page.data == nil {
+        return found
+      }
+
+      found.extend(page.data)
+      next = page.next
+    }
+
+    return found
+  }
+}
+
+# Raises `RateLimited` when the response says to wait.
+def _check_limit(response) {
+  var status = response.status
+
+  if status != 403 and status != 429 {
+    return
+  }
+
+  var after = response.headers.get('retry-after', nil)
+
+  if after != nil and after.match('/^\\d+$/') {
+    raise RateLimited(after.to_number().max(1))
+  }
+
+  if response.headers.get('x-ratelimit-remaining', nil) == '0' {
+    var reset = response.headers.get('x-ratelimit-reset', '0').to_number()
+
+    raise RateLimited((reset - time()).ceil().max(1))
+  }
+}
+
+# What GitHub said, for the person who started the import.
+def _refusal(response, has_token) {
+  var said = nil
+
+  catch {
+    said = json.decode(response.as_text()).get('message', nil)
+  } as _not_json
+
+  if response.status == 401 {
+    return 'GitHub refused the token.'
+  }
+
+  if response.status == 403 {
+    return has_token
+        ? "GitHub refused: ${said == nil ? 'the token may not have access' : said}."
+        : 'GitHub refused. A token may be needed.'
+  }
+
+  return 'GitHub answered ${response.status}${said == nil ? "" : ": " + said}.'
+}

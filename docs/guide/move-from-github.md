@@ -1,8 +1,9 @@
 # Move from GitHub
 
-**Your repository works on Gitango as it is.** Push it, and its workflows, code
-owners, templates and language settings apply right away. You don't have to change
-any files first.
+**Your repository works on Gitango as it is.** [Import it](#import-your-repository)
+with its issues and pull requests, or push it, and its workflows, code owners,
+templates and language settings apply right away. You don't have to change any
+files first.
 
 Gitango has its own names for these settings: the folder `.tango`, and attributes
 that start with `tango-`. If your repository doesn't have them, Gitango uses the
@@ -123,7 +124,25 @@ Some things are different:
 * Gitango doesn't run Jekyll for the files of a branch. Build the site in a workflow.
 * The file `CNAME` has no effect. Add your domain under **Settings > Pages**.
 
+## Import your repository
+
+The [importer](import.md) copies the repository from GitHub with its history, and
+also its issues, pull requests, reviews, releases and wiki:
+
+1. Click **+** at the top of any page, and then **Import a repository**.
+2. Enter its address, such as `https://github.com/ada/engine.git`, and choose
+   **GitHub**.
+3. Enter a GitHub token as the password, so that GitHub allows enough requests.
+   [Import a repository](import.md#tokens) says which one.
+4. Click **Begin import**.
+
+Issues and pull requests keep their numbers. Comments from people who have an
+account here with the same public email address or username are theirs, and
+the others link to their GitHub profiles.
+
 ## Push your repository
+
+If you only need the code, you can also push it yourself:
 
 1. [Create a repository](repositories.md#create-a-repository) without a README and
    other files.
@@ -147,7 +166,8 @@ git lfs push --all https://git.example.com/ada/engine.git
 
 ### Push the wiki
 
-The wiki has its own address. Its pages, links, sidebar and history keep working:
+The importer copies the wiki for you. To push it yourself, use its own address.
+Its pages, links, sidebar and history keep working:
 
 ```sh
 git clone --bare https://github.com/ada/engine.wiki.git

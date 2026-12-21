@@ -1,0 +1,407 @@
+/**
+ * @module app.domain.remote_lfs
+ *
+ * Copies files in Git LFS from another server, for imports and mirrors.
+ *
+ * Every file is downloaded and its content checked, also when this server
+ * already has it for another repository. Otherwise another server could name
+ * the content of a private file and get it linked to a repository it controls.
+ */
+
+import json
+import uuid
+
+import ..git
+import ..git.remote { RemoteError }
+import ..outgoing
+import ..storage
+import .lfs
+
+# Larger objects can't be pointers. Pointers are about 130 bytes.
+var _LARGEST_CANDIDATE = 1024
+
+# How many objects are read or asked for at once.
+var _AT_ONCE = 1000
+var _ASKED_AT_ONCE = 100
+
+# The largest answer of the batch API, in bytes.
+var _LONGEST_ANSWER = 16777216
+
+var _TYPE = 'application/vnd.git-lfs+json'
+
+/**
+ * The largest file that can be copied, in bytes.
+ *
+ * @param Config config
+ * @returns number
+ */
+def largest_file(config) {
+  var limit = config.get('lfs.max_file_size')
+
+  # 0 means no limit. This is 256 TB.
+  return limit == 0 ? 281474976710656 : limit
+}
+
+/**
+ * The files in Git LFS that commits point to, with their history.
+ *
+ * @param string folder: the repository
+ * @param list tips: commits whose history is searched
+ * @param list known: commits whose history was searched before, and is left
+ *    out
+ * @returns dict: the size of each file by its identifier
+ */
+def pointers(folder: string, tips: list, known: list) {
+  var found = {}
+
+  if tips.is_empty() {
+    return found
+  }
+
+  var listed = git
+      .run(
+        [
+          'rev-list',
+          '--objects',
+          '--no-object-names',
+          '--filter=blob:limit=${_LARGEST_CANDIDATE + 1}',
+          '--stdin',
+        ],
+        {
+          folder,
+          input:
+              '\n'.join(tips + (known.is_empty() ? [] : ['--not'] + known)) +
+              '\n',
+        },
+      )
+      .output
+      .to_string()
+      .split('\n')
+      .filter(@(line) => !line.is_empty())
+
+  iter var start = 0; start < listed.length(); start += _AT_ONCE {
+    var small = _small_blobs(
+      folder,
+      listed[start, (start + _AT_ONCE).min(listed.length())],
+    )
+
+    found.extend(_read_pointers(folder, small))
+  }
+
+  return found
+}
+
+# The blobs among these objects that can be pointers.
+def _small_blobs(folder, oids) {
+  var lines = git
+      .run(
+        ['cat-file', '--batch-check=%(objecttype) %(objectname) %(objectsize)'],
+        { folder, input: '\n'.join(oids) + '\n' },
+      )
+      .output
+      .to_string()
+      .split('\n')
+  var small = []
+
+  for line in lines {
+    var words = line.split(' ')
+
+    if words.length() == 3 and
+        words[0] == 'blob' and
+        words[2].to_number() <= _LARGEST_CANDIDATE {
+      small.append({ oid: words[1], size: words[2].to_number() })
+    }
+  }
+
+  return small
+}
+
+# The pointers among small blobs, with the size of their files.
+def _read_pointers(folder, small) {
+  var found = {}
+
+  if small.is_empty() {
+    return found
+  }
+
+  var data = git
+      .run(
+        ['cat-file', '--batch=%(objectname)'],
+        { folder, input: ''.join(small.map(@(blob) => blob.oid + '\n')) },
+      )
+      .output
+  var at = 0
+
+  for blob in small {
+    # Each object follows its name, and ends with a line break.
+    at += 41
+
+    var content = data[at, at + blob.size]
+    var oid = lfs.pointer_in(content)
+
+    if oid != nil {
+      var size = content.to_string().match('/^size (\\d+)$/m')
+
+      found[oid] = size ? size[1].to_number() : 0
+    }
+
+    at += blob.size + 1
+  }
+
+  return found
+}
+
+/**
+ * Downloads the files that a repository here doesn't have yet.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param Remote remote
+ * @param dict wanted: the size of each file by its identifier, as from
+ *    `pointers()`
+ * @param ?function(0) on_wait: called after each file
+ * @returns dict: how many files were `copied`, and the identifiers of the
+ *    `missing` ones, which the other server doesn't have
+ * @throws RemoteError
+ */
+def copy(context, repository, remote, wanted: dict, on_wait) {
+  var oids = lfs.missing(context, repository, wanted.keys()).sort()
+  var copied = 0
+  var missing = []
+  var limit = largest_file(context.config)
+
+  iter var start = 0; start < oids.length(); start += _ASKED_AT_ONCE {
+    var asked = oids[start, (start + _ASKED_AT_ONCE).min(oids.length())]
+
+    for found in _ask(context, remote, asked, wanted) {
+      if found.get('error', nil) != nil or found.get('actions', nil) == nil {
+        missing.append(found.oid)
+        continue
+      }
+
+      var size = wanted.get(found.oid, nil)
+
+      if size == nil {
+        continue
+      }
+
+      if size > limit {
+        raise RemoteError(
+          'The file ${found.oid} in Git LFS is larger than this server allows.',
+          'invalid',
+        )
+      }
+
+      _download(context, repository, found, size, limit)
+      copied++
+
+      if on_wait != nil {
+        on_wait()
+      }
+    }
+  }
+
+  return { copied, missing }
+}
+
+/**
+ * Uploads the files that a remote doesn't have yet. The remote says which
+ * ones it needs.
+ *
+ * @param Context context
+ * @param Repository repository: the one here
+ * @param Remote remote
+ * @param dict wanted: the size of each file by its identifier, as from
+ *    `pointers()`
+ * @param ?function(0) on_wait: called after each file
+ * @returns number: how many files were uploaded
+ * @throws RemoteError
+ */
+def send(context, repository, remote, wanted: dict, on_wait) {
+  var files = storage.open(context.config)
+
+  # Only files that this repository has. The others weren't uploaded here
+  # either.
+  var missing = lfs.missing(context, repository, wanted.keys())
+  var oids = wanted.keys().filter(@(oid) => !missing.contains(oid)).sort()
+  var sent = 0
+
+  iter var start = 0; start < oids.length(); start += _ASKED_AT_ONCE {
+    var asked = oids[start, (start + _ASKED_AT_ONCE).min(oids.length())]
+
+    for found in _ask(context, remote, asked, wanted, 'upload') {
+      if found.get('error', nil) != nil {
+        raise RemoteError(
+          '${remote.host()} refused the file ${found.oid} in Git LFS: ${found.error.get("message", "no reason given")}',
+          'refused',
+        )
+      }
+
+      var actions = found.get('actions', nil)
+
+      # The remote has it already.
+      if actions == nil or actions.get('upload', nil) == nil {
+        continue
+      }
+
+      files.with_path(lfs.key_of(found.oid), @(path) {
+        _upload(context, remote, found, actions, path, wanted[found.oid])
+      })
+      sent++
+
+      if on_wait != nil {
+        on_wait()
+      }
+    }
+  }
+
+  return sent
+}
+
+# Uploads one file, and asks the remote to verify it if it wants that.
+def _upload(context, remote, found, actions, path, size) {
+  var upload = actions.upload
+  var response = outgoing.upload(
+    context.config,
+    'PUT',
+    upload.get('href', ''),
+    path,
+    _headers_of(upload, { 'Content-Type': 'application/octet-stream' }),
+  )
+
+  if response.status >= 300 {
+    raise RemoteError(
+      '${remote.host()} answered ${response.status} to the upload of ${found.oid} in Git LFS.',
+    )
+  }
+
+  var verify = actions.get('verify', nil)
+
+  if verify == nil {
+    return
+  }
+
+  var checked = outgoing.send(context.config, 'POST', verify.get('href', ''), {
+    headers: _headers_of(verify, { Accept: _TYPE, 'Content-Type': _TYPE }),
+    body: json.encode({ oid: found.oid, size }).to_bytes(),
+    limit: 65536,
+    timeout: 60000,
+  })
+
+  if checked.status >= 300 {
+    raise RemoteError(
+      "${remote.host()} couldn't verify the file ${found.oid} in Git LFS.",
+    )
+  }
+}
+
+# The headers that an action asks for, with others.
+def _headers_of(action, more) {
+  var headers = more.clone()
+
+  for name, value in action.get('header', {}) {
+    if is_string(name) and is_string(value) {
+      headers[name] = value
+    }
+  }
+
+  return headers
+}
+
+# Asks the batch API where the files are.
+def _ask(context, remote, oids, wanted, operation: ?string) {
+  var headers = { Accept: _TYPE, 'Content-Type': _TYPE }
+  var authorization = remote.authorization()
+
+  if authorization != nil {
+    headers['Authorization'] = authorization
+  }
+
+  var response = outgoing.send(
+    context.config,
+    'POST',
+    remote.lfs_address() + '/objects/batch',
+    {
+      headers,
+      body: json.encode({
+        operation: operation == nil ? 'download' : operation,
+        transfers: ['basic'],
+        objects: oids.map(@(oid) => { oid, size: wanted[oid] }),
+      }).to_bytes(),
+      limit: _LONGEST_ANSWER,
+      timeout: 60000,
+    },
+  )
+
+  if response.status == 401 or response.status == 403 {
+    raise RemoteError(
+      '${remote.host()} refused to send the files in Git LFS. Check the username and password.',
+      'refused',
+    )
+  }
+
+  if response.status == 404 {
+    raise RemoteError(
+      "${remote.host()} doesn't have Git LFS for this repository.",
+      'missing',
+    )
+  }
+
+  if response.status != 200 {
+    raise RemoteError(
+      '${remote.host()} answered ${response.status} when asked for the files in Git LFS.',
+    )
+  }
+
+  var answer = nil
+
+  catch {
+    answer = json.decode(response.as_text())
+  } as _invalid
+
+  if answer == nil or !(is_list(answer.get('objects', nil))) {
+    raise RemoteError(
+      "${remote.host()} sent an answer about Git LFS that isn't valid.",
+      'broken',
+    )
+  }
+
+  return answer.objects.filter(
+    @(each) => is_dict(each) and lfs.is_oid(each.get('oid', nil)),
+  )
+}
+
+# Downloads one file and stores it, after checking its content.
+def _download(context, repository, found, size, limit) {
+  var action = found.actions.get('download', nil)
+
+  if action == nil or !(is_string(action.get('href', nil))) {
+    raise RemoteError(
+      'The other server sent no address for the file ${found.oid} in Git LFS.',
+      'broken',
+    )
+  }
+
+  var headers = _headers_of(action, {})
+  var path = context.config.path('tmp', 'lfs-copy-${uuid.v4()}')
+  var saved = nil
+
+  catch {
+    saved = outgoing.save(context.config, action.href, path, { headers, limit })
+  } as problem {
+    raise RemoteError(
+      "The file ${found.oid} in Git LFS couldn't be downloaded: ${problem.message}",
+    )
+  }
+
+  if saved.sha256 != found.oid or saved.size != size {
+    file(path).delete()
+
+    raise RemoteError(
+      'The other server sent the wrong content for the file ${found.oid} in Git LFS.',
+      'broken',
+    )
+  }
+
+  lfs.add(context, repository, found.oid, size, path)
+}

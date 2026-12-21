@@ -92,7 +92,16 @@ See [Git over SSH](ssh.md).
 | --- | --- | --- |
 | `git.max_file_size` | `104857600` | Maximum size of a single file in a push, in bytes. Set to `0` for no limit. |
 | `git.max_push_size` | `2147483648` | Maximum size of a push, in bytes. Set to `0` for no limit. |
-| `lfs.max_file_size` | `5368709120` | Maximum size of a file in Git LFS, in bytes. Set to `0` for no limit. |
+| `lfs.max_file_size` | `5368709120` | Maximum size of a file in Git LFS, in bytes. Set to `0` for no limit. Files of releases that are imported from GitHub have the same limit. |
+
+## Imports and mirrors
+
+People can [import repositories](../guide/import.md) from other Git servers and GitHub, and keep them as mirrors. The size limits of pushes don't apply to imports and mirrors.
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| `mirrors.enabled` | `true` | Lets repositories copy from other servers on a schedule, and push to them after each push. When it's `false`, mirrors stop, and imports still work. |
+| `mirrors.min_interval` | `600` | Shortest time between two syncs of a mirror, in seconds. |
 
 ## Files in issues
 
@@ -132,11 +141,11 @@ See [Git over SSH](ssh.md).
 
 ## Outgoing connections
 
-Gitango loads images in a README from other servers and sends events to webhooks.
+Gitango loads images in a README from other servers, sends events to webhooks, and connects to other servers for imports and mirrors.
 
 | Setting | Default | Description |
 | --- | --- | --- |
-| `outgoing.allowed_networks` | None | Private IP addresses or ranges that images and webhooks can use, for example `10.0.0.0/8`. Other private addresses are blocked. |
+| `outgoing.allowed_networks` | None | Private IP addresses or ranges that images, webhooks, imports and mirrors can use, for example `10.0.0.0/8`. Other private addresses are blocked. |
 
 ## API
 

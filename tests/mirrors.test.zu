@@ -1,0 +1,824 @@
+import hash
+import json
+import os
+import test { * }
+
+import ..app.db
+import ..app.domain.access_tokens
+import ..app.domain.imports
+import ..app.domain.lfs
+import ..app.domain.mirrors
+import ..app.domain.pulls
+import ..app.domain.repositories
+import ..app.git
+import ..app.git.refs
+import ..app.git.store
+import ..app.jobs.handlers
+import ..app.jobs.worker
+import ..app.logs
+import ..app.models { AuditEntry, Job, Mirror, Push }
+import ._support.api { Api }
+import ._support.browser { Browser }
+import ._support.databases { TestDatabase, empty, label, servers }
+import ._support.fake_github { FakeGitHub }
+import ._support.git { Client }
+import ._support.gitango { Gitango }
+import ._support.people { PASSWORD, make, problems_of, visitor, with_mail }
+import ._support.work { finish_jobs }
+
+var TOKEN = 'kept0secret0in0mirror0tests'
+var LARGE = 'A model that is kept in Git LFS.\n'
+var OID = hash.Hasher('sha256').update(LARGE.to_bytes()).digest()
+
+# The bare repository that the fake server sends, in the client's folder.
+var SOURCE = 'github/git/octo/engine.git'
+
+# Makes the repository on the other server, and a clone to change it with.
+def _make_source(client) {
+  client.must(['init', '--quiet', 'engine'])
+  client.commit('engine', 'README.md', '# Engine\n')
+  client.save(
+    'engine/.gitattributes',
+    '*.bin filter=lfs diff=lfs merge=lfs -text\n',
+  )
+  client.commit(
+    'engine',
+    'model.bin',
+    'version https://git-lfs.github.com/spec/v1\noid sha256:${OID}\nsize ${LARGE.length()}\n',
+  )
+  client.must(['branch', 'feature'], 'engine')
+  client.must(['tag', 'v1.0'], 'engine')
+  client.must(['clone', '--quiet', '--bare', 'engine', SOURCE])
+  client.must(['remote', 'add', 'github', '../${SOURCE}'], 'engine')
+  client.must(['update-server-info'], SOURCE)
+  client.save(
+    'github/github.json',
+    json.encode({
+      token: TOKEN,
+      repos: {},
+      lfs: { '${OID}': LARGE },
+    }),
+  )
+}
+
+for each in servers() {
+  var server = each
+
+  describe('Mirrors on ${label(server)}', @{
+    var database = nil
+    var gitango = nil
+    var github = nil
+    var client = nil
+    var api = nil
+    var conn = nil
+    var settings = nil
+    var by = {}
+    var browser = nil
+
+    before_all(@{
+      database = TestDatabase(server)
+      gitango = Gitango(
+        database.settings({
+          'outgoing.allowed_networks': '127.0.0.0/8',
+          'api.limit': '0',
+        }),
+      )
+      api = Api(gitango)
+      conn = db.open(database.config())
+      settings = with_mail(database, {
+        url: gitango.url,
+        'outgoing.allowed_networks': ['127.0.0.0/8'],
+      })
+      client = Client()
+      _make_source(client)
+      github = FakeGitHub(os.join_paths(client.folder, 'github'))
+    })
+
+    after_all(@{
+      if github != nil {
+        github.stop()
+      }
+
+      if client != nil {
+        client.remove()
+      }
+
+      if api != nil {
+        api.close()
+      }
+
+      if conn != nil {
+        conn.close()
+      }
+
+      if gitango != nil {
+        gitango.stop()
+      }
+
+      database.remove()
+    })
+
+    before_each(@{
+      empty(conn, [
+        'sessions',
+        'rate_limits',
+        'held_names',
+        'jobs',
+        'mails',
+        'repositories',
+        'accounts',
+      ])
+      conn.delete('settings', { name: 'first.account' })
+
+      var context = visitor(conn, settings)
+
+      by = {}
+
+      for name in ['ada', 'ben'] {
+        by[name] = context.acting(make(context, name))
+        api.tokens[name] = access_tokens.make(by[name], by[name].actor, {
+          name: 'Test',
+          scopes: ['repo:admin'],
+          days: 7,
+        }).token
+      }
+
+      # The other server starts with the same branches and tags each time.
+      client.must(['symbolic-ref', 'HEAD', 'refs/heads/main'], SOURCE)
+      client.must([
+        'push',
+        '--quiet',
+        '--force',
+        '--prune',
+        'github',
+        '+refs/heads/*:refs/heads/*',
+        '+refs/tags/*:refs/tags/*',
+      ], 'engine')
+      client.must(['update-server-info'], SOURCE)
+    })
+
+    after_each(@{
+      if browser != nil {
+        browser.close()
+        browser = nil
+      }
+    })
+
+    def work() {
+      finish_jobs(conn, settings)
+    }
+
+    def fresh(repository) {
+      return repositories.by_id(by.ada, repository.id)
+    }
+
+    def branches_of(repository) {
+      return refs
+          .branches(store.path_of(settings, repository.id))
+          .map(@(branch) => branch.name)
+          .sort()
+    }
+
+    def tags_of(repository) {
+      return git.lines(
+        ['tag'],
+        { folder: store.path_of(settings, repository.id) },
+      )
+    }
+
+    def mirror_of(repository) {
+      return conn.model(Mirror).where({
+        repository_id: repository.id,
+        direction: 'pull',
+      }).first()
+    }
+
+    # A mirror of the repository on the other server.
+    def make_mirror() {
+      var repository = imports.start(by.ada, {
+        name: 'engine',
+        kind: 'git',
+        address: '${github.address}/octo/engine.git',
+        password: TOKEN,
+        parts: ['lfs'],
+        is_mirror: true,
+        interval: '3600',
+        visibility: 'public',
+      })
+
+      work()
+
+      return fresh(repository)
+    }
+
+    # Changes the other server with a clone of it.
+    def change_source(words) {
+      var place = 'changes'
+
+      client.git(['clone', '--quiet', '../${SOURCE}', place], 'github')
+      client.must(['fetch', '--quiet', '--tags', 'origin'], 'github/${place}')
+
+      for step in words {
+        step('github/${place}')
+      }
+
+      os.remove_dir(os.join_paths(client.folder, 'github', place), true)
+      client.must(['update-server-info'], SOURCE)
+    }
+
+    def browser_of(name) {
+      browser = Browser(gitango.url)
+      browser.open('/sign-in')
+      browser.send('/sign-in', { login: name, password: PASSWORD })
+
+      return browser
+    }
+
+    it('keeps a mirror up to date', @{
+      var repository = make_mirror()
+      var mirror = mirror_of(repository)
+
+      expect([
+        repository.state,
+        repository.is_mirror,
+        repository.has_issues,
+        repository.has_wiki,
+      ])
+          .to_equal(['ready', true, false, false])
+      expect([mirror.interval, mirror.copies_lfs, mirror.has_credentials()])
+          .to_equal([3600, true, true])
+      expect(mirror.next_at > db.now_ms() + 3000000).to_be(true)
+      expect(branches_of(repository)).to_equal(['feature', 'main'])
+      expect(lfs.missing(by.ada, repository, [OID])).to_equal([])
+
+      # Commits, deleted branches, new tags and another default branch.
+      change_source([
+        @(place) {
+          client.commit(place, 'docs.md', 'More docs\n')
+          client.must(['checkout', '--quiet', '-b', 'develop'], place)
+          client.commit(place, 'next.md', 'Next\n')
+          client.must(['tag', 'v2.0'], place)
+          client.must([
+            'push',
+            '--quiet',
+            'origin',
+            'main',
+            'develop',
+            'v2.0',
+            ':feature',
+          ], place)
+        },
+      ])
+      client.must(['symbolic-ref', 'HEAD', 'refs/heads/develop'], SOURCE)
+
+      var main = client.must(['rev-parse', 'main'], SOURCE).trim()
+
+      # The schedule queues it when it's due.
+      mirrors.queue_due(by.ada, {})
+      work()
+      expect(branches_of(fresh(repository))).to_equal(['feature', 'main'])
+      conn.update('mirrors', { next_at: db.now_ms() - 1000 }, { id: mirror.id })
+      mirrors.queue_due(by.ada, {})
+      work()
+
+      repository = fresh(repository)
+      mirror = mirror_of(repository)
+      expect(branches_of(repository)).to_equal(['develop', 'main'])
+      expect(tags_of(repository)).to_equal(['v1.0', 'v2.0'])
+      expect(refs.branch(store.path_of(settings, repository.id), 'main').commit)
+          .to_be(main)
+      expect(repository.default_branch).to_be('develop')
+      expect([mirror.problem, mirror.failures, mirror.synced_at != nil])
+          .to_equal([nil, 0, true])
+      expect(mirror.next_at > db.now_ms() + 3000000).to_be(true)
+
+      var push = conn
+          .model(Push)
+          .where({ repository_id: repository.id })
+          .order('id desc')
+          .first()
+
+      expect([push.via, push.account_id]).to_equal(['mirror', by.ada.actor.id])
+      expect(push.refs.map(@(change) => change.ref).sort()).to_equal([
+        'refs/heads/develop',
+        'refs/heads/feature',
+        'refs/heads/main',
+        'refs/tags/v2.0',
+      ])
+
+      # Nothing changed, so nothing is recorded.
+      var pushes = conn.model(Push).where({
+        repository_id: repository.id,
+      }).count()
+
+      mirrors.sync_now(by.ada, repository)
+      work()
+      expect(conn.model(Push).where({ repository_id: repository.id }).count())
+          .to_be(pushes)
+    })
+
+    it('leaves archived repositories alone', @{
+      var repository = make_mirror()
+
+      repositories.set_archived(by.ada, repository, true)
+      conn.update(
+        'mirrors',
+        { next_at: db.now_ms() - 1000 },
+        { repository_id: repository.id },
+      )
+      empty(conn, ['jobs'])
+      mirrors.queue_due(by.ada, {})
+      expect(conn.count('jobs', { kind: 'mirrors.sync' })).to_be(0)
+      expect(mirror_of(repository).next_at > db.now_ms()).to_be(true)
+    })
+
+    it('takes no changes here', @{
+      var repository = make_mirror()
+
+      client.git(['clone', '--quiet', '${gitango.url}/ada/engine.git', 'here'])
+      client.commit('here', 'local.md', 'Mine\n')
+
+      var pushed = client.git([
+        '-c',
+        'http.extraHeader=Authorization: Bearer ${api.tokens.ada}',
+        'push',
+        'origin',
+        'main',
+      ], 'here')
+
+      expect(pushed.status != 0).to_be(true)
+      expect(pushed.said).to_contain('is a mirror')
+      os.remove_dir(os.join_paths(client.folder, 'here'), true)
+      expect(
+        api.refused(409, 'ada', 'PUT', '/repos/ada/engine/contents/new.md', {
+          message: 'Add a file',
+          content: 'aGVsbG8=',
+        }),
+      )
+          .to_contain('is a mirror')
+      expect(
+        problems_of(
+          @() => pulls.create(by.ada, repository, {
+            title: 'Change it',
+            base: 'main',
+            head: 'feature',
+          }),
+        )
+            .head,
+      )
+          .to_contain("A mirror can't take pull requests")
+      expect(api.got(nil, 'GET', '/repos/ada/engine').mirror_url)
+          .to_be('${github.address}/octo/engine.git')
+    })
+
+    it('says why an update failed', @{
+      var repository = make_mirror()
+
+      mirrors.edit_pull(by.ada, repository, {
+        address: '${github.address}/octo/missing.git',
+        password: TOKEN,
+        interval: '3600',
+        copies_lfs: true,
+      })
+
+      for _try in 0..2 {
+        mirrors.sync_now(by.ada, repository)
+        work()
+      }
+
+      var mirror = mirror_of(repository)
+
+      expect(mirror.problem).to_be(
+        "There's no repository at ${github.address}/octo/missing.git, or you can't see it.",
+      )
+      expect(mirror.failures).to_be(2)
+      expect(branches_of(repository)).to_equal(['feature', 'main'])
+
+      # Another address doesn't get the password of the old one.
+      mirrors.edit_pull(by.ada, repository, {
+        address: '${github.address}/octo/engine.git',
+        interval: '3600',
+        copies_lfs: true,
+      })
+      expect(mirror_of(repository).has_credentials()).to_be(false)
+      mirrors.sync_now(by.ada, repository)
+      work()
+      expect(mirror_of(repository).problem)
+          .to_be('127.0.0.1 asks for a username and password, or a token.')
+      expect(mirror_of(repository).failures).to_be(3)
+
+      # A wrong password fails the same way, and doesn't show up anywhere.
+      mirrors.edit_pull(by.ada, repository, {
+        address: '${github.address}/octo/engine.git',
+        password: 'wrong0password0here',
+        interval: '3600',
+        copies_lfs: true,
+      })
+      mirrors.sync_now(by.ada, repository)
+      work()
+      expect(mirror_of(repository).problem)
+          .to_be('127.0.0.1 refused the username and password.')
+      expect(json.encode(api.got('ada', 'GET', '/repos/ada/engine/mirror'))).not
+          .to_contain('wrong0password0here')
+      expect(gitango.log()).not.to_contain('wrong0password0here')
+    })
+
+    it('turns into an ordinary repository', @{
+      var repository = make_mirror()
+
+      mirrors.stop(by.ada, repository)
+      repository = fresh(repository)
+      expect(repository.is_mirror).to_be(false)
+      expect(mirror_of(repository)).to_be(nil)
+      expect(branches_of(repository)).to_equal(['feature', 'main'])
+      expect(
+        conn.model(AuditEntry).where({ action: 'repository.unmirror' }).count(),
+      ).to_be(1)
+
+      client.git(['clone', '--quiet', '${gitango.url}/ada/engine.git', 'here'])
+      client.commit('here', 'local.md', 'Mine\n')
+      client.must([
+        '-c',
+        'http.extraHeader=Authorization: Bearer ${api.tokens.ada}',
+        'push',
+        '--quiet',
+        'origin',
+        'main',
+      ], 'here')
+      os.remove_dir(os.join_paths(client.folder, 'here'), true)
+    })
+
+    it('pushes to other servers', @{
+      var repository = imports.start(by.ada, {
+        name: 'engine',
+        kind: 'git',
+        address: '${github.address}/octo/engine.git',
+        password: TOKEN,
+        parts: ['lfs'],
+        visibility: 'private',
+      })
+      var backup = repositories.create(by.ben, {
+        name: 'backup',
+        visibility: 'private',
+      })
+
+      work()
+
+      var added = mirrors.add_push(by.ada, fresh(repository), {
+        address: '${gitango.url}/ben/backup.git',
+        username: 'ben',
+        password: api.tokens.ben,
+        copies_lfs: true,
+      })
+
+      work()
+      backup = fresh(backup)
+      expect(branches_of(backup)).to_equal(['feature', 'main'])
+      expect(tags_of(backup)).to_equal(['v1.0'])
+      expect(lfs.missing(by.ben, backup, [OID])).to_equal([])
+
+      var pushed = conn.model(Mirror).where({ id: added.id }).first()
+
+      expect([pushed.problem, pushed.synced_at != nil]).to_equal([nil, true])
+
+      # A push here goes there as well, and deleted branches are deleted.
+      client.must([
+        '-c',
+        'http.extraHeader=Authorization: Bearer ${api.tokens.ada}',
+        'clone',
+        '--quiet',
+        '${gitango.url}/ada/engine.git',
+        'here',
+      ])
+      client.commit('here', 'local.md', 'Mine\n')
+      client.must([
+        '-c',
+        'http.extraHeader=Authorization: Bearer ${api.tokens.ada}',
+        'push',
+        '--quiet',
+        'origin',
+        'main',
+        ':feature',
+      ], 'here')
+
+      var tip = client.must(['rev-parse', 'HEAD'], 'here').trim()
+
+      os.remove_dir(os.join_paths(client.folder, 'here'), true)
+      work()
+      conn.update('jobs', { run_at: db.now_ms() }, { kind: 'mirrors.push' })
+      work()
+      expect(branches_of(backup)).to_equal(['main'])
+      expect(refs.branch(store.path_of(settings, backup.id), 'main').commit)
+          .to_be(tip)
+
+      # A server that refuses says why.
+      mirrors.add_push(by.ada, fresh(repository), {
+        address: '${gitango.url}/ben/backup.git',
+        username: 'ben',
+        password: 'not-a-token',
+        copies_lfs: false,
+      })
+      work()
+
+      var refused = conn
+          .model(Mirror)
+          .where({ repository_id: repository.id, direction: 'push' })
+          .order('id desc')
+          .first()
+
+      expect(refused.problem).to_contain('refused')
+      expect(refused.failures).to_be(1)
+
+      mirrors.remove_push(by.ada, fresh(repository), refused.id)
+      expect(mirrors.pushes_of(by.ada, repository).length()).to_be(1)
+    })
+
+    it('waits while the same mirror is pushed', @{
+      var repository = imports.start(by.ada, {
+        name: 'engine',
+        kind: 'git',
+        address: '${github.address}/octo/engine.git',
+        password: TOKEN,
+        parts: ['lfs'],
+        visibility: 'private',
+      })
+      var backup = repositories.create(by.ben, {
+        name: 'backup',
+        visibility: 'private',
+      })
+
+      work()
+
+      var now = db.now_ms()
+      var added = conn.model(Mirror).create({
+        repository_id: repository.id,
+        direction: 'push',
+        address: '${gitango.url}/ben/backup.git',
+        username: 'ben',
+        secret: by.ada.secrets().seal(api.tokens.ben),
+        copies_lfs: true,
+        created_by: by.ada.actor.id,
+        created_at: now,
+        updated_at: now,
+      })
+
+      # Another worker is pushing to the mirror.
+      conn.insert_many('jobs', [
+        {
+          queue: 'mirrors',
+          kind: 'mirrors.push',
+          payload: { id: added.id },
+          state: 'running',
+          priority: 5,
+          attempts: 1,
+          max_attempts: 3,
+          locked_by: 'other',
+          lease_until: now + 600000,
+          run_at: now,
+          created_at: now,
+        },
+      ])
+      mirrors.push_now(by.ada, fresh(repository), added.id)
+
+      # Either worker can take the new job, and it waits.
+      var log = logs.named('test')
+      var later = now + 20000
+      var waiting = []
+      var give_up_at = time() + 30
+
+      while waiting.is_empty() and time() < give_up_at {
+        worker.work_once(conn, settings, log, 'test', handlers.HANDLERS)
+        waiting = conn
+            .model(Job)
+            .where({ kind: 'mirrors.push', state: 'ready' })
+            .where('run_at > ?', [later])
+            .all()
+      }
+
+      expect(waiting.length()).to_be(1)
+      expect(conn.count('jobs', { kind: 'mirrors.push', state: 'ready' }))
+          .to_be(1)
+      expect(conn.model(Mirror).where({ id: added.id }).first().synced_at)
+          .to_be(nil)
+
+      # It goes after the other one.
+      conn.delete('jobs', { locked_by: 'other' })
+      conn.update('jobs', { run_at: db.now_ms() }, { kind: 'mirrors.push' })
+      work()
+      expect(branches_of(fresh(backup))).to_equal(['feature', 'main'])
+    })
+
+    it('has limits', @{
+      var repository = repositories.create(by.ada, {
+        name: 'engine',
+        visibility: 'private',
+        readme: true,
+      })
+
+      var most = mirrors.MOST_PUSHES
+
+      for number in 0..most {
+        mirrors.add_push(by.ada, repository, {
+          address: 'http://127.0.0.1:1/copy-${number}.git',
+        })
+      }
+
+      expect(
+        problems_of(
+          @() => mirrors.add_push(by.ada, repository, {
+            address: 'http://127.0.0.1:1/one-more.git',
+          }),
+        )
+            .address,
+      )
+          .to_be('A repository can push to up to 10 other servers.')
+
+      # Only people who manage the repository can change its mirrors.
+      import ..app.domain.collaborators
+      import ..app.errors { Forbidden }
+
+      collaborators.put(by.ada, repository, by.ben.actor, 'write', by.ada.actor)
+
+      catch {
+        mirrors.add_push(by.ben, repository, {
+          address: 'http://127.0.0.1:1/ben.git',
+        })
+      } as problem
+
+      expect(instance_of(problem, Forbidden)).to_be(true)
+
+      var off = with_mail(database, {
+        url: gitango.url,
+        'outgoing.allowed_networks': ['127.0.0.0/8'],
+        'mirrors.enabled': false,
+      })
+      var context = visitor(conn, off).acting(by.ada.actor)
+
+      expect(
+        problems_of(
+          @() => imports.start(context, {
+            name: 'copy',
+            kind: 'git',
+            address: '${github.address}/octo/engine.git',
+            is_mirror: true,
+            visibility: 'private',
+          }),
+        )
+            .is_mirror,
+      )
+          .to_be('Mirrors are turned off on this server.')
+
+      var shorter = with_mail(database, {
+        url: gitango.url,
+        'outgoing.allowed_networks': ['127.0.0.0/8'],
+        'mirrors.min_interval': 3600,
+      })
+
+      expect(mirrors.intervals_for(shorter).keys())
+          .to_equal(['3600', '28800', '86400'])
+      expect(
+        problems_of(
+          @() => imports.start(visitor(conn, shorter).acting(by.ada.actor), {
+            name: 'copy',
+            kind: 'git',
+            address: '${github.address}/octo/engine.git',
+            is_mirror: true,
+            interval: '600',
+            visibility: 'private',
+          }),
+        )
+            .interval,
+      )
+          .to_be('Choose how often the mirror copies new commits.')
+    })
+
+    it('has an API', @{
+      var made = api.got('ada', 'PUT', '/repos/ada/engine/import', {
+        vcs_url: '${github.address}/octo/engine.git',
+        vcs_password: TOKEN,
+        use_lfs: true,
+        mirror: true,
+        mirror_interval: 86400,
+        visibility: 'public',
+      })
+
+      expect(made.status).to_be('importing')
+      work()
+
+      var mirror = api.got('ada', 'GET', '/repos/ada/engine/mirror')
+
+      expect([
+        mirror.direction,
+        mirror.url,
+        mirror.has_password,
+        mirror.interval,
+        mirror.lfs,
+      ])
+          .to_equal([
+            'pull',
+            '${github.address}/octo/engine.git',
+            true,
+            86400,
+            true,
+          ])
+
+      var changed = api.got('ada', 'PATCH', '/repos/ada/engine/mirror', {
+        interval: 3600,
+        lfs: false,
+      })
+
+      expect([changed.interval, changed.lfs, changed.has_password])
+          .to_equal([3600, false, true])
+      api.got('ada', 'POST', '/repos/ada/engine/mirror/sync')
+      api.refused(403, 'ben', 'GET', '/repos/ada/engine/mirror', nil)
+
+      var target = repositories.create(by.ben, {
+        name: 'backup',
+        visibility: 'private',
+      })
+      var added = api.got('ada', 'POST', '/repos/ada/engine/push-mirrors', {
+        url: '${gitango.url}/ben/backup.git',
+        username: 'ben',
+        password: api.tokens.ben,
+        lfs: true,
+      })
+
+      expect([added.direction, added.interval, added.has_password])
+          .to_equal(['push', nil, true])
+      expect(api.list('ada', '/repos/ada/engine/push-mirrors', 'id'))
+          .to_equal([added.id])
+      expect(
+        api.got('ada', 'GET', '/repos/ada/engine/push-mirrors/${added.id}').url,
+      ).to_be('${gitango.url}/ben/backup.git')
+      api.got('ada', 'POST', '/repos/ada/engine/push-mirrors/${added.id}/push')
+      work()
+      expect(
+        api
+            .got('ada', 'GET', '/repos/ada/engine/push-mirrors/${added.id}')
+            .last_error,
+      )
+          .to_be(nil)
+      expect(branches_of(fresh(target))).to_equal(['feature', 'main'])
+      api.got('ada', 'DELETE', '/repos/ada/engine/push-mirrors/${added.id}')
+      api.refused(
+        404,
+        'ada',
+        'GET',
+        '/repos/ada/engine/push-mirrors/${added.id}',
+        nil,
+      )
+      api.got('ada', 'DELETE', '/repos/ada/engine/mirror')
+      expect(api.got('ada', 'GET', '/repos/ada/engine').mirror_url).to_be(nil)
+      api.refused(404, 'ada', 'POST', '/repos/ada/engine/mirror/sync', nil)
+    })
+
+    it('has pages', @{
+      var repository = make_mirror()
+      var page = browser_of('ada')
+
+      page.open('/ada/engine')
+      expect(page.text())
+          .to_contain('Mirror of ${github.address}/octo/engine.git')
+      expect(page.read('h1')).to_contain('Mirror')
+      page.open('/ada/engine/settings/mirroring')
+      expect(page.text())
+          .to_contain('Copies from ${github.address}/octo/engine.git')
+      expect(page.answer.as_text()).not.to_contain(TOKEN)
+
+      page.send('/ada/engine/settings/mirroring', { interval: '86400' })
+      expect(mirror_of(repository).interval).to_be(86400)
+      expect(mirror_of(repository).has_credentials()).to_be(true)
+      page.send('/ada/engine/settings/mirroring/sync')
+      expect(page.text()).to_contain('Getting new commits')
+
+      var backup = repositories.create(by.ben, {
+        name: 'backup',
+        visibility: 'private',
+      })
+
+      page.send('/ada/engine/settings/mirroring/pushes', {
+        address: '${gitango.url}/ben/backup.git',
+        username: 'ben',
+        password: api.tokens.ben,
+      })
+      expect(page.text()).to_contain('Pushing to ${gitango.url}/ben/backup.git')
+      work()
+      expect(branches_of(fresh(backup))).to_equal(['feature', 'main'])
+
+      var added = mirrors.pushes_of(by.ada, repository)[0]
+
+      page.open('/ada/engine/settings/mirroring')
+      expect(page.text()).to_contain('Last pushed')
+      page.send('/ada/engine/settings/mirroring/pushes/${added.id}/push')
+      page.send('/ada/engine/settings/mirroring/pushes/${added.id}/remove')
+      expect(mirrors.pushes_of(by.ada, repository)).to_equal([])
+
+      page.open('/ada/engine/settings/mirroring')
+      page.send('/ada/engine/settings/mirroring/stop')
+      expect(page.path).to_be('/ada/engine')
+      expect(fresh(repository).is_mirror).to_be(false)
+      page.open('/ada/engine/settings/mirroring')
+      expect(page.text()).to_contain("This repository isn't a mirror")
+    })
+  })
+}

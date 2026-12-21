@@ -1,0 +1,443 @@
+/**
+ * @module app.git.remote
+ *
+ * Git commands that reach other servers, for imports and mirrors.
+ *
+ * Only HTTP and HTTPS are used. The host is checked like any other address a
+ * user chooses, and Git connects to the address that was checked, so a name
+ * that points to a private network a moment later makes no difference.
+ * Redirects aren't followed. The username and password go to Git in its
+ * environment, never in its arguments, and never appear in errors.
+ */
+
+import base64
+import url
+
+import ..git
+import ..networks { read_address }
+import ..outgoing
+import ..outgoing { Unreachable }
+
+# Problems that old repositories have. Pushes accept them too, in `git/config`.
+var _HARMLESS = [
+  'badTimezone',
+  'missingSpaceBeforeDate',
+  'zeroPaddedFilemode',
+  'missingTaggerEntry',
+]
+
+# How long Git waits when less than one byte a second arrives, in seconds.
+var _STALLED_AFTER = 120
+
+# The kinds of problems that trying again doesn't solve.
+var _FINAL = [
+  'invalid',
+  'refused',
+  'missing',
+  'redirect',
+  'certificate',
+  'broken',
+]
+
+/**
+ * Raised when Git can't reach the other server, or the server refuses.
+ */
+class RemoteError < Unreachable {
+
+  /**
+   * What went wrong: `invalid`, `refused`, `missing`, `redirect`,
+   * `certificate`, `stalled`, `unreachable`, `broken` or `other`.
+   * @type string
+   */
+  var kind
+
+  @new(message: string, kind: ?string) {
+    parent(message, _FINAL.contains(kind))
+    self.kind = kind == nil ? 'other' : kind
+  }
+}
+
+/**
+ * A repository on another server, and how to sign in to it.
+ */
+class Remote {
+
+  /**
+   * The address, without a username or password, such as
+   * `https://github.com/ada/engine.git`.
+   * @type string
+   */
+  var address
+
+  /** @type ?string */
+  var username
+
+  /** @type ?string */
+  var password
+
+  var _parsed
+
+  /**
+   * @param string address: from `read()`
+   * @param ?string username
+   * @param ?string password: a password or a token
+   */
+  @new(address: string, username: ?string, password: ?string) {
+    self.address = address
+    self.username = username == nil or username.is_empty() ? nil : username
+    self.password = password == nil or password.is_empty() ? nil : password
+    self._parsed = url.parse(address)
+  }
+
+  /**
+   * The host, such as `github.com`.
+   *
+   * @returns string
+   */
+  host() {
+    return self._parsed.host.ltrim('[').rtrim(']')
+  }
+
+  /**
+   * @returns number
+   */
+  port() {
+    var port = self._parsed.port
+
+    return port != nil and port != 0
+        ? port
+        : self._parsed.scheme == 'https'
+        ? 443
+        : 80
+  }
+
+  /**
+   * The `Authorization` header, or `nil` without credentials. A token without
+   * a username works with GitHub, GitLab, Gitea and Gitango.
+   *
+   * @returns ?string
+   */
+  authorization() {
+    if self.username == nil and self.password == nil {
+      return nil
+    }
+
+    var name = self.username == nil ? 'git' : self.username
+    var password = self.password == nil ? '' : self.password
+
+    return 'Basic ${base64.encode("${name}:${password}".to_bytes())}'
+  }
+
+  /**
+   * The address of the Git LFS API of the repository.
+   *
+   * @returns string
+   */
+  lfs_address() {
+    var base = self.address.rtrim('/')
+
+    return '${base.ends_with(".git") ? base : base + ".git"}/info/lfs'
+  }
+}
+
+/**
+ * Reads an address that someone entered. A username and password in it are
+ * taken out, so they can be stored apart.
+ *
+ * @param string text
+ * @returns dict: `address`, and `username` and `password`, which are `nil` if
+ *    the address has none
+ * @throws RemoteError
+ */
+def read(text: string) {
+  var given = text.trim()
+  var parsed = nil
+
+  catch {
+    parsed = url.parse(given)
+  } as _invalid
+
+  if parsed == nil or
+      !['http', 'https'].contains(parsed.scheme) or
+      parsed.host == nil or
+      parsed.host.is_empty() {
+    raise RemoteError(
+      'Enter an address that starts with https:// or http://, such as https://github.com/ada/engine.git.',
+      'invalid',
+    )
+  }
+
+  if (parsed.query != nil and !parsed.query.is_empty()) or
+      (parsed.hash != nil and !parsed.hash.is_empty()) or
+      given.contains(' ') {
+    raise RemoteError(
+      "The address of a repository can't have spaces, a ? or a #.",
+      'invalid',
+    )
+  }
+
+  var host = parsed.host.contains(':') ? '[${parsed.host}]' : parsed.host
+  var port = parsed.port != nil and parsed.port != 0 ? ':${parsed.port}' : ''
+  var path = parsed.path == nil ? '' : parsed.path
+
+  return {
+    address: '${parsed.scheme}://${host.lower()}${port}${path}',
+    username: _decoded(parsed.username),
+    password: _decoded(parsed.password),
+  }
+}
+
+def _decoded(part) {
+  return part == nil or part.is_empty() ? nil : url.decode(part)
+}
+
+/**
+ * The environment for a Git command that connects to a remote.
+ *
+ * @param Config config
+ * @param Remote remote
+ * @param ?bool is_fetch: to check the objects that arrive
+ * @returns dict
+ * @throws Unreachable if the host is on a private network
+ */
+def environment(config, remote, is_fetch: ?bool) {
+  var host = remote.host()
+  var port = remote.port()
+  var address = outgoing.address_of(config, host, port)
+  var settings = [
+    ['http.followRedirects', 'false'],
+    ['protocol.allow', 'never'],
+    ['protocol.http.allow', 'always'],
+    ['protocol.https.allow', 'always'],
+    ['credential.helper', ''],
+    ['http.lowSpeedLimit', '1'],
+    ['http.lowSpeedTime', '${_STALLED_AFTER}'],
+  ]
+
+  # Git connects to the address that was checked. An IP address in the
+  # address of the repository needs nothing else.
+  if read_address(host) == nil {
+    settings.append([
+      'http.curloptResolve',
+      '${host}:${port}:${address.contains(":") ? "[" + address + "]" : address}',
+    ])
+  }
+
+  var authorization = remote.authorization()
+
+  if authorization != nil {
+    settings.append(['http.extraHeader', 'Authorization: ${authorization}'])
+  }
+
+  if is_fetch == true {
+    settings.append(['fetch.fsckObjects', 'true'])
+
+    for name in _HARMLESS {
+      settings.append(['fetch.fsck.${name}', 'ignore'])
+    }
+  }
+
+  # `git.environment()` sets the first one.
+  var env = { GIT_CONFIG_COUNT: '${settings.length() + 1}' }
+
+  for position, setting in settings {
+    env['GIT_CONFIG_KEY_${position + 1}'] = setting[0]
+    env['GIT_CONFIG_VALUE_${position + 1}'] = setting[1]
+  }
+
+  return env
+}
+
+/**
+ * The default branch of a remote.
+ *
+ * @param Config config
+ * @param Remote remote
+ * @returns ?string: `nil` if the repository is empty
+ * @throws RemoteError
+ */
+def default_branch(config, remote) {
+  var result = _run(
+    config,
+    remote,
+    ['ls-remote', '--symref', remote.address, 'HEAD'],
+    {},
+    false,
+  )
+
+  for line in result.output.to_string().split('\n') {
+    var found = line.match('/^ref: refs\\/heads\\/(\\S+)\\tHEAD$/')
+
+    if found {
+      return found[1]
+    }
+  }
+
+  return nil
+}
+
+/**
+ * Copies branches and tags from a remote into a repository here.
+ *
+ * @param Config config
+ * @param string folder: the repository here
+ * @param Remote remote
+ * @param list refspecs: what to copy, in the form that Git uses
+ * @param dict options: `prune`, to delete the branches and tags here that the
+ *    remote doesn't have any more, and `on_wait`, called every few seconds
+ * @throws RemoteError
+ */
+def fetch(config, folder: string, remote, refspecs: list, options: dict) {
+  var words = [
+    'fetch',
+    '--quiet',
+    '--no-tags',
+    '--no-auto-gc',
+    '--no-write-fetch-head',
+    '--no-recurse-submodules',
+    '--update-head-ok',
+  ]
+
+  if options.get('prune', false) {
+    words.append('--prune')
+  }
+
+  _run(config, remote, words + [remote.address] + refspecs, {
+    folder,
+    on_wait: options.get('on_wait', nil),
+  }, true)
+}
+
+/**
+ * Sends branches and tags of a repository here to a remote.
+ *
+ * @param Config config
+ * @param string folder: the repository here
+ * @param Remote remote
+ * @param list refspecs: what to copy, in the form that Git uses
+ * @param dict options: `prune`, to delete the branches and tags there that
+ *    this repository doesn't have, and `on_wait`, called every few seconds
+ * @throws RemoteError: with the refs the remote refused
+ */
+def push(config, folder: string, remote, refspecs: list, options: dict) {
+  var words = ['push', '--porcelain', '--no-verify', '--quiet']
+
+  if options.get('prune', false) {
+    words.append('--prune')
+  }
+
+  var env = environment(config, remote)
+  var result = git.run(words + [remote.address] + refspecs, {
+    folder,
+    env,
+    on_wait: options.get('on_wait', nil),
+    allow: [1, 128],
+  })
+
+  if result.status == 0 {
+    return
+  }
+
+  var refused = []
+
+  for line in result.output.to_string().split('\n') {
+    # Such as `!\trefs/heads/main:refs/heads/main\t[remote rejected] (protected)`.
+    var found = line.match(
+      '/^!\\t[^:]*:refs\\/(?:heads|tags)\\/([^\\t]+)\\t(.*)$/',
+    )
+
+    if found {
+      refused.append('${found[1]} ${found[2].trim()}')
+    }
+  }
+
+  if refused.is_empty() {
+    raise problem_of(remote, result.complaint)
+  }
+
+  raise RemoteError(
+    '${remote.host()} refused ${", ".join(refused)}.',
+    'refused',
+  )
+}
+
+def _run(config, remote, words, options, is_fetch) {
+  var given = options.clone()
+
+  given['env'] = environment(config, remote, is_fetch)
+  given['allow'] = [1, 128]
+
+  var result = git.run(words, given)
+
+  if result.status != 0 {
+    raise problem_of(remote, result.complaint)
+  }
+
+  return result
+}
+
+/**
+ * Turns what Git wrote about a failure into words that help to fix it. The
+ * address is the only part of what Git wrote that's repeated.
+ *
+ * @param Remote remote
+ * @param string complaint
+ * @returns RemoteError
+ */
+def problem_of(remote, complaint: string) {
+  var text = complaint.lower()
+  var host = remote.host()
+
+  if text.match(
+    '/authentication failed|401|403|could not read username|terminal prompts disabled/',
+  ) {
+    return RemoteError(
+      remote.authorization() == nil
+          ? '${host} asks for a username and password, or a token.'
+          : '${host} refused the username and password.',
+      'refused',
+    )
+  }
+
+  if text.match('/not found|404|does not appear to be a git repository/') {
+    return RemoteError(
+      "There's no repository at ${remote.address}, or you can't see it.",
+      'missing',
+    )
+  }
+
+  if text.match('/redirect|30[1278]/') {
+    return RemoteError(
+      '${remote.address} sends Git to another address. Enter the address it sends Git to.',
+      'redirect',
+    )
+  }
+
+  if text.match('/certificate|ssl|tls/') {
+    return RemoteError(
+      "The TLS certificate of ${host} isn't valid or trusted.",
+      'certificate',
+    )
+  }
+
+  if text.match('/too slow|timed out|timeout/') {
+    return RemoteError('${host} stopped sending data.', 'stalled')
+  }
+
+  if text.match(
+    '/could not connect|failed to connect|connection refused|couldn.t connect/',
+  ) {
+    return RemoteError("Couldn't connect to ${host}.", 'unreachable')
+  }
+
+  if text.match('/fsck|bad object|missing (blob|tree|commit)|corrupt/') {
+    return RemoteError(
+      'The repository at ${remote.address} has broken objects.',
+      'broken',
+    )
+  }
+
+  return RemoteError(
+    "Git couldn't copy from ${remote.address}. ${host} may be down, or the address isn't a Git repository.",
+  )
+}

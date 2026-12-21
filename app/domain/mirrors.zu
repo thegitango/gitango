@@ -1,0 +1,793 @@
+/**
+ * @module app.domain.mirrors
+ *
+ * Repositories that copy their branches and tags from another server on a
+ * schedule, and ones that send them to other servers after each push.
+ *
+ * Nobody can push to a pull mirror here. Its syncs are recorded as pushes,
+ * so search, languages, pull requests and webhooks follow them.
+ */
+
+import ..db
+import ..errors { Conflict, Invalid, NotFound }
+import ..git
+import ..git.remote
+import ..git.remote { Remote, RemoteError }
+import ..git.store
+import ..jobs.queue
+import ..models { Mirror, Repository }
+import ..outgoing { Unreachable }
+import .access
+import .accounts
+import .audit
+import .pushes
+import .remote_lfs
+
+/**
+ * How often a pull mirror can sync, in seconds, and the words for each.
+ *
+ * @type dict
+ */
+var INTERVALS = {
+  '600': 'Every 10 minutes',
+  '3600': 'Every hour',
+  '28800': 'Every 8 hours',
+  '86400': 'Once a day',
+}
+
+/**
+ * The interval of a new pull mirror, in seconds.
+ *
+ * @type number
+ */
+var DEFAULT_INTERVAL = 28800
+
+/**
+ * How many push mirrors a repository can have.
+ *
+ * @type number
+ */
+var MOST_PUSHES = 10
+
+# What a mirror copies.
+var _REFSPECS = ['+refs/heads/*:refs/heads/*', '+refs/tags/*:refs/tags/*']
+
+# How many mirrors are queued at once by the schedule.
+var _DUE_AT_ONCE = 200
+
+# How long a push mirror waits after a push, in seconds, so that several
+# pushes in a row are sent together.
+var _PUSH_DELAY = 5
+
+# How long a sync or push waits for another one of the same mirror, in seconds.
+var _BUSY_DELAY = 30
+
+/**
+ * Whether mirrors can be used on this server.
+ *
+ * @param Config config
+ * @returns bool
+ */
+def are_enabled(config) {
+  return config.get('mirrors.enabled')
+}
+
+/**
+ * The intervals that people can choose.
+ *
+ * @param Config config
+ * @returns dict: the words by the number of seconds, as text
+ */
+def intervals_for(config) {
+  var least = config.get('mirrors.min_interval')
+  var found = {}
+
+  for seconds, words in INTERVALS {
+    if seconds.to_number() >= least {
+      found[seconds] = words
+    }
+  }
+
+  # A server can allow only longer intervals than these.
+  if found.is_empty() {
+    found['${least}'] = 'Every ${least} seconds'
+  }
+
+  return found
+}
+
+/**
+ * Reads the interval of a pull mirror from a form.
+ *
+ * @param Context context
+ * @param Checks checks
+ * @param dict given: with `interval`, in seconds
+ * @returns number
+ */
+def read_interval(context, checks, given: dict) {
+  var allowed = intervals_for(context.config)
+  var chosen = '${given.get("interval", DEFAULT_INTERVAL)}'
+
+  if !allowed.contains(chosen) {
+    if chosen == '${DEFAULT_INTERVAL}' {
+      return allowed.keys()[0].to_number()
+    }
+
+    checks.add('interval', 'Choose how often the mirror copies new commits.')
+
+    return DEFAULT_INTERVAL
+  }
+
+  return chosen.to_number()
+}
+
+/**
+ * The pull mirror of a repository.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns ?Mirror
+ */
+def pull_of(context, repository) {
+  return context.db.model(Mirror).where({
+    repository_id: repository.id,
+    direction: 'pull',
+  }).first()
+}
+
+/**
+ * The addresses that some repositories copy, for the ones that are mirrors.
+ *
+ * @param Context context
+ * @param list some: repositories
+ * @returns list: an address or `nil` for each one
+ */
+def addresses_of(context, some: list) {
+  var ids = some.filter(@(each) => each.is_mirror).map(@(each) => each.id)
+  var found = {}
+
+  if !ids.is_empty() {
+    for mirror in context.db.model(Mirror).where({
+      repository_id: ids,
+      direction: 'pull',
+    }).all() {
+      found[mirror.repository_id] = mirror.address
+    }
+  }
+
+  return some.map(@(each) => found.get(each.id, nil))
+}
+
+/**
+ * The push mirrors of a repository.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @returns list
+ */
+def pushes_of(context, repository) {
+  return context.db
+      .model(Mirror)
+      .where({ repository_id: repository.id, direction: 'push' })
+      .order('id')
+      .all()
+}
+
+/**
+ * Adds the pull mirror of a repository that is being imported. Call this in
+ * `db.write()`.
+ *
+ * @param Context context
+ * @param Connection conn
+ * @param Repository repository
+ * @param dict values: `address`, `username`, `secret`, already encrypted,
+ *    `interval` and `copies_lfs`
+ */
+def add_pull(context, conn, repository, values: dict) {
+  var now = db.now_ms()
+
+  conn.model(Mirror).create({
+    repository_id: repository.id,
+    direction: 'pull',
+    address: values.address,
+    username: values.username,
+    secret: values.secret,
+    copies_lfs: values.copies_lfs,
+    interval: values.interval,
+    next_at: nil,
+    created_by: context.actor.id,
+    created_at: now,
+    updated_at: now,
+  })
+}
+
+/**
+ * Schedules the first sync after the import of a mirror. Call this in
+ * `db.write()`.
+ *
+ * @param Connection conn
+ * @param Repository repository
+ */
+def after_import(conn, repository) {
+  var now = db.now_ms()
+  var found = conn.model(Mirror).where({
+    repository_id: repository.id,
+    direction: 'pull',
+  }).first()
+
+  if found != nil {
+    db.change(conn, found, {
+      synced_at: now,
+      tried_at: now,
+      next_at: now + found.interval * 1000,
+    })
+  }
+}
+
+# Reads the address, username and password of a mirror from a form.
+def _read_remote(context, checks, given, before) {
+  var found = nil
+
+  catch {
+    found = remote.read(
+      given.get('address', before == nil ? '' : before.address),
+    )
+  } as problem {
+    checks.add('address', problem.message)
+
+    return nil
+  }
+
+  catch {
+    var address = Remote(found.address, nil, nil)
+
+    import ..outgoing
+
+    outgoing.address_of(context.config, address.host(), address.port())
+  } as problem {
+    checks.add('address', problem.message)
+
+    return nil
+  }
+
+  var username = given.get('username', nil)
+  var password = given.get('password', nil)
+
+  username = username == nil ? '' : username.trim()
+
+  return {
+    address: found.address,
+    username: username.is_empty() ? found.username : username,
+    password: password == nil or password.is_empty()
+        ? found.password
+        : password,
+  }
+}
+
+def _check_enabled(context) {
+  if !are_enabled(context.config) {
+    raise Conflict('Mirrors are turned off on this server.')
+  }
+}
+
+/**
+ * Changes the pull mirror of a repository.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param dict given: `address`, `username`, `password`, which keeps the old
+ *    one when it's empty, `interval` and `copies_lfs`
+ * @returns Mirror
+ * @throws Invalid
+ * @throws NotFound
+ */
+def edit_pull(context, repository, given: dict) {
+  import .checks { Checks }
+
+  access.check(context, repository, 'admin')
+
+  var found = pull_of(context, repository)
+
+  if found == nil {
+    raise NotFound("This repository isn't a mirror.")
+  }
+
+  var checks = Checks(given)
+  var read = _read_remote(context, checks, given, found)
+  var interval = read_interval(context, checks, given)
+
+  checks.done()
+
+  var changes = {
+    address: read.address,
+    username: read.username,
+    interval,
+    copies_lfs: given.get('copies_lfs', false) == true,
+    next_at: db.now_ms(),
+    updated_at: db.now_ms(),
+  }
+
+  if read.password != nil {
+    changes['secret'] = context.secrets().seal(read.password)
+  }
+
+  if read.address != found.address and read.password == nil {
+    # A password must not go to another server than it was given for.
+    changes['secret'] = nil
+    changes['username'] = read.username
+  }
+
+  db.write(context.db, @(conn) {
+    db.change(conn, found, changes)
+    audit.record(context, 'repository.mirror', repository.owner, {
+      repository: repository.path(),
+      address: read.address,
+    })
+  })
+
+  return found
+}
+
+/**
+ * Copies new commits now, instead of at the next scheduled time.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @throws NotFound if it isn't a mirror
+ */
+def sync_now(context, repository) {
+  access.check(context, repository, 'write')
+  _check_enabled(context)
+
+  var found = pull_of(context, repository)
+
+  if found == nil {
+    raise NotFound("This repository isn't a mirror.")
+  }
+
+  _sync_later(context.db, found, { priority: 2 })
+}
+
+def _sync_later(conn, mirror, options: dict) {
+  var given = options.clone()
+
+  given.key = 'mirrors.sync:${mirror.id}'
+  queue.enqueue(conn, 'mirrors.sync', { id: mirror.id }, given)
+}
+
+/**
+ * Turns a mirror into an ordinary repository, which people can push to.
+ *
+ * @param Context context
+ * @param Repository repository
+ */
+def stop(context, repository) {
+  access.check(context, repository, 'admin')
+
+  db.write(context.db, @(conn) {
+    conn.delete('mirrors', { repository_id: repository.id, direction: 'pull' })
+    db.change(conn, repository, { is_mirror: false })
+    audit.record(context, 'repository.unmirror', repository.owner, {
+      repository: repository.path(),
+    })
+  })
+}
+
+/**
+ * The scheduled job that queues the syncs of pull mirrors that are due.
+ *
+ * @param JobContext context
+ * @param dict payload
+ */
+def queue_due(context, payload: dict) {
+  if !are_enabled(context.config) {
+    return
+  }
+
+  var now = db.now_ms()
+
+  # An administrator can raise the least interval after mirrors were added.
+  var least = context.config.get('mirrors.min_interval')
+  var due = context.db
+      .model(Mirror)
+      .where({ direction: 'pull' })
+      .where('next_at <= ?', [now])
+      .order('next_at')
+      .limit(_DUE_AT_ONCE)
+      .all()
+
+  # Archived and deleted repositories don't change, but their next time moves
+  # on so that they don't hold up the others.
+  var active = due.is_empty()
+      ? []
+      : context.db
+            .model(Repository)
+            .where({
+              id: due.map(@(found) => found.repository_id),
+              deleted_at: nil,
+              archived_at: nil,
+            })
+            .pluck('id')
+
+  for found in due {
+    db.write(context.db, @(conn) {
+      # It's queued again when it's due again, even if this sync fails.
+      db.change(conn, found, {
+        next_at: now + found.interval.max(least) * 1000,
+      })
+
+      if !active.contains(found.repository_id) {
+        return
+      }
+
+      _sync_later(conn, found, { priority: 6, max_attempts: 1 })
+    })
+  }
+}
+
+# The branches and tags of a repository, with the object of each.
+def _snapshot(folder) {
+  var found = {}
+
+  for line in git.lines(
+    [
+      'for-each-ref',
+      '--format=%(refname) %(objectname)',
+      'refs/heads',
+      'refs/tags',
+    ],
+    { folder },
+  ) {
+    var words = line.split(' ')
+
+    if words.length() == 2 {
+      found[words[0]] = words[1]
+    }
+  }
+
+  return found
+}
+
+# What changed between two snapshots, as `pushes.read()` lists it.
+def _changes(before, after) {
+  var found = []
+
+  for ref, oid in after {
+    if before.get(ref, nil) != oid {
+      found.append({ ref, before: before.get(ref, store.NOTHING), after: oid })
+    }
+  }
+
+  for ref, oid in before {
+    if !after.contains(ref) {
+      found.append({ ref, before: oid, after: store.NOTHING })
+    }
+  }
+
+  return found
+}
+
+# The remote of a mirror, with its password.
+def _remote_of(context, mirror) {
+  return Remote(
+    mirror.address,
+    mirror.username,
+    mirror.secret == nil ? nil : context.secrets().open(mirror.secret),
+  )
+}
+
+# Keeps the outcome of a sync or a push.
+def _note(context, mirror, problem, more: ?dict) {
+  var now = db.now_ms()
+  var changes = {
+    tried_at: now,
+    problem: problem == nil
+        ? nil
+        : instance_of(problem, Unreachable)
+        ? problem.message
+        : 'Something went wrong on this server. An administrator can find out more in the log.',
+    failures: problem == nil ? 0 : mirror.failures + 1,
+  }
+
+  if problem == nil {
+    changes['synced_at'] = now
+  } else if !instance_of(problem, Unreachable) {
+    context.log.error('mirror ${mirror.id} failed: ${problem.message}')
+  }
+
+  if more != nil {
+    changes.extend(more)
+  }
+
+  db.change(context.db, mirror, changes)
+}
+
+/**
+ * The job that copies new commits into a pull mirror.
+ *
+ * @param JobContext context
+ * @param dict payload: the `id` of the mirror
+ */
+def sync(context, payload: dict) {
+  import .repositories
+
+  var mirror = context.db.model(Mirror).where({ id: payload.id }).first()
+
+  if mirror == nil or !are_enabled(context.config) {
+    return
+  }
+
+  # Two syncs of one mirror at once would both change the same branches.
+  if context.is_busy_with('id') {
+    _sync_later(context.db, mirror, {
+      delay: _BUSY_DELAY,
+      priority: 2,
+      max_attempts: 1,
+    })
+
+    return
+  }
+
+  var repository = repositories.by_id(context, mirror.repository_id)
+
+  if repository == nil or
+      repository.state != 'ready' or
+      repository.is_archived() or
+      !repository.is_mirror {
+    return
+  }
+
+  var folder = store.path_of(context.config, repository.id)
+
+  catch {
+    _sync(context, repository, mirror, folder)
+  } as problem
+
+  _note(context, mirror, problem, nil)
+}
+
+def _sync(context, repository, mirror, folder) {
+  var source = _remote_of(context, mirror)
+  var before = _snapshot(folder)
+  var renew = @{
+    context.renew()
+  }
+
+  remote.fetch(context.config, folder, source, _REFSPECS, {
+    prune: true,
+    on_wait: renew,
+  })
+
+  var after = _snapshot(folder)
+  var changes = _changes(before, after)
+  var home = remote.default_branch(context.config, source)
+
+  if mirror.copies_lfs and !changes.is_empty() {
+    remote_lfs.copy(
+      context,
+      repository,
+      source,
+      remote_lfs.pointers(
+        folder,
+        changes
+            .filter(@(change) => change.after != store.NOTHING)
+            .map(@(change) => change.after),
+        before.values(),
+      ),
+      renew,
+    )
+  }
+
+  if home != nil and
+      home != repository.default_branch and
+      after.contains('refs/heads/${home}') {
+    store.set_head(context.config, repository.id, home)
+    db.change(context.db, repository, { default_branch: home })
+  }
+
+  if !changes.is_empty() {
+    var by = mirror.created_by == nil
+        ? nil
+        : accounts.find(context, mirror.created_by)
+
+    pushes.record(context.acting(by), repository, changes, 'mirror')
+  }
+}
+
+/**
+ * Adds a push mirror. Branches and tags are sent to it after each push.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param dict given: `address`, `username`, `password` and `copies_lfs`
+ * @returns Mirror
+ * @throws Invalid
+ */
+def add_push(context, repository, given: dict) {
+  import .checks { Checks }
+
+  access.check(context, repository, 'admin')
+  _check_enabled(context)
+
+  if pushes_of(context, repository).length() >= MOST_PUSHES {
+    raise Invalid(
+      'A repository can push to up to ${MOST_PUSHES} other servers.',
+      'address',
+    )
+  }
+
+  var checks = Checks(given)
+  var read = _read_remote(context, checks, given, nil)
+
+  checks.done()
+
+  return db.write(context.db, @(conn) {
+    var now = db.now_ms()
+    var made = conn.model(Mirror).create({
+      repository_id: repository.id,
+      direction: 'push',
+      address: read.address,
+      username: read.username,
+      secret: read.password == nil
+          ? nil
+          : context.secrets().seal(read.password),
+      copies_lfs: given.get('copies_lfs', false) == true,
+      interval: nil,
+      next_at: nil,
+      created_by: context.actor.id,
+      created_at: now,
+      updated_at: now,
+    })
+
+    audit.record(context, 'repository.push_mirror', repository.owner, {
+      repository: repository.path(),
+      address: read.address,
+    })
+    _push_later(conn, made, 0)
+
+    return made
+  })
+}
+
+/**
+ * Finds a push mirror of a repository.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param number id
+ * @returns Mirror
+ * @throws NotFound
+ */
+def find_push(context, repository, id: number) {
+  var found = context.db.model(Mirror).where({
+    id,
+    repository_id: repository.id,
+    direction: 'push',
+  }).first()
+
+  if found == nil {
+    raise NotFound("This push mirror doesn't exist.")
+  }
+
+  return found
+}
+
+/**
+ * Deletes a push mirror.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param number id
+ * @throws NotFound
+ */
+def remove_push(context, repository, id: number) {
+  access.check(context, repository, 'admin')
+
+  var found = find_push(context, repository, id)
+
+  db.write(context.db, @(conn) {
+    conn.delete('mirrors', { id: found.id })
+    audit.record(context, 'repository.push_mirror_remove', repository.owner, {
+      repository: repository.path(),
+      address: found.address,
+    })
+  })
+}
+
+/**
+ * Sends the branches and tags to a push mirror now.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param number id
+ * @throws NotFound
+ */
+def push_now(context, repository, id: number) {
+  access.check(context, repository, 'admin')
+  _check_enabled(context)
+  _push_later(context.db, find_push(context, repository, id), 0)
+}
+
+def _push_later(conn, mirror, delay) {
+  queue.enqueue(
+    conn,
+    'mirrors.push',
+    { id: mirror.id },
+    { key: 'mirrors.push:${mirror.id}', delay, priority: 5, max_attempts: 3 },
+  )
+}
+
+/**
+ * Queues the push mirrors of a repository after a push.
+ *
+ * @param Context context
+ * @param Repository repository
+ */
+def after_push(context, repository) {
+  if !are_enabled(context.config) {
+    return
+  }
+
+  for found in pushes_of(context, repository) {
+    _push_later(context.db, found, _PUSH_DELAY)
+  }
+}
+
+/**
+ * The job that sends branches and tags to a push mirror.
+ *
+ * @param JobContext context
+ * @param dict payload: the `id` of the mirror
+ */
+def push(context, payload: dict) {
+  import .repositories
+
+  var mirror = context.db.model(Mirror).where({ id: payload.id }).first()
+
+  if mirror == nil or !are_enabled(context.config) {
+    return
+  }
+
+  # The other server refuses one of two pushes at once, so this one goes after
+  # the other.
+  if context.is_busy_with('id') {
+    _push_later(context.db, mirror, _BUSY_DELAY)
+
+    return
+  }
+
+  var repository = repositories.by_id(context, mirror.repository_id)
+
+  if repository == nil or repository.state != 'ready' {
+    return
+  }
+
+  var folder = store.path_of(context.config, repository.id)
+  var target = _remote_of(context, mirror)
+  var now = _snapshot(folder)
+
+  catch {
+    if mirror.copies_lfs {
+      var known = mirror.pushed == nil ? [] : mirror.pushed.values()
+
+      remote_lfs.send(
+        context,
+        repository,
+        target,
+        remote_lfs.pointers(folder, now.values().unique(), known),
+        @{
+          context.renew()
+        },
+      )
+    }
+
+    remote.push(context.config, folder, target, _REFSPECS, {
+      prune: true,
+      on_wait: @{
+        context.renew()
+      },
+    })
+  } as problem
+
+  _note(context, mirror, problem, problem == nil ? { pushed: now } : nil)
+}
