@@ -111,9 +111,17 @@ If another web server on the same machine already uses port 443, you can:
 
 ## Behind a load balancer
 
-If your load balancer forwards TCP connections, set up HTTPS in Gitango. Turn
-on client IP preservation in your load balancer. Otherwise, all requests appear
-to come from the load balancer.
+If your load balancer forwards TCP connections, set up HTTPS in Gitango. Then
+either turn on client IP preservation in your load balancer, or have it send
+the PROXY protocol and list its addresses:
+
+```toml
+[web]
+proxy_protocol = ["10.0.0.0/8"]
+```
+
+Otherwise, all requests appear to come from the load balancer. See
+[Several nodes](nodes.md#load-balancers) for examples.
 
 If your load balancer terminates HTTPS, don't add a certificate to Gitango.
 Make sure that your load balancer:

@@ -8,7 +8,8 @@ nothing to install, and the database is a single file in your data folder.
 
 **PostgreSQL, MySQL or MariaDB** are better for large teams, or if you already
 run and back up a database server. SQLite can only process one write at a
-time.
+time, and only works on one machine, so [several nodes](nodes.md) need one of
+these.
 
 | Database | Minimum version |
 | --- | --- |

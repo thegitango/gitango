@@ -45,6 +45,7 @@ For administrators:
 * [Backups](docs/admin/backup.md)
 * [HTTPS](docs/admin/https.md)
 * [Git over SSH](docs/admin/ssh.md)
+* [Several nodes](docs/admin/nodes.md)
 * [Email](docs/admin/mail.md)
 * [Managing users](docs/admin/users.md)
 * [Company sign in](docs/admin/sign-in.md)

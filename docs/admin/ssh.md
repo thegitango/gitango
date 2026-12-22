@@ -56,6 +56,19 @@ Gitango accepts 32 SSH connections at the same time, and 16 from the same IP
 address. If many people share one address, such as an office network, increase
 `ssh.max_per_address`. Each active connection uses about 10 MB of memory.
 
+## Behind a load balancer
+
+A load balancer that forwards SSH connections hides the addresses of the people
+who connect, so the limit for each address and the audit log see only the load
+balancer. Have it send the PROXY protocol and list its addresses:
+
+```toml
+[ssh]
+proxy_protocol = ["10.0.0.0/8"]
+```
+
+See [Several nodes](nodes.md#load-balancers) for examples.
+
 ## Turn off SSH
 
 ```toml

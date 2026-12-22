@@ -1,0 +1,492 @@
+import http
+import net
+import os
+import test { * }
+
+import ..app.db
+import ..app.domain.access_tokens
+import ..app.domain.nodes
+import ..app.domain.ssh_keys
+import ..app.models { Node }
+import ..app.paths
+import ..app.version { VERSION }
+import ._support.api { Api }
+import ._support.balancer { Balancer }
+import ._support.browser { Browser }
+import ._support.databases { TestDatabase, label, servers }
+import ._support.git { Client }
+import ._support.gitango { free_port }
+import ._support.people { PASSWORD, make, visitor, with_mail }
+import ._support.waiting { within }
+
+# The time limit for a node to start, in seconds. The first one creates every
+# table, which takes long on MySQL.
+var _START_WITHIN = 120
+
+# What each command logs once it's ready.
+var _READY = { web: 'listening on ', ssh: 'for SSH', worker: 'workers started' }
+
+/**
+ * One process of Gitango, started with a command such as `web`.
+ */
+class Process {
+  var command
+  var port
+  var url
+
+  var _words
+  var _log
+  var _process
+
+  @new(command: string, settings: dict, port: ?number) {
+    self.command = command
+    self.port = port
+    self.url = port == nil ? nil : 'http://localhost:${port}'
+    self._log = os.join_paths(settings.data, '${command}-${free_port()}.log')
+    self._words = ['run', paths.root(), command]
+
+    for name, value in settings {
+      self._words.extend(['-s', '${name}=${value}'])
+    }
+
+    self.begin()
+  }
+
+  /**
+   * Starts the process without waiting for it.
+   */
+  begin() {
+    var emptied = file(self._log, 'w')
+
+    emptied.write('')
+    emptied.close()
+    self._process = os.spawn(
+      'sh',
+      ['-c', 'exec "$0" "$@" > "${self._log}" 2>&1', os.exe_path] + self._words,
+      {
+        stdin: 'null',
+        env: { ZURI_GC_NURSERY_MB: '4' },
+      },
+    )
+  }
+
+  /**
+   * Waits until it's ready.
+   */
+  wait_until_ready() {
+    var give_up_at = time() + _START_WITHIN
+
+    while time() < give_up_at {
+      if self.log().contains(_READY[self.command]) {
+        return
+      }
+
+      if self._process.try_wait() != nil {
+        break
+      }
+
+      os.sleep(0.05)
+    }
+
+    raise Error('gitango ${self.command} did not start:\n${self.log()}')
+  }
+
+  /**
+   * @returns string: everything it logged
+   */
+  log() {
+    var target = file(self._log)
+
+    return target.exists() ? target.read() : ''
+  }
+
+  /**
+   * @returns number
+   */
+  pid() {
+    return self._process.pid()
+  }
+
+  /**
+   * Stops it with a signal and waits for it to end.
+   *
+   * @param ?number signal: 15 by default
+   * @returns number: the exit code
+   */
+  stop(signal: ?number) {
+    if self._process.try_wait() == nil {
+      self._process.kill(signal == nil ? 15 : signal)
+    }
+
+    return self._process.wait()
+  }
+}
+
+# Runs a command of Gitango to its end.
+def gitango(words) {
+  var process = os.spawn(os.exe_path, ['run', paths.root()] + words, {
+    stdin: 'null',
+    stdout: 'pipe',
+    stderr: 'pipe',
+  })
+  var code = process.wait()
+
+  return { code, complained: process.read_stderr().to_string() }
+}
+
+for each in servers() {
+  var server = each
+
+  describe('Several nodes on ${label(server)}', @{
+    var database = nil
+    var conn = nil
+    var context = nil
+    var ada = nil
+    var token = nil
+    var client = nil
+    var first = nil
+    var second = nil
+    var worker = nil
+    var shell = nil
+    var through_first = nil
+    var through_second = nil
+    var through_shell = nil
+    var api = nil
+    var settings = {}
+
+    # The nodes of this machine in the API, by what they run.
+    def listed() {
+      return api
+          .got('ada', 'GET', '/admin/nodes')
+          .filter(@(node) => node.host == os.hostname())
+          .sort(@(a, b) => ','.join(a.runs).compare(','.join(b.runs)))
+    }
+
+    # A clone address through a load balancer, with the token.
+    def address(balancer, path) {
+      return '${balancer.url.replace("://", "://x:${token}@")}/${path}'
+    }
+
+    before_all(@{
+      database = TestDatabase(server)
+      client = Client()
+
+      var web_ports = [free_port(), free_port()]
+      var ssh_port = free_port()
+
+      # The public address is the one of the first load balancer, as it would
+      # be the one of a load balancer in front of both web nodes.
+      through_first = Balancer(web_ports[0], '203.0.113.10:41000')
+      through_second = Balancer(web_ports[1], '203.0.113.20:42000')
+      through_shell = Balancer(ssh_port, '203.0.113.30:43000')
+      settings = database.settings({
+        url: through_first.url,
+        'web.workers': '1',
+        'web.transfers': '2',
+        'web.proxy_protocol': '127.0.0.1',
+        'jobs.workers': '1',
+        'ssh.workers': '2',
+        'ssh.port': '${ssh_port}',
+        'ssh.proxy_protocol': '127.0.0.1',
+      })
+
+      def started(command, port) {
+        var own = settings.clone()
+
+        if port != nil {
+          own['web.port'] = '${port}'
+        }
+
+        return Process(command, own, command == 'web' ? port : nil)
+      }
+
+      # They start at the same time, so they all try to run the migrations.
+      first = started('web', web_ports[0])
+      second = started('web', web_ports[1])
+      worker = started('worker', nil)
+      shell = started('ssh', nil)
+
+      for node in [first, second, worker, shell] {
+        node.wait_until_ready()
+      }
+
+      conn = db.open(database.config())
+      context = visitor(conn, with_mail(database))
+      ada = make(context, 'ada')
+      token = access_tokens.make(context.acting(ada), ada, {
+        name: 'Test',
+        scopes: ['server:admin', 'repo:admin', 'account:read'],
+        days: 7,
+      }).token
+
+      api = Api(through_first)
+      api.tokens['ada'] = token
+    })
+
+    after_all(@{
+      for node in [first, second, worker, shell] {
+        if node != nil {
+          node.stop()
+        }
+      }
+
+      for balancer in [through_first, through_second, through_shell] {
+        if balancer != nil {
+          balancer.stop()
+        }
+      }
+
+      if api != nil {
+        api.close()
+      }
+
+      if conn != nil {
+        conn.close()
+      }
+
+      if client != nil {
+        client.remove()
+      }
+
+      database.remove()
+    })
+
+    it('lists every node with what it runs', @{
+      var found = listed()
+
+      expect(found.map(@(node) => ','.join(node.runs)))
+          .to_equal(['jobs', 'ssh', 'web', 'web'])
+      expect(found.every(@(node) => node.responding)).to_be(true)
+      expect(found.every(@(node) => node.version == VERSION)).to_be(true)
+      expect(found.map(@(node) => node.pid).sort()).to_equal(
+        [first, second, worker, shell].map(@(node) => node.pid()).sort(),
+      )
+      expect(found[0].web_address).to_be_nil()
+      expect(found[1].ssh_address).to_be('127.0.0.1:${settings["ssh.port"]}')
+      expect(found[2].web_address != nil and found[3].web_address != nil)
+          .to_be(true)
+    })
+
+    it('keeps people signed in on every web node', @{
+      var browser = Browser(through_first.url)
+
+      browser.open('/sign-in')
+      browser.send('/sign-in', { login: 'ada', password: PASSWORD })
+
+      var cookie = browser.session()
+      var other = http.HttpClient(through_second.url, {
+        follow_redirects: false,
+      })
+      var signed_in = other.get('/settings/profile', {
+        headers: { cookie: 'gitango=${cookie}' },
+      })
+      var stranger = other.get('/settings/profile')
+
+      expect(cookie != nil).to_be(true)
+      expect(signed_in.status).to_be(200)
+      expect(stranger.status).to_be(401)
+
+      expect(browser.open('/admin/nodes')).to_be(200)
+      expect(browser.text().split('This node').length()).to_be(2)
+      expect(browser.text().contains('SQLite only works on one machine'))
+          .to_be(false)
+
+      expect(browser.open('/admin')).to_be(200)
+      expect(browser.text().contains('4 nodes running')).to_be(true)
+
+      other.close()
+      browser.close()
+    })
+
+    it('reads the addresses of visitors from the PROXY protocol', @{
+      api.got('ada', 'POST', '/user/repos', { name: 'tools' })
+
+      var second_api = Api(through_second)
+
+      second_api.tokens['ada'] = token
+      second_api.got('ada', 'POST', '/user/repos', { name: 'engine' })
+      second_api.close()
+
+      var rows = conn
+          .find(
+            'audit_log',
+            { action: 'repository.create' },
+            {
+              order: ['id'],
+            },
+          )
+          .rows
+
+      expect(rows.map(@(row) => row.address))
+          .to_equal(['203.0.113.10', '203.0.113.20'])
+
+      # A connection from a listed address without the header is closed.
+      var direct = net.TcpStream()
+
+      direct.connect('127.0.0.1:${first.port}')
+      direct.set_read_timeout(10000)
+      direct.write_all('GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n')
+
+      var answer = nil
+
+      # The node can also reset it.
+      catch {
+        answer = direct.read(4096)
+      } as _problem
+
+      expect(answer == nil or answer.is_empty()).to_be(true)
+      direct.close()
+      expect(api.got('ada', 'GET', '/user').login).to_be('ada')
+    })
+
+    it('pushes through one web node and clones through the other', @{
+      client.must([
+        'clone',
+        '--quiet',
+        address(through_second, 'ada/engine.git'),
+        'engine',
+      ])
+      client.save('engine/README.md', '# Engine\n')
+      client.must(['add', '.'], 'engine')
+      client.must(['commit', '--quiet', '-m', 'Start the engine'], 'engine')
+      client.must(['push', '--quiet', 'origin', 'HEAD:main'], 'engine')
+
+      client.must([
+        'clone',
+        '--quiet',
+        address(through_first, 'ada/engine.git'),
+        'again',
+      ])
+      expect(client.read('again/README.md')).to_be('# Engine\n')
+    })
+
+    it('runs the jobs of the web nodes on the worker', @{
+      # The push queued the job that makes the files searchable, and only
+      # the worker runs jobs.
+      var found = within(@() {
+        if conn.count('jobs', { kind: 'search.code' }) > 0 {
+          return nil
+        }
+
+        var answer = api.got('ada', 'GET', '/search/code?q=Engine')
+
+        return answer.total_count == 0 ? nil : answer
+      })
+
+      expect(found.items.map(@(file) => file.path)).to_equal(['README.md'])
+    })
+
+    it('serves SSH with the addresses of visitors', @{
+      ssh_keys.add(context.acting(ada), ada, {
+        title: 'laptop',
+        content: client.use_key(),
+      })
+      client.must([
+        'clone',
+        '--quiet',
+        'ssh://git@localhost:${through_shell.port}/ada/engine.git',
+        'over-ssh',
+      ])
+      expect(client.read('over-ssh/README.md')).to_be('# Engine\n')
+      expect(shell.log().contains('203.0.113.30')).to_be(true)
+    })
+
+    it('marks a node that stopped responding', @{
+      # A node that ends without a chance to delete its row.
+      shell.stop(9)
+      conn.model(Node).where({ pid: shell.pid() }).update({
+        seen_at: db.now_ms() - 100000,
+      })
+
+      var found = listed().filter(@(node) => ','.join(node.runs) == 'ssh')
+
+      expect(found.length()).to_be(1)
+      expect(found[0].responding).to_be(false)
+
+      var browser = Browser(through_first.url)
+
+      browser.open('/sign-in')
+      browser.send('/sign-in', { login: 'ada', password: PASSWORD })
+      browser.open('/admin')
+      expect(browser.text().contains('3 nodes running')).to_be(true)
+      expect(browser.text().contains('1 not responding')).to_be(true)
+      browser.open('/admin/nodes')
+      expect(browser.text().contains('Not responding')).to_be(true)
+      browser.close()
+
+      shell = nil
+    })
+
+    it('removes a node that stops', @{
+      expect(worker.stop()).to_be(0)
+
+      var left = within(@() {
+        var found = listed().filter(@(node) => node.responding)
+
+        return found.length() == 2 ? found : nil
+      })
+
+      expect(left.map(@(node) => node.runs))
+          .to_equal([
+            ['web'],
+            ['web'],
+          ])
+    })
+
+    it('warns when SQLite is used on several machines', @{
+      # Another machine started recently with the same database.
+      var elsewhere = nodes.describe(['jobs'], nil, nil)
+
+      elsewhere['host'] = 'git-elsewhere'
+      conn.model(Node).create(elsewhere)
+      worker.begin()
+      worker.wait_until_ready()
+      expect(
+        worker.log().contains(
+          'Gitango also runs on git-elsewhere with this SQLite database.',
+        ),
+      )
+          .to_be(server == nil)
+
+      var browser = Browser(through_first.url)
+
+      browser.open('/sign-in')
+      browser.send('/sign-in', { login: 'ada', password: PASSWORD })
+      browser.open('/admin/nodes')
+      expect(browser.text().contains('SQLite only works on one machine'))
+          .to_be(server == nil)
+      browser.close()
+    })
+
+    it("doesn't start an older version on a newer database", @{
+      var last = conn
+          .find('migrations', nil, {
+            order: ['name'],
+          })
+          .rows
+          .last()
+
+      conn.insert('migrations', {
+        name: '0999_later',
+        batch: last.batch + 1,
+        checksum: last.checksum,
+        applied_at: last.applied_at,
+      })
+
+      var words = ['admin', 'migrate']
+
+      for name, value in settings {
+        words.extend(['-s', '${name}=${value}'])
+      }
+
+      var ran = gitango(words)
+
+      conn.delete('migrations', { name: '0999_later' })
+
+      expect(ran.code).to_be(2)
+      expect(ran.complained).to_be(
+        'gitango: A newer version of Gitango upgraded this database to 0999_later. Upgrade Gitango here to the same version.\n',
+      )
+    })
+  })
+}

@@ -106,7 +106,8 @@ gitango ssh
 gitango worker
 ```
 
-All processes need access to the same data folder and database.
+All processes need access to the same data folder and database. To run them on
+several machines, see [Several nodes](nodes.md).
 
 ## Reduce memory usage
 

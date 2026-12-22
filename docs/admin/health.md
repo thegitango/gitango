@@ -60,6 +60,7 @@ reading one of them is enough: each one adds its counts to the database every fe
 | `gitango_mails` | `state` | Emails that are `waiting` to be sent or `failed`. |
 | `gitango_actions_jobs` | `state` | Jobs of workflows that are `waiting` for approval, `queued` or `in_progress`. |
 | `gitango_runners` | `state` | Runners that are turned on, `online` or `offline`. |
+| `gitango_nodes` | `state` | [Nodes](nodes.md#see-the-nodes) that are `running` or `not_responding`. |
 | `gitango_health_check` | `check` | 1 when a [health check](#health-checks) passes, 0 when it doesn't. |
 
 The counts start from 0 when Gitango is installed, and don't go back to 0 when it restarts.

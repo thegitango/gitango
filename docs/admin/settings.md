@@ -76,6 +76,7 @@ See [File storage](storage.md).
 | `web.tls_key` | None | Path to the private key for your certificate. |
 | `web.redirect_port` | None, or 80 with `web.auto_certificate` | Port that redirects HTTP requests to HTTPS. |
 | `web.trusted_proxies` | None | IP addresses or ranges of your [load balancers](https.md#behind-a-load-balancer). |
+| `web.proxy_protocol` | None | IP addresses or ranges of load balancers that send the [PROXY protocol](nodes.md#load-balancers). |
 
 ## SSH
 
@@ -90,6 +91,7 @@ See [Git over SSH](ssh.md).
 | `ssh.public_port` | The value of `ssh.port` | Port in the SSH addresses of repositories. Set this if a load balancer or container forwards a different port. |
 | `ssh.workers` | `32` | Maximum number of concurrent SSH connections. |
 | `ssh.max_per_address` | `16` | Maximum number of concurrent SSH connections for each IP address. Set to `0` for no limit. |
+| `ssh.proxy_protocol` | None | IP addresses or ranges of load balancers that send the [PROXY protocol](nodes.md#load-balancers) for SSH. |
 
 ## Git
 

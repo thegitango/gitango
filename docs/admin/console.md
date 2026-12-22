@@ -68,6 +68,12 @@ their last and next run. **Run now** starts one at once.
 
 Each of these actions is in the audit log.
 
+## Nodes
+
+**Administration > Nodes** lists the processes of Gitango that use this database,
+on this machine and others, and marks the ones that stopped responding. See
+[Several nodes](nodes.md#see-the-nodes).
+
 ## Export the audit log
 
 **Export CSV** and **Export JSON** on the audit log download every entry that matches the
@@ -81,9 +87,9 @@ Gitango puts a `'` before such text so it stays text.
 
 Tokens with `server:admin` can change all of this in the [API](../guide/api.md) too:
 `/admin/limits`, `/admin/pages`, `/admin/appearance`, `/admin/terms`, `/admin/banner`,
-`/admin/jobs`, `/admin/failed-jobs`, `/admin/scheduled-tasks` and `/admin/storage`. Send
-`null` for a limit to use the configuration again. To announce maintenance until 19:00
-UTC, for example:
+`/admin/jobs`, `/admin/failed-jobs`, `/admin/scheduled-tasks`, `/admin/nodes` and
+`/admin/storage`. Send `null` for a limit to use the configuration again. To announce
+maintenance until 19:00 UTC, for example:
 
 ```sh
 curl --request PATCH https://git.example.com/api/v1/admin/banner \
