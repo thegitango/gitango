@@ -126,6 +126,7 @@ Otherwise, all requests appear to come from the load balancer. See
 If your load balancer terminates HTTPS, don't add a certificate to Gitango.
 Make sure that your load balancer:
 
+* Uses HTTP/1.1 to connect to Gitango
 * Keeps the original `Host` header
 * Adds the client IP address to `X-Forwarded-For`
 * Doesn't limit the request size, so users can push large repositories
