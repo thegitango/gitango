@@ -1,0 +1,841 @@
+/**
+ * People, repositories and everything else that routes name, for the test that
+ * visits every route as each kind of person.
+ */
+
+import base64
+import html
+import http
+import os
+
+import .. ..app.domain.access
+import .. ..app.domain.accounts
+import .. ..app.domain.access_tokens
+import .. ..app.domain.collaborators
+import .. ..app.domain.members
+import .. ..app.domain.organizations
+import .. ..app.domain.pages_sites
+import .. ..app.domain.people
+import .. ..app.domain.repositories
+import .. ..app.domain.security_settings
+import .. ..app.domain.stars
+import .. ..app.domain.terms
+import .. ..app.overrides
+import .access_things { COMMON, MAKERS }
+import .actions { Workbench }
+import .browser { form_for, form_values }
+import .databases { empty }
+import .dns_server { DnsServer }
+import .oidc_provider { OidcProvider }
+import .people { PASSWORD, make }
+
+/**
+ * The people in the order of what they may do in the repositories. `zoe`
+ * administers the server, `ada` owns the organization, `mia` is a member of it
+ * and `sid` was a writer until they were suspended.
+ *
+ * @type list
+ */
+var PEOPLE = [
+  'stranger',
+  'eve',
+  'dee',
+  'cy',
+  'ben',
+  'max',
+  'ari',
+  'ada',
+  'mia',
+  'zoe',
+  'sid',
+]
+
+/**
+ * The access level of each collaborator in the repositories.
+ *
+ * @type dict
+ */
+var LEVELS = {
+  dee: 'read',
+  cy: 'triage',
+  ben: 'write',
+  max: 'maintain',
+  ari: 'admin',
+  sid: 'write',
+}
+
+/**
+ * The visibilities of the repositories, each with its own name.
+ *
+ * @type dict
+ */
+var PLACES = { public: 'open', internal: 'inside', private: 'closed' }
+
+/**
+ * The domain of Pages sites, which only has to be a name here.
+ *
+ * @type string
+ */
+var PAGES_DOMAIN = 'pages.example.test'
+
+/**
+ * The token that Prometheus sends for the metrics.
+ *
+ * @type string
+ */
+var METRICS_TOKEN = 'metrics-for-every-route'
+
+# A little longer than the server keeps the settings that it reads again.
+var _OVERRIDES_READ_EVERY = 6
+
+/**
+ * Whether programs use an address, with a token in the `Authorization` header
+ * and no cookies.
+ *
+ * @param string address: a path, which can have a query
+ * @returns bool
+ */
+def is_for_programs(address: string) {
+  var path = address.split('?')[0]
+
+  return path.starts_with('/api/') or
+      path.starts_with('/packages/') or
+      path == '/v2' or
+      path.starts_with('/v2/') or
+      path.contains('/info/lfs/') or
+      path.ends_with('/info/refs') or
+      path.ends_with('/git-upload-pack') or
+      path.ends_with('/git-receive-pack')
+}
+
+# The ends of the addresses that scripts on pages send JSON to, with the form
+# token in a header: ticking a task and the preview of a text.
+var _FROM_SCRIPTS = ['/tasks', '/preview']
+
+/**
+ * Someone who sends requests to Gitango, with their own cookies.
+ */
+class Person {
+
+  /**
+   * @type string
+   */
+  var name
+
+  /**
+   * The context of their account, or `nil` for a stranger.
+   * @type ?Context
+   */
+  var context
+
+  /**
+   * An access token with every permission, or `nil` for a stranger.
+   * @type ?string
+   */
+  var token
+
+  var _url
+  var _pages
+  var _programs
+  var _form_token
+
+  /**
+   * @param string url
+   * @param string name
+   * @param ?Context context
+   */
+  @new(url: string, name: string, context) {
+    self.name = name
+    self.context = context
+    self._url = url
+    self._pages = http.HttpClient(url, {
+      follow_redirects: false,
+      headers: { accept: 'text/html', origin: url },
+    })
+    self._pages.enable_cookies()
+    self._programs = http.HttpClient(url, { follow_redirects: false })
+  }
+
+  # The form token on a page.
+  _token_on(path) {
+    var found = self._pages
+        .get(path)
+        .as_text()
+        .match('/name="_csrf" value="([^"]+)"/')
+
+    if !found {
+      raise Error('${self.name} found no form token on ${path}')
+    }
+
+    return found[1]
+  }
+
+  /**
+   * Signs in with a password, and makes a token for the API.
+   */
+  sign_in() {
+    var answer = self._pages.post('/sign-in', nil, {
+      form: {
+        _csrf: self._token_on('/sign-in'),
+        next: '/',
+        login: self.name,
+        password: PASSWORD,
+      },
+    })
+
+    if answer.status != 303 or answer.headers.get('location', '') != '/' {
+      raise Error('${self.name} could not sign in: ${answer.status}')
+    }
+
+    self._form_token = self._token_on('/settings/profile')
+
+    var made = access_tokens.make(self.context, self.context.actor, {
+      name: 'every route',
+      scopes: access_tokens.scopes_for(self.context.actor).keys(),
+      days: 30,
+    })
+
+    self.token = made.token
+  }
+
+  # The form token of the session, or of a stranger.
+  _form() {
+    if self._form_token == nil {
+      self._form_token = self._token_on('/sign-in')
+    }
+
+    return self._form_token
+  }
+
+  /**
+   * Sends a request the way a browser or a program would, without following
+   * redirects. A form has its token in the header too, as uploads send it.
+   *
+   * @param string method
+   * @param string path
+   * @param ?dict given: the JSON for a program, or the fields of the form. A
+   *    value can be a function of the person, for what depends on who sends it,
+   *    such as the name of their account.
+   * @returns HttpResponse
+   */
+  send(method: string, path: string, given: ?dict) {
+    var is_safe = method == 'GET' or method == 'HEAD'
+
+    given = self._own(given)
+
+    if is_for_programs(path) {
+      var headers = { accept: 'application/json' }
+
+      if self.token != nil {
+        headers['authorization'] = 'Basic ' +
+            base64.encode('${self.name}:${self.token}'.to_bytes())
+      }
+
+      var options = { headers }
+
+      # Programs send a JSON object with every change, even an empty one, or
+      # a multipart form for an upload of files.
+      var upload = given == nil ? nil : given.get('multipart', nil)
+
+      if instance_of(upload, http.MultipartBuilder) {
+        options['multipart'] = upload
+      } else if !is_safe {
+        options['json'] = given or {}
+      }
+
+      return self._programs.request(method, path, options)
+    }
+
+    if is_safe {
+      return self._pages.request(method, path)
+    }
+
+    var token = self._form()
+
+    var bare = path.split('?')[0]
+
+    if _FROM_SCRIPTS.some(@(end) => bare.ends_with(end)) {
+      return self._pages.request(method, path, {
+        json: given or {},
+        headers: { accept: 'application/json', 'x-csrf-token': token },
+      })
+    }
+
+    var form = { _csrf: token }
+
+    if given != nil {
+      form.extend(given)
+    }
+
+    return self._pages.request(method, path, {
+      form,
+      headers: { 'x-csrf-token': token },
+    })
+  }
+
+  # The values with what depends on the person filled in.
+  _own(given) {
+    if given == nil {
+      return nil
+    }
+
+    var values = {}
+
+    for name, value in given {
+      values[name] = is_function(value) ? value(self) : value
+    }
+
+    return values
+  }
+
+  close() {
+    self._pages.close()
+    self._programs.close()
+  }
+}
+
+/**
+ * An organization and one of its repositories, with everything else that routes
+ * name. Things are made the first time a route needs them.
+ */
+class Place {
+
+  /**
+   * @type World
+   */
+  var world
+
+  /**
+   * Of the repository.
+   * @type string
+   */
+  var visibility
+
+  /**
+   * @type Account
+   */
+  var org
+
+  /**
+   * @type Repository
+   */
+  var repository
+
+  var _by
+  var _people
+  var _has_own_people
+  var _made = {}
+  var _common
+  var _forms = {}
+
+  /**
+   * The organization and the repository are set once the place can make them.
+   *
+   * @param World world
+   * @param string visibility
+   * @param dict common: where the things in `COMMON` are kept, which places
+   *    of the same organization share
+   * @param bool has_own_people: whether the place has people of its own, who
+   *    stand in for the people of the world. Otherwise it has the world's.
+   */
+  @new(world, visibility: string, common: dict, has_own_people: bool) {
+    self.world = world
+    self.visibility = visibility
+    self._common = common
+    self._has_own_people = has_own_people
+    self._by = has_own_people
+        ? { visitor: world.bench.by.visitor }
+        : world.bench.by
+    self._people = has_own_people ? {} : world.everyone
+  }
+
+  /**
+   * The context of a person. In a place with people of its own, someone new
+   * stands in for them the first time.
+   *
+   * @param string name: a name in `PEOPLE`, or `visitor` for a context without
+   *    an account
+   * @returns Context
+   */
+  acting(name: string) {
+    if !self._by.contains(name) {
+      self._by[name] = self.world.stand_in(name)
+    }
+
+    return self._by[name]
+  }
+
+  /**
+   * A person who sends requests, signed in the first time.
+   *
+   * @param string name: a name in `PEOPLE`
+   * @returns Person
+   */
+  person(name: string) {
+    if !self._people.contains(name) {
+      var context = name == 'stranger' ? nil : self.acting(name)
+      var person = Person(
+        self.world.bench.server.url,
+        context == nil ? name : context.actor.name,
+        context,
+      )
+
+      if context != nil {
+        person.sign_in()
+      }
+
+      self._people[name] = person
+    }
+
+    return self._people[name]
+  }
+
+  /**
+   * Closes the people of its own. The world closes its people itself.
+   */
+  close() {
+    if !self._has_own_people {
+      return
+    }
+
+    for _name, person in self._people {
+      person.close()
+    }
+  }
+
+  /**
+   * Makes a thing the first time, and returns the same one after that.
+   *
+   * @param string kind: a name in `access_things.MAKERS`
+   * @returns any
+   */
+  get(kind: string) {
+    var made = COMMON.contains(kind) ? self._common : self._made
+
+    if !made.contains(kind) {
+      var maker = MAKERS.get(kind, nil)
+
+      if maker == nil {
+        raise Error('nothing makes ${kind}')
+      }
+
+      made[kind] = maker(self)
+    }
+
+    return made[kind]
+  }
+
+  /**
+   * What the form that submits to a page sends as it is, from the nearest page
+   * above it that has the form, as someone who may send it sees it, or as a
+   * stranger for forms such as the one to sign up. Paths for programs have no
+   * form.
+   *
+   * @param string path
+   * @param string reader: a name in `PEOPLE`
+   * @returns dict: empty if no page has the form
+   */
+  form_of(path: string, reader: string) {
+    if is_for_programs(path) {
+      return {}
+    }
+
+    if !self._forms.contains(path) {
+      var found = _form_on_pages(self.person(reader), path)
+
+      self._forms[path] = found.is_empty()
+          ? _form_on_pages(self.person('stranger'), path)
+          : found
+    }
+
+    return self._forms[path]
+  }
+}
+
+# What a person types into a field that must be filled in, by its type.
+var _TYPED = {
+  password: PASSWORD,
+  email: 'tango@example.test',
+  url: 'https://example.test',
+  number: '1',
+  date: '2027-01-01',
+}
+
+def _form_on_pages(reader, path) {
+  var parts = path.split('?')[0].split('/')
+
+  iter var count = parts.length(); count > 1; count-- {
+    var answer = reader.send('GET', '/'.join(parts[0, count]))
+
+    if answer.status != 200 {
+      continue
+    }
+
+    var document = html.parse(answer.as_text())
+    var form = form_for(document, path)
+
+    if form != nil {
+      return _sent_by(document, form, path)
+    }
+  }
+
+  return {}
+}
+
+# The values of a form, with what a person fills in or ticks in the empty fields
+# that must have a value, as they press the first button with a name that sends
+# the form to `path`. Each request has a form token of its own.
+def _sent_by(document, form, path) {
+  var values = form_values(
+    document,
+    form,
+  ).filter(@(value, name) => value != nil and name != '_csrf')
+  var buttons = form.query_selector_all('button[name]')
+  var button = buttons.find(
+        @(each) => each.get_attribute('formaction') == path,
+      ) or
+      buttons.find(@(each) => each.get_attribute('formaction') == nil)
+
+  if button != nil and !values.contains(button.get_attribute('name')) {
+    values[button.get_attribute('name')] = button.get_attribute('value') or ''
+  }
+
+  for field in form.query_selector_all('input[required], textarea[required]') {
+    var name = field.get_attribute('name')
+    var type = field.get_attribute('type')
+
+    if name == nil or values.get(name, '') != '' {
+      continue
+    }
+
+    values[name] = type == 'checkbox' or type == 'radio'
+        ? field.get_attribute('value') or 'on'
+        : _TYPED.get(type, 'tango')
+  }
+
+  # A list that has to be chosen from starts with a line that only asks for it.
+  for field in form.query_selector_all('select[required]') {
+    var name = field.get_attribute('name')
+    var real = field
+        .query_selector_all('option')
+        .find(@(option) => (option.get_attribute('value') or '') != '')
+
+    if name != nil and values.get(name, '') == '' and real != nil {
+      values[name] = real.get_attribute('value')
+    }
+  }
+
+  return values
+}
+
+/**
+ * The people, the organization and its repositories, on a server of its own.
+ */
+class World {
+
+  /**
+   * @type Workbench
+   */
+  var bench
+
+  /**
+   * Everyone by name, in the order of `PEOPLE`.
+   * @type dict
+   */
+  var everyone = {}
+
+  /**
+   * The places of the organization `acme` by visibility, which every safe
+   * request visits.
+   * @type dict
+   */
+  var shared = {}
+
+  /**
+   * The provider that the sign-in source of the server trusts.
+   * @type OidcProvider
+   */
+  var oidc
+
+  var _count = 0
+  var _stand_ins = 0
+  var _dns
+
+  /**
+   * @param ?string server: from `servers()`
+   * @param ?bool only_fresh: for checks that only use new places, so nothing is
+   *    made in the shared ones
+   */
+  @new(server: ?string, only_fresh: ?bool) {
+    self.bench = Workbench(server)
+    self._dns = DnsServer(self.bench.database.folder())
+    self.oidc = OidcProvider()
+
+    # Every person sends thousands of requests. The test empties the counts of
+    # the other limits itself. Mirrors copy from this server.
+    self.bench.serve({
+      'api.limit': 0,
+      'api.anonymous_limit': 0,
+      'search.limit': 0,
+      'search.anonymous_limit': 0,
+      'pages.domain': PAGES_DOMAIN,
+      'pages.dns_servers': self._dns.address,
+      'metrics.token': METRICS_TOKEN,
+      'outgoing.allowed_networks': '127.0.0.0/8',
+    })
+    self.bench.settings.values.extend({
+      'pages.domain': PAGES_DOMAIN,
+      'pages.dns_servers': [self._dns.address],
+      'outgoing.allowed_networks': ['127.0.0.0/8'],
+    })
+    self.bench.reset()
+
+    var by = self.bench.by
+
+    for name in ['eve', 'max', 'ari', 'mia', 'sid'] {
+      by[name] = by.visitor.acting(make(by.visitor, name))
+    }
+
+    var common = {}
+    var acme = nil
+
+    terms.change(by.zoe, { text: 'Be kind to each other.' })
+
+    for visibility, name in PLACES {
+      var place = Place(self, visibility, common, false)
+
+      if acme == nil {
+        acme = self._organization(place, 'acme')
+      }
+
+      place.org = acme
+      place.repository = self._repository(place, name)
+      self.shared[visibility] = place
+
+      if only_fresh == true {
+        continue
+      }
+
+      # Safe requests only look, so everything they look at has to exist first.
+      for kind in MAKERS.keys() {
+        place.get(kind)
+      }
+
+      self._star(place.repository)
+    }
+
+    self.bench.work()
+
+    var url = self.bench.server.url
+
+    for name in PEOPLE {
+      var person = Person(url, name, name == 'stranger' ? nil : by[name])
+
+      if name != 'stranger' {
+        person.sign_in()
+      }
+
+      self.everyone[name] = person
+    }
+
+    people.suspend(by.zoe, by.sid.actor)
+  }
+
+  # An organization that ada owns and mia is a member of.
+  _organization(place, name) {
+    var ada = place.acting('ada')
+    var org = organizations.create(ada, ada.actor, { name })
+
+    members.put(ada, org, place.acting('mia').actor, 'member')
+
+    return org
+  }
+
+  # Everyone who can see a repository stars it.
+  _star(repository) {
+    for name in PEOPLE {
+      if name == 'stranger' {
+        continue
+      }
+
+      var context = self.bench.by[name]
+
+      if access.can(context, repository, 'read') {
+        stars.set(context, repository, true)
+      }
+    }
+  }
+
+  # A template repository of the place with a README, a license, a site,
+  # discussions, a wiki, private reports and the collaborators of `LEVELS`.
+  _repository(place, name) {
+    var ada = place.acting('ada')
+    var repository = repositories.create(ada, {
+      owner: place.org,
+      name,
+      visibility: place.visibility,
+      readme: true,
+    })
+
+    self.bench.commit(
+      ada,
+      'main',
+      {
+        LICENSE: 'MIT License\n\nCopyright (c) 2026 Acme\n',
+        'docs/README.md': '# Docs\n',
+        'index.html': '<h1>Acme</h1>\n',
+      },
+      { 'in': repository, message: 'Add a license, docs and a site' },
+    )
+    repositories.edit(ada, repository, {
+      has_discussions: true,
+      has_wiki: true,
+      is_template: true,
+    })
+    security_settings.change(ada, repository, { takes_reports: true })
+    pages_sites.create(ada, repository, { source: 'branch' })
+
+    return self.share(place, repository)
+  }
+
+  /**
+   * Adds the collaborators of `LEVELS` in a place to a repository.
+   *
+   * @param Place place
+   * @param Repository repository
+   * @returns Repository: as it is now
+   */
+  share(place, repository) {
+    var ada = place.acting('ada')
+
+    for person, level in LEVELS {
+      collaborators.put(
+        ada,
+        repository,
+        place.acting(person).actor,
+        level,
+        ada.actor,
+      )
+    }
+
+    return repositories.by_id(ada, repository.id)
+  }
+
+  /**
+   * A new place with an organization and a repository of its own, for a
+   * request that changes something.
+   *
+   * @param string visibility
+   * @param ?bool has_own_people: whether new people stand in for everyone, for
+   *    requests that change the person who sends them or other people
+   * @returns Place
+   */
+  fresh(visibility: string, has_own_people: ?bool) {
+    self._count++
+    self.forget_limits()
+
+    var place = Place(self, visibility, {}, has_own_people == true)
+
+    place.org = self._organization(place, 'fresh${self._count}')
+    place.repository = self._repository(place, 'place')
+
+    return place
+  }
+
+  /**
+   * Someone new who stands in for a person in a place with people of its own.
+   * The one for zoe administers the server too.
+   *
+   * @param string name: a name in `PEOPLE`
+   * @returns Context
+   */
+  stand_in(name: string) {
+    self._stand_ins++
+
+    var by = self.bench.by
+    var made = make(by.visitor, '${name}${self._stand_ins}')
+
+    if name == 'zoe' {
+      people.set_admin(by.zoe, made, true)
+      made = accounts.by_name(by.zoe, made.name)
+    }
+
+    return by.visitor.acting(made)
+  }
+
+  /**
+   * Forgets what people have done that counts against a limit.
+   */
+  forget_limits() {
+    empty(self.bench.conn, ['rate_limits'])
+  }
+
+  /**
+   * The settings of the server as they are now, for `put_back()`.
+   *
+   * @returns list: the rows
+   */
+  settings_now() {
+    return self.bench.conn.find('settings', nil, {
+      order: ['name'],
+    }).rows
+  }
+
+  /**
+   * Puts the settings of the server back as they were, after a request that
+   * may have changed them. The server reads the settings of the config file
+   * that administrators can change again within a few seconds, so it waits
+   * for that when one of them changed.
+   *
+   * @param list rows: from `settings_now()`
+   */
+  put_back(rows: list) {
+    var now = self.settings_now()
+
+    if now == rows {
+      return
+    }
+
+    var names = []
+
+    for row in now + rows {
+      if !now.contains(row) or !rows.contains(row) {
+        names.append(row.name)
+      }
+    }
+
+    empty(self.bench.conn, ['settings'])
+    self.bench.conn.insert_many('settings', rows)
+
+    if names.some(@(name) => overrides.NAMES.contains(name)) {
+      os.sleep(_OVERRIDES_READ_EVERY)
+    }
+  }
+
+  /**
+   * Signs a person in once more, as from another device.
+   *
+   * @param Place place
+   * @param string name: a name in `PEOPLE`
+   */
+  sign_in_again(place, name: string) {
+    var context = place.acting(name)
+    var person = Person(self.bench.server.url, context.actor.name, context)
+
+    person.sign_in()
+    person.close()
+  }
+
+  /**
+   * Stops the server and deletes everything.
+   */
+  close() {
+    for _name, person in self.everyone {
+      person.close()
+    }
+
+    self.bench.close()
+    self._dns.stop()
+    self.oidc.stop()
+  }
+}

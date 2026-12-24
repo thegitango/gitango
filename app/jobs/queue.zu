@@ -7,7 +7,12 @@
  * A worker claims a job for a limited time. If the worker stops, another one
  * picks up the job after that time. Handlers therefore have to be safe to run
  * twice.
+ *
+ * Two jobs with the same key never run at once. One that's added while the
+ * other runs waits until that one is done.
  */
+
+import sql
 
 import ..db
 import ..models { Job }
@@ -30,7 +35,8 @@ var _ERROR_LENGTH = 4000
  * Adds a job. Call this in the same `db.write()` as the change.
  *
  * If a job with the same `key` is already waiting, no new job is added.
- * Running jobs don't count, because they may have read old data.
+ * Running jobs don't count, because they may have read old data, so the new
+ * job waits until the running one is done.
  *
  * @param Connection conn
  * @param string kind: the type of job, such as `push.process`. The part
@@ -81,10 +87,18 @@ def enqueue(conn, kind: string, payload: ?dict, options: ?dict) {
  */
 def claim(conn, worker: string, lease: number, queues: ?list, except: ?string) {
   var now = db.now_ms()
+
+  # Not while another job with the same key runs. The keys of running jobs are
+  # read once for the whole query, which is much faster than a look for each
+  # waiting job.
   var due = conn
       .model(Job)
       .where({ state: 'ready' })
       .where('run_at <= ?', [now])
+      .where(
+        'unique_key is null or unique_key not in (select running_key from jobs where state = ? and lease_until >= ? and running_key is not null)',
+        ['running', now],
+      )
       .order(['priority', 'run_at', 'id'])
       .limit(_CANDIDATES)
 
@@ -103,6 +117,7 @@ def claim(conn, worker: string, lease: number, queues: ?list, except: ?string) {
     var changes = {
       state: 'running',
       unique_key: nil,
+      running_key: job.unique_key,
       locked_by: worker,
       lease_until: now + lease * 1000,
       attempts: job.attempts + 1,
@@ -130,29 +145,6 @@ def is_second(conn, job) {
         [job.id],
       ).count() >
       0
-}
-
-/**
- * Whether another job of the same type is running for the same value of a field
- * in its payload.
- *
- * @param Connection conn
- * @param Job job
- * @param string field
- * @returns bool
- */
-def is_busy(conn, job, field: string) {
-  var value = job.payload.get(field, nil)
-
-  return conn
-      .model(Job)
-      .where({ kind: job.kind, state: 'running' })
-      .where('id <> ?', [job.id])
-      .all()
-      .some(
-        @(other) => other.payload != nil and
-            other.payload.get(field, nil) == value,
-      )
 }
 
 /**
@@ -206,19 +198,52 @@ def fail(conn, job, message: string) {
       ? message[0, _ERROR_LENGTH]
       : message
 
-  conn.update(
-    'jobs',
-    {
-      state: again ? 'ready' : 'failed',
-      run_at: db.now_ms() + (again ? backoff(job.attempts) * 1000 : 0),
-      lease_until: nil,
-      locked_by: nil,
-      last_error: text,
-    },
-    { id: job.id, locked_by: job.locked_by },
-  )
+  var changes = {
+    state: again ? 'ready' : 'failed',
+    run_at: db.now_ms() + (again ? backoff(job.attempts) * 1000 : 0),
+    lease_until: nil,
+    locked_by: nil,
+    last_error: text,
+  }
+  var where = { id: job.id, locked_by: job.locked_by }
+
+  if again {
+    _put_back(conn, job, changes, where)
+  } else {
+    conn.update('jobs', changes, where)
+  }
 
   return again
+}
+
+# Changes a job so that it waits again, with the key it was added with. If a
+# newer job with the same key is waiting, that one does the same work, so this
+# one goes. Returns how many jobs were changed or removed.
+def _put_back(conn, job, changes: dict, where: dict) {
+  if job.running_key == nil {
+    return conn.update('jobs', changes, where)
+  }
+
+  var keyed = changes.clone()
+  var changed = 0
+
+  keyed['unique_key'] = job.running_key
+
+  catch {
+    # PostgreSQL aborts the whole transaction after a failed change, so this
+    # needs a savepoint.
+    changed = db.write(conn, @(inner) => inner.update('jobs', keyed, where))
+  } as problem
+
+  if problem == nil {
+    return changed
+  }
+
+  if !instance_of(problem, sql.UniqueViolation) {
+    raise problem
+  }
+
+  return conn.delete('jobs', where)
 }
 
 /**
@@ -226,7 +251,8 @@ def fail(conn, job, message: string) {
  * marked as failed, because it may have caused the worker to stop.
  *
  * @param Connection conn
- * @returns number: the number of jobs that were returned to the queue
+ * @returns number: the number of jobs that were returned to the queue, or
+ *    removed for a newer one with the same key
  */
 def recover(conn) {
   var now = db.now_ms()
@@ -240,33 +266,41 @@ def recover(conn) {
 
   for job in lost {
     var again = job.attempts < job.max_attempts
+    var changes = {
+      state: again ? 'ready' : 'failed',
+      run_at: now,
+      lease_until: nil,
+      locked_by: nil,
+      last_error: 'the worker stopped before finishing',
+    }
+    var where = { id: job.id, state: 'running', locked_by: job.locked_by }
 
-    count += conn.update(
-      'jobs',
-      {
-        state: again ? 'ready' : 'failed',
-        run_at: now,
-        lease_until: nil,
-        locked_by: nil,
-        last_error: 'the worker stopped before finishing',
-      },
-      { id: job.id, state: 'running', locked_by: job.locked_by },
-    )
+    count += again
+        ? _put_back(conn, job, changes, where)
+        : conn.update('jobs', changes, where)
   }
 
   return count
 }
 
 /**
- * Retries a failed job.
+ * Retries a failed job. If a newer job with the same key is waiting, that one
+ * does the work, and the failed one is removed.
  *
  * @param Connection conn
  * @param number id
- * @returns bool
+ * @returns bool: `false` if there's no such failed job
  */
 def retry(conn, id: number) {
-  return conn.update(
-        'jobs',
+  var job = conn.model(Job).find_by({ id, state: 'failed' })
+
+  if job == nil {
+    return false
+  }
+
+  return _put_back(
+        conn,
+        job,
         { state: 'ready', attempts: 0, run_at: db.now_ms() },
         { id, state: 'failed' },
       ) ==

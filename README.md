@@ -130,6 +130,13 @@ GITANGO_TEST_DATABASES=postgresql://user:password@localhost:5432 zuri test --job
 wait
 ```
 
+The test that visits every route as each kind of person is in eleven parts, which
+finish together when they all run at once:
+
+```sh
+zuri test -m 'access*.test.zu' --jobs 11
+```
+
 The tests for jobs in containers run if Docker has the images `alpine:latest` and
 `gitango/ubuntu:24.04`. The runner builds the second one for its first job. Set
 `GITANGO_TEST_IMAGE` to use another image with Git, Node.js and Python.
