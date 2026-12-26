@@ -5,6 +5,10 @@ const site = (() => {
   const preparers = [];
   let copies = 0;
 
+  // The first key of a shortcut such as `g i`.
+  let pressed = '';
+  let forget;
+
   speaker.className = 'unseen';
   speaker.setAttribute('role', 'status');
   document.body.append(speaker);
@@ -55,15 +59,31 @@ const site = (() => {
       'input, textarea, select, [contenteditable]',
     );
 
-    if (typing || event.ctrlKey || event.metaKey || event.altKey) {
+    if (
+      typing ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.altKey ||
+      event.key.length > 1 ||
+      !site.usesKeys()
+    ) {
       return;
     }
 
-    const found = shortcuts.find((each) => each.key === event.key);
+    const keys = pressed ? `${pressed} ${event.key}` : event.key;
+    const found = shortcuts.find((each) => each.key === keys);
+
+    clearTimeout(forget);
+    pressed = '';
 
     if (found) {
       event.preventDefault();
       found.run();
+    } else if (shortcuts.some((each) => each.key.startsWith(`${keys} `))) {
+      pressed = keys;
+      forget = setTimeout(() => {
+        pressed = '';
+      }, 1500);
     }
   });
 
@@ -71,7 +91,18 @@ const site = (() => {
     token,
     shortcuts,
 
-    // Runs a function when someone presses a key outside of a form field.
+    // Whether shortcuts with a single key are on. People who use speech input turn
+    // them off, since words would press them.
+    usesKeys() {
+      try {
+        return localStorage.getItem('shortcuts') !== 'off';
+      } catch {
+        return true;
+      }
+    },
+
+    // Runs a function when someone presses a key outside of a form field. The key can
+    // also be two keys after each other, such as `g i`.
     shortcut(key, title, run) {
       shortcuts.push({ key, title, run });
     },

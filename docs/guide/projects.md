@@ -77,12 +77,14 @@ keep them for everyone, or **Discard** to go back.
 In a view without a sort order, drag an item to another place. Dragging it to
 another group or column also changes its value, such as its status.
 
-With the keyboard, move to the handle of a row or to a card and press Space. Use the
-arrow keys to move it, Space to put it down, and Escape to cancel.
+You can also move an item without dragging, for example on a phone. Select the handle
+of the row or card and use the buttons at the bottom of the page. With the keyboard,
+press Space on the handle. Use the arrow keys to move the item, Space to put it down,
+and Escape to cancel.
 
 On a roadmap, drag a bar to move both dates, or its right edge to change the target
 date. With the keyboard, the arrow keys move a bar by a day, and Shift with the arrow
-keys changes the target date.
+keys changes the target date. You can also open the item and change its dates there.
 
 ## Filter items
 

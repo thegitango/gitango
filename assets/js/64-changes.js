@@ -24,6 +24,55 @@
     button.disabled = false;
   };
 
+  // Opens or closes a file.
+  site.foldFile = (file, isOpen) => {
+    file.querySelector('.diff-fold').setAttribute('aria-expanded', isOpen);
+    file.querySelector('.diff-body').hidden = !isOpen;
+  };
+
+  view.addEventListener('click', (event) => {
+    const button = event.target.closest('.diff-fold');
+
+    if (button) {
+      site.foldFile(
+        button.closest('[data-path]'),
+        button.getAttribute('aria-expanded') !== 'true',
+      );
+    }
+  });
+
+  // The keys j and k go through the files.
+  const files = [...view.querySelectorAll('[data-path]')];
+
+  // The file that someone is in: the one with the focus, or the first one that isn't
+  // above the visible part of the page.
+  site.fileHere = () => {
+    const focused = document.activeElement.closest('[data-path]');
+
+    return (
+      focused ??
+      files.find((file) => file.getBoundingClientRect().bottom > 120)
+    );
+  };
+
+  const goTo = (step) => {
+    const focused = document.activeElement.closest('[data-path]');
+    const here = files.indexOf(site.fileHere());
+    const top = files[here]?.getBoundingClientRect().top ?? 0;
+    const isAhead = !focused && step > 0 && top > 0;
+    const next = files[isAhead ? here : here + step];
+
+    if (next) {
+      next.scrollIntoView();
+      next.querySelector('.diff-fold').focus({ preventScroll: true });
+    }
+  };
+
+  if (files.length) {
+    site.shortcut('j', 'Next file', () => goTo(1));
+    site.shortcut('k', 'Previous file', () => goTo(-1));
+  }
+
   view.addEventListener('click', async (event) => {
     const link = event.target.closest('[data-load-diff]');
 
@@ -288,7 +337,7 @@
       const file = each.closest('[data-path]');
       const notes = file.querySelector('[data-file-notes]');
 
-      file.open = true;
+      site.foldFile(file, true);
 
       if (notes.querySelector(':scope > form')) {
         notes.querySelector(':scope > form textarea').focus();
@@ -450,11 +499,36 @@
     row.scrollIntoView({ block: 'nearest' });
   };
 
+  // What a screen reader says for a row: its line and what happened to it.
+  const read = (row) => {
+    const numbered = (cell) =>
+      isSplit ? cell.previousElementSibling : lastCell(row);
+    const parts = [...row.querySelectorAll(':scope > .c')]
+      .filter((cell) => numbered(cell)?.dataset.side)
+      .map((cell) => {
+        const kind = [cell, row].some((each) => each.matches('.add'))
+          ? 'added'
+          : [cell, row].some((each) => each.matches('.del'))
+            ? 'deleted'
+            : '';
+
+        return `Line ${numbered(cell).dataset.n}${kind && ` ${kind}`}: ${cell.textContent.trim() || 'empty'}`;
+      });
+
+    site.say([...new Set(parts)].join('. '));
+  };
+
   view.addEventListener('focusin', (event) => {
     const table = event.target;
 
     if (table.matches('.diff-table') && !table.querySelector('.is-chosen')) {
-      rowsIn(table)[0]?.classList.add('is-chosen');
+      const row = rowsIn(table)[0];
+
+      row?.classList.add('is-chosen');
+
+      if (row) {
+        read(row);
+      }
     }
   });
 
@@ -489,6 +563,7 @@
       if (!event.shiftKey || !canPickSeveral) {
         anchor = undefined;
         pick([]);
+        read(next);
 
         return;
       }
@@ -501,6 +576,7 @@
 
       if (end) {
         pick(between(anchor, end).rows);
+        site.say(`Lines ${anchor.dataset.n} to ${end.dataset.n} selected`);
       }
     } else if (event.key === 'Enter' && rows[at]) {
       event.preventDefault();

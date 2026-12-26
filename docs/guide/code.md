@@ -131,13 +131,29 @@ A `-` in front of the name turns an attribute off.
 
 ## Keyboard shortcuts
 
+Press <kbd>?</kbd> to see the shortcuts of the current page.
+
 | Key | Action |
 | --- | --- |
-| <kbd>/</kbd> | Search |
+| <kbd>/</kbd> or <kbd>Ctrl</kbd> + <kbd>K</kbd> | Search |
 | <kbd>t</kbd> | Go to file |
 | <kbd>y</kbd> | Go to the permalink of a file |
-| <kbd>?</kbd> | Show the shortcuts of the current page |
+| <kbd>g</kbd> then <kbd>c</kbd> | Go to the code |
+| <kbd>g</kbd> then <kbd>i</kbd> | Go to the issues |
+| <kbd>g</kbd> then <kbd>p</kbd> | Go to the pull requests |
+| <kbd>g</kbd> then <kbd>n</kbd> | Go to your notifications |
+| <kbd>j</kbd> and <kbd>k</kbd> | Go to the next or previous changed file |
+| <kbd>v</kbd> | Mark the changed file as viewed |
+| <kbd>n</kbd> and <kbd>p</kbd> | Go to the next or previous conversation |
 | <kbd>Ctrl</kbd> + <kbd>Enter</kbd> | Submit a comment |
 | <kbd>Ctrl</kbd> + <kbd>S</kbd> | Go from the editor to the commit message |
 
 On a Mac, use <kbd>Command</kbd> instead of <kbd>Ctrl</kbd>.
+
+In a file, press <kbd>Tab</kbd> until the lines are outlined. The arrow keys choose a
+line, and with <kbd>Shift</kbd> they select several. The arrow keys work the same way
+in changed files, where <kbd>Enter</kbd> adds a comment to the line.
+
+If you use speech input or press keys by accident, you can turn off the shortcuts
+that use a single key. Select **Shortcuts** at the bottom of the menu on the left, or
+at the bottom of the page.

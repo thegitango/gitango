@@ -1,7 +1,27 @@
-// Projects: moving items by dragging or with the keyboard, changing fields in the
+// Projects: moving items by dragging, with buttons or with the keyboard, changing fields in the
 // table, the panel of an item and the bars of the roadmap. Without a script, the
 // forms and the pages of the items do the same.
 (() => {
+  // Runs a function when an option is chosen. In some browsers, the arrow keys choose
+  // each option on the way, so after a key press people send the form with its button.
+  const whenChosen = (select, button, run) => {
+    let isByKey = false;
+
+    select.addEventListener('keydown', () => {
+      isByKey = true;
+    });
+    select.addEventListener('pointerdown', () => {
+      isByKey = false;
+    });
+    select.addEventListener('change', () => {
+      if (isByKey && button) {
+        button.hidden = false;
+      } else {
+        run();
+      }
+    });
+  };
+
   // A choice that sends its form at once, such as a status in the sidebar of an
   // issue.
   for (const select of document.querySelectorAll('select[data-submit]')) {
@@ -11,7 +31,7 @@
       button.hidden = true;
     }
 
-    select.addEventListener('change', () => select.form.requestSubmit());
+    whenChosen(select, button, () => select.form.requestSubmit());
   }
 
   // The type of a new field. Its options or iterations come with the page, so the
@@ -23,7 +43,7 @@
       part.hidden = true;
     }
 
-    select.addEventListener('change', () => select.form.requestSubmit(refresh));
+    whenChosen(select, refresh, () => select.form.requestSubmit(refresh));
   }
 
   const list = document.getElementById('project-fields');
@@ -89,8 +109,7 @@
       element
         .querySelector(isBoard ? '.card-title' : '.title-cell a')
         ?.textContent.trim() ?? 'The item';
-    const handleOf = (element) =>
-      isBoard ? element : element.querySelector('.grip');
+    const handleOf = (element) => element.querySelector('.grip');
 
     // Items can change their group only if the field of the groups is one that
     // people set. Cards stay in their own group of a column.
@@ -122,6 +141,12 @@
     };
 
     let moving = null;
+    let mover = null;
+
+    const hideMover = () => {
+      mover?.remove();
+      mover = null;
+    };
 
     const start = (element) => {
       moving = {
@@ -135,6 +160,7 @@
     const putBack = () => {
       const { element, from, before } = moving;
 
+      hideMover();
       from.insertBefore(element, before);
       element.classList.remove('is-moving');
       moving = null;
@@ -142,6 +168,8 @@
     };
 
     const finish = async () => {
+      hideMover();
+
       const { element, from } = moving;
       const place = element.parentElement;
       const siblings = itemsIn(place);
@@ -210,6 +238,10 @@
         return;
       }
 
+      if (moving) {
+        putBack();
+      }
+
       start(element);
       event.dataTransfer.effectAllowed = 'move';
       event.dataTransfer.setData('text/plain', titleOf(element));
@@ -268,99 +300,133 @@
       }
     });
 
-    // Moving with the keyboard: Space picks an item up, the arrow keys move it,
-    // Space puts it down and Escape puts it back.
-    holder.addEventListener('keydown', (event) => {
-      const handle = event.target.closest(isBoard ? '.card' : '.grip');
-
-      if (!handle || event.target !== handle) {
-        return;
-      }
-
-      const element = handle.closest('[data-item]');
-
-      if (!moving) {
-        if (event.key === ' ' || (!isBoard && event.key === 'Enter')) {
-          event.preventDefault();
-          start(element);
-          site.say(
-            `${titleOf(element)} picked up. Use the arrow keys to move it, Space to put it down and Escape to cancel.`,
-          );
-        } else if (isBoard && event.key === 'Enter') {
-          element.querySelector('.card-title')?.click();
-        }
-
-        return;
-      }
-
-      if (moving.element !== element) {
-        return;
-      }
-
+    // Moves an item that was picked up one place, like the arrow keys do.
+    const step = (key) => {
+      const { element } = moving;
       const here = element.parentElement;
       const all = lists().filter((each) => takes(each, moving.from));
       const siblings = itemsIn(here);
       const at = siblings.indexOf(element);
-      let moved = true;
 
-      if (event.key === 'ArrowUp' && at > 0) {
+      if (key === 'ArrowUp' && at > 0) {
         place(element, siblings[at - 1], false);
-      } else if (event.key === 'ArrowDown' && at < siblings.length - 1) {
+      } else if (key === 'ArrowDown' && at < siblings.length - 1) {
         place(element, siblings[at + 1], true);
-      } else if (
-        (event.key === 'ArrowUp' && !isBoard) ||
-        (event.key === 'ArrowLeft' && isBoard)
-      ) {
-        const next = all[all.indexOf(here) - 1];
-
-        if (next) {
-          next.append(element);
-        } else {
-          moved = false;
-        }
-      } else if (
-        (event.key === 'ArrowDown' && !isBoard) ||
-        (event.key === 'ArrowRight' && isBoard)
-      ) {
-        const next = all[all.indexOf(here) + 1];
-
-        if (next) {
-          const first = itemsIn(next)[0];
-
-          if (first && !isBoard) {
-            place(element, first, false);
-          } else {
-            next.append(element);
-          }
-        } else {
-          moved = false;
-        }
-      } else if (event.key === ' ' || event.key === 'Enter') {
-        event.preventDefault();
-        finish().then(() => handleOf(element)?.focus());
-
-        return;
-      } else if (event.key === 'Escape') {
-        event.preventDefault();
-        putBack();
-        handleOf(element)?.focus();
-        site.say('Moving cancelled.');
-
-        return;
       } else {
+        const isBack = key === (isBoard ? 'ArrowLeft' : 'ArrowUp');
+        const isOn = key === (isBoard ? 'ArrowRight' : 'ArrowDown');
+        const next =
+          isBack || isOn ? all[all.indexOf(here) + (isOn ? 1 : -1)] : null;
+
+        if (!next) {
+          return;
+        }
+
+        const first = itemsIn(next)[0];
+
+        if (isOn && first && !isBoard) {
+          place(element, first, false);
+        } else {
+          next.append(element);
+        }
+      }
+
+      const now = element.parentElement;
+
+      element.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      site.say(
+        `${now.dataset.name ? `${now.dataset.name}, ` : ''}${itemsIn(now).indexOf(element) + 1} of ${itemsIn(now).length}.`,
+      );
+    };
+
+    const putDown = (element) =>
+      finish().then(() => handleOf(element)?.focus());
+
+    const cancel = (element) => {
+      putBack();
+      handleOf(element)?.focus();
+      site.say('Moving cancelled.');
+    };
+
+    // Buttons for people who don't drag, for example on a phone.
+    const showMover = (element) => {
+      const title = document.createElement('p');
+
+      const add = (text, name, run) => {
+        const button = document.createElement('button');
+
+        button.type = 'button';
+        button.className = 'button';
+        button.textContent = text;
+
+        if (name) {
+          button.setAttribute('aria-label', name);
+        }
+
+        button.addEventListener('click', run);
+        mover.append(button);
+
+        return button;
+      };
+
+      mover = document.createElement('div');
+      mover.className = 'mover';
+      mover.setAttribute('role', 'group');
+      mover.setAttribute('aria-label', `Move ${titleOf(element)}`);
+      title.textContent = titleOf(element);
+      mover.append(title);
+      add('\u2191', 'Move up', () => step('ArrowUp'));
+      add('\u2193', 'Move down', () => step('ArrowDown'));
+
+      if (isBoard) {
+        add('\u2190', 'Move to the previous column', () => step('ArrowLeft'));
+        add('\u2192', 'Move to the next column', () => step('ArrowRight'));
+      }
+
+      add('Done', '', () => putDown(element)).classList.add('main');
+      add('Cancel', '', () => cancel(element));
+      holder.after(mover);
+    };
+
+    // The handle of an item picks it up. Then the arrow keys or the buttons move it,
+    // Space or Done puts it down and Escape or Cancel puts it back.
+    holder.addEventListener('click', (event) => {
+      const element = event.target.closest('.grip')?.closest('[data-item]');
+
+      if (!element) {
         return;
       }
 
-      event.preventDefault();
-      handleOf(element)?.focus();
-
-      if (moved) {
-        const now = element.parentElement;
-        const position = itemsIn(now).indexOf(element) + 1;
-
+      if (!moving) {
+        start(element);
+        showMover(element);
         site.say(
-          `${now.dataset.name ? `${now.dataset.name}, ` : ''}${position} of ${itemsIn(now).length}.`,
+          `${titleOf(element)} picked up. Use the arrow keys to move it, Space to put it down and Escape to cancel.`,
         );
+      } else if (moving.element === element) {
+        putDown(element);
+      }
+    });
+
+    holder.addEventListener('keydown', (event) => {
+      if (
+        !event.target.matches('.grip') ||
+        !moving?.element.contains(event.target)
+      ) {
+        return;
+      }
+
+      const { element } = moving;
+
+      if (event.key.startsWith('Arrow')) {
+        event.preventDefault();
+        step(event.key);
+
+        // Moving the item in the page takes the focus away.
+        handleOf(element).focus();
+      } else if (event.key === 'Escape') {
+        event.preventDefault();
+        cancel(element);
       }
     });
 
@@ -370,6 +436,7 @@
         moving &&
         event.target === handleOf(moving.element) &&
         !holder.contains(event.relatedTarget) &&
+        !mover?.contains(event.relatedTarget) &&
         event.relatedTarget !== null
       ) {
         putBack();

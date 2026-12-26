@@ -1,4 +1,5 @@
-// Links to lines of a file. Clicking a line number selects the line, and
+// Links to lines of a file. The arrow keys choose a line too, and with Shift several.
+// Clicking a line number selects the line, and
 // clicking another one while holding Shift selects everything in between. On a
 // page with several files, the ids of the lines start with `data-prefix`.
 (() => {
@@ -53,6 +54,7 @@
     const found = rangeIn(location.hash);
 
     choose(found?.view, found?.range);
+    here = undefined;
     first = found && { view: found.view, number: found.range[0] };
 
     // Browsers only scroll to a single line by themselves.
@@ -60,6 +62,31 @@
       chosen[0]?.scrollIntoView({ block: 'center' });
     }
   };
+
+  // Selects a line, or everything between it and the first selected one.
+  const select = (view, number, isRange) => {
+    const ends =
+      isRange && first?.view === view
+        ? [first.number, number].sort((a, b) => a - b)
+        : [number];
+
+    if (ends.length === 1) {
+      first = { view, number };
+    }
+
+    history.replaceState(
+      null,
+      '',
+      `#${prefixOf(view)}${ends.map((each) => `L${each}`).join('-')}`,
+    );
+    choose(view, [ends[0], ends[ends.length - 1]]);
+    dispatchEvent(new CustomEvent('lines'));
+
+    return ends;
+  };
+
+  // The line where the arrow keys are.
+  let here;
 
   for (const view of views) {
     view.addEventListener('click', (event) => {
@@ -69,24 +96,47 @@
         return;
       }
 
-      const number = Number(cell.dataset.n);
-      const ends =
-        event.shiftKey && first?.view === view
-          ? [first.number, number].sort((a, b) => a - b)
-          : [number];
+      here = Number(cell.dataset.n);
+      select(view, here, event.shiftKey);
+      getSelection().removeAllRanges();
+    });
 
-      if (ends.length === 1) {
-        first = { view, number };
+    view.tabIndex = 0;
+    view.setAttribute(
+      'aria-label',
+      'Lines of the file. Use the arrow keys to choose a line.',
+    );
+
+    if (view.localName !== 'table') {
+      view.setAttribute('role', 'group');
+    }
+
+    view.addEventListener('keydown', (event) => {
+      const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
+
+      if (!step || event.target !== view || event.altKey || event.metaKey) {
+        return;
       }
 
-      history.replaceState(
-        null,
-        '',
-        `#${prefixOf(view)}${ends.map((each) => `L${each}`).join('-')}`,
+      event.preventDefault();
+
+      const number = first?.view === view ? (here ?? first.number) + step : 1;
+      const row = document.getElementById(`${prefixOf(view)}L${number}`);
+
+      if (!row) {
+        return;
+      }
+
+      here = number;
+
+      const ends = select(view, number, event.shiftKey);
+
+      row.scrollIntoView({ block: 'nearest' });
+      site.say(
+        ends.length > 1 && ends[0] !== ends[1]
+          ? `Lines ${ends[0]} to ${ends[1]} selected`
+          : `Line ${number}: ${row.textContent.replace(/^\s*\d+/, '').trim() || 'empty'}`,
       );
-      choose(view, [ends[0], ends[ends.length - 1]]);
-      getSelection().removeAllRanges();
-      dispatchEvent(new CustomEvent('lines'));
     });
 
     // Holding Shift would also select text.

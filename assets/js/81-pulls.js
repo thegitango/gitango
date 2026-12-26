@@ -217,7 +217,7 @@
     const file = box.closest('[data-path]');
     const shown = document.querySelector('[data-viewed-count]');
 
-    file.open = !box.checked;
+    site.foldFile(file, !box.checked);
 
     try {
       await site.sendFields(box.dataset.viewedFile, {
@@ -238,6 +238,36 @@
 
   for (const label of document.querySelectorAll('.viewed-box')) {
     label.hidden = false;
+  }
+
+  // The keys n and p go through the conversations, and v marks a file as viewed.
+  if (document.querySelector('.viewed-box')) {
+    site.shortcut('v', 'Mark the file as viewed', () => {
+      site.fileHere()?.querySelector('[data-viewed-file]')?.click();
+    });
+  }
+
+  const goToThread = (step) => {
+    const threads = [...document.querySelectorAll('.thread')].filter((each) =>
+      each.checkVisibility(),
+    );
+    const focused = document.activeElement.closest('.thread');
+    const top = (each) => each.getBoundingClientRect().top;
+    const next = focused
+      ? threads[threads.indexOf(focused) + step]
+      : step > 0
+        ? threads.find((each) => top(each) > 0)
+        : threads.findLast((each) => top(each) < 0);
+
+    if (next) {
+      next.querySelector('summary').focus({ preventScroll: true });
+      next.scrollIntoView({ block: 'center' });
+    }
+  };
+
+  if (document.querySelector('.thread')) {
+    site.shortcut('n', 'Next conversation', () => goToThread(1));
+    site.shortcut('p', 'Previous conversation', () => goToThread(-1));
   }
 
   // The part about merging. It doesn't change while someone uses it.
