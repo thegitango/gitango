@@ -15,7 +15,7 @@ container.
 | **Settings > Runners** of an organization | Owners | Its repositories, see [groups](#groups) |
 | **Administration > Runners** | Administrators | All repositories on the server |
 
-1. Install [Gitango](../admin/install.md#1-install-zuri-and-gitango) and Docker on the machine.
+1. Install [Gitango](../admin/install.md#1-install-gitango) and Docker on the machine.
 2. Select **New runner** to get a token. It expires after one hour.
 3. Register the machine:
 
@@ -138,8 +138,8 @@ If you can't change a workflow that mounts `$PWD`, run it on a runner with `--ho
 
 ### Download Zuri from a mirror
 
-If the version of Zuri in a container differs from the one on the machine, the runner
-downloads it from github.com. Set `ZURI_RELEASES_URL` to get it from another server:
+The runner downloads Zuri from github.com when a job needs it for the first time. Set
+`ZURI_RELEASES_URL` to get it from another server:
 
 ```sh
 ZURI_RELEASES_URL=https://mirror.example.com/zuri/releases gitango runner run

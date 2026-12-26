@@ -5,7 +5,6 @@ first, or [set up a server](#set-up-a-server) for your team.
 
 ## Requirements
 
-* [Zuri](https://zurilang.org) 0.1.2 or newer
 * Git 2.40 or newer
 * 2 GB of memory for a small team
 * Enough disk space for your repositories
@@ -18,21 +17,38 @@ Gitango uses SQLite by default, so you don't need a database server. See
 > [backports](https://backports.debian.org). On Ubuntu 22.04, use the
 > [PPA of the Git maintainers](https://launchpad.net/~git-core/+archive/ubuntu/ppa).
 
+## Download
+
+Gitango is a single file. Download the one for your system:
+
+| System | File |
+| --- | --- |
+| Linux, x86-64 | [gitango-0.1.0-x86_64-unknown-linux-gnu](https://gitango.example/download/gitango-0.1.0-x86_64-unknown-linux-gnu) |
+| Linux, ARM64 | [gitango-0.1.0-aarch64-unknown-linux-gnu](https://gitango.example/download/gitango-0.1.0-aarch64-unknown-linux-gnu) |
+| Alpine Linux, x86-64 | [gitango-0.1.0-x86_64-unknown-linux-musl](https://gitango.example/download/gitango-0.1.0-x86_64-unknown-linux-musl) |
+| Alpine Linux, ARM64 | [gitango-0.1.0-aarch64-unknown-linux-musl](https://gitango.example/download/gitango-0.1.0-aarch64-unknown-linux-musl) |
+| macOS, Apple silicon | [gitango-0.1.0-aarch64-apple-darwin](https://gitango.example/download/gitango-0.1.0-aarch64-apple-darwin) |
+| macOS, Intel | [gitango-0.1.0-x86_64-apple-darwin](https://gitango.example/download/gitango-0.1.0-x86_64-apple-darwin) |
+
+To check a download, compare its SHA-256 checksum with the one in the file of the same
+name that ends in `.sha256`.
+
+The commands in this guide use the file for Linux. On Alpine Linux and macOS, use the name
+from the table instead. You can also [build Gitango from source](#build-from-source).
+
 ## Try it on your computer
 
-1. Install Zuri, and then open a new terminal:
+1. Download Gitango:
 
    ```sh
-   curl -fsSL https://zurilang.org/install.sh | sh
+   curl -fLo gitango "https://gitango.example/download/gitango-0.1.0-$(uname -m)-unknown-linux-gnu"
+   chmod +x gitango
    ```
 
-2. Download Gitango and start it:
+2. Start it:
 
    ```sh
-   git clone --branch v0.1.0 https://github.com/thegitango/gitango.git
-   cd gitango
-   zuri restore
-   bin/gitango serve
+   ./gitango serve
    ```
 
 3. Open <http://localhost:3000> and create your account. The first account is an
@@ -73,26 +89,17 @@ server, such as `git.example.com`, and these ports open in your firewall:
 | 80 | Let's Encrypt, and redirects to HTTPS |
 | 2222 | Git over SSH |
 
-### 1. Install Zuri and Gitango
+### 1. Install Gitango
 
-Install Zuri for all users of the machine:
-
-```sh
-curl -fsSL https://zurilang.org/install.sh | sudo ZURI_HOME=/opt/zuri sh -s -- --no-modify-path
-sudo ln -s /opt/zuri/bin/zuri /usr/local/bin/zuri
-```
-
-Then install Gitango and the command `gitango`:
+Download Gitango, compare it with its checksum, and install it:
 
 ```sh
-sudo git clone --branch v0.1.0 https://github.com/thegitango/gitango.git /opt/gitango
-cd /opt/gitango
-sudo zuri restore
-sudo ln -s /opt/gitango/bin/gitango /usr/local/bin/gitango
+file="gitango-0.1.0-$(uname -m)-unknown-linux-gnu"
+curl -fLO "https://gitango.example/download/$file"
+curl -fLO "https://gitango.example/download/$file.sha256"
+sha256sum -c "$file.sha256"
+sudo install "$file" /usr/local/bin/gitango
 ```
-
-On Red Hat Enterprise Linux and similar systems, `sudo` doesn't look for commands in
-`/usr/local/bin`. Write the full path there, such as `sudo /usr/local/bin/zuri restore`.
 
 ### 2. Create a user and a configuration
 
@@ -145,10 +152,10 @@ running, and expires in 24 hours.
 
 ### 4. Start the service
 
-Gitango comes with a service for systemd:
+Download the service for systemd and start it:
 
 ```sh
-sudo cp /opt/gitango/deploy/gitango.service /etc/systemd/system/
+sudo curl -fLo /etc/systemd/system/gitango.service https://gitango.example/download/gitango.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now gitango
 ```
@@ -175,17 +182,31 @@ The service sets `ZURI_JIT_THREADS=2`, which
 
 ## Upgrade
 
-Make a [backup](backup.md) first. Then replace `v0.2.0` with the new version:
+Make a [backup](backup.md) first. Then download the new version, such as 0.2.0, and
+replace the program:
 
 ```sh
+file="gitango-0.2.0-$(uname -m)-unknown-linux-gnu"
+curl -fLO "https://gitango.example/download/$file"
+curl -fLO "https://gitango.example/download/$file.sha256"
+sha256sum -c "$file.sha256"
 sudo systemctl stop gitango
-cd /opt/gitango
-sudo git fetch --tags
-sudo git checkout v0.2.0
-sudo zuri restore
+sudo install "$file" /usr/local/bin/gitango
 sudo systemctl start gitango
 ```
 
-Gitango updates the database when it starts. If the new version needs a newer version of
-Zuri, it shows an error. Upgrade Zuri with
-`sudo ZURI_HOME=/opt/zuri zuri upgrade`.
+Gitango updates the database when it starts.
+
+## Build from source
+
+You need [Zuri](https://zurilang.org) 0.1.2 or newer:
+
+```sh
+git clone --branch v0.1.0 https://github.com/thegitango/gitango.git
+cd gitango
+zuri restore
+zuri bundle --format exe
+```
+
+The program is in the folder `dist`. Use it in the steps above instead of the download.
+The service for systemd is `deploy/gitango.service`.

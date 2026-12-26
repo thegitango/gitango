@@ -46,6 +46,10 @@ the same user.
 The `assets` folder inside it contains generated styles and scripts. You don't
 need to back it up.
 
+Gitango unpacks itself into `~/.cache/zuri` the first time it starts, or into
+`~/Library/Caches/zuri` on macOS. The user that runs it needs a home folder it can
+write to. If you followed the installation guide, that's the data folder.
+
 ## Backups
 
 `gitango admin backup` writes the database, repositories, stored files and keys

@@ -19,14 +19,16 @@ Self hosted Git repositories, code review and CI.
 
 ## Getting started
 
-You need [Zuri](https://zurilang.org) 0.1.2 and Git 2.40, or newer versions.
+Gitango is a single file. You only need Git 2.40 or newer:
 
 ```sh
-git clone https://github.com/thegitango/gitango.git
-cd gitango
-zuri restore
-bin/gitango serve
+curl -fLo gitango "https://gitango.example/download/gitango-0.1.0-$(uname -m)-unknown-linux-gnu"
+chmod +x gitango
+./gitango serve
 ```
+
+This is the download for Linux. [Installation](docs/admin/install.md#download) lists the
+other systems and how to build Gitango from source.
 
 Open <http://localhost:3000> and create your administrator account. See
 [Installation](docs/admin/install.md) to push your first repository and to set
@@ -114,8 +116,15 @@ For users:
 
 ## Development
 
-Run Gitango with `--set dev=true` to reload templates and styles as you edit
-them.
+You need [Zuri](https://zurilang.org) 0.1.2 or newer. Start Gitango from a clone of this
+repository:
+
+```sh
+zuri restore
+zuri run . serve --set dev=true
+```
+
+With `dev=true`, templates and styles reload as you edit them.
 
 Run the tests with:
 
@@ -193,7 +202,7 @@ when you commit.
 | `templates`, `assets` | HTML templates, styles and scripts |
 | `migrations` | Database migrations |
 | `packages` | Standalone packages |
-| `bin`, `deploy` | The `gitango` command and the systemd service |
+| `deploy` | The systemd service |
 | `tests` | Tests |
 | `docs` | Documentation |
 
