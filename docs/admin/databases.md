@@ -17,6 +17,10 @@ these.
 | MySQL | 8.0 |
 | MariaDB | 10.5 |
 
+If you can choose, use MySQL 8.4 instead of 8.0. MySQL 8.0 can crash on some
+queries, and the setting that Gitango uses to avoid it makes long lists of
+repositories slower.
+
 ## Set up a database server
 
 Create an empty database and a user for Gitango:

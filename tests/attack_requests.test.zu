@@ -1,0 +1,259 @@
+# Attacks with requests that a browser or a program sends for someone: forms on
+# other sites, and access tokens with too few permissions.
+
+import json
+import test { * }
+
+import ..app.api
+import ..app.domain.access_tokens
+import ..app.errors { BadRequest }
+import ..app.web.client
+import ._support.access_checks { is_safe, twin_of }
+import ._support.access_parts { ROUTES }
+import ._support.access_things { fill, scope_of }
+import ._support.access_world { World, is_for_programs }
+import ._support.databases { servers, label }
+
+# What takes a form from anywhere. The link in an email that turns off
+# notifications has a token of its own, and apps sign in with their client
+# secret.
+var OPEN = [
+  'POST /unsubscribe/:token',
+  'POST /login/oauth/access_token',
+  'POST /login/oauth/revoke',
+  'POST /login/oauth/introspect',
+  'POST /login/oauth/userinfo',
+  'POST /login/device/code',
+]
+
+# A route with something in the place of each parameter. None of these requests
+# gets far enough to look it up.
+def _filled(pattern) {
+  return pattern.replace('/[:*][a-z_]+/', '1')
+}
+
+# A request with JSON, as a runner sends it.
+class Sent {
+  var _body
+
+  @new(body) {
+    self._body = body
+  }
+
+  text() {
+    return json.encode(self._body)
+  }
+
+  json_body() {
+    return self._body
+  }
+}
+
+# Fails with every request that got through on a line of its own.
+def _check(found: list) {
+  if !found.is_empty() {
+    fail('${found.length()} got through:\n${"\n".join(found)}')
+  }
+}
+
+for server in servers() {
+  describe('Attacks with requests on ${label(server)}', @{
+    var world = nil
+
+    before_all(@{
+      world = World(server)
+    })
+
+    after_all(@{
+      if world != nil {
+        world.close()
+      }
+    })
+
+    it('are refused for every form without the token of the session', @{
+      var ada = world.everyone.ada
+      var url = world.bench.server.url
+      var own = { origin: url }
+      var token = ada.form_token()
+      var forged = {
+        'no token': [{}, own],
+        'a made up token': [
+          { _csrf: 'made up' },
+          own,
+        ],
+        "someone else's token": [
+          { _csrf: world.everyone.dee.form_token() },
+          own,
+        ],
+        'another origin': [
+          { _csrf: token },
+          { origin: 'https://evil.example' },
+        ],
+        'a hidden origin': [
+          { _csrf: token },
+          { origin: 'null' },
+        ],
+      }
+      var accepted = []
+
+      for route in ROUTES {
+        var method = route.split(' ')[0]
+        var path = _filled(route.split(' ')[1])
+
+        if is_safe(method) or is_for_programs(path) or OPEN.contains(route) {
+          continue
+        }
+
+        world.forget_limits()
+
+        for about, sent in forged {
+          var answer = ada.forge(method, path, sent[0], sent[1])
+
+          if answer.status != 403 {
+            accepted.append('${route} with ${about}: ${answer.status}')
+          }
+        }
+      }
+
+      _check(accepted)
+    })
+
+    it('can not use the cookies of a session for the API', @{
+      var accepted = []
+
+      world.forget_limits()
+
+      for each in api.addresses() {
+        if each.endpoint.is_open {
+          continue
+        }
+
+        var path = '/api/v1' + _filled(each.path)
+        var answer = world.everyone.zoe.ask(each.method, path)
+
+        if answer.status != 401 {
+          accepted.append('${each.method} ${each.path}: ${answer.status}')
+        }
+      }
+
+      _check(accepted)
+    })
+
+    # Databases can't store them.
+    it('are refused with null characters', @{
+      var ada = world.everyone.ada
+      var place = world.shared['public']
+      var path = '/${place.org.name}/${place.repository.name}'
+      var text = 'a\x00b'
+
+      for answer in [
+        ada.send('GET', '${path}/issues?q=a%00b'),
+        ada.send('GET', '${path}/tree/a%00b'),
+        ada.send('POST', '${path}/issues/new', { title: text }),
+        ada.send('POST', '/api/v1/repos${path}/issues', { title: text }),
+        ada.send('POST', '/api/v1/repos${path}/issues', {
+          title: 'Fine',
+          labels: [text],
+        }),
+      ] {
+        expect(answer.status).to_be(400)
+      }
+
+      # What a job prints can have anything in it.
+      var sent = Sent({
+        lines: [
+          { content: text },
+        ],
+      })
+
+      expect(client.json_of(sent, true))
+          .to_equal({
+            lines: [
+              { content: 'ab' },
+            ],
+          })
+      expect(@{
+        client.json_of(sent)
+      }).to_raise(BadRequest)
+    })
+
+    it('need a token with the permission of each endpoint', @{
+      var zoe = world.everyone.zoe
+      var every = access_tokens.scopes_for(zoe.context.actor).keys()
+      var tokens = {}
+      var accepted = []
+
+      for each in api.addresses() {
+        var scope = each.endpoint.scope
+
+        if scope == nil {
+          # These read what everyone may see, or the client secret of an app
+          # protects them.
+          if !is_safe(each.method) and
+              !each.path.starts_with('/applications/') and
+              each.path != '/markdown' {
+            accepted.append('${each.method} ${each.path} needs no permission')
+          }
+
+          continue
+        }
+
+        # Every permission of another kind.
+        var kind = scope.split(':')[0]
+
+        if !tokens.contains(kind) {
+          tokens[kind] = access_tokens.make(zoe.context, zoe.context.actor, {
+            name: 'all but ${kind}',
+            scopes: every.filter(@(name) => !name.starts_with(kind + ':')),
+            days: 7,
+          }).token
+        }
+
+        var answer = zoe.ask(
+          each.method,
+          '/api/v1' + _filled(each.path),
+          tokens[kind],
+        )
+
+        if answer.status != 403 or !answer.as_text().contains(scope) {
+          accepted.append('${each.method} ${each.path}: ${answer.status}')
+        }
+      }
+
+      _check(accepted)
+    })
+
+    it('find nothing private with a token that can not read repositories', @{
+      var ada = world.everyone.ada
+      var place = world.shared['private']
+      var name = '${place.org.name}/${place.repository.name}'
+      var token = access_tokens.make(ada.context, ada.context.actor, {
+        name: 'profile',
+        scopes: ['account:read'],
+        days: 7,
+      }).token
+      var found = []
+
+      for route in ROUTES {
+        var method = route.split(' ')[0]
+        var pattern = route.split(' ')[1]
+
+        if method != 'GET' or
+            !pattern.starts_with('/api/v1/') or
+            twin_of(route) != route {
+          continue
+        }
+
+        var answer = ada.ask(method, fill(pattern, place, method), token)
+        var is_inside = scope_of(pattern) == 'repository'
+
+        if answer.status < 300 and
+            (is_inside or answer.as_text().contains(name)) {
+          found.append(route)
+        }
+      }
+
+      _check(found)
+    })
+  })
+}
