@@ -61,7 +61,7 @@ connections under full load. PostgreSQL allows 100 by default.
 
 ## Memory for MySQL
 
-A new MySQL server uses only 128 MB of memory to keep data close at hand. Once your
+By default, MySQL only uses 128 MB of memory to cache data. Once your
 repositories have more than a few thousand files, give it more. This makes the search and
 everything else faster. For example, in `my.cnf` on a server with 8 GB of memory:
 

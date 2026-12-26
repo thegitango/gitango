@@ -1,8 +1,8 @@
 # Several nodes
 
-One `gitango serve` handles a lot of people. Run Gitango on several machines when
-the website has to stay up while you restart one of them, or when one machine
-isn't enough.
+One `gitango serve` is enough for most teams. Run Gitango on several machines if
+the website has to stay available while you restart one of them, or if one machine
+can't handle the load.
 
 Each running Gitango process is a node. `gitango serve` runs the website, SSH
 and background jobs together, and `gitango web`, `gitango ssh` and
@@ -39,12 +39,12 @@ every time.
 
 ## Load balancers
 
-A load balancer that ends HTTPS itself and forwards requests adds the address of
-each visitor to `X-Forwarded-For`. Set it up as described in
+A load balancer that terminates HTTPS adds the address of each visitor to
+`X-Forwarded-For`. Set it up as described in
 [HTTPS](https.md#behind-a-load-balancer), with `web.trusted_proxies`.
 
 A load balancer that forwards TCP connections, which you need for SSH and for
-HTTPS that ends at Gitango, can send the address of each visitor with the
+HTTPS that Gitango terminates, can send the address of each visitor with the
 PROXY protocol. Turn it on in your load balancer and list its addresses:
 
 ```toml
@@ -134,10 +134,9 @@ Network Load Balancer.
 
 ## Certificates
 
-With [automatic certificates](https.md#automatic-certificates), every web node
-can answer the checks of Let's Encrypt, because they're in the data folder. One
-worker requests and renews the certificate, and every node starts using the new
-one within a few seconds.
+With [automatic certificates](https.md#automatic-certificates), one worker
+requests and renews the certificate and stores it in the data folder. Every node
+starts using the new one within a few seconds.
 
 If you use your own certificate, put the files where every node can read them,
 such as the data folder.
@@ -151,7 +150,7 @@ Upgrade all nodes together:
 3. Start one node. It runs the migrations of the database.
 4. Start the others.
 
-A node with an older version than the database doesn't start, and says:
+A node with an older version than the database doesn't start, and shows this error:
 
 ```text
 A newer version of Gitango upgraded this database to 0129_nodes. Upgrade Gitango here to the same version.
@@ -160,16 +159,16 @@ A newer version of Gitango upgraded this database to 0129_nodes. Upgrade Gitango
 ## See the nodes
 
 **Administration > Nodes** lists every node with its machine, what it runs, its
-version, the addresses it listens on and when it started. A node notes every 30
-seconds that it runs. When it hasn't for 90 seconds, it's marked
-**Not responding**. A node that stops normally leaves the list, and one that
-crashed stays in it for a day.
+version, the addresses it listens on and when it started. Each node updates its
+status every 30 seconds, and is marked **Not responding** after 90 seconds
+without an update. Nodes that you stop are removed from the list immediately, and
+nodes that crashed after a day.
 
-The overview of the administration says how many nodes run, and warns when one
-doesn't respond or the nodes run different versions. Tokens with
+The overview of the administration shows how many nodes are running, and a warning
+if one doesn't respond or if they run different versions. Tokens with
 `server:admin` can list the nodes in the API with `GET /admin/nodes`, and
-[`/metrics`](health.md#metrics) has `gitango_nodes`. To be told when a node
-stops responding:
+[`/metrics`](health.md#metrics) has `gitango_nodes`. To get an alert when a
+node stops responding:
 
 ```text
 gitango_nodes{state="not_responding"} > 0

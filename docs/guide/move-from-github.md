@@ -1,6 +1,6 @@
 # Move from GitHub
 
-**Your repository works on Gitango as it is.** [Import it](#import-your-repository)
+**Your repository works on Gitango without changes.** [Import it](#import-your-repository)
 with its issues and pull requests, or push it, and its workflows, code owners,
 templates and language settings apply right away. You don't have to change any
 files first.
@@ -21,7 +21,7 @@ Files and repositories:
 | `.github/PULL_REQUEST_TEMPLATE.md` | `.tango/PULL_REQUEST_TEMPLATE.md` |
 | `.github/PULL_REQUEST_TEMPLATE` | `.tango/PULL_REQUEST_TEMPLATE` |
 | `.github/SECURITY.md` | `.tango/SECURITY.md` |
-| `paths-ignore` in `.github/secret_scanning.yml` | `-tango-secrets` in [`.gitattributes`](secrets.md#leave-out-files) |
+| `paths-ignore` in `.github/secret_scanning.yml` | `-tango-secrets` in [`.gitattributes`](secrets.md#exclude-files) |
 | A repository named `.github` | A repository named `.tango` |
 
 Attributes in `.gitattributes`:
@@ -43,7 +43,7 @@ To learn what they do, see [workflows](actions.md),
 ## Workflows
 
 Workflows need a machine that runs their jobs. Ask your administrator if there's a
-[runner](runners.md) for everyone, or add your own one.
+shared [runner](runners.md), or add your own.
 
 Then add your [secrets and variables](actions-secrets.md) again. GitHub doesn't show
 secrets to anyone, so they can't be copied.
@@ -60,15 +60,15 @@ downloaded from github.com, unless your administrator has turned this off.
 Some things are different:
 
 * Runners support Linux and macOS, so `runs-on: windows-latest` doesn't find one.
-* Actions that only talk to github.com, such as the ones that publish to GitHub Packages,
-  don't work here.
+* Actions that only work with github.com, such as the ones that publish to GitHub Packages,
+  aren't supported.
 * The command `gh` isn't installed in the images of the runner. Use the
   [API](api.md), or install it in a step.
 
 ## Security alerts
 
-Gitango looks for [secrets](secrets.md) and [vulnerable packages](dependencies.md) in all
-repositories. You don't have to turn this on, and it's the same for private ones. Programs that
+Gitango scans all repositories, including private ones, for [secrets](secrets.md) and
+[vulnerable packages](dependencies.md). You don't have to turn this on. Programs that
 use the API of secret scanning, Dependabot alerts or the dependency graph work here too, and so
 do webhooks for `secret_scanning_alert` and `dependabot_alert`.
 
@@ -80,7 +80,7 @@ Some things are different:
   [Dependencies](dependencies.md#check-pull-requests).
 
 Results of [code scanners](code-scanning.md) are sent with the same API as on GitHub. The action
-`github/codeql-action/upload-sarif` is a part of the runner here and sends them to Gitango, so
+`github/codeql-action/upload-sarif` is built into the runner and sends them to Gitango, so
 workflows that run a scanner and upload its file work without changes. The check of a tool is
 called `Code scanning / Semgrep` instead of `Semgrep`, so rulesets that require it need the new
 name.
@@ -97,16 +97,16 @@ the same API and the webhook `repository_advisory`. Some things are different:
   server.
 * Advisories get codes such as `TANGO-2fq7-9xmc-hv3w` instead of `GHSA-` ones. The API still
   calls the field `ghsa_id`.
-* Gitango can't request a CVE number for you. Ask a CVE Numbering Authority and add the number to
-  the advisory.
+* Gitango can't request a CVE ID for you. Ask a CVE Numbering Authority and add the ID to the
+  advisory.
 * There are no temporary private forks. Everyone who can read a repository sees its branches, so
   work on the fix in a private copy of the repository, or push it only when you publish.
-* Published advisories warn the repositories on this server, and only if their own repository
-  isn't private. They don't go to GitHub's advisory database.
+* Published advisories raise alerts for the repositories on this server, unless their own
+  repository is private. They aren't sent to GitHub's advisory database.
 
 The [security overview](security-overview.md) of an organization and its lists of alerts are open
-to all members, for the repositories that they can write to. There is no separate role of
-security manager. The API for the alerts of an organization is the same as on GitHub, and
+to all members, for the repositories that they can write to. There is no separate
+security manager role. The API for the alerts of an organization is the same as on GitHub, and
 `security_and_analysis` of a repository has `secret_scanning` and `secret_scanning_push_protection`.
 Other tools in it, such as `advanced_security`, are ignored.
 
@@ -133,7 +133,7 @@ also its issues, pull requests, reviews, releases and wiki:
 2. Enter its address, such as `https://github.com/ada/engine.git`, and choose
    **GitHub**.
 3. Enter a GitHub token as the password, so that GitHub allows enough requests.
-   [Import a repository](import.md#tokens) says which one.
+   [Import a repository](import.md#tokens) shows which one.
 4. Click **Begin import**.
 
 Issues and pull requests keep their numbers. Comments from people who have an
@@ -188,7 +188,7 @@ git push --force https://git.example.com/snippets/2d6c1f0e9b8a4c3d8e7f6a5b4c3d2e
 ```
 
 Tools that use the API for gists keep working: `/api/v3/gists` and the other
-addresses of gists lead to the [API for snippets](api.md). Tokens with the permission
+addresses of gists point to the [API for snippets](api.md). Tokens with the permission
 `gist` get `snippet:write`.
 
 ## Switch to Gitango's names
@@ -226,7 +226,7 @@ General** and rename it to `.tango`.
 
 `.tango` always comes first. Gitango only looks in `.github` for what `.tango`
 doesn't have, and doesn't combine the templates of both folders. If a file has the
-same attribute with both names, the one with `tango-` counts.
+same attribute with both names, the one with `tango-` applies.
 
 So you can keep `.github` while you still push to GitHub, and add `.tango` next to
 it for everything that should be different on Gitango.

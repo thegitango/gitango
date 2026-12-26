@@ -24,7 +24,7 @@ from all of your users.
 
 ## Busy servers
 
-Background workers send the events. One of them is always kept free for other work,
-such as email, if you have at least two. If events arrive late because some
-webhooks are slow to answer, increase `jobs.workers` in your
+Background workers send the events. If you have at least two, one is reserved for other
+work, such as email. If events arrive late because some webhooks are slow to respond,
+increase `jobs.workers` in your
 [configuration](settings.md#background-jobs).

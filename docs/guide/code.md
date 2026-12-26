@@ -118,15 +118,15 @@ vendor/engine/**     -tango-vendored
 | Attribute | Effect |
 | --- | --- |
 | `tango-language` | Sets the language of the files |
-| `tango-vendored` | Leaves out files from other projects |
-| `tango-generated` | Leaves out generated files |
-| `tango-documentation` | Leaves out documentation |
+| `tango-vendored` | Excludes files from other projects |
+| `tango-generated` | Excludes generated files |
+| `tango-documentation` | Excludes documentation |
 | `tango-detectable` | Includes files that aren't counted by default, such as data |
 
 A `-` in front of the name turns an attribute off.
 
 > [!TIP]
-> Moving from GitHub? The attributes in your repository work as they are. See
+> Moving from GitHub? The attributes in your repository work without changes. See
 > [Move from GitHub](move-from-github.md).
 
 ## Keyboard shortcuts

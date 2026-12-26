@@ -8,15 +8,15 @@ off until you set a domain for these sites.
 Register a separate domain for the sites, such as `example-pages.com` if Gitango is at
 `git.example.com`.
 
-People can publish any JavaScript on their sites. On another domain, it can't read or
-change anything on Gitango. So Gitango doesn't start if `pages.domain` is the domain in
+People can publish any JavaScript on their sites. On a separate domain, it can't read or
+change anything on Gitango. For this reason, Gitango doesn't start if `pages.domain` is the domain in
 `url` or one above it. A subdomain of it, such as `pages.git.example.com`, works, but
 scripts on sites could then set cookies for your Gitango address. Only use one if you
 trust everyone who can publish a site.
 
 ## Turn it on
 
-1. Create a DNS record for `*.example-pages.com` that leads to your server, and one for
+1. Create a DNS record for `*.example-pages.com` that points to your server, and one for
    `example-pages.com`.
 2. Add the domain to your configuration:
 
@@ -71,11 +71,11 @@ If your load balancer terminates HTTPS, it needs the certificates for
 
 ## Custom domains
 
-People can add their own domains to a site. A domain works after they created a TXT record
-that only they can create. So nobody can take over the domain of somebody else.
+People can add their own domains to a site. They have to create a TXT record first, which
+proves that they own the domain.
 
-Gitango asks the DNS servers of its machine. If these only know your internal names, set
-others:
+Gitango uses the DNS servers of its machine. If they can't resolve public domains, set
+different ones:
 
 ```toml
 [pages]
@@ -89,7 +89,7 @@ dns_servers = ["9.9.9.9", "1.1.1.1"]
 | `pages.max_size` | 1 GB | How large a site can be |
 | `pages.keep_deploys` | `10` | How many earlier versions of each site are kept |
 
-You can also change both in **Administration > Pages**, which wins over the configuration
+You can also change both in **Administration > Pages**, which overrides the configuration
 file.
 
 Files that several versions of a site have in common are only stored once. The files are
@@ -105,8 +105,8 @@ To keep every site of a private or internal repository private, turn off **Sites
 and internal repositories can be public** in **Administration > Pages**. Sites that are
 public already become private too.
 
-## Turn sites off for a while
+## Turn off sites temporarily
 
-Turn off **People can publish sites** in **Administration > Pages**. Nobody can publish a
-site or deploy one again, and visitors get a page that says sites are turned off. Nothing
-is deleted, and the sites come back when you turn it on again.
+Turn off **People can publish sites** in **Administration > Pages**. No one can publish or
+restore a site, and visitors see a page that says sites are turned off. Nothing is deleted,
+and the sites are available again when you turn it back on.

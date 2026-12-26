@@ -1,12 +1,11 @@
 # Code scanning
 
-Scanners such as Semgrep, ESLint or Bandit find mistakes and security problems in code. Run one
-in a workflow and send its results to Gitango. Each problem becomes an alert that your team can
-fix or dismiss, Gitango follows it across branches, and pull requests get a check that fails when
-they add new ones.
+Code scanners such as Semgrep, ESLint and Bandit find bugs and vulnerabilities in your code. Run
+one in a workflow and send its results to Gitango. Each problem becomes an alert that your team
+can fix or dismiss, and pull requests get a check that fails when they add new problems.
 
-Gitango doesn't scan code itself. It reads results in the format SARIF 2.1.0, which most scanners
-can write.
+Gitango doesn't scan code itself. It reads results in the SARIF 2.1.0 format, which most scanners
+support.
 
 ## Send results from a workflow
 
@@ -39,10 +38,10 @@ jobs:
 ```
 
 Run it for pushes to the default branch, so that the alerts stay current, and for pull requests,
-so that they get a [check](#check-pull-requests). The weekly run finds problems that new rules of
-the scanner know about.
+so that they get a [check](#check-pull-requests). The weekly run finds problems with rules
+that were added to the scanner since the last push.
 
-The action is a part of the runner and doesn't have to be downloaded. It has these inputs:
+The action is built into the runner. It has these inputs:
 
 | Input | Default | What it does |
 | --- | --- | --- |
@@ -51,7 +50,7 @@ The action is a part of the runner and doesn't have to be downloaded. It has the
 | `ref` | The branch or pull request of the run | Such as `refs/heads/main` or `refs/pull/7/merge` |
 | `sha` | The commit in the workspace | The commit that was scanned |
 | `token` | `${{ tango.token }}` | The token that sends the results |
-| `wait` | `true` | Waits up to 2 minutes until Gitango has read the results, and fails if it can't read them |
+| `wait` | `true` | Waits up to 2 minutes until Gitango has read the results, and fails if they aren't valid |
 
 The output `sarif-id` is the ID of the upload in the [API](#use-the-api).
 
@@ -78,16 +77,15 @@ Go to **Security > Code alerts** in the repository. You need write access. The l
 problems in the default branch, with the most severe ones first. Choose another branch or a pull
 request to see its results, or filter by severity, tool and text.
 
-An alert shows the code with the problem, what the scanner says about it, the help text of its
-rule and the branches where it was found. If the commit or the file isn't there anymore, the page
-says so.
+An alert shows the code with the problem, the message of the scanner, the help text of its
+rule and the branches where it was found.
 
-When the latest scan of the default branch doesn't find a problem anymore, its alert closes by
-itself as fixed. A problem that moves to another line stays the same alert. Gitango recognizes it
+When the latest scan of the default branch no longer finds a problem, its alert is automatically
+closed as fixed. A problem that moves to another line stays the same alert. Gitango recognizes it
 by the fingerprint that the scanner sends, or by the code of the line.
 
-If you don't have to fix a problem, dismiss the alert and say why. This counts for all branches,
-and you can reopen it at any time.
+If a problem doesn't need a fix, dismiss the alert and select a reason. This applies to all
+branches, and you can reopen the alert at any time.
 
 Administrators of the repository get a [notification](notifications.md) and an email about new
 alerts in the default branch.
@@ -129,7 +127,7 @@ The check doesn't stop anyone from merging. To make sure that it's successful fi
 
 Select **Scans** on the page of the alerts to see the latest scan of each tool and category, for
 the default branch or another one. Files that Gitango couldn't read are listed at the top with
-the reason.
+the error.
 
 To delete the results of a tool, select **Remove**. Alerts that no other scan has found are then
 marked as fixed. This is useful after you stop using a scanner.
@@ -140,13 +138,13 @@ branch or a closed pull request are deleted after 30 days.
 ## Limits
 
 A file can have up to 32 MB without compression. Your administrator can
-[change this](../admin/settings.md#security). A scan keeps its 5,000 most severe results and
-leaves out the rest, and says so on the page **Scans**.
+[change this](../admin/settings.md#security). Gitango keeps the 5,000 most severe results of a
+scan, and the page **Scans** shows if any were skipped.
 
 ## Use the API
 
 List, dismiss and reopen alerts, send results and delete scans with the [API](api.md). The
 endpoints are the same as GitHub's, so tools that send results to GitHub work here too. The
 alerts of all repositories of an organization are in [one list](security-overview.md#use-the-api).
-[Webhooks](webhooks.md#events) can tell another program about alerts with the event
+[Webhooks](webhooks.md#events) can notify other services about alerts with the event
 `code_scanning_alert`.

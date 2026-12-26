@@ -55,8 +55,8 @@ git push -u origin main
 ```
 
 > [!TIP]
-> Moving from GitHub? Your code owners, templates and language settings work as
-> they are. See [Move from GitHub](move-from-github.md).
+> Moving from GitHub? Your code owners, templates and language settings work
+> without changes. See [Move from GitHub](move-from-github.md).
 
 To move a repository from another server with all its branches and tags:
 

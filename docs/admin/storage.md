@@ -1,7 +1,7 @@
 # File storage
 
-Repositories are always kept on disk. Everything else that people upload or
-that workflows make is kept in `storage/` in the data folder:
+Repositories are always stored on disk. Uploaded files and files from workflows
+are stored in `storage/` in the data folder:
 
 * Git LFS objects
 * Packages and container images
@@ -99,7 +99,7 @@ ca_cert = "/etc/gitango/company-ca.pem"
 ### Share a bucket
 
 To keep the files of several Gitango servers in one bucket, give each one a
-`prefix`. Gitango puts its files under it, as in `staging/lfs/…`, and never
+`prefix`. Gitango stores its files under it, as in `staging/lfs/…`, and never
 reads or deletes anything outside it.
 
 ```toml
@@ -158,9 +158,9 @@ Sites of Pages and profile pictures are always served by Gitango, from copies
 in `cache/storage` in the data folder. Gitango downloads a file the first time
 it's needed, and deletes copies after a week.
 
-## Room on the disk
+## Disk space
 
-Even with a bucket, Gitango needs some room in the data folder:
+Even with a bucket, Gitango needs some space in the data folder:
 
 * `tmp` holds uploads while they arrive, and files that Gitango has to read
   from a disk, such as artifacts that are deployed to Pages.
@@ -170,6 +170,6 @@ Even with a bucket, Gitango needs some room in the data folder:
 
 `gitango admin backup` copies the files in the bucket into the backup, and
 `gitango admin restore` puts them in the storage of the new server, on its disk
-or in its bucket. If the bucket has backups of its own, such as versioning or
-replication, leave the files out with `--without-files`. See
+or in its bucket. If the bucket has its own backups, such as versioning or
+replication, exclude the files with `--without-files`. See
 [Backups](backup.md).

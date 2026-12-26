@@ -1,7 +1,7 @@
 # Environments and deployments
 
-An environment is a place that you deploy to, such as `staging` or `production`. It can
-have its own secrets, and you can ask people to approve jobs before they start.
+An environment is a deployment target, such as `staging` or `production`. It can have its
+own secrets, and you can require an approval before jobs start.
 
 ## Deploy from a workflow
 
@@ -23,8 +23,8 @@ jobs:
 
 If the environment doesn't exist, it's created when the job starts.
 
-Select **Actions**, and then **Deployments** to see what is deployed where, and who
-started it.
+Select **Actions**, and then **Deployments** to see the current deployments and who
+started them.
 
 ## Protect an environment
 
@@ -34,18 +34,18 @@ You need admin access. Go to **Settings > Environments** and select the environm
 | --- | --- |
 | **Reviewers** | One of up to 6 people or teams has to approve each job before it starts |
 | **Prevent self review** | People can't approve runs that they started |
-| **Wait timer** | Jobs wait for some minutes before they start |
+| **Wait timer** | Jobs wait this many minutes before they start |
 | **Branches and tags** | Jobs from other branches and tags fail |
 | **Let administrators bypass the protection** | They can start a job without an approval and without waiting |
 
 Reviewers get a notification. To approve or reject a job, they open the run. A job that
-nobody approves fails after 30 days.
+isn't approved fails after 30 days.
 
 ## Secrets of an environment
 
 Secrets and variables on the page of an environment are only for jobs that use it. They
-replace the ones of the repository with the same name. So the same workflow can deploy
-to several places:
+override the ones of the repository with the same name, so the same workflow can deploy
+to several environments:
 
 ```yaml
 jobs:
@@ -63,7 +63,7 @@ jobs:
 ## Sign in without stored keys
 
 Cloud providers such as AWS, Google Cloud and Azure can trust the ID tokens of your
-jobs. An ID token says which repository, branch and environment a job belongs to, and
+jobs. An ID token contains the repository, branch and environment of a job, and
 expires after five minutes.
 
 1. In the settings of the provider, add an OpenID Connect provider with this address:
@@ -101,8 +101,8 @@ expires after five minutes.
        tango.set_variable('ID_TOKEN', tango.id_token('https://vault.example.com'))
    ```
 
-## Deployments of other programs
+## Deployments from other tools
 
-Programs that deploy without workflows can create deployments with the
+Tools that deploy without workflows can create deployments with the
 [API](api.md). Webhooks and workflows get the events `deployment` and
 `deployment_status`.

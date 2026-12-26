@@ -14,11 +14,11 @@ push. These are push mirrors.
 
 A mirror shows **Mirror** next to its name, and the address that it copies.
 
-Every branch and tag is copied as it is on the other server. A branch that is
-deleted there is deleted here too, and when the other server changes its default
-branch, the mirror does the same.
+The branches and tags of a mirror always match the other server. Branches that are
+deleted there are deleted here too, and the default branch follows the one on the
+other server.
 
-Nobody can push to a mirror, edit its files in the browser or merge pull requests
+No one can push to a mirror, edit its files in the browser or merge pull requests
 into it. Issues and the wiki are off when a mirror is created, because they
 usually belong to the other server. You can turn them on in its settings, and
 workflows under **Settings > Actions**.
@@ -32,12 +32,12 @@ Go to **Settings > Mirroring** of the repository. There you can:
 
 * Change the address, the credentials and how often it gets new commits.
 * Click **Sync now** to get new commits right away.
-* See when it was last updated, and why it failed if it did.
-* Click **Stop mirroring** to turn it into an ordinary repository that people can
+* See when it was last updated, and the error if the last update failed.
+* Click **Stop mirroring** to turn it into a regular repository that people can
   push to. Its branches and tags stay as they are.
 
-When you change the address, Gitango forgets the password, so it never goes to
-another server. Enter it again.
+When you change the address, enter the password again. Gitango deletes the old one
+so that it's never sent to another server.
 
 The shortest time between updates is 10 minutes. Your administrator can set a
 longer one.
@@ -58,8 +58,8 @@ The other repository gets the same branches and tags as this one. Branches and
 tags that aren't here are deleted there, and commits pushed there are overwritten.
 Don't push to it from anywhere else.
 
-A repository can have up to 10 push mirrors. Each shows when it was last pushed
-to, and why the last push failed if it did. Click **Push now** to push right away
+A repository can have up to 10 push mirrors. Each one shows the time of
+the last push, and the error if it failed. Click **Push now** to push right away
 instead of after the next push.
 
 ## Credentials

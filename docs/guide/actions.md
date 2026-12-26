@@ -1,7 +1,7 @@
 # Actions
 
-Actions test, build and publish your code when something happens, such as a push or
-a new pull request. You describe the steps in a workflow file in your repository.
+Actions test, build and publish your code automatically, for example after a push or
+for a new pull request. You describe the steps in a workflow file in your repository.
 
 Workflow files from GitHub work without changes. See
 [Move from GitHub](move-from-github.md#workflows).
@@ -51,7 +51,7 @@ All keys are listed in [Workflow syntax](workflow-syntax.md).
 
 ## See the results
 
-The page of a run shows its jobs and what they wrote to the log while they run.
+The page of a run shows its jobs and their logs, which update live.
 Select a job to open its log, and select a line number to get a link to the line.
 
 The results also appear next to commits and in the **Checks** tab of pull requests.
@@ -71,11 +71,11 @@ You get a [notification](notifications.md) if a run that you started fails.
 Select **Turn on debug logging** when you run a workflow again to see more details in
 the log.
 
-### Keep a commit from starting workflows
+### Skip workflows for a commit
 
 Add `[skip ci]` to the commit message. This works for pushes and pull requests.
 
-## Start a workflow by hand
+## Start a workflow manually
 
 Add the event `workflow_dispatch`. It can ask for values:
 
@@ -105,7 +105,7 @@ jobs:
 Select the workflow on the **Actions** page, and then **Run workflow**. The workflow
 file has to be in the default branch. You can then choose another branch or tag.
 
-Other programs can start it with the [API](api.md).
+You can also start it with the [API](api.md).
 
 ## Use Zuri in a step
 
@@ -158,7 +158,7 @@ of people you don't know.
 If a repository doesn't exist on this server, Gitango uses the one with the same name
 on github.com. Administrators can turn this off.
 
-These actions are a part of the runner and don't have to be downloaded:
+These actions are built into the runner:
 
 | Action | What it does |
 | --- | --- |
@@ -198,7 +198,7 @@ jobs:
 ```
 
 You can download artifacts on the page of the run. They're deleted after 90 days,
-unless the [settings](#settings) or `retention-days` say otherwise.
+unless you change this in the [settings](#settings) or with `retention-days`.
 
 ## Keep files for later runs
 
@@ -225,7 +225,7 @@ branch of its pull request. To see and delete caches, select **Actions**, and th
 Each job has its own token for this server. Steps get it as
 `${{ secrets.TANGO_TOKEN }}` or `${{ tango.token }}`. It expires when the job ends.
 
-`permissions` says what the token can do. Permissions that aren't in the list are
+`permissions` defines what the token can do. Permissions that aren't in the list are
 removed:
 
 ```yaml
@@ -248,14 +248,14 @@ permissions:
 | `statuses` | Set the status of commits |
 | `vulnerability-alerts` | Nothing more than `read`, which lists the [alerts about packages](dependencies.md#alerts) |
 
-The [API reference](api.md#find-an-endpoint) says for each endpoint which permission a
-job needs.
+The [API reference](api.md#find-an-endpoint) lists the permission that a job needs for
+each endpoint.
 
 Without `permissions`, a job can only read the code, unless the settings of the
 repository allow more.
 
-What a job does with its token starts no other workflows, so that they can't start each
-other forever. The events `workflow_dispatch` and `repository_dispatch` are the
+Events caused by the token of a job don't start other workflows. This prevents endless
+loops. The events `workflow_dispatch` and `repository_dispatch` are the
 exception.
 
 ## Pull requests from forks
@@ -298,12 +298,11 @@ Administrators of a repository can change these under **Settings > Actions**:
 | How long logs and artifacts are kept | 90 days |
 
 Organizations have the same settings for all of their repositories. A repository can't
-allow what its organization forbids.
+override the restrictions of its organization.
 
 ## If a workflow doesn't start
 
-* Open the **Actions** page. If the file has a mistake, the run says which line is
-  wrong.
+* Open the **Actions** page. If the file has an error, the run shows the line.
 * Check that the file is in `.tango/workflows`, in the branch of the event. Events
   without a branch, such as new issues, use the file in the default branch.
 * Check the filters, such as `branches` and `paths`.

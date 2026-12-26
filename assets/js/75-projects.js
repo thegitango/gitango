@@ -401,7 +401,7 @@
         start(element);
         showMover(element);
         site.say(
-          `${titleOf(element)} picked up. Use the arrow keys to move it, Space to put it down and Escape to cancel.`,
+          `${titleOf(element)} picked up. Use the arrow keys to move it, Space to drop it and Escape to cancel.`,
         );
       } else if (moving.element === element) {
         putDown(element);

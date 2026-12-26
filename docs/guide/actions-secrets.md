@@ -2,8 +2,8 @@
 
 Workflows often need values that don't belong in the repository:
 
-* **Secrets** are for passwords, tokens and keys. They're encrypted, and nobody can
-  read them again after they're saved.
+* **Secrets** are for passwords, tokens and keys. They're encrypted, and no one can
+  view them after they're saved.
 * **Variables** are for settings that everyone with access can see, such as the name
   of a server.
 
@@ -35,7 +35,7 @@ steps:
       SERVER: ${{ vars.SERVER }}
 ```
 
-A name that doesn't exist is an empty text. To skip a step without the secret, check
+A name that doesn't exist is an empty string. To skip a step without the secret, check
 it in a variable, because `secrets` isn't available in `if`:
 
 ```yaml
@@ -49,7 +49,7 @@ jobs:
         run: ./upload.sh
 ```
 
-## The token of a job
+## The job token
 
 `secrets.TANGO_TOKEN` always exists. It's the token of the job for this server. See
 [Permissions](actions.md#permissions) for what it can do.
@@ -63,7 +63,7 @@ jobs:
 * Everyone with write access can change a workflow and use the secrets of the
   repository. Put important ones in an environment that needs an approval.
 * To sign in to a cloud provider, use
-  [ID tokens](deployments.md#sign-in-without-stored-keys). Then there's no key to keep.
+  [ID tokens](deployments.md#sign-in-without-stored-keys). Then you don't have to store a key.
 * If a secret may have leaked, replace it where it's used first, and then here.
 
 ## Limits

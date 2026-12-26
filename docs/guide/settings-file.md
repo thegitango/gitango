@@ -34,7 +34,7 @@ environments:
 3. Remove everything that you want to keep changing on the website.
 4. Commit the file to the default branch.
 
-Only the file in the default branch counts.
+Gitango only uses the file in the default branch.
 
 To use the same settings in another repository, copy the file. You can also select
 **Export settings** to download the current settings of any repository that you
@@ -57,16 +57,16 @@ Write access is enough to change the file, but not to change settings:
 * If the pull request is [merged automatically](pull-requests.md#merge-automatically) or
   by a [merge queue](pull-requests.md#merge-queue), they get a notification too.
 
-If the file already has changes that nobody has applied, the next ones wait too. So
-nobody applies the changes of others by accident.
+If the file already has changes that haven't been applied, new changes have to be applied
+manually too. This way, no one applies the changes of others by accident.
 
 Either all changes are applied or none. A file with errors isn't applied.
 
 ### Changes on the website
 
 You can still change these settings on the website. Pages with settings from the file
-say so. **Settings > Settings file** shows what is different, and **Apply file**
-goes back to the settings in the file.
+show a notice. **Settings > Settings file** shows what is different, and **Apply file**
+restores the settings in the file.
 
 ## What the file changes
 
@@ -79,7 +79,7 @@ Everything is optional. Gitango only changes what is in the file:
 * If you remove a whole list, such as `labels`, nothing is deleted. You can then
   change them on the website again.
 
-An entry always has all values of a label, ruleset or environment. For example, a label
+An entry always sets all values of a label, ruleset or environment. For example, a label
 without `description` has no description.
 
 These settings can't be in the file: the name, visibility and default branch of the
@@ -249,7 +249,7 @@ These rules have settings:
 | `committer_emails` | A pattern |
 
 A pattern has an `operator`, which is `starts_with`, `ends_with`, `contains` or `regex`,
-and the `pattern` itself. Add `negate: true` to refuse what matches.
+and the `pattern` itself. Add `negate: true` to reject what matches.
 
 These rules only work with the target `pushes`:
 

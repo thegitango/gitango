@@ -1,7 +1,7 @@
 # Notifications
 
 Gitango notifies you about issues, pull requests, discussions, releases and
-[snippets](snippets.md#comments) that matter to you, on the website and by email.
+[snippets](snippets.md#comments) that you follow, on the website and by email.
 
 ## What you get
 
@@ -36,7 +36,7 @@ Use the **Watch** menu at the top of a repository:
 | --- | --- |
 | Participating and mentions | Only conversations you take part in or are mentioned in |
 | All activity | All issues, pull requests, discussions and releases |
-| Ignore | None, not even mentions |
+| Ignore | None, not even for mentions |
 | Custom | The events you select, and conversations you take part in |
 
 Gitango only notifies you about changes of the [wiki](wikis.md) if you select
@@ -53,9 +53,9 @@ Select the bell at the top of the page. It has a dot when something is unread.
 | View | Shows |
 | --- | --- |
 | Inbox | Everything you haven't marked as done |
-| Unread | What you haven't opened yet |
-| Saved | What you saved for later |
-| Done | What you marked as done |
+| Unread | Notifications you haven't opened yet |
+| Saved | Notifications you saved for later |
+| Done | Notifications you marked as done |
 
 Each issue, pull request and discussion has one notification. A new comment marks it
 as unread and moves it back to the inbox. Opening the page marks it as read.
@@ -72,9 +72,9 @@ email:
 | --- | --- |
 | Issues, pull requests and discussions you take part in | When you opened it, commented, or were assigned, mentioned or asked for a review. Comments on snippets and status updates of projects are included. |
 | Repositories you watch | New issues, pull requests, discussions, comments and releases, and changes of the wiki if you selected them |
-| Your own activity | A copy of what you write yourself |
+| Your own activity | A copy of your own comments, issues and pull requests |
 | Workflow runs and approvals | A workflow run that you started fails, a deployment is waiting for your review, or a [settings file](settings-file.md#who-can-apply-changes) is waiting for you to apply it |
-| Security alerts | A repository that you administer uses a [vulnerable package](dependencies.md#alerts), contains a [secret](secrets.md#alerts) or has [new problems that a code scanner found](code-scanning.md#alerts), or you added a secret yourself. Also [private reports and advisories](security-advisories.md#notifications-and-webhooks) that you work on or are credited for. |
+| Security alerts | A repository that you administer uses a [vulnerable package](dependencies.md#alerts), contains a [secret](secrets.md#alerts) or has [new code scanning alerts](code-scanning.md#alerts), or you pushed a secret yourself. Also [private reports and advisories](security-advisories.md#notifications-and-webhooks) that you work on or are credited for. |
 
 Emails about the same page belong to one conversation, so email apps show them
 together. Each email has a link to unsubscribe.
@@ -82,8 +82,8 @@ together. Each email has a link to unsubscribe.
 ### Reply by email
 
 If your server supports it, you can reply to a notification to add a comment. If
-the email is about a comment on a line of code or in a discussion, your reply continues
-that conversation. The footer of the email says whether you can reply. The quoted text and your signature are
-left out, and attachments aren't added.
+the email is about a comment on a line of code or in a discussion, your reply is added
+to that conversation. The footer of the email says whether you can reply. Quoted text,
+signatures and attachments aren't included.
 
 Don't forward these emails. The reply address belongs to your account.

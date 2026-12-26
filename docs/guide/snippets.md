@@ -7,8 +7,8 @@ and stars.
 ## Create a snippet
 
 1. Select **New > Snippet**, or **New snippet** on the **Snippets** page.
-2. Enter a description if you like, and the name of the file with its ending, such
-   as `deploy.sh`. The ending decides the colors of the code. A file without a name
+2. Enter a description if you like, and the name of the file with its extension, such
+   as `deploy.sh`. The code is highlighted based on the extension. A file without a name
    gets one, such as `file1.txt`.
 3. Select **Add file** for more files. A snippet can have up to 100 files, and they
    can't be in folders.
@@ -22,9 +22,9 @@ and stars.
 | Found by the search | Yes | No |
 | Opened by everyone who has the link | Yes | Yes |
 
-Hidden snippets aren't private. Everyone who has the link can open them, also people
-without an account, so don't put passwords or keys in one. Search engines are asked
-to leave them out.
+Hidden snippets aren't private. Anyone who has the link can open them, even without
+an account, so don't put passwords or keys in one. Search engines are asked not to
+index them.
 
 ## Change a snippet
 
@@ -43,8 +43,7 @@ you open the snippet again.
 Files that aren't text, and files larger than 1 MB, can't be changed in the form.
 They stay as they are unless you remove them. To change them, use Git.
 
-Line breaks stay as they were. A file with Windows line breaks keeps them after you
-edit it in the browser.
+Files keep their line endings when you edit them in the browser.
 
 ## Clone and push
 
@@ -57,8 +56,8 @@ git clone https://git.example.com/snippets/2d6c1f0e9b8a4c3d8e7f6a5b4c3d2e1f.git
 
 Everyone who has the link can clone it. To push, use an
 [access token](api.md#permissions) with the permission `snippet:write` as your
-password, or your [SSH key](git.md#ssh). Gitango refuses pushes with folders, links,
-submodules or other branches.
+password, or your [SSH key](git.md#ssh). Pushes with folders, symbolic links,
+submodules or other branches are rejected.
 
 ## Star and fork
 
@@ -88,7 +87,7 @@ link to that line, and hold <kbd>Shift</kbd> to select several. Press <kbd>y</kb
 change the address to the version you're looking at, so the link keeps working after
 the next change.
 
-Select **Raw** to get a file as it is:
+Select **Raw** to get the plain file:
 
 | Address | File |
 | --- | --- |
@@ -105,8 +104,8 @@ Open **Code**, copy the line under **Embed**, and paste it into the HTML of the 
 <script src="https://git.example.com/snippets/2d6c1f0e9b8a4c3d8e7f6a5b4c3d2e1f.js"></script>
 ```
 
-The files are shown where the line is, and the styles of the website don't change
-them. Add these to the address to change what's shown:
+The files are shown where the line is, with their own styles. Add these parameters to
+the address to change what's shown:
 
 | Add | To |
 | --- | --- |

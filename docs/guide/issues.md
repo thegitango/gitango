@@ -152,11 +152,11 @@ To see your issues in all repositories, open the menu on your picture and select
 
 ## Templates
 
-Templates help people to send the information you need. Add them to the folder
+Templates ask people for the information you need in an issue. Add them to the folder
 `.tango/ISSUE_TEMPLATE` in the default branch.
 
 > [!TIP]
-> Moving from GitHub? Your templates and forms work where they are. See
+> Moving from GitHub? Your templates and forms work without changes. See
 > [Move from GitHub](move-from-github.md).
 
 A Markdown template starts with its settings:
@@ -231,7 +231,7 @@ named `.tango`. Repositories with their own templates don't use these.
 | Lock a conversation | Only people with write access can comment | Write |
 | Edit a comment | The comment shows that it was edited, with its earlier versions | Write |
 | Delete a comment | The timeline shows who deleted it | Write |
-| Delete an issue | The issue and its comments are gone | Admin |
+| Delete an issue | The issue and its comments are permanently deleted | Admin |
 | Block a user | They can't open issues or comment in your repositories, mention you or follow you | Your own account, or owner of the organization |
 
 To block someone, go to **Settings > Blocked users**. For an organization, open
@@ -255,4 +255,4 @@ the saved replies menu above the text box.
 ## Turn off issues
 
 Go to the repository's **Settings** and clear **Issues**. You need admin access.
-Existing issues are kept, and they're back when you turn issues on again.
+Existing issues are kept and available again when you turn issues back on.

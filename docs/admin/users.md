@@ -13,8 +13,8 @@ Go to **Administration > Sign up** to choose who can create an account:
 
 Administrators can always create accounts and send invitations.
 
-People can also sign in with their company account, and get an account the
-first time they do. See [Company sign in](sign-in.md).
+People can also sign in with their company account, which creates an account the
+first time. See [Company sign in](sign-in.md).
 
 You can also limit sign ups to certain email domains. Users then need to
 confirm their email address before they can use their account.
@@ -74,13 +74,13 @@ Suspended users are signed out and can't sign in again. Their profile is
 hidden and their access tokens stop working. Their data is kept, and you can
 unsuspend them at any time.
 
-Deleting a user can't be undone, and nobody else can use their username. If they
+Deleting a user can't be undone, and no one else can use their username. If they
 are the only owner of an organization,
 [choose another owner](organizations.md#organizations-without-an-owner) first.
 
 ## Sign in as someone
 
-To see a problem the way a user sees it, open their page in **Administration >
+To reproduce a problem that a user reports, open their page in **Administration >
 Users**, enter a reason such as the number of a support ticket, and select
 **Sign in as**. You can't sign in as another administrator or a suspended user.
 
@@ -90,8 +90,7 @@ While you're signed in as them:
   **Back to your account**.
 * You can't change their password, email addresses, keys, tokens, two factor
   authentication or other security settings.
-* The audit log records what you do as done by them, by you as the
-  administrator.
+* The audit log records your actions with both their name and yours.
 
 They get an email with your name and reason, and the audit log has an entry
 when you start and when you go back to your own account.

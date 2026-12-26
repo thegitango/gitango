@@ -1,18 +1,18 @@
 # Package advisories
 
-Gitango compares the [packages of repositories](../guide/dependencies.md) with known security
-problems. It downloads these advisories from [OSV](https://osv.dev), a public database that
-collects them from GitHub, PyPI, Go, RustSec and others.
+Gitango checks the [packages of repositories](../guide/dependencies.md) for known vulnerabilities.
+It downloads the advisories from [OSV](https://osv.dev), a public database that collects them from
+GitHub, PyPI, Go, RustSec and others.
 
 You don't have to set anything up if your server can reach the internet. Once a day, Gitango
-downloads what's new for npm, PyPI, Go, Cargo, Composer, RubyGems, Maven and Actions, but only
+downloads new advisories for npm, PyPI, Go, Cargo, Composer, RubyGems, Maven and Actions, but only
 for the ones that repositories on this server use. It doesn't send anything about your server or
 its repositories.
 
-**Administration > Security** shows when each of them was updated, and the mistake if a download
+**Administration > Security** shows when each of them was updated, and the error if a download
 failed. Gitango tries again after three hours. Select **Update now** if you don't want to wait.
 
-## Servers without internet
+## Servers without internet access
 
 Keep a copy of the files on a web server that Gitango can reach:
 
@@ -30,7 +30,7 @@ Keep a copy of the files on a web server that Gitango can reach:
    done
    ```
 
-   Leave out the kinds of packages that nobody uses.
+   Remove the kinds of packages that you don't use.
 
 2. Publish the folder `/srv/advisories` with your web server, for example at
    `https://mirror.example.com/advisories`.
@@ -48,11 +48,11 @@ has changed.
 ## Turn it off
 
 People can turn off the alerts for their own repositories. To turn them off for everyone, go to
-**Administration > Security**, set **Look for vulnerable packages** to **Off** and select
+**Administration > Security**, set **Check for vulnerable packages** to **Off** and select
 **Use these settings everywhere**.
 
-To only stop the download, set an empty address. Gitango keeps what it has, and new problems
-don't raise alerts:
+To only stop the download, set an empty address. Gitango keeps the existing advisories, but new
+vulnerabilities don't raise alerts:
 
 ```toml
 [advisories]

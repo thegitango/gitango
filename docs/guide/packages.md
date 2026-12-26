@@ -1,17 +1,16 @@
 # Packages
 
-Keep the things you build next to your code. Gitango has a registry for files, so
-you can publish builds of your programs and install them from scripts, workflows and
-other servers.
+Publish packages next to your code. Gitango has registries for npm, Python, Maven and Zuri
+packages, for container images, and for any other files.
 
-Every package belongs to a user or an organization, and you find it on the
+Every package belongs to a user or an organization, and is listed on the
 **Packages** tab of its owner. A package has versions, and each version has its own
 files. A version can't be changed once it's published, so everyone who installs it
 gets the same files.
 
 ## Sign in
 
-Registries don't take your password. Create an
+You can't sign in to a registry with your password. Create an
 [access token](api.md#create-an-access-token) with these permissions and use it as
 the password, with your username:
 
@@ -38,7 +37,7 @@ A package without a repository has a visibility of its own:
 
 | Visibility | Who can install it |
 | --- | --- |
-| Public | Everyone, also people who aren't signed in |
+| Public | Everyone, including people who aren't signed in |
 | Internal | Everyone who can sign in to this server |
 | Private | Only the people and teams that you choose |
 
@@ -72,8 +71,8 @@ curl --user ada:$TOKEN --upload-file engine-linux.tar.gz \
 
 A version can have up to 1,000 files, each up to 5 GB. Your administrator can change
 the size limit. To make sure that the file arrived without changes, send its
-SHA-256 hash in the header `X-Checksum-Sha256`. Gitango doesn't keep the file if it
-doesn't match.
+SHA-256 hash in the header `X-Checksum-Sha256`. If it doesn't match, the
+upload is rejected.
 
 A file can't be replaced. To change it, publish a new version, or delete the file
 and upload it again.
@@ -85,7 +84,7 @@ curl --user ada:$TOKEN --remote-name \
   https://git.example.com/packages/generic/ada/engine/1.4.0/engine-linux.tar.gz
 ```
 
-The answer has the hashes of the file in the headers `X-Checksum-Sha256`,
+The response has the hashes of the file in the headers `X-Checksum-Sha256`,
 `X-Checksum-Sha1` and `X-Checksum-Md5`. A `DELETE` request deletes the file, and
 the version too if it was its last file.
 
@@ -96,10 +95,10 @@ have `@` and `=` as well.
 ## Zuri packages
 
 The registry for Zuri is at `https://git.example.com/packages/zuri`, and all of Zuri's
-commands for registries work with it. Names of Zuri packages are the same for the whole
-server, so a name belongs to the first package that takes it.
+commands for registries work with it. Names of Zuri packages are unique on the whole
+server.
 
-Sign in with an access token. Accounts and tokens are made on the website, so
+Sign in with an access token. Accounts and tokens are created on the website, so
 `zuri account create` and signing in with a password don't work:
 
 ```sh
@@ -118,8 +117,8 @@ is yours, and private until you change its visibility. Installing a private pack
 needs a token with `package:read`.
 
 `zuri owner list` shows the people who can publish a package. Teams aren't listed.
-`zuri owner add` gives a person the role Write, and `zuri owner remove` takes their role
-away. For a package with the access of its
+`zuri owner add` gives a person the role Write, and `zuri owner remove` removes
+it. For a package with the access of its
 repository, give people write access to the repository instead. `zuri yank` needs the
 role Write.
 
@@ -128,8 +127,7 @@ registry they come from. An archive can be up to 64 MB, or less if your administ
 set a lower limit for files.
 
 Every server has the package `tango`, for [writing actions](write-an-action.md). It
-comes with Gitango, so nobody can publish it, and each update of Gitango adds its new
-version.
+comes with Gitango and is updated with it, so it can't be published by anyone else.
 
 ## npm
 
@@ -145,7 +143,7 @@ in your project or in your home folder:
 
 npm reads `TANGO_TOKEN` from the environment, so the token stays out of the file. You
 can also sign in with `npm login --scope=@ada --registry=https://git.example.com/packages/npm/`.
-It asks for a username and a password: give your username, and an access token as the
+Enter your username, and an access token as the
 password. Then publish and install as usual:
 
 ```sh
@@ -164,20 +162,20 @@ These commands work with the registry too:
 | Command | What it does |
 | --- | --- |
 | `npm dist-tag add`, `ls` and `rm` | Changes the tags of versions, which needs the role Write. `latest` always stays |
-| `npm deprecate` | Shows a message to everyone who installs a version. It needs the role Write, and an empty message takes it back |
+| `npm deprecate` | Shows a message to everyone who installs a version. It needs the role Write, and an empty message removes it |
 | `npm unpublish` | Deletes a version, or the whole package with `--force`. It needs the role Admin |
-| `npm owner ls`, `add` and `rm` | Lists the people who can publish, gives a person the role Write, or takes their role away |
+| `npm owner ls`, `add` and `rm` | Lists the people who can publish, gives a person the role Write, or removes their role |
 | `npm access get status` and `set status` | Shows or changes whether a package is public or private |
-| `npm access grant` and `revoke` | Gives a team of the organization that owns the package read only or read and write access, or takes it away |
+| `npm access grant` and `revoke` | Gives a team of the organization that owns the package read only or read and write access, or removes it |
 | `npm access list packages` and `list collaborators` | Lists the packages of a user, an organization or a team, or the people who can work on a package |
-| `npm search` | Finds packages by their names and descriptions. `scope:ada` keeps the packages of one owner |
+| `npm search` | Finds packages by their names and descriptions. `scope:ada` only finds the packages of one owner |
 | `npm whoami`, `npm ping` and `npm profile get` | Shows who the token belongs to, and your account |
 | `npm token list`, `npm token revoke` and `npm logout` | Lists and deletes your tokens, which needs a token with `account:read`. `npm logout` deletes the token it signed in with |
 
 For a package with the access of its repository, owners and visibility come from the
-repository, so change them there. Tokens are made in your settings, so `npm token
+repository, so change them there. Tokens are created in your settings, so `npm token
 create` and `npm profile set` don't work. A tarball can be up to 64 MB, or less if your
-administrator set a lower limit for files. Provenance statements aren't kept, so
+administrator set a lower limit for files. Provenance statements aren't supported, so
 publish without `--provenance`.
 
 ## Python packages
@@ -201,8 +199,8 @@ uv add --index "https://ada:$TOKEN@git.example.com/packages/pypi/ada/simple/" en
 
 Names are the same for all spellings that PyPI treats as one, so `My.Engine` and
 `my-engine` are one package. A version can have a source archive and a wheel for each
-platform. Published files never change: uploading the same file again does nothing, and
-another file with the same name is refused.
+platform. Published files can't be changed. Uploading the same file again has no effect, and
+a different file with the same name is rejected.
 
 A new package is private until you change its visibility. When one of the project's
 URLs in `pyproject.toml` is a repository on this server that you can write to, and the
@@ -218,9 +216,9 @@ Repository = "https://git.example.com/ada/engine"
 
 With `--index-url`, pip only looks in the registry you name. If your package needs
 others from PyPI, add PyPI with `--extra-index-url https://pypi.org/simple/`. pip then
-takes the highest version it finds in either place, so if someone else has a package
-with the same name on PyPI, you could get theirs. uv doesn't do this: it takes a
-package from the first registry that has it.
+takes the highest version it finds in either place, so if PyPI has a package with
+the same name from someone else, pip could install that one. uv doesn't have this problem,
+because it uses the first registry that has the package.
 
 ## Maven
 
@@ -284,8 +282,8 @@ The same `maven` block under the project's own `repositories` lets it install yo
 packages.
 
 Packages are named by their group and artifact, such as `com.example:engine`. The files
-of a release never change: uploading the same file again does nothing, and another file
-with the same name is refused. A version that ends with `-SNAPSHOT` can be published as
+of a release can't be changed. Uploading the same file again has no effect, and a different
+file with the same name is rejected. A version that ends with `-SNAPSHOT` can be published as
 often as you like. Gitango keeps its 20 newest builds, and Maven installs the newest.
 
 A new package is private until you change its visibility. When the `<scm>` of the POM is
@@ -377,8 +375,8 @@ Docker:
 If a version of a Python or Zuri package is broken, yank it: open the version and select
 **Yank**. New installs choose another version then, and projects that ask for exactly
 the yanked one still work. You can give a reason, which pip shows when it installs the
-version anyway. Yanking needs the role Write, and **Restore** takes it back. npm has
-`npm deprecate` instead.
+version anyway. Yanking needs the role Write, and **Restore** makes the version available again. For npm,
+use `npm deprecate` instead.
 
 ## Publish from a workflow
 
@@ -490,7 +488,7 @@ A job pushes a container image with the actions of Docker. The runner has to
           tags: git.example.com/ada/engine:${{ tango.ref_name }}
 ```
 
-What a job publishes starts no other workflows.
+Packages published by a job don't start other workflows.
 
 ## Link a package to a repository
 
@@ -499,20 +497,19 @@ code. To link a package, open **Settings** of the package, enter the name of a
 repository of the same owner, and select **Link repository**. You need admin access
 to the package and to the repository.
 
-When you unlink a package, it keeps the visibility that the repository had, so
-nobody loses access by surprise.
+When you unlink a package, it keeps the visibility of the repository.
 
 ## Delete old versions
 
 Under **Settings > Delete old versions**, choose how many of the newest versions to
-keep, how old a version has to be to go, or both. Once a day, Gitango deletes the
+keep, how old versions have to be before they're deleted, or both. Once a day, Gitango deletes the
 versions that match. A version that a tag points to is never deleted.
 
 ## Delete versions and packages
 
 Open a version and select **Delete version**. The last version can't be deleted on
 its own: delete the package instead, under **Settings > Danger zone**. When a package
-is deleted, its name is free again.
+is deleted, its name can be used again.
 
 Container images share their layers. Gitango frees the space of a layer a day after the
 last image that uses it is deleted.
@@ -521,8 +518,8 @@ last image that uses it is deleted.
 
 When a version is published or gets new files or tags, Gitango sends the
 `registry_package` [event](webhooks.md#events) to the webhooks of the linked
-repository, and to those of the organization that owns the package. Container images are
-only announced when they have a tag. Workflows of the
+repository, and to those of the organization that owns the package. For container
+images, the event is only sent when they have a tag. Workflows of the
 linked repository can start on it:
 
 ```yaml
@@ -543,7 +540,7 @@ jobs:
 The [API](api.md) lists packages and versions, and deletes them, at
 `/users/<name>/packages` and `/orgs/<name>/packages`, the same as on GitHub.
 
-Gitango adds what GitHub's API leaves out. A `PATCH` on a package changes its
+Gitango also has endpoints that GitHub doesn't. A `PATCH` on a package changes its
 visibility, the repository it's linked to and its cleanup rules, and a `PATCH` on a
 version yanks or restores it. Its
 `collaborators` and `teams` give people and teams a role. Server administrators

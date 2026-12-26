@@ -1,21 +1,20 @@
 # Home page and activity
 
-The home page shows the work that needs you, and what happened in the repositories that
-you watch.
+The home page shows your open work and recent activity in the repositories that you watch.
 
-## Work that needs you
+## Your work
 
 The first list on the home page has open issues and pull requests from all repositories:
 
-* Pull requests that wait for your review, or for the review of a team you belong to
+* Pull requests waiting for your review, or for the review of a team you belong to
 * Issues assigned to you
 * Your own pull requests, with the state of their reviews and checks
 * Other pull requests assigned to you
 
-Each part has up to five, with the one that changed last at the top. Select **See all**
-to get the rest. A review disappears from the list as soon as you submit it.
+Each part shows up to five, with the most recently updated first. Select **See all** to list the
+rest. A review disappears from the list as soon as you submit it.
 
-## What happened
+## Recent activity
 
 Below it, **Activity** shows what other people did in the last 90 days:
 
@@ -46,8 +45,8 @@ ones that merged a pull request. To see what happened to a single branch, open t
 **Branches** page and select the activity button next to the branch. This is the place to
 look if commits are missing after a force push: the entry shows who pushed, and when.
 
-A profile has an **Activity** tab with what the person did, and an organization has a page
-with what happened in its repositories.
+Profiles have an **Activity** tab, and organizations have an activity page for all of their
+repositories.
 
 ## Who can see it
 
@@ -70,4 +69,4 @@ example `PushEvent` and `IssuesEvent`:
 curl https://git.example.com/api/v1/repos/ada/engine/events
 ```
 
-To hear about something as soon as it happens, use [webhooks](webhooks.md).
+To get events as they happen, use [webhooks](webhooks.md).

@@ -1,18 +1,17 @@
 # Secrets in repositories
 
-Passwords, tokens and keys end up in commits easily, and everyone who can read the
-repository can use them. Gitango looks for them in commits, the wiki, issues, pull requests,
-discussions and comments. It knows the tokens of more than 100 services, and you can add
-[your own formats](#add-your-own-formats).
+Gitango scans commits, the wiki, issues, pull requests, discussions and comments for passwords,
+tokens and keys that were added by accident. It recognizes the tokens of more than 100 services,
+and you can add [custom formats](#add-custom-formats).
 
 This is on for all repositories until you [turn it off](#settings).
 
 Passwords and tokens that your workflows need belong in
 [secrets and variables](actions-secrets.md).
 
-## When a push is stopped
+## When a push is blocked
 
-If a push contains a secret, Gitango refuses it and tells you the file and the line:
+If a push contains a secret, Gitango blocks it and shows the file and the line:
 
 ```text
 remote: This push contains a secret:
@@ -24,8 +23,8 @@ remote:
 remote: Remove them from your commits and push again.
 ```
 
-Nothing has left your computer yet, so you don't have to replace the secret. Remove it from
-the commit instead.
+The secret wasn't saved on the server, so you don't have to replace it. Remove it from the
+commit instead.
 
 If it's in your latest commit, delete it from the file and change the commit:
 
@@ -46,21 +45,21 @@ line isn't enough, because the secret stays in the history.
 
 ### Push it anyway
 
-Some of these aren't secret, such as a made up token in a test. Open the link in the
-message, say why it can be pushed, and push again within 3 hours. Gitango still raises an
+Some matches aren't real secrets, such as an example token in a test. Open the link in the
+message, select a reason, and push again within 3 hours. Gitango still raises an
 alert, which shows who allowed it and why.
 
-Usually everyone with write access can do this. Your administrator can
+By default, everyone with write access can do this. Your administrator can
 [limit it](#settings).
 
-A secret that already has an alert doesn't stop a push again.
+A secret that already has an alert doesn't block pushes.
 
 Changes in the web editor and through the API are checked too. The editor shows the link
 next to the message.
 
 ## Alerts
 
-Go to **Security > Secrets** in the repository. Each secret has one alert with all the places
+Go to **Security > Secrets** in the repository. Each secret has one alert with all the locations
 where it was found. Owners of an organization see the secrets of all its repositories in the
 [security overview](security-overview.md#all-alerts-of-the-organization).
 
@@ -71,57 +70,57 @@ When you get an alert:
 
 1. **Replace the secret.** Create a new one at the service and revoke the old one. Someone
    may have copied it already, so deleting it from the repository isn't enough.
-2. Change the programs that use it, and keep the new one out of the repository.
+2. Update the apps that use it, and don't commit the new one.
 3. Close the alert as **Revoked**.
 
 If it isn't a problem, close the alert with one of the other reasons. You can reopen it at
 any time.
 
-Gitango also reads what's already there, such as the history of a repository that you import.
+Gitango also scans existing content, such as the history of a repository that you import.
 Forks only get alerts for their own commits.
 
-### Tokens of Gitango
+### Gitango tokens
 
-If an access token for Gitango itself becomes public, Gitango revokes it right away and sends
+If a Gitango access token is found in a public repository, it's revoked immediately. Gitango sends
 its owner an email.
 
 ## What's found
 
-| Kind | Stops a push | Examples |
+| Kind | Blocks pushes | Examples |
 | --- | --- | --- |
 | Tokens and keys of services | Yes | GitHub, GitLab, AWS, Google Cloud, Slack, Stripe, npm, PyPI |
 | Private keys without a password | Yes | SSH, TLS and GPG keys |
 | Addresses with a password | No | `postgresql://ada:password@example.com/shop` |
 | JSON web tokens | No | `eyJhbGciOi...` |
-| Your own formats | If you choose so | |
+| Custom formats | Optional | |
 
-The ones that don't stop a push are often used in examples, so they only raise an alert.
+The ones that don't block pushes are often used in examples, so they only raise an alert.
 
-A push is read up to 32 MB. If it's larger, Gitango finds the rest after the push.
+Gitango scans the first 32 MB of a push before accepting it, and the rest afterwards.
 
-## Leave out files
+## Exclude files
 
-Some files are full of made up secrets, such as test data. Mark them in `.gitattributes`:
+Some files contain example secrets, such as test data. Mark them in `.gitattributes`:
 
 ```text
 tests/data/** -tango-secrets
 ```
 
-Gitango uses the file in the default branch. A push can't leave out its own files.
+Gitango uses the `.gitattributes` file in the default branch, so a push can't exclude its own files.
 
-## Add your own formats
+## Add custom formats
 
-For example, the tokens of a service that only your company uses. Go to
+Add formats for secrets that only you use, such as the tokens of an internal service. Go to
 **Settings > Security** in a repository or an organization and select **New format**.
 
 * **Secret** is a regular expression for the secret itself, such as `acme_[0-9a-z]{32}`.
-* **In front of it** and **After it** are for the text around it. Without them, it can be
-  anything but a letter or digit.
-* **Text to try it with** has to contain a made up secret. Select **Try it** to see what the
-  format finds.
+* **Before the secret** and **After the secret** match the text around it. By default, this can
+  be anything but a letter or digit.
+* **Test text** has to contain an example of the secret. Select **Try it** to see what the
+  format matches.
 
-Gitango then looks for it in everything that's already there. Turn on **Stop pushes** once
-the alerts are right.
+Gitango then scans all existing content for it. Turn on **Block pushes** once the alerts are
+accurate.
 
 Formats of an organization apply to all of its repositories, and the ones that an
 administrator adds apply to the whole server.
@@ -133,8 +132,8 @@ Administrators have the same settings for the server in **Administration > Secur
 
 | Setting | Default |
 | --- | --- |
-| Look for secrets | On |
-| Stop pushes with secrets | On |
+| Scan for secrets | On |
+| Block pushes with secrets | On |
 | Who can push a secret anyway | Everyone with write access |
 
 A repository uses the settings of its organization unless it has its own, and an organization
@@ -145,6 +144,6 @@ them. See [Settings for many repositories](security-overview.md#settings-for-man
 
 List and close alerts, and change the settings and formats, with the [API](api.md). The alerts
 of all repositories of an organization are in
-[one list](security-overview.md#use-the-api). [Webhooks](webhooks.md#events) can tell another
-program about new alerts with the event `secret_scanning_alert`. They never contain the secret
+[one list](security-overview.md#use-the-api). [Webhooks](webhooks.md#events) can notify other
+services about new alerts with the event `secret_scanning_alert`. They never contain the secret
 itself.

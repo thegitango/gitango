@@ -78,7 +78,7 @@
     element.querySelector(':popover-open');
 
   // Parts with `data-live`, the number of seconds until they're loaded again. It's
-  // missing when nothing changes any more.
+  // missing when nothing changes anymore.
   const keepLive = (element) => {
     const { id } = element;
 

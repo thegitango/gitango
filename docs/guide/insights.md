@@ -1,7 +1,7 @@
 # Insights
 
-Open **Insights** in the sidebar of a repository to see what happened in it and who
-worked on it. Everyone who can see the repository can open these pages. Only **Traffic**
+Open **Insights** in the sidebar of a repository to see its recent changes, contributors
+and traffic. Everyone who can see the repository can open these pages. Only **Traffic**
 needs write access.
 
 | Page | Shows |
@@ -13,7 +13,7 @@ needs write access.
 | Forks | The forks that you can see |
 | Dependencies | The [packages](dependencies.md#list-all-packages) that the repository uses |
 | Traffic | Visits, clones, popular pages and the sites that people came from |
-| Activity | Pushes, issues, pull requests and everything else that [people did](activity.md) |
+| Activity | Pushes, issues, pull requests and other [activity](activity.md) |
 
 Point at a column to see its number. With a keyboard, move to the chart and use the arrow
 keys. Select **Show as a table** below a chart to get the numbers as text, for example to
@@ -36,7 +36,7 @@ are no longer on it disappear from the numbers.
 If a repository has more than 50,000 commits when it's pushed for the first time, the
 lines of these commits aren't counted. The lines of later ones are.
 
-## Who a commit belongs to
+## Commit authors
 
 Gitango finds the account by the email address in the commit. All confirmed addresses of
 an account count for the same person, also the one for people who
@@ -64,13 +64,12 @@ settings and insights don't count, and neither do search engines and other progr
 clone counts if someone gets the repository for the first time over HTTP or SSH. Later
 fetches don't count, and neither do the jobs of [Gitango Actions](actions.md).
 
-Everyone counts once a day, even if they come back several times. Someone who comes back
-on another day counts again, because Gitango doesn't keep who they were. To recognize
-visitors during the day, it stores a hash that can't be traced back to them, and deletes
-it when the day is over.
+Each visitor counts once a day. To recognize returning visitors during the day, Gitango
+stores an anonymous hash and deletes it at the end of the day. Someone who returns on
+another day counts as a new visitor.
 
-**Referring sites** are the websites with a link that someone followed. Only the name of
-the site is kept.
+**Referring sites** are the websites that visitors came from. Gitango only stores the host
+name of the site.
 
 ## In the API
 
@@ -81,5 +80,5 @@ curl https://git.example.com/api/v1/repos/ada/engine/stats/contributors \
   --header "Authorization: Bearer gtp_..."
 ```
 
-While the history of a repository is read for the first time, the answer has the status
+While the history of a repository is read for the first time, the response has the status
 `202` and no content. Send the request again after a few seconds.

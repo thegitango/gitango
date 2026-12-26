@@ -21,10 +21,10 @@ don't belong to ben.
 * Several words have to appear together, in any order. Upper and lower case don't matter.
 * Words are found inside of others too, so `pars` finds "parser".
 * Use quotes to keep words together: `"read header"`.
-* Put `-` before a word or a filter to leave something out.
+* Put `-` before a word or a filter to exclude it.
 * Use `@me` for yourself: `author:@me`.
 * Numbers can be compared: `stars:5`, `stars:>=5`, `stars:5..20`.
-* Dates too: `created:>2026-01-31`, `created:2026-01-01..2026-03-31`. `@today-7d` is a week
+* Dates can be compared too: `created:>2026-01-31`, `created:2026-01-01..2026-03-31`. `@today-7d` is a week
   ago.
 * Add `sort:` to change the order, or use the **Sort** menu.
 
@@ -44,9 +44,9 @@ don't belong to ben.
 
 Files that define what you search for come first.
 
-Gitango searches the default branches. It leaves out forks, files over 350 KB, and files
-that are generated or copied from other projects. Your repository can
-[say which files these are](code.md#languages). To search in a fork, name it with `repo:`.
+Gitango searches the default branches, except for forks, files over 350 KB, and files that
+are generated or copied from other projects. Your repository can
+[define which files these are](code.md#languages). To search in a fork, name it with `repo:`.
 
 After a push, it takes a moment until the new content is found in a search of all
 repositories. A search with one `repo:` always uses the latest commit.
@@ -69,7 +69,7 @@ if you don't find what you need.
 | `created:`, `updated:`, `pushed:` | By date |
 | `is:public`, `is:internal`, `is:private` | That some or all people can see |
 | `archived:false`, `is:template` | That aren't archived, or that are templates |
-| `fork:true`, `fork:only` | With forks, or only forks. They are left out otherwise. |
+| `fork:true`, `fork:only` | Including forks, or only forks. By default, forks aren't included. |
 
 Sort by `stars`, `forks`, `updated`, `created` or `name`.
 
@@ -118,5 +118,5 @@ $ curl "https://git.example.com/api/v1/search/code?q=retry_limit+language:zuri"
 ## Explore
 
 **Explore** in the sidebar of the home page shows what others are working on: repositories
-that got the most stars today, this week or this month, new repositories, and the topics and
+with the most new stars today, this week or this month, new repositories, and the topics and
 languages that people use.

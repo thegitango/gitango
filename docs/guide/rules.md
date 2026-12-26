@@ -38,8 +38,8 @@ Choose how the rules are enforced:
 
 | Enforcement | Effect |
 | --- | --- |
-| Active | Changes that don't follow the rules are refused |
-| Report only | Nothing is refused, but **Results** lists what would have been |
+| Active | Changes that don't follow the rules are rejected |
+| Report only | Nothing is rejected, but **Results** lists the changes that would have been |
 | Disabled | The rules are turned off |
 
 **Results** shows the pushes and merges from the last 30 days that didn't follow
@@ -123,7 +123,7 @@ them off in a repository.
 5. Select **Require workflows to pass** and the workflow.
 
 To try it first, set the enforcement to **Report only**. The workflow then runs, but
-doesn't stop merges.
+doesn't block merges.
 
 The workflow runs when a pull request is opened or gets new commits, and when it moves to
 another branch. It checks out the repository of the pull request and uses its
@@ -135,7 +135,7 @@ ignored, and so is `[skip ci]`.
 | The pull request is older than the rule | Select **Run workflows** in the pull request, or push a commit |
 | The [merge queue](pull-requests.md#merge-queue) tests a pull request | The workflow runs again if it has the event `merge_group` |
 | Someone pushes directly to the branch | The push is rejected |
-| The file is deleted or has mistakes | Nothing can be merged until it's fixed, or the rule is changed |
+| The file is deleted or has errors | Nothing can be merged until it's fixed, or the rule is changed |
 | Actions are turned off in a repository | Nothing can be merged until they're turned on |
 
 Keep these in mind:
@@ -155,7 +155,7 @@ it merges them.
 | Option | Use |
 | --- | --- |
 | Merge method | How the queue merges pull requests |
-| Tested at once | The most pull requests that are tested at the same time |
+| Tested at once | How many pull requests are tested at the same time |
 | Merged together | The queue waits until this many can be merged |
 | Waiting time | How long it waits for more pull requests, in minutes |
 | Time limit | Checks that take longer count as failed |
@@ -198,25 +198,25 @@ web/**              tango-label=web,needs%20design
 | `tango-label` | Labels for pull requests that change the files. Separate them with commas, and write a space as `%20`. |
 | `tango-max-size` | How large a file can be, such as `500k`, `50m` or `1g` |
 
-The last matching line counts. If a line has a mistake, people with write access see it
+The last matching line applies. If a line has an error, people with write access see it
 when they open the file.
 
-The rules always come from the branch that changes, as it was before. A pull request
+Gitango uses the rules that are already in the branch being changed. A pull request
 that edits `.gitattributes` still has to follow the old rules.
 
 ### Approvals
 
 Only approvals from people with write access count. If the files of a pull request need
-different numbers, the highest one counts.
+different numbers, the highest one applies.
 
-Nobody can bypass this rule. It only applies to pull requests, so also create a ruleset
+No one can bypass this rule. It only applies to pull requests, so also create a ruleset
 that [requires them](#reviews) for the branch.
 
 ### Labels
 
 A pull request gets the labels when it's opened, and when new commits change more files.
 You can remove them, and they aren't added again for the same files. Labels that don't
-exist are left out.
+exist are ignored.
 
 ### Sizes
 
@@ -239,7 +239,7 @@ choose when it applies:
 To merge such a pull request, select **Bypass rules and merge**. It's listed in
 **Results**.
 
-Deploy keys can be on the list too. Nobody else can bypass rules, not even
+Deploy keys can be on the list too. No one else can bypass rules, not even
 administrators of the server.
 
 ## See the rules of a branch

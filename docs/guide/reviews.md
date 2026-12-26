@@ -45,7 +45,7 @@ const retries = 3;
 
 The author can commit it with **Apply suggestion**. To commit several at once,
 select **Add to batch** on each of them and then **Apply suggestions**. You're
-listed as a co author of the commit.
+listed as a co-author of the commit.
 
 ### Conversations
 
@@ -68,7 +68,7 @@ Code owners are asked for a review when a pull request changes their files. List
 them in the file `.tango/CODEOWNERS`:
 
 ```text
-# The last matching line counts.
+# The last matching line applies.
 *                 @ada
 /docs/            @acme/writers
 *.sql             @ada dee@example.com
@@ -81,11 +81,11 @@ Each line has a pattern and the owners of these files. The patterns work like in
 `.gitignore`, but can't start with `!`. Files without an owner, such as the ones in
 `/src/generated/` above, don't need a review.
 
-Owners need write access to the repository. If a line has a mistake, people with
+Owners need write access to the repository. If a line has an error, people with
 write access see it when they open the file.
 
 > [!TIP]
-> Moving from GitHub? Your `CODEOWNERS` file works where it is. See
+> Moving from GitHub? Your `CODEOWNERS` file works without changes. See
 > [Move from GitHub](move-from-github.md).
 
 Code owners aren't asked while a pull request is a draft. To make their approval a
@@ -117,12 +117,12 @@ Sections group owners, and can require more than one approval:
 | `[Security] @ada @ben` | These are the owners of all lines in the section that don't have any |
 | `^[Design]` | The owners are asked for a review, but their approval isn't required |
 
-The last matching line of every section counts. Above, `auth/login.ts` needs an approval
+The last matching line of every section applies. Above, `auth/login.ts` needs an approval
 from `@ada` and two from the owners of the security section. One person can approve for
 several sections.
 
 Authors can't approve their own pull request, so add more owners than a section needs.
-Sections with the same name are combined, and the highest number counts. To start a
+Sections with the same name are combined, and the highest number applies. To start a
 pattern with a bracket, write a slash first, such as `/[Dd]ocs @ada`.
 
 Sections only work in `.tango/CODEOWNERS`.

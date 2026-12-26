@@ -1,6 +1,6 @@
 # Server settings on the website
 
-Most settings are in the [configuration](settings.md). These ones can also be changed in
+Most settings are in the [configuration](settings.md). These can also be changed in
 **Administration**, and take effect within a few seconds on every server without a restart.
 
 ## Name and logo
@@ -10,7 +10,7 @@ and the logo in the top bar. Leave the name empty to use `name` from the configu
 
 The logo can be a PNG, JPEG, GIF or WebP file up to 1 MB. Gitango shows it 28 pixels high
 and keeps a copy that's at most 480 by 96 pixels. A wide logo with your company name works
-best. Remove it to go back to the Gitango mark.
+best. Remove it to go back to the Gitango logo.
 
 ## Terms of service
 
@@ -52,19 +52,19 @@ as the largest push and file.
 ## Storage
 
 **Administration > Storage** shows whether files are in the data folder or a
-[bucket](storage.md), whether the bucket answers, the space used by each kind of file, and
+[bucket](storage.md), whether the bucket is available, the space used by each kind of file, and
 the 10 largest repositories.
 
 ## Background jobs
 
 Gitango sends emails and webhooks, compresses repositories and does other work in the
-background. **Administration > Background jobs** shows the jobs that failed, wait or run,
-with the error of each failed one. You can try failed jobs again or delete them, one by one
-or all of a kind. A job that fails is tried again up to 8 times, waiting longer each time,
-and failed jobs are deleted after 30 days.
+background. **Administration > Background jobs** shows failed, waiting and running jobs,
+with the error of each failed one. You can retry or delete failed jobs, one by one or all
+of a kind. Gitango retries a job up to 8 times with increasing delays, and deletes failed
+jobs after 30 days.
 
-**Scheduled** lists the tasks that run on their own, such as cleaning up old sessions, with
-their last and next run. **Run now** starts one at once.
+**Scheduled** lists the tasks that run automatically, such as cleaning up old sessions,
+with their last and next run. **Run now** starts one immediately.
 
 Each of these actions is in the audit log.
 
@@ -80,8 +80,8 @@ on this machine and others, and marks the ones that stopped responding. See
 filters, newest first. JSON has one entry on each line. Organizations can export their own
 audit log in the same way. The export itself is recorded in the audit log.
 
-Spreadsheets run text that starts with `=`, `+`, `-` or `@` as a formula. In CSV files,
-Gitango puts a `'` before such text so it stays text.
+In CSV files, Gitango adds a `'` before text that starts with `=`, `+`, `-` or `@`, so that
+spreadsheets don't run it as a formula.
 
 ## In the API
 

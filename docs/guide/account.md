@@ -78,7 +78,7 @@ password for the directory. Then you can sign in with it instead of your
 password.
 
 When your account is linked to a directory, you sign in with your password
-for the directory, also on the usual sign in page. If you leave the directory,
+for the directory on the regular sign in page. If you leave the directory,
 or the group that has access, your account is suspended.
 
 To remove a link, select **Remove link**. You need another way to sign in
@@ -129,8 +129,8 @@ their permissions. Revoke the access of apps that you no longer use. See
 
 In **Settings > Account**, you can export your data as a ZIP file. It has your
 account data, the issues of your repositories, your projects and snippets, and the
-issues and comments you wrote elsewhere. The files of your repositories aren't included. To back up those,
-[clone them](git.md).
+issues and comments you wrote elsewhere. The files of your repositories aren't included.
+[Clone them](git.md) to back them up.
 
 You can also delete your account there. This permanently deletes your
 repositories too, and it can't be undone. If you're the only owner of an

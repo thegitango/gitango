@@ -163,7 +163,7 @@
             return;
           }
 
-          let message = `The server answered with status ${request.status}.`;
+          let message = `The server responded with status ${request.status}.`;
 
           try {
             message = JSON.parse(request.responseText).message;

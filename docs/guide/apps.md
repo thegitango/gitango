@@ -38,7 +38,7 @@ A callback URL must match exactly. Only apps on `http://localhost`,
 
 ### Replace a client secret
 
-An app can have two client secrets, so you can replace one without a break:
+An app can have two client secrets, so you can replace one without downtime:
 
 1. Open the app and select **New client secret**.
 2. Enter the new secret in the settings of your app.
@@ -194,7 +194,7 @@ Select **Allow sign in with a device code** in the settings of the app.
      --data device_code=DEVICE_CODE
    ```
 
-   Until the user has answered, the `error` is `authorization_pending`.
+   Until the user has allowed or denied access, the `error` is `authorization_pending`.
 
 The code expires after 15 minutes.
 

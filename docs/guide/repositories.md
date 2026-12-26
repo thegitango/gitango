@@ -47,7 +47,7 @@ Repositories** in your account.
 
 ## Topics
 
-Topics say what a repository is about, such as `zuri` or `web-server`. Select a topic
+Topics describe what a repository is about, such as `zuri` or `web-server`. Select a topic
 to see all repositories that have it, or open `/topics` on your server for the whole
 list.
 
@@ -65,7 +65,7 @@ shows them too, but others only see the ones they have access to.
 A star doesn't turn on notifications. To get them, [watch](notifications.md) the
 repository.
 
-[Explore](search.md#explore) lists the repositories that got the most stars lately.
+[Explore](search.md#explore) lists the repositories with the most new stars.
 
 ## Forks
 
@@ -112,7 +112,7 @@ branches:
 | File or folder | Used for |
 | --- | --- |
 | `.tango/workflows` | [Test, build and deploy with Actions](actions.md) |
-| `.tango/CODEOWNERS` | [Ask the right people for reviews](reviews.md#code-owners) |
+| `.tango/CODEOWNERS` | [Request reviews from code owners](reviews.md#code-owners) |
 | `.tango/ISSUE_TEMPLATE` | [Templates and forms for issues](issues.md#templates) |
 | `.tango/PULL_REQUEST_TEMPLATE.md` | [The description of new pull requests](pull-requests.md#templates) |
 | `.tango/merge-message.md`, `.tango/squash-message.md` | [The messages of merges](pull-requests.md#commit-messages) |
@@ -125,7 +125,7 @@ The attributes in `.gitattributes` change how files
 [rules for them](rules.md#rules-for-files).
 
 > [!TIP]
-> Moving from GitHub? Your repository works as it is. See
+> Moving from GitHub? Your repository works without changes. See
 > [Move from GitHub](move-from-github.md).
 
 ## Deploy keys

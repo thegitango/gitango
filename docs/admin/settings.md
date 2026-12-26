@@ -28,8 +28,8 @@ the folder that contains the configuration file.
 Gitango won't start if the configuration contains an unknown setting.
 
 Administrators can change `name` and the limits of files, pushes, packages,
-Actions, requests, mirrors and Pages on the website. A value set there wins over
-all four, and the others see it within a few seconds. See
+Actions, requests, mirrors and Pages on the website. A value set there overrides
+all four, and takes effect within a few seconds. See
 [Server settings on the website](console.md).
 
 ## General
@@ -141,7 +141,7 @@ People can [import repositories](../guide/import.md) from other Git servers and 
 
 | Setting | Default | Description |
 | --- | --- | --- |
-| `actions.github_url` | `https://github.com` | Server for actions and reusable workflows that aren't on this server. Set it to an empty text to turn this off. |
+| `actions.github_url` | `https://github.com` | Server for actions and reusable workflows that aren't on this server. Set it to an empty string to turn this off. |
 | `actions.max_log_size` | `104857600` | Maximum size of the log of a job, in bytes. The default is 100 MB. Lines after that aren't saved. |
 | `actions.max_artifact_size` | `5368709120` | Maximum size of an artifact, in bytes. The default is 5 GB. Set to `0` for no limit. |
 | `actions.max_cache_size` | `10737418240` | Maximum size of all caches of a repository, in bytes. The default is 10 GB. When a repository reaches it, the caches that weren't used for the longest time are deleted. |
@@ -165,7 +165,7 @@ Gitango loads images in a README from other servers, sends events to webhooks, a
 
 | Setting | Default | Description |
 | --- | --- | --- |
-| `advisories.url` | `https://osv-vulnerabilities.storage.googleapis.com` | Where Gitango downloads the [known problems of packages](../guide/dependencies.md) once a day. The default is the public OSV database. Use the address of a copy if this server can't reach the internet, or an empty text to turn the download off. See [Package advisories](advisories.md). |
+| `advisories.url` | `https://osv-vulnerabilities.storage.googleapis.com` | URL of the OSV database or a mirror of it. Gitango downloads [known vulnerabilities](../guide/dependencies.md) from it once a day. Set it to an empty string to turn off the download. See [Package advisories](advisories.md). |
 | `scans.max_size` | `33554432` | The largest file with the results of [code scanners](../guide/code-scanning.md), in bytes without compression. Reading a file needs up to 20 times its size in memory for a moment, and only one is read at a time. |
 
 ## Search
@@ -178,10 +178,8 @@ Gitango loads images in a README from other servers, sends events to webhooks, a
 
 The limits are for the website and the API together.
 
-After an update from a version without the search, Gitango needs some time to read all
-repositories. The page **Search** in the administration shows how many are left. You can also
-build the index of the code again there, for example after restoring a backup from another
-server.
+Gitango builds the search index in the background. **Administration > Search** shows how many
+repositories are left. You can also rebuild the index of the code there.
 
 ## Database
 

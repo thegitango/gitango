@@ -1,7 +1,7 @@
 # Webhooks
 
 A webhook sends a request to a URL when something happens, such as a push or a
-new issue. Use webhooks to start builds, update other tools or post messages in
+new issue. Use webhooks to start builds, update other services or post messages in
 a chat app.
 
 ## Create a webhook
@@ -37,8 +37,8 @@ a channel. Create an incoming webhook in the chat app and enter its URL.
 
 The format **Slack** also works with Mattermost and Rocket.Chat.
 
-Chat apps only get the most important actions. A new issue is worth a message, but
-a new label isn't.
+Chat apps only get messages for the most important actions, such as a new issue, but not
+for a new label.
 
 ## Requests
 
@@ -106,12 +106,12 @@ Open a webhook and select **Deliveries** to see the events of the last 30 days, 
 the request and the response. Select **Send again** to repeat a delivery. It has the
 same ID in `X-Gitango-Delivery`, so your server can recognize it.
 
-Your server has 10 seconds to answer with a status from 200 to 299. If it takes
-longer, do the work after you respond.
+Your server has to respond with a status from 200 to 299 within 10 seconds. If processing
+takes longer, respond first and do the work in the background.
 
 | Problem | What Gitango does |
 | --- | --- |
-| Your server can't be reached, doesn't answer in time, or responds with a status of 500 or higher | Tries up to 4 more times, after 30 seconds, 5 minutes, 15 minutes and 1 hour |
+| Your server can't be reached, doesn't respond in time, or responds with a status of 500 or higher | Tries up to 4 more times, after 30 seconds, 5 minutes, 15 minutes and 1 hour |
 | Your server responds with 408, 425 or 429 | The same |
 | Any other status, including redirects | Marks the delivery as failed |
 | All deliveries fail for a week | Turns the webhook off and sends an email to the person who created it |
@@ -141,7 +141,7 @@ payload if the order matters.
 | `check_suite` | `completed`, when all checks of a workflow run or an app are completed, and `rerequested` |
 | `workflow_run` | `requested`, `in_progress`, `completed` |
 | `workflow_job` | `queued`, `waiting`, `in_progress`, `completed` |
-| `workflow_dispatch` | None. Sent when someone starts a workflow by hand. |
+| `workflow_dispatch` | None. Sent when someone starts a workflow manually. |
 | `repository_dispatch` | The `event_type` that the other service chose |
 | `deployment` | `created` |
 | `deployment_status` | `created` |
@@ -162,9 +162,9 @@ payload if the order matters.
 | `team_add` | None. Sent when a team gets access to a repository. |
 | `deploy_key` | `created`, `deleted` |
 | `repository_ruleset` | `created`, `edited`, `deleted` |
-| `dependabot_alert` | `created`, `fixed`, `reintroduced`, `dismissed`, `reopened`. Sent for [packages with known problems](dependencies.md#alerts). |
+| `dependabot_alert` | `created`, `fixed`, `reintroduced`, `dismissed`, `reopened`. Sent for [vulnerable packages](dependencies.md#alerts). |
 | `secret_scanning_alert` | `created`, `resolved`, `reopened`. Sent for [secrets in the repository](secrets.md#alerts), without the secret itself. |
-| `secret_scanning_alert_location` | `created`. Sent for each place where a secret is found. |
+| `secret_scanning_alert_location` | `created`. Sent for each location where a secret is found. |
 | `code_scanning_alert` | `created`, `appeared_in_branch`, `fixed`, `reopened`, `closed_by_user`, `reopened_by_user`. Sent for [problems that code scanners find](code-scanning.md#alerts). |
 | `repository_advisory` | `reported`, `published`. Sent for [private reports and advisories](security-advisories.md). |
 | `security_and_analysis` | None. Sent when [secret scanning or push protection](security-overview.md#webhooks) is turned on or off. |

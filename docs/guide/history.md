@@ -49,8 +49,8 @@ git config --global commit.gpgsign true
 ```
 
 The email address of the committer has to be one of the confirmed addresses in
-your account. Select **Unverified** on a commit to see what's wrong with its
-signature.
+your account. Select **Unverified** on a commit to see why its signature couldn't
+be verified.
 
 ## Branches
 

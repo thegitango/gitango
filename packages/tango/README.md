@@ -55,7 +55,7 @@ tango.start(main)
 
 `tango.start()` runs the function. If it raises an error, the step fails and the
 message is shown on the page of the run. Use `tango.fail()` for problems that
-people can fix themselves. It leaves out the stack trace.
+people can fix themselves. It doesn't print a stack trace.
 
 ## Functions
 
@@ -80,7 +80,7 @@ people can fix themselves. It leaves out the stack trace.
 | --- | --- |
 | `info(text)`, `debug(text)` | Writes a line. Debug lines are hidden unless debug logging is on. |
 | `notice`, `warning`, `error(text, { file, line })` | Shows a message on the page of the run and next to the line in pull requests |
-| `group(title, function)` | Folds the output of a function |
+| `group(title, function)` | Collapses the output of a function |
 | `mask(value)` | Hides a value in the log |
 
 | The run | |

@@ -1,8 +1,8 @@
 # acme
 
-Certificates for serving HTTPS: self-signed ones, and ones from Let's
-Encrypt or any other ACME server, proved over plain HTTP. Keys are on the
-P-256 curve, and everything is signed with ECDSA and SHA-256.
+Creates certificates for HTTPS: self-signed ones, and ones from Let's Encrypt
+or any other ACME server with the HTTP challenge. Keys use the P-256 curve, and
+signatures use ECDSA with SHA-256.
 
 ```zuri
 import acme
@@ -23,33 +23,31 @@ var issued = client.certificate(['example.com', 'www.example.com'], {
 echo acme.validity(issued.certificate).not_after
 ```
 
-Keep the account key passed to `AcmeClient`: the server knows the account by
-it. `acme.LETS_ENCRYPT_STAGING` is Let's Encrypt's staging server, for trying
-a setup out.
+Store the account key passed to `AcmeClient`, because it identifies the account.
+Use `acme.LETS_ENCRYPT_STAGING`, Let's Encrypt's staging server, to test your
+setup.
 
-## What it has
+## Features
 
 - `self_signed(names, options)`: a certificate for serving TLS, valid from an
   hour back for `days` (365 when left out), with its new key.
-- `AcmeClient`: registers the account, or finds it again by its key, places
-  an order, answers each HTTP challenge through `answer`, sends a signing
-  request and returns the chain and the new key. A nonce the server has
-  stopped accepting is replaced, up to four times in a row. A refusal raises `AcmeError`, with
-  the server's problem type, status and detail.
+- `AcmeClient`: registers the account or finds it by its key, places an order,
+  responds to each HTTP challenge through `answer`, sends a signing request and
+  returns the chain and the new key. Requests with an expired nonce are retried
+  up to four times. Errors from the server raise `AcmeError` with the problem
+  type, status and detail.
 - `signing_request(names, key)`: a PKCS #10 request in DER, as ACME's
   finalize step takes it.
 - `validity(pem)`: when the first certificate in `pem` starts and stops being
   valid, in seconds since the Unix epoch.
 - `new_key()`, `blocks(pem)`, `to_pem(label, der)` and `spki(public_pem)`:
-  keys and the PEM text they travel in.
-- `acme.der`: the part of DER the rest uses, to write values and read them
-  back.
+  create keys, and read and write PEM.
+- `acme.der`: reads and writes the DER values that the package needs.
 
-## What it leaves out
+## Not supported
 
 - Only HTTP challenges, so no wildcard certificates from Let's Encrypt,
   which needs DNS challenges for those.
 - Only P-256 keys, for the account and for certificates.
-- No revoking, no account key rollover, and no ACME renewal information:
-  renew when two thirds of a certificate's life has passed, as Let's Encrypt
-  advises.
+- No revocation, account key rollover or ACME renewal information. Let's
+  Encrypt recommends renewing a certificate after two thirds of its lifetime.

@@ -1,4 +1,4 @@
-# Work by others in Gitango
+# Third party notices
 
 ## Octicons
 

@@ -42,7 +42,7 @@ Select **History** on a page to see who changed it. You can then:
 
 * select two versions and **Compare selected versions**
 * select **Changes** to see a single change
-* open an older version and select **Restore** to bring it back
+* open an older version and select **Restore**
 
 The history of the whole wiki is under **View all pages > History**. To restore a page
 that was deleted, select its name there and open one of its versions.
@@ -64,14 +64,14 @@ Use the same [access token or SSH key](git.md) as for the code. The
 
 ## Get notified about changes
 
-Open the **Watch** menu of the repository, select **Custom** and then **Wiki**. To tell
-other programs, use the event `gollum` of [webhooks](webhooks.md#events) or
+Open the **Watch** menu of the repository, select **Custom** and then **Wiki**. To notify
+other services, use the event `gollum` of [webhooks](webhooks.md#events) or
 [workflows](workflow-syntax.md#other-events).
 
 ## Turn the wiki off
 
-Go to **Settings > General** and clear **Wiki**. The pages are kept, and they're back
-when you turn it on again.
+Go to **Settings > General** and clear **Wiki**. The pages are kept and available again
+when you turn it back on.
 
 In an archived repository, the wiki is read only. Forks start without the pages of the
 original.

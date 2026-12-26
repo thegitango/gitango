@@ -85,7 +85,7 @@ The commit is by you. To add someone else as the author, send an `author` with a
 
 ### Change several files in one commit
 
-Create a folder from the one of the latest commit, then a commit with it, and then
+Create a tree based on the one of the latest commit, create a commit with it, and then
 point the branch to the new commit. An entry with `content` adds or replaces a file,
 and an entry with `"sha": null` deletes one.
 
@@ -157,7 +157,7 @@ curl https://git.example.com/api/v1/repos/ada/engine/pulls/18/merge \
 | Status | Meaning |
 | --- | --- |
 | 200 | The pull request was merged |
-| 405 | It can't be merged yet. The message says what's missing. |
+| 405 | It can't be merged yet. The message shows what's missing. |
 | 409 | Someone pushed new commits after `sha`. Check them and send the new one. |
 
 If you're on the bypass list of a [rule](rules.md#bypass-rules), send
@@ -185,7 +185,7 @@ curl https://git.example.com/api/v1/orgs/acme/projectsV2/1/items \
   --data '{ "type": "Issue", "owner": "acme", "repo": "engine", "number": 12 }'
 ```
 
-The answer has the ID of the new item. To set its status, send the ID of the field,
+The response has the ID of the new item. To set its status, send the ID of the field,
 from `GET /orgs/acme/projectsV2/1/fields`, and the name of an option:
 
 ```sh
@@ -303,8 +303,8 @@ per hour for each IP address. Your administrator can change these limits.
 | `X-RateLimit-Reset` | Time when the limit resets, as a Unix timestamp |
 | `X-RateLimit-Resource` | The limit that the request counts against |
 
-Searches have a limit of their own: 60 per minute, or 20 without a token. The headers
-show this one for them, and `X-RateLimit-Resource` is `search` instead of `core`.
+Searches have a separate limit of 60 per minute, or 20 without a token. Their headers show
+this limit, and `X-RateLimit-Resource` is `search` instead of `core`.
 `GET /rate_limit` returns both.
 
 If you exceed the limit, the API returns status 429. Wait until the time in

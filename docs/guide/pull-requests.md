@@ -44,20 +44,20 @@ Templates in a repository named `.tango` apply to all of your repositories that
 don't have their own.
 
 > [!TIP]
-> Moving from GitHub? Your templates work where they are. See
+> Moving from GitHub? Your templates work without changes. See
 > [Move from GitHub](move-from-github.md).
 
 ### Close issues
 
 Write `fixes #12` in the description to close issue 12 when the pull request is
 merged into the default branch. Gitango shows these issues in the sidebar. See
-[the words that work](issues.md#close-an-issue-with-a-commit).
+[the supported keywords](issues.md#close-an-issue-with-a-commit).
 
 ## The page of a pull request
 
 | Tab | Shows |
 | --- | --- |
-| Conversation | The description, comments, reviews and everything that happened |
+| Conversation | The description, comments, reviews and other activity |
 | Commits | The commits that will be merged |
 | Checks | The results of [status checks](rules.md#status-checks) |
 | Files changed | The changes, where you can [review](reviews.md) them |
@@ -81,7 +81,7 @@ Comments stay at the right line. If the line was changed, the comment shows as
 ### Update the branch
 
 If the base branch has new commits, select **Update branch** to add them to your
-branch. The menu next to the button has two ways:
+branch. The menu next to the button has two options:
 
 | Option | Result |
 | --- | --- |
@@ -134,7 +134,7 @@ marks it as merged.
 The message of a merge commit or squashed commit starts with the title and description
 that you choose in the [settings](#settings). You can edit it before you merge.
 
-To write your own one, add the file `.tango/merge-message.md` or
+To use your own message, add the file `.tango/merge-message.md` or
 `.tango/squash-message.md` to the base branch:
 
 ```text
@@ -151,11 +151,11 @@ The first line is the title. These values are available:
 | Value | Content |
 | --- | --- |
 | `pull.title`, `pull.number`, `pull.description`, `pull.url` | What the pull request shows |
-| `pull.author` | Username of who opened it |
+| `pull.author` | Username of the author |
 | `pull.base`, `pull.head` | The names of the branches |
 | `pull.labels` | List of the labels |
 | `pull.issues` | List of the issues that it closes, such as `#12` |
-| `pull.approved_by` | List of who approved it, with their usernames |
+| `pull.approved_by` | List of the usernames of everyone who approved it |
 | `pull.commits` | The titles of all commits, one on each line |
 | `pull.co_authors` | `Co-authored-by: Name <email>` for everyone else who wrote a commit |
 | `pull.reviewed_by` | `Reviewed-by: Name <email>` for everyone who approved it |
@@ -167,8 +167,8 @@ example to add a line only if there's something to show:
 ${{ contains(pull.labels, 'security') && 'This fixes a security problem.' || '' }}
 ```
 
-Empty lines in a row are combined. If the file has a mistake, people with write access see
-it when they open the file, and the message comes from the settings.
+Empty lines in a row are combined. If the file has an error, people with write access see
+it when they open the file, and Gitango uses the message from the settings.
 
 ### Merge automatically
 
@@ -217,9 +217,9 @@ filters:
 | `review:none` | Without a review |
 | `review:required` | Without an approval or requested changes |
 | `review:approved`, `review:changes_requested` | With this result |
-| `review-requested:@me` | That wait for a review by you or one of your teams |
-| `user-review-requested:@me` | That wait for a review by you, without your teams |
-| `team-review-requested:acme/web` | That wait for a review by a team |
+| `review-requested:@me` | Waiting for a review from you or one of your teams |
+| `user-review-requested:@me` | Waiting for a review from you, without your teams |
+| `team-review-requested:acme/web` | Waiting for a review from a team |
 | `reviewed-by:ada` | That ada reviewed |
 | `status:success` | With this result of the status checks. Others are `failure` and `pending`. |
 | `merged:>2026-01-31` | Merged after a date |
@@ -236,7 +236,7 @@ Go to **Settings > General > Pull requests**. You need admin access.
 | --- | --- |
 | Merge methods | Turn off the ones you don't want |
 | Commit messages | Choose what the messages of merge commits and squashed commits start with, or [write your own](#commit-messages) |
-| Default method | The one that's selected at first |
+| Default method | The one that's selected by default |
 | Allow auto merge | Let people merge pull requests as soon as they meet all requirements |
 | Suggest updating branches | Show **Update branch** even if no rule requires it |
 | Delete branches automatically | Delete branches after they're merged |

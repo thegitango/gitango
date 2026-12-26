@@ -79,7 +79,7 @@ another group or column also changes its value, such as its status.
 
 You can also move an item without dragging, for example on a phone. Select the handle
 of the row or card and use the buttons at the bottom of the page. With the keyboard,
-press Space on the handle. Use the arrow keys to move the item, Space to put it down,
+press Space on the handle. Use the arrow keys to move the item, Space to drop it,
 and Escape to cancel.
 
 On a roadmap, drag a bar to move both dates, or its right edge to change the target
@@ -89,7 +89,7 @@ keys changes the target date. You can also open the item and change its dates th
 ## Filter items
 
 Type words to find items by their title. Add `name:value` to filter by a field, and
-put `-` in front to leave items out.
+put `-` in front to exclude items.
 
 | Filter | Items |
 | --- | --- |
@@ -116,8 +116,8 @@ quotes.
 
 ## Status updates
 
-Post a status update on the **Status updates** page to tell people how the project is
-going: on track, at risk, off track, complete or inactive, with a start and target
+Post a status update on the **Status updates** page to report the progress of the
+project: on track, at risk, off track, complete or inactive, with a start and target
 date and a note. The latest status shows next to the title of the project.
 
 Select **Subscribe** to get a [notification](notifications.md) for every new status
@@ -150,19 +150,19 @@ of the owner of the project.
 | Write | Also add items and change them, the fields and the views |
 | Admin | Also change the settings, the access and the rules, and delete the project |
 
-Projects of your account are yours alone until you add people in **Settings >
+Only you can access projects of your account until you add people in **Settings >
 Access**. In a project of an organization, owners are admins and members get the
 base role, which is **Write** unless you change it. Give more access to people, and to
 teams of the organization, in **Settings > Access**.
 
-Everyone who can open Gitango can see a public project, and only people with a role
+Everyone who can reach the server can see a public project, and only people with a role
 can change it. Items from repositories that you can't see show as hidden, with only
 the fields of the project.
 
 ## Show a project in a repository
 
-Projects show on the **Projects** tab of the repositories that you choose, so people
-find them from there. In **Settings**, add a repository of the same owner, or select
+Projects show on the **Projects** tab of the repositories that you choose, so
+people can find them there. In **Settings**, add a repository of the same owner, or select
 **Add** on the **Projects** tab of the repository.
 
 ## Templates
@@ -174,14 +174,14 @@ drafts too if you choose.
 ## Close or delete a project
 
 Closing a project keeps its items and views, and moves it to the closed projects.
-Select **Close** in **Settings**, and **Reopen** to bring it back.
+Select **Close** in **Settings**, and **Reopen** to open it again.
 
 Deleting a project removes its items, fields and views, but not the issues and pull
-requests in it. Type the title of the project to confirm.
+requests in it. Enter the title of the project to confirm.
 
 ## API and webhooks
 
 The [REST API](api.md#add-an-issue-to-a-project) manages projects, items, fields,
 views, rules and status updates, with the permissions `project:read` and
 `project:write`. The [webhook](webhooks.md#events) events `projects_v2`,
-`projects_v2_item` and `projects_v2_status_update` tell other tools about changes.
+`projects_v2_item` and `projects_v2_status_update` notify other services about changes.

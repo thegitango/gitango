@@ -38,7 +38,7 @@ Use `--config /etc/gitango.toml` to load the file from somewhere else. See
 
 Open your server in a browser to create the first account. This account is an
 administrator. Do this before you make the server public, because anyone who
-gets there first can create it. You can also create it from the command line:
+opens it first can create it. You can also create it from the command line:
 
 ```sh
 gitango admin migrate
@@ -131,7 +131,7 @@ who constantly open large files and diffs.
 * `ZURI_JIT_THREADS` is the number of threads that compile code in the
   background. The default is up to 4. With fewer threads, pages can be a little
   slower for a short time after a start.
-* `ZURI_GC_NURSERY_MB=4` makes no difference to the speed of pages.
+* `ZURI_GC_NURSERY_MB=4` doesn't affect the speed of pages.
 * `ZURI_JIT=0` turns off the JIT compiler. Small pages can take up to twice as
   much CPU time then. Only use it on small servers with few users.
 
@@ -144,4 +144,4 @@ These settings also help:
 * `web.transfers` is how many clones, pushes, uploads and downloads can run at
   the same time. Each one uses about 80 MB while it runs. With 24 of them, which
   is the default, Gitango can use 3 GB for a short time. If you have less memory,
-  use a lower number. Other transfers wait until it's their turn.
+  use a lower number. Other transfers wait in a queue.

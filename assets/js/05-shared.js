@@ -18,7 +18,7 @@ const site = (() => {
     try {
       return (await answer.json()).message;
     } catch {
-      return `The server answered with status ${answer.status}.`;
+      return `The server responded with status ${answer.status}.`;
     }
   };
 

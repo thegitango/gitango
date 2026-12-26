@@ -44,8 +44,7 @@ public_port = 22
 
 Gitango creates its host keys when it starts for the first time, and stores them
 in the `ssh` folder inside the data folder. [Backups](backup.md) include this
-folder. If the keys change, every SSH client shows a warning and refuses to
-connect.
+folder. If the keys change, SSH clients show a warning and don't connect.
 
 Users can compare the fingerprint of the server with the one in
 **Settings > SSH and GPG keys**.
@@ -58,9 +57,8 @@ address. If many people share one address, such as an office network, increase
 
 ## Behind a load balancer
 
-A load balancer that forwards SSH connections hides the addresses of the people
-who connect, so the limit for each address and the audit log see only the load
-balancer. Have it send the PROXY protocol and list its addresses:
+Behind a load balancer, all SSH connections appear to come from its address. This
+affects the limit for each address and the audit log. Have it send the PROXY protocol and list its addresses:
 
 ```toml
 [ssh]

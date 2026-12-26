@@ -28,8 +28,7 @@ profile. Only owners can do this.
 | Member | See all members and teams, and work on repositories with the access they get |
 | Owner | Full access to the organization, its repositories, teams and settings |
 
-An organization always has at least one owner. We recommend two, so that someone
-can step in when one of you is away.
+An organization always has at least one owner. We recommend having at least two.
 
 ## Invite people
 
@@ -144,7 +143,7 @@ choose the security settings of all repositories in **Settings > Security**. See
 ## Webhooks
 
 In **Settings > Webhooks** of the organization, owners can send the events of all
-repositories to another tool or a chat app. See [Webhooks](webhooks.md).
+repositories to another service or a chat app. See [Webhooks](webhooks.md).
 
 ## Audit log
 

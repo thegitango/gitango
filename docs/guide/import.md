@@ -22,7 +22,7 @@ The copy is made in the background. You can close the page and come back later.
 6. Choose the owner, the name and the visibility, and click **Begin import**.
 
 While it runs, the repository shows what's being copied and how much is done.
-Nobody can push to it until the import has finished.
+No one can push to it until the import has finished.
 
 The password or token is kept encrypted, and deleted when the import has
 finished. Only a [mirror](mirrors.md) keeps it, to sign in again each time.
@@ -43,10 +43,10 @@ comment or a commit message still links to the same one.
 
 These aren't copied: reactions, discussions, projects, the runs of workflows,
 secrets and variables, webhooks and the rules of branches. Add them again here
-if you need them. Nobody gets notifications about what was imported, and no
-webhooks are sent for it.
+if you need them. Imports don't send notifications or
+webhooks.
 
-### Who wrote what
+### Authors
 
 Gitango looks for each person from GitHub here: first by the public email address
 of their GitHub profile, and then by their username. Comments and issues from
@@ -61,12 +61,12 @@ is linked to them.
 
 The commits of every pull request are copied, also from forks. The fork itself
 isn't, so a pull request from a fork works like one whose fork was deleted: you
-can read and review it, but nobody can push to its branch here.
+can read and review it, but no one can push to its branch here.
 
 ### Tokens
 
-GitHub allows 60 requests an hour without a token, which is enough for little
-more than the code. Enter a token even for a public repository:
+GitHub allows 60 requests an hour without a token, which is only enough
+for the code and a few issues. Enter a token even for a public repository:
 
 * A [fine grained token](https://github.com/settings/personal-access-tokens) with
   read access to **Contents**, **Issues**, **Pull requests** and **Metadata** of the
@@ -76,8 +76,8 @@ more than the code. Enter a token even for a public repository:
 
 Enter it as the password. The username can be anything.
 
-When GitHub says that the token has made too many requests, the import waits
-until GitHub allows more, and then goes on by itself.
+When the token reaches GitHub's rate limit, the import waits until it resets and
+then continues automatically.
 
 ### GitHub Enterprise Server
 
@@ -85,13 +85,12 @@ Enter the address of the repository on your server, such as
 `https://github.example.com/ada/engine.git`, and choose **GitHub**. Gitango finds
 the API at `/api/v3` on the same server. Make a token there in the same way.
 
-## When an import stops
+## When an import fails
 
 If the other server can't be reached, the password is wrong or something else
-goes wrong, the repository shows what happened. Click **Try again** to go on from
-where it stopped, with other credentials if needed. What was copied is kept.
-
-Or delete the repository and start again.
+goes wrong, the repository shows the error. Click **Try again** to continue from
+where it stopped, with new credentials if needed. You can also delete the
+repository and start again.
 
 Some servers are on a private network, such as `10.0.0.5` or a host name that
 points there. Gitango only connects to them if your administrator allowed it,
@@ -100,7 +99,7 @@ with the setting [`outgoing.allowed_networks`](../admin/settings.md#outgoing-con
 ## Limits
 
 * A file of a release or in Git LFS can be as large as your server allows for
-  files in Git LFS. A larger one stops the import.
+  files in Git LFS. The import fails if a file is larger.
 * The size limits of pushes don't apply to imports.
 
 ## With the API
@@ -112,7 +111,7 @@ curl -X PUT https://git.example.com/api/v1/repos/ada/engine/import \
        "vcs_password": "github_pat_...", "parts": ["lfs", "issues", "pulls", "releases", "wiki"]}'
 ```
 
-This creates the repository `ada/engine` and starts the import. Ask for its
-progress with `GET /repos/ada/engine/import`, and try again after it stopped
-with `PATCH /repos/ada/engine/import`. The [API reference](api.md#find-an-endpoint)
+This creates the repository `ada/engine` and starts the import. Get its
+progress with `GET /repos/ada/engine/import`, and retry a failed import with
+ `PATCH /repos/ada/engine/import`. The [API reference](api.md#find-an-endpoint)
 has all fields.

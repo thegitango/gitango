@@ -1,7 +1,7 @@
 # Actions
 
-Workflows run as soon as there's a runner. This page is about the whole server. To learn
-how to write workflows, see [Actions](../guide/actions.md).
+This page describes how to set up Actions for the whole server. To learn how to write
+workflows, see [Actions](../guide/actions.md). Workflows need at least one runner.
 
 ## Add a runner for everyone
 
@@ -9,13 +9,13 @@ Go to **Administration > Runners** and select **New runner**. All repositories c
 the runners of the server. To limit them to some organizations and users, create a
 [group](../guide/runners.md#groups).
 
-Don't run jobs on the machine of the Gitango server. A workflow with a lot of work would
-slow down the website for everyone.
+Don't run jobs on the machine of the Gitango server. Workflows that need a lot of CPU
+or memory would slow down the website.
 
 ## Limit what workflows can do
 
 Go to **Administration > Actions**. Organizations and repositories have the same
-settings, but they can't allow what you forbid here.
+settings, but they can't override the restrictions you set here.
 
 | Setting | Default |
 | --- | --- |
@@ -37,7 +37,7 @@ github_url = ""
 ```
 
 Workflows can then only use actions on your server and the ones that are
-[a part of the runner](../guide/actions.md#use-actions), such as `actions/checkout`.
+[built into the runner](../guide/actions.md#use-actions), such as `actions/checkout`.
 
 ### Reserved names
 

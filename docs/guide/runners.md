@@ -16,7 +16,7 @@ container.
 | **Administration > Runners** | Administrators | All repositories on the server |
 
 1. Install [Gitango](../admin/running.md) and Docker on the machine.
-2. Select **New runner** to get a token. It works for one hour.
+2. Select **New runner** to get a token. It expires after one hour.
 3. Register the machine:
 
    ```sh
@@ -109,11 +109,11 @@ HTTPS_PROXY = "http://proxy.example.com:3128"
 | --- | --- |
 | `jobs` | How many jobs can run at the same time. Default: 1 |
 | `images` | The Docker image for each label |
-| `docker.pull` | `daily` looks for new versions of the images above once a day, and of the ones in workflows for each job. `missing` only downloads images that the machine doesn't have. |
+| `docker.pull` | `daily` checks for new versions of the images above once a day, and of the ones in workflows for each job. `missing` only downloads images that the machine doesn't have. |
 | `docker.volumes` | Folders and volumes of the machine that jobs can mount. Default: none |
 | `docker.socket` | Whether jobs can use Docker. They can control the whole machine then. Default: `false` |
 | `docker.all_options` | Whether workflows can use all options for containers, such as `--privileged`. Default: `false` |
-| `docker.memory`, `docker.cpus` | The most memory and processors for a job. Default: no limit |
+| `docker.memory`, `docker.cpus` | The maximum memory and processors for a job. Default: no limit |
 | `env` | Variables for all jobs, such as a proxy |
 
 A new label in `images` also has to be added to the runner in the settings on the website.
@@ -145,14 +145,14 @@ downloads it from github.com. Set `ZURI_RELEASES_URL` to get it from another ser
 ZURI_RELEASES_URL=https://mirror.example.com/zuri/releases gitango runner run
 ```
 
-The address has to answer like
+It has to return the same data as
 `https://api.github.com/repos/zuri-lang/zuri/releases`.
 
 ### Limits of github.com
 
-Actions such as `actions/setup-node` ask github.com for the versions of a program. It only
-answers 60 requests an hour for each IP address without an access token, and the step fails
-with `API rate limit exceeded` after that. Add a token from github.com as a
+Actions such as `actions/setup-node` ask github.com for the versions of a program. Without
+an access token, it only allows 60 requests an hour for each IP address, and the step then
+fails with `API rate limit exceeded`. Add a token from github.com as a
 [secret](actions-secrets.md) and pass it to the action:
 
 ```yaml
@@ -229,7 +229,7 @@ sudo systemctl enable --now gitango-runner
 | Turn off **Accept new jobs** in its settings | The runner stays connected but gets no jobs |
 | `gitango runner remove` | Removes the runner from the server |
 
-If the server hears nothing from a runner for two minutes, the job it was running fails.
+If a runner loses its connection to the server for two minutes, the job it was running fails.
 
 ## Security
 

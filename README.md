@@ -2,15 +2,20 @@
 
 Self hosted Git repositories, code review and CI.
 
-Gitango is in development. You can host repositories, push and clone over HTTPS
-and SSH, browse and edit code in the browser, compare changes and publish
-releases. Every repository has a wiki, and snippets share code and notes with a
-link. Organizations and teams share repositories. Issues have labels, milestones, templates, child issues and
-notifications, discussions have answers and votes, and projects plan the work on
-tables, boards and roadmaps. Pull requests have
-reviews, rules, conflict resolution and a merge queue. Workflows test and deploy
-your code on your own runners, with actions written in Zuri. Other tools can
-connect with webhooks, the REST API and OAuth.
+* **Repositories** over HTTPS and SSH, with a web editor, wikis, snippets, releases
+  and mirrors
+* **Pull requests** with reviews, code owners, branch rules, conflict resolution
+  and a merge queue
+* **Actions** that run GitHub workflows on your own runners, with actions written
+  in Zuri
+* **Issues, discussions and projects** with templates, milestones, boards and
+  roadmaps
+* **Packages and Pages** for container images, npm, PyPI, Maven and Zuri packages,
+  and static websites
+* **Security** with secret scanning, alerts for vulnerable packages, code scanning
+  and advisories
+* **Teams and sign in** with organizations, passkeys, OpenID Connect and LDAP
+* **Integrations** through webhooks, a REST API and OAuth apps
 
 ## Getting started
 
@@ -121,8 +126,7 @@ database and drops it when it's done.
 export GITANGO_TEST_DATABASES="sqlite,postgresql://user:password@localhost:5432,mysql://root:password@localhost:3306"
 ```
 
-The suite finishes sooner with one run for each database, side by side, and a few
-files at once in each:
+To finish sooner, test each database in its own run and run several files at once:
 
 ```sh
 GITANGO_TEST_DATABASES=sqlite zuri test --jobs 2 &
@@ -130,8 +134,8 @@ GITANGO_TEST_DATABASES=postgresql://user:password@localhost:5432 zuri test --job
 wait
 ```
 
-The test that visits every route as each kind of person is in eleven parts, which
-finish together when they all run at once:
+The access tests visit every route with each access level. Run their eleven files at
+the same time:
 
 ```sh
 zuri test -m 'access*.test.zu' --jobs 11

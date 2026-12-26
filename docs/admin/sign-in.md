@@ -30,9 +30,9 @@ except for a provider on the same machine.
 Gitango reads these claims from the ID token. If one is missing there, it asks
 the userinfo endpoint of the provider.
 
-| Setting | Default | What it's for |
+| Setting | Default | Description |
 | --- | --- | --- |
-| Username | `preferred_username` | The username of new accounts. The email address is used when it's missing. |
+| Username | `preferred_username` | The username of new accounts. If it's missing, Gitango uses the email address. |
 | Email address | `email` | The email address of new accounts |
 | Full name | `name` | The name on the profile of new accounts |
 | Groups | `groups` | Who can sign in, and who becomes an administrator |
@@ -54,26 +54,25 @@ stay linked when their username or address changes at the provider.
 
 1. Go to **Administration > Sign in** and select **Add LDAP directory**.
 2. Enter the address of the directory, such as `ldaps://ldap.example.com`.
-   Use `ldaps://`, or `ldap://` with **Use StartTLS**, so passwords are
-   encrypted on the way. If the certificate of the directory comes from your
+   Use `ldaps://`, or `ldap://` with **Use StartTLS**, to encrypt
+   passwords. If the certificate of the directory comes from your
    company's own certificate authority, paste the certificate of that
    authority.
 3. Enter the DN and password of a service account that can search for people,
    and the base DN where they are.
 4. Select **Add source**, and then **Test the connection**.
 
-People sign in on the usual sign in page with their username or email address
+People sign in on the regular sign in page with their username or email address
 and their directory password. Gitango finds them with the user filter, as the
 service account, and then checks their password by signing in to the
 directory as them. In the user filter, `{login}` stands for what people typed,
-with the characters that have a meaning in filters escaped. The default filter
+with special characters escaped. The default filter
 is `(&(objectClass=inetOrgPerson)(|(uid={login})(mail={login})))`.
 
 Gitango links an account to the ID attribute of the entry, `entryUUID` by
 default, so people stay linked when they're renamed or moved in the
-directory. If more than one entry matches what someone typed, Gitango refuses
-the sign in, so make sure that the user filter finds one person for each
-name.
+directory. If more than one entry matches what someone typed, they can't sign
+in, so make sure that the user filter only finds one person for each name.
 
 ### Active Directory
 
@@ -92,7 +91,7 @@ The number in the allowed filter makes Active Directory also match the members
 of groups inside the Developers group. To let people sign in with their email
 address as well, use
 `(&(objectClass=user)(|(sAMAccountName={login})(mail={login})))` as the user
-filter. To leave out disabled accounts, add
+filter. To exclude disabled accounts, add
 `(!(userAccountControl:1.2.840.113556.1.4.803:=2))` to it.
 
 ### The hourly check
@@ -100,33 +99,32 @@ filter. To leave out disabled accounts, add
 Every hour, Gitango looks up everyone who's linked to a directory:
 
 * It suspends the accounts of people whose entry is gone, or who no longer
-  match the allowed filter. They're signed out at once.
-* It lifts the suspensions it made when people are allowed again. A suspension
-  that an administrator made stays.
-* It gives and takes back administrator access by the administrator filter.
+  match the allowed filter. They're signed out immediately.
+* It unsuspends these accounts when people are allowed again. Accounts that an
+  administrator suspended stay suspended.
+* It grants and removes administrator access based on the administrator filter.
 
 If a check would suspend more than 5 accounts and more than half of the
-accounts linked to the directory, it suspends nobody and shows the problem on
-the page of the directory instead. That's more likely a wrong setting than
-people leaving. Select **Check now** on that page to check without waiting for
-the next hour.
+accounts linked to the directory, it doesn't suspend anyone and shows an error on
+the page of the directory instead, because a wrong setting is the more likely
+cause. Select **Check now** on that page to run the check immediately.
 
 People who are linked to a directory always sign in with their directory
-password. While the directory can't be reached, administrators can sign in
-with their password in Gitango, so nobody gets locked out.
+password. If the directory is unavailable, administrators can sign in with their
+Gitango password.
 
 ## Who can sign in
 
 For a provider, list the groups whose members can sign in under **Allowed
 groups**. For a directory, enter an **Allowed filter**, such as
-`(memberOf=cn=developers,ou=groups,dc=example,dc=com)`. Leave them empty to let
-everyone in.
+`(memberOf=cn=developers,ou=groups,dc=example,dc=com)`. Leave them empty to allow
+everyone.
 
 When **Create accounts** is on, people without an account get one the first
-time they sign in, whatever the sign up settings say. Their username comes
+time they sign in, regardless of the sign up settings. Their username comes
 from the username claim or attribute, with a number added if someone already
-has it. These accounts have no password. Turn **Create accounts** off to let
-in only people who already have an account and linked it.
+has it. These accounts have no password. Turn **Create accounts** off to
+only allow people who have already linked an account.
 
 ## Existing accounts
 
@@ -136,13 +134,13 @@ they enter their directory username and password.
 
 With **Link accounts with the same email address** on, Gitango links an
 account the first time someone signs in with a source whose email address
-matches it. For providers this only happens when the provider says it verified
+matches it. For providers this only happens when the provider confirms that it verified
 the address. Turn it on for a directory only if people can't change their own
 address there.
 
 If someone signs in with an address that an account already has, and the two
-aren't linked, Gitango doesn't take over that account. It asks them to sign in
-another way and link it in their settings.
+aren't linked, Gitango asks them to sign in another way and link the account in
+their settings.
 
 Administrators see the links of a user on their page in **Administration >
 Users**, and can remove them there.
@@ -151,9 +149,8 @@ Users**, and can remove them there.
 
 Members of the **Administrator groups** of a provider, or people who match the
 **Administrator filter** of a directory, become administrators when they sign
-in. When they're no longer members, Gitango takes back the administrator access
-that it gave. It never takes back access that someone gave by hand, and never
-from the last administrator.
+in. When they're no longer members, Gitango removes this access again. It never
+removes access that was granted manually, and never removes the last administrator.
 
 ## Two factor authentication
 
@@ -169,7 +166,7 @@ When everyone should use a company account, go to **Administration > Sign in**
 and turn off **People can sign in and sign up with a password**. Then:
 
 * The sign in page shows the providers, and a form only for directories.
-* Nobody can sign up with a password. New people sign in with a source that
+* No one can sign up with a password. New people sign in with a source that
   creates accounts.
 * Password reset emails tell people how to sign in instead of sending a link.
 * Passkeys keep working.
@@ -180,5 +177,5 @@ Administrators can still sign in with their password at
 ## Delete a source
 
 Deleting a source removes its links to accounts. The accounts stay. People who
-only signed in with that source need another way in, such as a password reset
-link that you create on their page in **Administration > Users**.
+only signed in with that source need another way to sign in, such as a password
+reset link that you create on their page in **Administration > Users**.

@@ -21,8 +21,8 @@ The command exits with status 1 if a check fails.
 
 ## Metrics
 
-Gitango has figures for [Prometheus](https://prometheus.io) at `/metrics`. It's off until
-you say who can read it, with the addresses of your Prometheus servers, a token, or both:
+Gitango provides metrics for [Prometheus](https://prometheus.io) at `/metrics`. To turn them
+on, set the addresses of your Prometheus servers, a token, or both:
 
 ```toml
 [metrics]
@@ -42,15 +42,15 @@ scrape_configs:
       - targets: ["git.example.com"]
 ```
 
-Leave out `authorization` if Prometheus is in `allowed_networks`. With several servers,
-reading one of them is enough: each one adds its counts to the database every few seconds.
+Leave out `authorization` if Prometheus is in `allowed_networks`. With several nodes,
+you only need to scrape one of them, because they share their counts through the database.
 
 | Metric | Labels | Description |
 | --- | --- | --- |
 | `gitango_http_requests_total` | `area`, `status` | Requests by area, such as `web`, `api`, `git`, `lfs`, `packages`, `actions` or `pages`, and status class, such as `2xx`. |
 | `gitango_http_request_duration_seconds` | `area` | A histogram of how long requests took. |
 | `gitango_git_operations_total` | `operation`, `protocol` | Fetches, which include clones, and pushes over `http` and `ssh`. |
-| `gitango_jobs_finished_total` | `queue`, `result` | [Background jobs](console.md#background-jobs) that were `done`, will be tried again (`retry`) or `failed`. |
+| `gitango_jobs_finished_total` | `queue`, `result` | [Background jobs](console.md#background-jobs) that were `done`, will be retried (`retry`) or `failed`. |
 | `gitango_info` | `version` | Always 1. |
 | `gitango_people` | `state` | `active` and `suspended` accounts of people. |
 | `gitango_organizations` | | Organizations. |

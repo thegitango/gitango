@@ -4,8 +4,8 @@ Publish a website from the files of a repository, such as its documentation, a b
 a project page. Pages serves HTML, CSS, JavaScript, images and other files. It doesn't
 run programs on the server.
 
-Pages has to be turned on by your administrator. If you don't see **Pages** in the
-settings of a repository, [send them this link](../admin/pages.md).
+Your administrator has to [set up Pages](../admin/pages.md) first. Until then, **Pages** isn't
+shown in the settings of repositories.
 
 ## Create a site
 
@@ -24,16 +24,16 @@ The site of the repository `ada/engine`, for example, is at
 ## Publish from a branch
 
 Every push to the branch publishes its files, which usually takes a few seconds. Files
-and folders that start with a dot are left out, except `.well-known`. So the contents of
-`.env` or `.tango` don't end up on the site.
+and folders that start with a dot, such as `.env` and `.tango`, aren't published, except
+`.well-known`.
 
-Gitango doesn't change the files. Markdown files aren't turned into web pages, for
-example. Use a workflow with a site generator for that.
+Files are published without changes, so Markdown files aren't converted to web pages. Use a
+workflow with a site generator for that.
 
 ## Publish with a workflow
 
-A workflow can build the site first, for example with Astro, Vite, Hugo or MkDocs. The
-job uploads the finished files, and another job publishes them:
+A workflow can build the site first, for example with Astro, Vite, Hugo or MkDocs. One
+job builds the site and uploads the files, and another job publishes them:
 
 ```yaml
 name: Deploy site
@@ -72,16 +72,16 @@ jobs:
         uses: actions/deploy-pages@v4
 ```
 
-To start with a finished workflow, go to **Actions > New workflow** and select **Static
+To start from a template, go to **Actions > New workflow** and select **Static
 site** or **Site built with npm**.
 
-The job needs the permission `pages: write`. These actions are a part of the runner:
+The job needs the permission `pages: write`. These actions are built into the runner:
 
 | Action | What it does |
 | --- | --- |
-| `actions/configure-pages` | Tells the build where the site will be |
+| `actions/configure-pages` | Provides the address of the site to the build |
 | `actions/upload-pages-artifact` | Uploads the files in `path`. The default is `_site/`. |
-| `actions/deploy-pages` | Publishes them, and waits until visitors see them |
+| `actions/deploy-pages` | Publishes them, and waits until the site is live |
 
 `actions/configure-pages` has these outputs:
 
@@ -107,8 +107,8 @@ under **Settings > Environments**.
 | `guide/index.html` | `/engine/guide/` |
 | `404.html` | Shown for every address without a file |
 
-Browsers keep files for up to 10 minutes. So visitors can see the earlier version for a
-short time after a deployment.
+Browsers cache files for up to 10 minutes, so visitors may still see the previous version
+shortly after a deployment.
 
 ## Use the address without the name of the repository
 
@@ -121,25 +121,25 @@ address, such as `ada.example-pages.com`, gets it without this setting.
 1. Under **Custom domains**, enter the domain, such as `docs.example.com`, and select
    **Add domain**.
 2. Create the two DNS records on the page where you manage the domain. The TXT record
-   shows that the domain is yours. The CNAME record leads visitors to your site.
-3. Wait until the domain is **Active**. Gitango checks the records again and again, and
-   more often in the first hours. Select **Check now** if you don't want to wait.
+   verifies that you own the domain. The CNAME record points it to your site.
+3. Wait until the domain is **Active**. Gitango checks the records regularly. Select
+   **Check now** to check them immediately.
 
 A domain without a subdomain, such as `example.com`, can't have a CNAME record. Use an
 ALIAS or ANAME record if your provider has them, or A and AAAA records with the
 addresses of the server.
 
-A site can have up to 20 domains. The other addresses lead visitors to the one marked as
+A site can have up to 20 domains. The other addresses redirect to the one marked as
 **Main**.
 
-When you don't need a domain any more, remove it from the site and delete its DNS
+When you no longer need a domain, remove it from the site and delete its DNS
 records.
 
 ## Private sites
 
 The site of a private or internal repository is only for people who can see the
-repository. They sign in with their account, and the site has an address that nobody can
-guess. Access ends as soon as they lose access to the repository or sign out.
+repository. They sign in with their account, and the site has a random address that
+can't be guessed. Access ends as soon as they lose access to the repository or sign out.
 
 Administrators of the repository can make the site public under **Settings > Pages >
 Visibility**. The repository stays private, but **everyone can read every file of the
@@ -150,8 +150,8 @@ site**. With a branch as the source, these are all files in the folder you selec
 The settings page lists the deployments. Select **Restore** next to one to show it
 again. The next push or workflow publishes a new version as usual.
 
-Your server keeps the files of the last deployments, 10 unless your administrator has
-changed that.
+By default, the server keeps the files of the last 10 deployments. Your administrator can
+change this limit.
 
 ## Take a site offline
 
@@ -162,7 +162,7 @@ Under **Settings > Pages > Danger zone**:
 
 ## Limits
 
-* A site can have up to 100,000 files, and 1 GB unless your administrator has changed
-  that.
-* Symbolic links work in a branch if they lead to files in the same folder. Artifacts of
-  workflows can't have any.
+* A site can have up to 100,000 files and 1 GB. Your administrator can change the maximum
+  size.
+* Symbolic links in a branch work if they point to files in the same folder. Artifacts of
+  workflows can't contain any.

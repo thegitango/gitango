@@ -3,7 +3,7 @@
 An action is a step that several workflows can use. We recommend
 [Zuri](https://zurilang.org) for actions:
 
-* Runners bring Zuri to every job, so your users don't install anything.
+* Runners include Zuri, so your users don't have to install anything.
 * You commit your source code. There's nothing to build or bundle.
 * The package `tango` reads inputs, sets outputs, calls the API and more.
 
@@ -108,7 +108,7 @@ all of them.
 
 | Function | What it does |
 | --- | --- |
-| `input(name)`, `number(name)`, `flag(name)`, `lines(name)` | Reads an input as text, number, yes or no, or list |
+| `input(name)`, `number(name)`, `flag(name)`, `lines(name)` | Reads an input as a string, number, boolean or list |
 | `set_output(name, value)` | Sets an output |
 | `set_variable(name, value)`, `add_path(folder)` | Changes the environment of the next steps |
 | `info(text)`, `debug(text)`, `group(title, function)` | Writes to the log |
@@ -164,7 +164,7 @@ tango.start(@{
 
 ## Test it
 
-Jobs bring their own copy of `tango`. To run the tests on your machine, install it from
+Jobs include their own copy of `tango`. To run the tests on your machine, install it from
 the [registry of your server](packages.md#zuri-packages) as a development dependency:
 
 ```sh

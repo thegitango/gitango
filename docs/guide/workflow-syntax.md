@@ -4,20 +4,20 @@ This page lists everything that a workflow file can contain. If you're new to
 workflows, start with [Actions](actions.md).
 
 Workflow files are in `.tango/workflows` and end with `.yml` or `.yaml`. If a file has
-a mistake, the page of the run names the line.
+an error, the page of the run shows the line.
 
 ## Workflow
 
 | Key | Description |
 | --- | --- |
 | `name` | Name of the workflow. Default: the path of the file |
-| `description` | What it's for. Only people who read the file see it. |
+| `description` | What it's for. It's only visible in the file. |
 | `run-name` | Title of its runs. It can use `tango`, `inputs` and `vars`. |
 | `on` | The [events](#events) that start it |
 | `permissions` | What the jobs can do with their token. See [Permissions](actions.md#permissions). |
 | `env` | Environment variables for all jobs |
 | `defaults.run` | The `shell` and `working-directory` of all commands |
-| `concurrency` | Keeps runs from running at the same time. See [Concurrency](#concurrency). |
+| `concurrency` | Limits which runs can run at the same time. See [Concurrency](#concurrency). |
 | `cache-mode` | How jobs can use caches: `read`, `write`, `write-only` or `none` |
 | `jobs` | The [jobs](#jobs) by ID |
 
@@ -60,16 +60,16 @@ commits) and `reopened` if you don't set `types`. Other events start for all typ
 | Event | When it happens | Filters |
 | --- | --- | --- |
 | `workflow_dispatch` | Someone selects **Run workflow** or uses the API | |
-| `schedule` | At a certain time | |
+| `schedule` | At the times you set | |
 | `workflow_call` | Another workflow [uses it](#reuse-a-workflow) | |
 | `workflow_run` | Another workflow starts or completes | `types`, `workflows`, `branches` |
-| `repository_dispatch` | Another program sends an event through the API | `types` |
+| `repository_dispatch` | Another service sends an event through the API | `types` |
 | `issues` | An issue is opened or changed | `types` |
 | `issue_comment` | Someone comments on an issue or a pull request | `types` |
 | `discussion` | A [discussion](discussions.md) is started or changed | `types` |
 | `discussion_comment` | Someone comments on a discussion | `types` |
 | `label`, `milestone` | A label or milestone is created or changed | `types` |
-| `check_run`, `check_suite` | Checks of other programs are created or completed | `types` |
+| `check_run`, `check_suite` | Checks of other services are created or completed | `types` |
 | `status` | The status of a commit changes | |
 | `deployment`, `deployment_status` | A deployment is created or its state changes | |
 | `page_build` | A site of [Pages](pages.md) was published from a branch | |
@@ -126,7 +126,7 @@ to 25:
 | `description` | Shown in the form |
 | `type` | `string`, `number` or `boolean`. For `workflow_dispatch` also `choice` and `environment`. |
 | `required` | Whether a value is needed |
-| `default` | The value if there's none |
+| `default` | The value to use if none is entered |
 | `options` | The values of a `choice` |
 
 ## Jobs
@@ -139,9 +139,9 @@ to 25:
 | `if` | A condition. The job is skipped if it's false. |
 | `steps` | The [steps](#steps) |
 | `env` | Environment variables for all steps |
-| `permissions` | Replaces the ones of the workflow |
+| `permissions` | Overrides the permissions of the workflow |
 | `outputs` | Values for jobs that need this one |
-| `strategy` | Runs the job several times with other values. See [Matrix](#matrix). |
+| `strategy` | Runs the job several times with different values. See [Matrix](#matrix). |
 | `environment` | The [environment](deployments.md) that it deploys to: a name, or an object with `name` and `url`. With `deployment: false`, no deployment is created. |
 | `concurrency` | See [Concurrency](#concurrency) |
 | `container` | A Docker image for the steps |
@@ -150,7 +150,7 @@ to 25:
 | `timeout-minutes` | Ends the job after this time. Default: 360 |
 | `cancel-timeout-minutes` | How long the job can clean up after it was canceled. Default: 5 |
 | `continue-on-error` | Whether the run can be successful if this job fails |
-| `cache-mode` | Replaces the one of the workflow |
+| `cache-mode` | Overrides the cache mode of the workflow |
 
 ### Outputs
 
@@ -297,7 +297,7 @@ A step has either `run` or `uses`:
 Without `shell`, commands run with `bash -e`, or with `sh -e` if there's no bash. Both
 stop at the first command that fails.
 
-### Steps at the same time
+### Run steps in parallel
 
 ```yaml
 steps:
@@ -321,32 +321,32 @@ steps:
 
 ## Expressions
 
-Expressions are in `${{ }}`. In `if`, you can leave the braces out:
+Expressions are in `${{ }}`. In `if`, the braces are optional:
 
 ```yaml
 if: tango.ref == 'refs/heads/main' && !contains(tango.event.head_commit.message, 'draft')
 ```
 
 > [!WARNING]
-> Don't put texts that other people can write, such as the title of an issue, into
+> Don't use values that other people can change, such as the title of an issue, directly in
 > `run`. They could contain commands. Pass them in `env` instead, and use the variable.
 
 | Kind | Syntax |
 | --- | --- |
-| Values | `'text'`, `1.5`, `true`, `false`, `null`. Write `''` for a quote in a text. |
+| Values | `'text'`, `1.5`, `true`, `false`, `null`. Write `''` for a quote in a string. |
 | Operators | `==`, `!=`, `<`, `<=`, `>`, `>=`, `&&`, `\|\|`, `!` |
 | Fields | `tango.ref`, `matrix['zuri']`, `tango.event.labels.*.name` |
 
-Comparisons of texts ignore upper and lower case.
+String comparisons aren't case sensitive.
 
 ### Functions
 
 | Function | Result |
 | --- | --- |
-| `contains(text, part)` | Whether a text contains another one, or a list has a value |
-| `startsWith(text, start)`, `endsWith(text, end)` | Whether a text starts or ends with another one |
-| `format('{0} of {1}', a, b)` | The text with the values |
-| `join(list, ', ')` | The values of a list as a text |
+| `contains(text, part)` | Whether a string contains another one, or a list contains a value |
+| `startsWith(text, start)`, `endsWith(text, end)` | Whether a string starts or ends with another one |
+| `format('{0} of {1}', a, b)` | The string with the values inserted |
+| `join(list, ', ')` | The values of a list as one string |
 | `toJSON(value)`, `fromJSON(text)` | Converts to JSON and back |
 | `hashFiles('**/project.lock')` | A hash of the files, for the keys of caches |
 | `case(condition, value, ..., otherwise)` | The value after the first condition that's true |
@@ -382,7 +382,7 @@ The most important values in `tango`:
 | `tango.ref_type` | `branch` or `tag` |
 | `tango.sha` | Hash of the commit |
 | `tango.head_ref`, `tango.base_ref` | Branches of the pull request |
-| `tango.actor` | Username of who started the run |
+| `tango.actor` | Username of the person who started the run |
 | `tango.run_id`, `tango.run_number`, `tango.run_attempt` | `4711`, `12`, `1` |
 | `tango.server_url`, `tango.api_url` | Addresses of this server |
 | `tango.workspace` | The folder with the code |
@@ -390,7 +390,7 @@ The most important values in `tango`:
 
 ## Commands in a step
 
-Programs can talk to the runner through files. Their paths are in environment
+Commands can pass values to the runner through files. Their paths are in environment
 variables:
 
 | Write to | For example | What it does |
@@ -402,13 +402,13 @@ variables:
 
 For a value with several lines, write `name<<END`, the lines, and `END`.
 
-They can also write lines like these to the log:
+They can also write these lines to the log:
 
 | Line | What it does |
 | --- | --- |
 | `::error file=src/main.zu,line=3::Unused variable` | Shows an error on the page of the run and next to the line in pull requests. `warning` and `notice` work too. |
-| `::group::Install` and `::endgroup::` | Folds the lines between them |
-| `::add-mask::text` | Hides a text in the log |
+| `::group::Install` and `::endgroup::` | Collapses the lines between them |
+| `::add-mask::text` | Hides a value in the log |
 | `::debug::text` | Writes a line that's only shown with debug logging |
 
 In Zuri, the package `tango` has [functions](write-an-action.md#functions) for all of
@@ -429,7 +429,7 @@ All steps have these variables. Most of them have the values of the `tango` cont
 | `TANGO_SERVER_URL`, `TANGO_API_URL` | Addresses of this server |
 | `RUNNER_OS`, `RUNNER_ARCH`, `RUNNER_TEMP`, `RUNNER_TOOL_CACHE` | The `runner` context |
 
-The token isn't one of them. To use it in a command, set it yourself:
+The token isn't included. To use it in a command, set it in `env`:
 
 ```yaml
 - run: ./publish.sh

@@ -1,7 +1,7 @@
 # Discussions
 
-Use discussions for questions, ideas and announcements. Issues are for work that
-someone will do, and discussions are for everything you want to talk about.
+Use discussions for questions, ideas and announcements, and [issues](issues.md) for
+work that needs to be done.
 
 ## Turn discussions on
 
@@ -11,7 +11,7 @@ Discussions are off in new repositories. You need admin access to turn them on:
 2. Select **Discussions**, then **Save changes**.
 
 You can also do this in the [settings file](settings-file.md#details). If you turn
-discussions off, they're kept and come back when you turn them on again.
+discussions off, they're kept and available again when you turn them back on.
 
 ## Start a discussion
 
@@ -94,7 +94,7 @@ If an issue is a question or an idea, select **Convert to discussion** in its si
 choose a category. With **Convert to issue**, you can turn a discussion into an issue. You
 need write access for both.
 
-The number, comments and labels stay, and the old address leads to the new page.
+The number, comments and labels stay, and the old address redirects to the new page.
 
 | Conversion | Removed |
 | --- | --- |
@@ -129,5 +129,5 @@ To get them for all new discussions, open the **Watch** menu of the repository, 
 **Custom** and then **Discussions**. If you reply to an email about a comment, your text is
 added to the same thread. See [Notifications](notifications.md).
 
-To tell other programs, use the events `discussion` and `discussion_comment` of
+To notify other services, use the events `discussion` and `discussion_comment` of
 [webhooks](webhooks.md#events) or [workflows](workflow-syntax.md#other-events).

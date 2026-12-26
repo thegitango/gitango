@@ -1,7 +1,7 @@
 # ldap
 
-An LDAP client for checking who someone is: find their entry as a service
-account, then bind as them with the password they typed.
+An LDAP client for authentication: find the entry of a user with a service
+account, then bind as the user to check their password.
 
 ```zuri
 import ldap
@@ -30,7 +30,7 @@ if found.length() == 1 {
 directory.close()
 ```
 
-## What it has
+## Features
 
 - `connect(address, options)`: `ldap://` and `ldaps://` addresses, StartTLS
   with `start_tls`, extra certificate authorities with `ca_pem`, and a
@@ -43,7 +43,7 @@ directory.close()
   return, size and time limits and alias handling. It returns `Entry` objects
   whose attribute names are compared without case. Values are strings, or
   bytes when they aren't UTF-8.
-- `escape_filter(value)` and `escape_dn(value)`: typed values made safe for a
+- `escape_filter(value)` and `escape_dn(value)`: escape user input for a
   filter (RFC 4515) and a distinguished name (RFC 4514).
 - Filters as text with `&`, `|`, `!`, `=`, `~=`, `>=`, `<=`, `=*`,
   substrings and extensible matches, such as Active Directory's
@@ -51,7 +51,7 @@ directory.close()
   nested groups.
 - `LdapError` with the server's result code and message.
 
-## What it leaves out
+## Not supported
 
 - Changing the directory: no add, modify, delete, rename or compare.
 - SASL binds, controls such as paged results, and following referrals.
