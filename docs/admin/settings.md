@@ -67,7 +67,7 @@ See [File storage](storage.md).
 | `web.host` | `127.0.0.1` | Address to listen on. Use `0.0.0.0` to accept connections from other machines. |
 | `web.port` | `3000` | Port to listen on. |
 | `web.workers` | Half your CPU cores, between 2 and 8 | Number of web workers. |
-| `web.transfers` | `24` | Maximum number of concurrent uploads and downloads. The same number can wait in a queue. |
+| `web.transfers` | `24` | Maximum number of concurrent uploads and downloads. Eight times as many can wait in a queue. |
 | `web.max_form_size` | `10485760` | Maximum size of a form or API request, in bytes. This doesn't limit pushes or file uploads. |
 | `web.auto_certificate` | `false` | Request and renew [HTTPS](https.md) certificates from Let's Encrypt. |
 | `web.acme_email` | None | Contact email address for Let's Encrypt. |

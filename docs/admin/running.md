@@ -111,21 +111,37 @@ several machines, see [Several nodes](nodes.md).
 
 ## Reduce memory usage
 
-These environment variables change how much memory Gitango uses. Set them before
-you start it.
+Gitango uses about 600 MB when idle, or 700 MB with SSH. We recommend at least
+2 GB of memory for a small team, with `web.transfers` set to 8 or less.
+
+You can change this with environment variables. Set them before you start
+Gitango.
 
 | Settings | Idle | Uploads and page views | Large files and diffs |
 | --- | --- | --- | --- |
-| Default | 410 MB | up to 680 MB | up to 1.1 GB |
-| `ZURI_GC_NURSERY_MB=4` | 410 MB | up to 590 MB | up to 1.1 GB |
-| `ZURI_GC_NURSERY_MB=4` and `ZURI_JIT=0` | 250 MB | up to 290 MB | up to 880 MB |
+| Default | 590 MB | up to 950 MB | up to 1.2 GB |
+| `ZURI_JIT_THREADS=2` | 580 MB | up to 870 MB | up to 1.2 GB |
+| `ZURI_JIT_THREADS=2` and `ZURI_GC_NURSERY_MB=4` | 580 MB | up to 790 MB | up to 1.1 GB |
+| `ZURI_JIT=0` and `ZURI_GC_NURSERY_MB=4` | 490 MB | up to 530 MB | up to 890 MB |
 
-We measured this on a machine with 10 CPU cores and 16 GB of memory. The last
-column is for 8 people who constantly open large files and diffs.
+We measured this without SSH on a Mac with 10 CPU cores and 16 GB of memory.
+Your numbers will differ with other processors. The last column is for 8 people
+who constantly open large files and diffs.
 
-`ZURI_GC_NURSERY_MB=4` doesn't affect speed. `ZURI_JIT=0` turns off the JIT
-compiler, and each page then takes about twice as much CPU time. Only use it on
-small servers with few users.
+* `ZURI_JIT_THREADS` is the number of threads that compile code in the
+  background. The default is up to 4. With fewer threads, pages can be a little
+  slower for a short time after a start.
+* `ZURI_GC_NURSERY_MB=4` makes no difference to the speed of pages.
+* `ZURI_JIT=0` turns off the JIT compiler. Small pages can take up to twice as
+  much CPU time then. Only use it on small servers with few users.
 
-You can also lower `web.workers`. Each web worker uses about 20 MB when idle,
-and more under load.
+These settings also help:
+
+* `web.workers` is half the number of CPU cores by default. Each web worker
+  uses about 50 MB when idle, and more under load.
+* `jobs.workers` is the number of background workers. Each one uses about 40 MB
+  when idle.
+* `web.transfers` is how many clones, pushes, uploads and downloads can run at
+  the same time. Each one uses about 80 MB while it runs. With 24 of them, which
+  is the default, Gitango can use 3 GB for a short time. If you have less memory,
+  use a lower number. Other transfers wait until it's their turn.
