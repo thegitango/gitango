@@ -19,14 +19,18 @@ Self hosted Git repositories, code review and CI.
 
 ## Getting started
 
-You need [Zuri](https://zurilang.org) 0.1 and Git 2.40 or newer.
+You need [Zuri](https://zurilang.org) 0.1.2 and Git 2.40, or newer versions.
 
 ```sh
+git clone https://github.com/thegitango/gitango.git
+cd gitango
 zuri restore
-zuri run . serve
+bin/gitango serve
 ```
 
-Open <http://localhost:3000> and create your administrator account.
+Open <http://localhost:3000> and create your administrator account. See
+[Installation](docs/admin/install.md) to push your first repository and to set
+up a server for your team.
 
 By default, Gitango uses SQLite and stores everything in a `data` folder in
 the current directory. See [Configuration](docs/admin/settings.md) to change
@@ -43,7 +47,8 @@ language settings work without changes. See
 
 For administrators:
 
-* [Installation](docs/admin/running.md)
+* [Installation](docs/admin/install.md)
+* [Running Gitango](docs/admin/running.md)
 * [Configuration](docs/admin/settings.md)
 * [Databases](docs/admin/databases.md)
 * [File storage](docs/admin/storage.md)
@@ -164,7 +169,7 @@ One test pushes and pulls images with Docker. Docker Desktop needs the image
 
 On macOS, the tests for Zuri actions in containers also need Zuri for Linux. Set
 `GITANGO_TEST_ZURI` to a folder with its release archives, such as
-`zuri-0.1.0-aarch64-unknown-linux-gnu.tar.gz` and the one for `musl`. Without them,
+`zuri-0.1.2-aarch64-unknown-linux-gnu.tar.gz` and the one for `musl`. Without them,
 these tests are skipped.
 
 The packages have their own tests. Run `zuri test` in the folder of a package, such as
@@ -188,6 +193,7 @@ when you commit.
 | `templates`, `assets` | HTML templates, styles and scripts |
 | `migrations` | Database migrations |
 | `packages` | Standalone packages |
+| `bin`, `deploy` | The `gitango` command and the systemd service |
 | `tests` | Tests |
 | `docs` | Documentation |
 

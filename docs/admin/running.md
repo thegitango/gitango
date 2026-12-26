@@ -1,17 +1,8 @@
-# Installation
+# Running Gitango
 
-## Requirements
-
-* Zuri 0.1
-* Git 2.40 or newer
-* Enough disk space for your repositories
-
-Gitango uses SQLite by default, so you don't need a database server. See
-[Databases](databases.md) to use PostgreSQL, MySQL or MariaDB instead.
+See [Installation](install.md) to set up Gitango for the first time.
 
 ## Start the server
-
-In this documentation, `gitango` is short for `zuri run /path/to/gitango`.
 
 ```sh
 gitango serve
@@ -33,24 +24,8 @@ data = "/var/lib/gitango"
 host = "0.0.0.0"
 ```
 
-Use `--config /etc/gitango.toml` to load the file from somewhere else. See
+Use `--config /etc/gitango/gitango.toml` to load the file from somewhere else. See
 [Configuration](settings.md) for all available settings.
-
-Open your server in a browser to create the first account. This account is an
-administrator. Do this before you make the server public, because anyone who
-opens it first can create it. You can also create it from the command line:
-
-```sh
-gitango admin migrate
-```
-
-```console
-$ gitango admin user create ada --email ada@example.com
-Administrator ada created.
-Send this link to ada to set a password. It expires in 24 hours.
-
-https://git.example.com/reset-password/hEeLMg0pGh8mZ4nX...
-```
 
 Use `gitango admin health` to check your setup:
 
@@ -83,16 +58,16 @@ server, back up the database at the same time, and if you keep files in
 
 Make sure your backup includes `secret.key` and the `ssh` folder. Gitango uses
 `secret.key` to encrypt the secrets of two factor authentication, webhooks and
-workflows, and the keys that sign ID tokens. They can't be recovered without it. The `ssh` folder
-contains the [host keys](ssh.md#host-keys) of the SSH server.
+workflows, and the keys that sign ID tokens. They can't be recovered without it. The
+`ssh` folder contains the [host keys](ssh.md#host-keys) of the SSH server.
 
 ## Stop and upgrade
 
 Press Ctrl+C or send a `TERM` signal to stop Gitango. Running pushes, clones,
 uploads and downloads get 30 seconds to finish.
 
-To upgrade, stop Gitango, install the new version and start it again. Database
-migrations run automatically on startup. To run them separately, use
+To [upgrade](install.md#upgrade), stop Gitango, install the new version and start it
+again. Database migrations run automatically on startup. To run them separately, use
 `gitango admin migrate`.
 
 ## Run the servers and workers separately

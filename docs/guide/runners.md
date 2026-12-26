@@ -15,7 +15,7 @@ container.
 | **Settings > Runners** of an organization | Owners | Its repositories, see [groups](#groups) |
 | **Administration > Runners** | Administrators | All repositories on the server |
 
-1. Install [Gitango](../admin/running.md) and Docker on the machine.
+1. Install [Gitango](../admin/install.md#1-install-zuri-and-gitango) and Docker on the machine.
 2. Select **New runner** to get a token. It expires after one hour.
 3. Register the machine:
 
