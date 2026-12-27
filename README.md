@@ -28,7 +28,7 @@ chmod +x gitango
 ```
 
 This is the download for Linux. [Installation](docs/admin/install.md#download) lists the
-other systems and how to build Gitango from source.
+other systems, the image for Docker and how to build Gitango from source.
 
 Open <http://localhost:3000> and create your administrator account. See
 [Installation](docs/admin/install.md) to push your first repository and to set
@@ -202,7 +202,7 @@ when you commit.
 | `templates`, `assets` | HTML templates, styles and scripts |
 | `migrations` | Database migrations |
 | `packages` | Standalone packages |
-| `deploy` | The systemd service |
+| `deploy` | The systemd service, the Dockerfile and the Compose file |
 | `tests` | Tests |
 | `docs` | Documentation |
 
