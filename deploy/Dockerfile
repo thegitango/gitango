@@ -16,7 +16,7 @@ RUN case "$TARGETARCH" in \
 
 FROM alpine:3.25
 LABEL org.opencontainers.image.title="Gitango" \
-      org.opencontainers.image.description="Self hosted Git repositories, code review and CI" \
+      org.opencontainers.image.description="Self hosted Git repositories, built to replace GitHub, Bitbucket and GitLab" \
       org.opencontainers.image.source="https://github.com/thegitango/gitango" \
       org.opencontainers.image.licenses="MIT"
 

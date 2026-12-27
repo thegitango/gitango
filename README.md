@@ -1,6 +1,6 @@
 # Gitango
 
-Self hosted Git repositories, code review and CI.
+Self hosted Git repositories, built to replace GitHub, Bitbucket and GitLab.
 
 * **Repositories** over HTTPS and SSH, with a web editor, wikis, snippets, releases
   and mirrors
