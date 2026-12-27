@@ -1,0 +1,437 @@
+/**
+ * @module app.streams
+ *
+ * Reads and writes the files of this machine as a tar stream, without another program.
+ */
+
+import compress.paths { make_room }
+import compress.tar
+import os
+
+import .errors { ActionError }
+
+# How much of a file is read at once, in bytes.
+var _PIECE = 1048576
+
+# The types of entries in an archive.
+var _HARD_LINK = 1
+var _LINK = 2
+var _FOLDER = 5
+
+# Files with this type have their content in one piece on the disk.
+var _CONTIGUOUS = 7
+
+# Does something with a file, and explains what went wrong.
+def _with_reason(start, body) {
+  catch {
+    return body()
+  } as problem {
+    raise instance_of(problem, ActionError)
+        ? problem
+        : ActionError('${start}: ${problem.message}')
+  }
+}
+
+# Adds files to a stream.
+class _Packer {
+  var _writer
+  var _follows
+  var _say
+
+  # The first name of each file that has several.
+  var _names
+
+  @new(on_data, follows, say) {
+    self._writer = tar.TarWriter(on_data)
+    self._follows = follows
+    self._say = say
+    self._names = {}
+  }
+
+  add(path, name) {
+    # There's nothing to read behind a broken link.
+    if self._follows and os.is_symlink(path) and !file(path).exists() {
+      var say = self._say
+
+      return say("${path} is left out, because its target doesn't exist.")
+    }
+
+    var about = _with_reason(
+      "The files can't be read",
+      @() => os.stat(path, self._follows),
+    )
+    var header = {
+      filename: name,
+      perm: about.mode & 0c7777,
+      uid: about.uid,
+      gid: about.gid,
+      mtime: about.mtime,
+    }
+
+    using about.type {
+      when 'dir' self._add_folder(path, header)
+      when 'file' self._add_file(path, header, about)
+      when 'link' {
+        header.extend({ typeflag: _LINK, link: os.readlink(path) })
+        self._writer.start(header)
+      }
+      default {
+        var say = self._say
+
+        say("${path} is left out, because it isn't a file.")
+      }
+    }
+  }
+
+  _add_folder(path, header) {
+    var name = header.filename.rtrim('/')
+
+    header.extend({ filename: '${name}/', typeflag: _FOLDER })
+    self._writer.start(header)
+
+    var inside = _with_reason(
+      "The files can't be read",
+      @() => os.read_dir(path),
+    )
+
+    for each in inside {
+      if each != '.' and each != '..' {
+        self.add(os.join_paths(path, each), '${name}/${each}')
+      }
+    }
+  }
+
+  _add_file(path, header, about) {
+    if about.nlink > 1 and !self._follows {
+      var id = '${about.dev}:${about.ino}'
+
+      if self._names.contains(id) {
+        header.extend({ typeflag: _HARD_LINK, link: self._names[id] })
+        self._writer.start(header)
+
+        return
+      }
+
+      self._names[id] = header.filename
+    }
+
+    var source = file(path, 'rb')
+    var left = about.size
+    var problem = nil
+
+    _with_reason("The files can't be read", @() => source.open())
+
+    catch {
+      header['size'] = left
+      self._writer.start(header)
+
+      while left > 0 {
+        var data = _with_reason(
+          "The files can't be read",
+          @() => source.gets(left.min(_PIECE)),
+        )
+
+        if data.is_empty() {
+          break
+        }
+
+        left -= data.length()
+        self._writer.write(data)
+      }
+
+      if left > 0 {
+        var say = self._say
+
+        say('${path} became shorter while it was read.')
+      }
+
+      # The size is in the stream already.
+      while left > 0 {
+        var data = bytes(left.min(_PIECE))
+
+        left -= data.length()
+        self._writer.write(data)
+      }
+    } as raised {
+      problem = raised
+    }
+
+    source.close()
+
+    if problem != nil {
+      raise problem
+    }
+  }
+
+  close() {
+    self._writer.close()
+  }
+}
+
+/**
+ * Reads files and folders.
+ *
+ * @param string root: the folder that the names start from
+ * @param list names: such as `dist/app.js`
+ * @param bool follows: whether the content of links is read instead of the links. The
+ *    names are only files then.
+ * @param function(1) on_data: receives the tar stream in pieces
+ * @param function(1) say: receives a line about each file that can't be a part of it
+ * @throws ActionError
+ */
+def read(
+  root: string,
+  names: list,
+  follows: bool,
+  on_data: function,
+  say: function,
+) {
+  var packer = _Packer(on_data, follows, say)
+
+  for name in names {
+    packer.add(
+      name == '.' ? root : os.join_paths(root, name),
+      name == '.' ? '.' : './${name}',
+    )
+  }
+
+  packer.close()
+}
+
+# Writes the files of a stream. Links can lead anywhere, as in the environments of
+# Python, but nothing is written through a link that comes from the same stream.
+class _Unpacker {
+  var _root
+  var _say
+  var _reader
+
+  # The links from this stream, and the folders that are ready.
+  var _links
+  var _ready
+
+  # Folders get their permissions and times at the end, when nothing is added to them
+  # anymore.
+  var _folders
+
+  # The current file, and its path.
+  var _target
+  var _path
+
+  # Whether files can be given to other users, which is known with the first file.
+  var _is_root = false
+
+  @new(root, say) {
+    self._root = root
+    self._say = say
+    self._links = {}
+    self._ready = {}
+    self._folders = []
+    self._reader = tar.TarReader({
+      on_entry: @(header) {
+        self._do(@() => self._start(header))
+      },
+      on_data: @(data) {
+        if self._target != nil {
+          self._do(@() => self._target.puts(data))
+        }
+      },
+      on_end: @(header) {
+        if self._target != nil {
+          self._do(@() => self._end(header))
+        }
+      },
+    })
+  }
+
+  _do(body) {
+    _with_reason("The files can't be saved", body)
+  }
+
+  # The path for a name in the stream, whose folder is safe to use.
+  _place_of(name) {
+    var parts = name
+        .split('/')
+        .filter(@(part) => !part.is_empty() and part != '.')
+
+    if parts.contains('..') {
+      raise ActionError(
+        "The files can't be saved: ${name} is outside of the folder.",
+      )
+    }
+
+    if parts.is_empty() {
+      return self._root
+    }
+
+    var folder = '/'.join(parts[,-1])
+
+    if !self._ready.contains(folder) {
+      var above = ''
+
+      for part in parts[,-1] {
+        above += (above.is_empty() ? '' : '/') + part
+
+        if self._links.contains(above) {
+          raise ActionError(
+            "The files can't be saved: ${name} is behind the link ${above}.",
+          )
+        }
+      }
+
+      var path = os.join_paths(self._root, folder)
+
+      if !os.dir_exists(path) {
+        os.create_dir(path, 0c755, true)
+      }
+
+      self._ready[folder] = true
+    }
+
+    return os.join_paths(self._root, '/'.join(parts))
+  }
+
+  # The name of an entry without anything around it, as in `_links`.
+  _name_of(path) {
+    return path[self._root.length(),].trim('/')
+  }
+
+  _start(header) {
+    var type = header.typeflag
+    var path = self._place_of(header.filename)
+    var name = self._name_of(path)
+
+    if type == _FOLDER {
+      if self._links.contains(name) {
+        raise ActionError(
+          "The files can't be saved: ${name} is a link and a folder.",
+        )
+      }
+
+      if !os.dir_exists(path) {
+        make_room(path)
+        os.create_dir(path, 0c755, true)
+      }
+
+      self._folders.append([path, header])
+
+      return
+    }
+
+    if ![0, _CONTIGUOUS, _LINK, _HARD_LINK].contains(type) {
+      if type == 'S' {
+        raise ActionError("The files can't be saved: ${name} is a sparse file.")
+      }
+
+      var say = self._say
+
+      say("${name} is left out, because it isn't a file.")
+
+      return
+    }
+
+    # A second name for a file would be deleted with it.
+    var first = type == _HARD_LINK ? self._place_of(header.link) : nil
+
+    if first == path {
+      return
+    }
+
+    if !make_room(path) {
+      raise ActionError(
+        "The files can't be saved: ${path} is a folder already.",
+      )
+    }
+
+    self._links.remove(name)
+
+    if type == _HARD_LINK {
+      os.link(first, path)
+
+      return
+    }
+
+    if type == _LINK {
+      file(header.link).symlink(path)
+      self._links[name] = true
+
+      return
+    }
+
+    self._path = path
+    self._target = file(path, 'wb')
+    self._target.open()
+    self._is_root = self._is_root or
+        (os.platform != 'windows' and os.stat(path).uid == 0)
+    self._change(path, header)
+  }
+
+  # Sets the owner and the permissions.
+  _change(path, header) {
+    if self._is_root {
+      os.chown(path, header.uid, header.gid)
+    }
+
+    os.chmod(path, header.perm & (self._is_root ? 0c7777 : 0c777))
+  }
+
+  _end(header) {
+    self._target.close()
+    self._target = nil
+    os.set_times(self._path, time(), header.mtime)
+  }
+
+  feed(data) {
+    _with_reason("The files can't be saved", @() => self._reader.feed(data))
+  }
+
+  finish() {
+    self._do(@() => self._reader.close())
+
+    # A folder can close itself for the ones in it.
+    for place in self._folders.reverse() {
+      self._do(@{
+        self._change(place[0], place[1])
+        os.set_times(place[0], time(), place[1].mtime)
+      })
+    }
+  }
+
+  # Closes a file that's incomplete.
+  stop() {
+    if self._target != nil {
+      self._target.close()
+    }
+  }
+}
+
+/**
+ * Writes files and folders.
+ *
+ * @param string root: the folder that the names start from. It's created if it doesn't
+ *    exist.
+ * @param function(1) produce: receives a function, and calls it with the tar stream in
+ *    pieces
+ * @param function(1) say: receives a line about each entry that isn't a file
+ * @throws ActionError
+ */
+def write(root: string, produce: function, say: function) {
+  if !os.dir_exists(root) {
+    _with_reason(
+      "The folder ${root} can't be created",
+      @() => os.create_dir(root, 0c755, true),
+    )
+  }
+
+  var unpacker = _Unpacker(root == '/' ? root : root.rtrim('/'), say)
+
+  catch {
+    produce(@(data) => unpacker.feed(data))
+    unpacker.finish()
+  } as problem
+
+  unpacker.stop()
+
+  if problem != nil {
+    raise problem
+  }
+}
