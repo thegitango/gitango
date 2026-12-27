@@ -21,9 +21,31 @@ trusted_proxies = ["127.0.0.1"]
 On the command line and in environment variables, separate list values with
 commas: `--set web.trusted_proxies=127.0.0.1,10.0.0.0/8`.
 
-Gitango loads `gitango.toml` from the current directory. Use `--config` or
-`GITANGO_CONFIG` to load a different file. Relative paths are resolved from
-the folder that contains the configuration file.
+### Where to save the file
+
+Gitango doesn't create a configuration file. Create a file with the name `gitango.toml` in one
+of these folders. Gitango uses the first one it finds:
+
+1. The folder that you start Gitango from
+2. The folder of the `gitango` program
+3. Your home folder
+
+To use another file, set its path with `--config` or `GITANGO_CONFIG`. Gitango then doesn't look
+in these folders.
+
+Gitango only reads one file. When it starts, the log shows which one:
+
+```text
+starting Gitango 0.1.0, data folder /srv/gitango, configuration file /home/ada/gitango.toml
+```
+
+Relative paths in the file start from the folder of the file. This is also true for the data
+folder if you don't set it: with the file in your home folder, it's the folder `data` in there.
+If you already have a data folder somewhere else, set its full path when you create the file:
+
+```toml
+data = "/srv/gitango"
+```
 
 Gitango won't start if the configuration contains an unknown setting.
 

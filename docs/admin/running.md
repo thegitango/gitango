@@ -12,8 +12,8 @@ This starts the web server, the SSH server and the background workers. Gitango
 listens on `127.0.0.1:3000` for HTTP and `127.0.0.1:2222` for [SSH](ssh.md) by
 default, which only accepts connections from the same machine.
 
-To change this, create a `gitango.toml` file in the folder you start Gitango
-from:
+To change this, create a file with the name `gitango.toml` in the folder you start Gitango from,
+next to the program, or in your home folder:
 
 ```toml
 name = "Acme Git"
@@ -25,7 +25,8 @@ host = "0.0.0.0"
 ```
 
 Use `--config /etc/gitango/gitango.toml` to load the file from somewhere else. See
-[Configuration](settings.md) for all available settings.
+[Configuration](settings.md) for all settings, and for
+[which file is used](settings.md#where-to-save-the-file).
 
 Use `gitango admin health` to check your setup:
 
