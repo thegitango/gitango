@@ -8,17 +8,17 @@ FROM --platform=$BUILDPLATFORM alpine:3.25 AS program
 ARG TARGETARCH
 COPY dist /dist
 RUN case "$TARGETARCH" in \
-      amd64) name=x86_64 ;; \
-      arm64) name=aarch64 ;; \
-      *) echo "Gitango doesn't support $TARGETARCH." >&2; exit 1 ;; \
+    amd64) name=x86_64 ;; \
+    arm64) name=aarch64 ;; \
+    *) echo "Gitango doesn't support $TARGETARCH." >&2; exit 1 ;; \
     esac; \
     mv /dist/gitango-*-"$name"-unknown-linux-musl /gitango
 
 FROM alpine:3.25
 LABEL org.opencontainers.image.title="Gitango" \
-      org.opencontainers.image.description="Self hosted Git repositories, built to replace GitHub, Bitbucket and GitLab" \
-      org.opencontainers.image.source="https://github.com/thegitango/gitango" \
-      org.opencontainers.image.licenses="MIT"
+    org.opencontainers.image.description="Self hosted Git repositories built to replace GitHub, Bitbucket and GitLab" \
+    org.opencontainers.image.source="https://github.com/thegitango/gitango" \
+    org.opencontainers.image.licenses="MIT"
 
 # tini ends the processes that Git leaves behind.
 RUN apk add --no-cache ca-certificates git ssl_client tini tzdata \
@@ -44,7 +44,7 @@ VOLUME /data
 EXPOSE 3000 2222
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=2m --start-interval=2s \
-  CMD wget -q -O /dev/null http://127.0.0.1:3000/healthz \
+    CMD wget -q -O /dev/null http://127.0.0.1:3000/healthz \
     || wget -q -O /dev/null --no-check-certificate https://127.0.0.1:3000/healthz
 
 ENTRYPOINT ["tini", "--", "gitango"]

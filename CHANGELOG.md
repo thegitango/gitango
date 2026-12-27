@@ -1,0 +1,47 @@
+# Release notes
+
+## 0.1.0
+
+This is the first release of Gitango: self hosted Git repositories, built to replace GitHub,
+Bitbucket and GitLab. To install it, see [Installation](docs/admin/install.md).
+
+### What's in it
+
+* **Repositories:** Git over HTTPS and SSH, Git LFS, forks, a web editor, code search, wikis,
+  snippets, releases and mirrors.
+* **Pull requests:** reviews, suggested changes, code owners, rulesets, conflict resolution on
+  the website and a merge queue.
+* **Issues, discussions and projects:** templates, labels, milestones, boards and roadmaps.
+* **Actions:** runs GitHub workflows on your own Linux and macOS machines, in Docker containers
+  or directly on the machine. You can write your own actions in Zuri.
+* **Packages:** container images, npm, PyPI, Maven and Zuri.
+* **Pages:** static websites from your repositories, also on your own domains.
+* **Security:** alerts for secrets and vulnerable packages, pushes with secrets are blocked, code
+  scanning results from other tools, and advisories.
+* **Sign in:** passkeys, two factor authentication, OpenID Connect and LDAP.
+* **Integrations:** webhooks, a REST API and OAuth apps.
+* **Administration:** automatic HTTPS certificates, backups, an audit log, metrics, S3 storage and
+  several nodes behind a load balancer.
+
+### Requirements
+
+* Linux or macOS, on x86-64 or ARM64
+* Git 2.40 or newer
+* 2 GB of memory for a small team
+* Optional: PostgreSQL 12, MySQL 8.0 or MariaDB 10.5, or newer. SQLite is built in.
+
+### Coming from another server
+
+* **From GitHub**, the importer copies code, issues, pull requests, reviews, releases and the wiki.
+  Most repositories and their workflows work without changes. See
+  [Move from GitHub](docs/guide/move-from-github.md).
+* **From GitLab and Bitbucket**, it copies branches, tags and the history. Issues and pull requests
+  aren't copied.
+
+### Known limits
+
+* Neither the server nor the runner works on Windows, so jobs with `runs-on: windows-latest`
+  don't run.
+* Gitango doesn't open pull requests to update your packages.
+* The steps `init` and `analyze` of `github/codeql-action` aren't supported. You can upload the
+  results of CodeQL and other scanners.

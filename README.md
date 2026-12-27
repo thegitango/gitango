@@ -1,6 +1,6 @@
 # Gitango
 
-Self hosted Git repositories, built to replace GitHub, Bitbucket and GitLab.
+Self hosted Git repositories built to replace GitHub, Bitbucket and GitLab.
 
 * **Repositories** over HTTPS and SSH, with a web editor, wikis, snippets, releases
   and mirrors
@@ -206,6 +206,35 @@ when you commit.
 | `tests` | Tests |
 | `docs` | Documentation |
 
+## Publish a version
+
+Zuri has to be published first, because `zuri bundle` downloads it for each system.
+
+1. Change the version in `project.toml`, `app/version.zu`, `deploy/compose.yaml`,
+   `docs/admin/install.md` and this file, and describe it in `CHANGELOG.md`. The tests check that they match.
+2. Build the files for the download page:
+
+   ```sh
+   zuri restore
+   zuri bundle --format exe --output dist/release \
+     --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu \
+     --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl \
+     --target x86_64-apple-darwin --target aarch64-apple-darwin
+   cp deploy/gitango.service deploy/compose.yaml dist/release
+   cd dist/release
+   for file in gitango-*; do shasum -a 256 "$file" > "$file.sha256"; done
+   ```
+
+   Sign and notarize the two files for macOS before you create the checksums.
+3. Create the tag, such as `v0.1.0`.
+4. Build the Docker image for both processors and push it:
+
+   ```sh
+   zuri bundle --format dir --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl
+   docker buildx build --platform linux/amd64,linux/arm64 -f deploy/Dockerfile \
+     -t ghcr.io/thegitango/gitango:0.1.0 --push .
+   ```
+
 ## License
 
-MIT
+[MIT](LICENSE). See [NOTICE.md](NOTICE.md) for the licenses of other projects in Gitango.

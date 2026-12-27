@@ -341,8 +341,9 @@ healthcheck:
 
 ## Upgrade
 
-Make a [backup](backup.md) first. Then download the new version, such as 0.2.0, and
-replace the program:
+Read the [release notes](https://github.com/thegitango/gitango/blob/main/CHANGELOG.md) and make a
+[backup](backup.md) first. Then download the new version, such as 0.2.0, and replace the
+program:
 
 ```sh
 file="gitango-0.2.0-$(uname -m)-unknown-linux-gnu"
