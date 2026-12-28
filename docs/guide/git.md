@@ -45,6 +45,18 @@ Git can save the token, so you only need to enter it once:
 
 Public repositories can be cloned without a token.
 
+## Large repositories
+
+To download less, clone only the latest commit, or all commits without the content of old files:
+
+```sh
+git clone --depth 1 ssh://git@git.example.com:2222/ada/engine.git
+git clone --filter=blob:none ssh://git@git.example.com:2222/ada/engine.git
+```
+
+With the second command, `git log` works as usual, and Git downloads the content of an old file when
+you need it. It suits daily work better than `--depth 1`.
+
 ## Push an existing project
 
 Create an empty repository in Gitango, and then run:
