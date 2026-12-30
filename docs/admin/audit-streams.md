@@ -96,3 +96,28 @@ it first, so no one can redirect the log without a trace. The target of a delete
 stream gets its last entries for up to a day.
 
 While a stream is off, new entries are kept. They're sent when you turn it on again.
+
+## Use the API
+
+The endpoints under `/admin/audit-streams` do the same as the pages. The token needs the
+scope `server:admin`:
+
+```bash
+curl --request POST https://git.example.com/api/v1/admin/audit-streams \
+  --header "Authorization: Bearer $TOKEN" \
+  --json '{
+    "kind": "splunk",
+    "name": "Security team",
+    "secret": "<token of the collector>",
+    "settings": { "url": "https://splunk.example.com:8088", "index": "git" }
+  }'
+```
+
+| Kind | Settings |
+| --- | --- |
+| `https` | `url` |
+| `splunk` | `url`, `index` |
+| `syslog` | `address` |
+| `s3` | `endpoint`, `bucket`, `region`, `prefix`, `access_key`, `path_style` |
+
+Each kind also has `ca_pem`, for the certificates of your own authority.
