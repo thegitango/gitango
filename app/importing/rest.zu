@@ -1,0 +1,269 @@
+/**
+ * @module app.importing.rest
+ *
+ * Reads the REST API of another server, for imports.
+ */
+
+import json
+
+import ..errors { GitangoError }
+import ..git.remote { RemoteError }
+import ..outgoing
+import ..words { without_nulls }
+
+# The largest page that is read, in bytes.
+var _LONGEST_PAGE = 33554432
+
+# How long the server can take to answer, in milliseconds.
+var _TIMEOUT = 60000
+
+# How many times a moved repository is followed to its new address.
+var _MOVES = 3
+
+# How long to wait if the server doesn't say, in seconds.
+var _WAIT = 300
+
+/**
+ * Raised when the rate limit of the other server is used up.
+ */
+class RateLimited < GitangoError {
+
+  /**
+   * How many seconds to wait.
+   * @type number
+   */
+  var seconds
+
+  @new(title: string, seconds: number) {
+    parent(
+      '${title}\'s rate limit was reached. Trying again in ${seconds} seconds.',
+    )
+    self.seconds = seconds
+  }
+}
+
+/**
+ * The address of the next page, from the `Link` header.
+ *
+ * @param ?string header
+ * @returns ?string
+ */
+def next_page(header: ?string) {
+  if header == nil {
+    return nil
+  }
+
+  for part in header.split(',') {
+    var found = part.trim().match('/^<([^>]+)>;\\s*rel="next"$/')
+
+    if found {
+      return found[1]
+    }
+  }
+
+  return nil
+}
+
+/**
+ * The API of one server.
+ */
+class Rest {
+
+  /**
+   * The address of the API, such as `https://api.github.com`.
+   * @type string
+   */
+  var api
+
+  /**
+   * The name of the product, such as `GitHub`.
+   * @type string
+   */
+  var title
+
+  var _config
+  var _headers
+
+  /**
+   * @param Config config
+   * @param string title
+   * @param string api
+   * @param dict headers: for every request, with `Authorization` if there's a
+   *    token
+   */
+  @new(config, title: string, api: string, headers: dict) {
+    self.api = api.rtrim('/')
+    self.title = title
+    self._config = config
+    self._headers = headers
+  }
+
+  /**
+   * The headers of a request.
+   *
+   * @param ?string accept: instead of the usual type
+   * @returns dict
+   */
+  headers(accept: ?string) {
+    var found = self._headers.clone()
+
+    if accept != nil {
+      found['Accept'] = accept
+    }
+
+    return found
+  }
+
+  /**
+   * Reads one page or one object.
+   *
+   * @param string target: a path, such as `/repos/ada/engine/labels`, or the
+   *    address of a page from `next`
+   * @returns dict: `data`, and `next`, the address of the next page from the
+   *    `Link` header or `nil`. `data` is `nil` if the server doesn't have it.
+   * @throws RateLimited
+   * @throws RemoteError
+   */
+  get(target: string) {
+    var address = target.starts_with('/') ? self.api + target : target
+
+    # The address of a page comes from the other server, and only its own API
+    # may get the token.
+    if !address.starts_with(self.api + '/') {
+      raise RemoteError(
+        '${self.title} sent an address on another server: ${address}',
+        'redirect',
+      )
+    }
+
+    for _ in 0..(_MOVES + 1) {
+      var response = outgoing.send(self._config, 'GET', address, {
+        headers: self._headers,
+        limit: _LONGEST_PAGE,
+        timeout: _TIMEOUT,
+      })
+      var status = response.status
+
+      if [301, 302, 307, 308].contains(status) {
+        var moved = response.headers.get('location', '')
+
+        if !moved.starts_with(self.api + '/') {
+          raise RemoteError(
+            '${self.title} moved ${address} to another server: ${moved}',
+            'redirect',
+          )
+        }
+
+        address = moved
+        continue
+      }
+
+      if status == 200 {
+        if response.body.length() >= _LONGEST_PAGE {
+          raise RemoteError(
+            '${self.title} sent a page that is too large.',
+            'broken',
+          )
+        }
+
+        return {
+          data: without_nulls(json.decode(response.as_text())),
+          next: next_page(response.headers.get('link', nil)),
+        }
+      }
+
+      if status == 404 or status == 410 {
+        return { data: nil, next: nil }
+      }
+
+      self._check_limit(response)
+
+      raise RemoteError(
+        self._refusal(response),
+        status == 401 or status == 403 ? 'refused' : 'other',
+      )
+    }
+
+    raise RemoteError(
+      '${self.title} moved ${target} too many times.',
+      'redirect',
+    )
+  }
+
+  /**
+   * Reads every page of a list.
+   *
+   * @param string target: as in `get()`
+   * @returns list
+   */
+  all(target: string) {
+    var found = []
+    var next = target
+
+    while next != nil {
+      var page = self.get(next)
+
+      if page.data == nil {
+        return found
+      }
+
+      found.extend(page.data)
+      next = page.next
+    }
+
+    return found
+  }
+
+  # Raises `RateLimited` when the response says to wait.
+  _check_limit(response) {
+    var status = response.status
+
+    if status != 403 and status != 429 {
+      return
+    }
+
+    var after = response.headers.get('retry-after', nil)
+
+    if after != nil and after.match('/^\\d+$/') {
+      raise RateLimited(self.title, after.to_number().max(1))
+    }
+
+    # GitHub starts the names with `x-`, and GitLab doesn't.
+    for start in ['x-ratelimit', 'ratelimit'] {
+      if response.headers.get('${start}-remaining', nil) == '0' {
+        var reset = response.headers.get('${start}-reset', '0').to_number()
+
+        raise RateLimited(self.title, (reset - time()).ceil().max(1))
+      }
+    }
+
+    if status == 429 {
+      raise RateLimited(self.title, _WAIT)
+    }
+  }
+
+  # What the server said, for the person who started the import.
+  _refusal(response) {
+    var said = nil
+
+    catch {
+      said = json.decode(response.as_text()).get('message', nil)
+    } as _not_json
+
+    if !(is_string(said)) {
+      said = nil
+    }
+
+    if response.status == 401 {
+      return '${self.title} rejected the token.'
+    }
+
+    if response.status == 403 {
+      return self._headers.contains('Authorization')
+          ? '${self.title} denied access: ${said == nil ? "the token may not have access" : said}.'
+          : '${self.title} denied access. You may need a token.'
+    }
+
+    return '${self.title} responded with ${response.status}${said == nil ? "" : ": " + said}.'
+  }
+}

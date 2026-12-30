@@ -24,6 +24,8 @@ import ..git.refs
 import ..git.remote
 import ..git.remote { Remote, RemoteError }
 import ..git.store
+import ..importing
+import ..importing.rest { RateLimited }
 import ..jobs.queue
 import ..models {
   Comment,
@@ -47,8 +49,6 @@ import .access
 import .accounts
 import .audit
 import .emails
-import .github_api
-import .github_api { GitHubApi, RateLimited }
 import .pulls
 import .remote_lfs
 import .repositories
@@ -142,37 +142,11 @@ var STEP_NAMES = {
   done: 'Done',
 }
 
-# How many items GitHub sends on each page.
-var _PAGE = 100
-
 # The longest title of an issue.
 var _LONGEST_TITLE = 255
 
 # How many times a job can fail before the import does.
 var _ATTEMPTS = 5
-
-var _BRANCHES = 'refs/heads/'
-
-# How GitHub names the reasons, and the names here.
-var _CLOSE_REASONS = {
-  completed: 'completed',
-  not_planned: 'not_planned',
-  duplicate: 'duplicate',
-}
-
-var _LOCK_REASONS = {
-  'off-topic': 'off_topic',
-  'too heated': 'too_heated',
-  resolved: 'resolved',
-  spam: 'spam',
-}
-
-var _REVIEW_STATES = {
-  APPROVED: 'approved',
-  CHANGES_REQUESTED: 'changes_requested',
-  COMMENTED: 'commented',
-  DISMISSED: 'dismissed',
-}
 
 /**
  * The import of a repository, if it was imported.
@@ -259,7 +233,7 @@ def start(context, given: dict) {
 
       if kind == 'github' {
         catch {
-          place = github_api.place_of(source.address)
+          place = importing.PLACES[kind](source.address)
         } as problem {
           checks.add('address', problem.message)
         }
@@ -435,10 +409,9 @@ class Work {
   var repository
   var record
   var remote
-  var api
+  var source
   var folder
   var _people = {}
-  var _about
 
   @new(context, repository, record) {
     self.context = context
@@ -449,75 +422,45 @@ class Work {
     var password = record.secret == nil
         ? nil
         : context.secrets().open(record.secret)
-    var address = record.is_github()
-        ? record.source.rtrim('/') + '.git'
-        : record.source
 
-    self.remote = Remote(address, record.username, password)
-    self.api = record.is_github()
-        ? GitHubApi(context.config, record.api, password)
-        : nil
+    self.source = importing.source_of(context.config, record, password)
+    self.remote = self.source == nil
+        ? Remote(record.source, record.username, password)
+        : self.source.remote()
   }
 
   /**
-   * The repository on GitHub.
+   * The account here of someone on the other server: the one with their
+   * confirmed email address, or else the user with their username.
    *
-   * @returns dict
-   */
-  about() {
-    if self._about == nil {
-      var found = self.api.get('/repos/${self.record.remote_path}').data
-
-      if found == nil {
-        raise RemoteError(
-          "There's no repository at ${self.record.source}, or the token can't see it.",
-          'missing',
-        )
-      }
-
-      self._about = found
-    }
-
-    return self._about
-  }
-
-  /**
-   * The account here of someone on GitHub: the one with their public email
-   * address, or else the user with their username.
-   *
-   * @param ?dict user: as GitHub describes them
+   * @param ?dict person: see `app.importing.source`
    * @returns ?Account
    */
-  person(user: ?dict) {
-    var login = user == nil ? nil : user.get('login', nil)
-
-    if login == nil {
+  person(person: ?dict) {
+    if person == nil {
       return nil
     }
 
-    if self._people.contains(login) {
-      return self._people[login]
+    if self._people.contains(person.key) {
+      return self._people[person.key]
     }
 
     var found = nil
-    var details = user.get('type', 'User') == 'User'
-        ? self.api.get('/users/${login}').data
-        : nil
-    var email = details == nil ? nil : details.get('email', nil)
+    var email = self.source.email_of(person)
 
     if is_string(email) and !email.is_empty() {
       found = emails.owner_of(self.context, email)
     }
 
-    if found == nil {
-      found = accounts.by_name(self.context, login)
+    if found == nil and person.username != nil {
+      found = accounts.by_name(self.context, person.username)
 
       if found != nil and found.is_organization() {
         found = nil
       }
     }
 
-    self._people[login] = found
+    self._people[person.key] = found
 
     return found
   }
@@ -526,22 +469,21 @@ class Work {
    * The author for a row, and the text with a line about who wrote it when
    * no one here is them.
    *
-   * @param ?dict user
+   * @param ?dict person
    * @param ?string text
    * @returns dict: `author_id` and `body`
    */
-  written(user: ?dict, text: ?string) {
-    var found = self.person(user)
+  written(person: ?dict, text: ?string) {
+    var found = self.person(person)
     var body = text == nil ? '' : text.replace('/\\r\\n/', '\n')
 
     if found != nil {
       return { author_id: found.id, body }
     }
 
-    var login = user == nil ? nil : user.get('login', nil)
-    var line = login == nil
-        ? '_Written by a deleted user on GitHub._'
-        : '_Written by [${login}](${self.profile(login)}) on GitHub._'
+    var line = person == nil
+        ? '_Written by a deleted user on ${self.source.title}._'
+        : '_Written by [${person.name}](${person.url}) on ${self.source.title}._'
 
     return {
       author_id: self.record.started_by == nil
@@ -552,15 +494,17 @@ class Work {
   }
 
   /**
-   * The address of a profile on the GitHub server.
+   * The full hash of a commit, if this repository has it.
    *
-   * @param string login
-   * @returns string
+   * @param ?string commit: the hash, or the start of it
+   * @returns ?string
    */
-  profile(login: string) {
-    var parts = self.record.source.split('/')
+  known(commit: ?string) {
+    if commit == nil or !commit.match('/^[0-9a-f]{7,40}\\z/') {
+      return nil
+    }
 
-    return '${"/".join(parts[0, 3])}/${login}'
+    return refs.full_ids(self.folder, [commit])[0]
   }
 
   /**
@@ -568,7 +512,7 @@ class Work {
    * last page. Call this in `db.write()`.
    *
    * @param Connection conn
-   * @param ?string next: the address of the next page
+   * @param ?string next: what gets the next page
    * @param dict added: how many of each kind were added
    */
   advance(conn, next: ?string, added: dict) {
@@ -677,14 +621,14 @@ def run(context, payload: dict) {
   }
 }
 
-# Copies the branches and tags, and the commits of pull requests from GitHub.
+# Copies the branches and tags, and the commits of pull requests.
 def _copy_code(work) {
   var context = work.context
   var repository = work.repository
   var refspecs = ['+refs/heads/*:refs/heads/*', '+refs/tags/*:refs/tags/*']
 
   if work.record.has('pulls') {
-    refspecs.append('+refs/pull/*/head:refs/pull/*/head')
+    refspecs.extend(work.source.refspecs())
   }
 
   if !store.exists(context.config, repository.id) {
@@ -698,9 +642,25 @@ def _copy_code(work) {
     },
   })
 
-  var home = work.api == nil
-      ? remote.default_branch(context.config, work.remote)
-      : work.about().get('default_branch', nil)
+  var about = nil
+
+  if work.source != nil {
+    about = work.source.about()
+
+    if about == nil {
+      raise RemoteError(
+        "There's no repository at ${work.record.source}, or the token can't see it.",
+        'missing',
+      )
+    }
+  }
+
+  var home = about == nil ? nil : about.default_branch
+
+  if home == nil {
+    home = remote.default_branch(context.config, work.remote)
+  }
+
   var branches = refs.branches(work.folder).map(@(branch) => branch.name)
 
   if home == nil or !branches.contains(home) {
@@ -715,16 +675,13 @@ def _copy_code(work) {
 
   var changes = { default_branch: home }
 
-  if work.api != nil {
-    var about = work.about()
-    var website = about.get('homepage', nil)
-
+  if about != nil {
     if repository.description == nil or repository.description.is_empty() {
-      changes['description'] = _cut(about.get('description', nil), 350)
+      changes['description'] = _cut(about.description, 350)
     }
 
-    if is_string(website) and website.match('/^https?:\\/\\//') {
-      changes['website'] = _cut(website, 255)
+    if is_string(about.website) and about.website.match('/^https?:\\/\\//') {
+      changes['website'] = _cut(about.website, 255)
     }
   }
 
@@ -764,15 +721,11 @@ def _copy_lfs(work) {
   })
 }
 
-# Copies the wiki, if the repository on GitHub has one.
+# Copies the wiki, if the repository has one.
 def _copy_wiki(work) {
   var context = work.context
   var repository = work.repository
-  var wiki = Remote(
-    work.record.source.rtrim('/') + '.wiki.git',
-    work.remote.username,
-    work.remote.password,
-  )
+  var wiki = work.source.wiki()
   var home = nil
 
   catch {
@@ -822,20 +775,10 @@ def _copy_wiki(work) {
   })
 }
 
-# The first page of a step, or the one it stopped at.
-def _page_of(work, first: string) {
-  var next = work.record.next_page
-
-  return work.api.get(next == nil ? first : next)
-}
-
 def _copy_labels(work) {
   var context = work.context
   var repository = work.repository
-  var page = _page_of(
-    work,
-    '/repos/${work.record.remote_path}/labels?per_page=${_PAGE}',
-  )
+  var page = work.source.labels(work.record.next_page)
 
   db.write(context.db, @(conn) {
     # The labels that every new repository starts with make way.
@@ -845,23 +788,22 @@ def _copy_labels(work) {
 
     var added = 0
 
-    for each in page.data == nil ? [] : page.data {
-      var name = _cut(each.get('name', nil), 50)
+    for each in page.items {
+      var name = _cut(each.name, 50)
 
       if name == nil or name.trim().is_empty() {
         continue
       }
 
-      var color = each.get('color', '')
-
       if db.add_if_missing(conn, 'labels', {
         repository_id: repository.id,
         name,
         lower_name: name.lower(),
-        color: is_string(color) and color.match('/^[0-9a-fA-F]{6}\\z/')
-            ? color.lower()
+        color: is_string(each.color) and
+                each.color.match('/^[0-9a-fA-F]{6}\\z/')
+            ? each.color.lower()
             : 'ededed',
-        description: _cut(each.get('description', nil), 100),
+        description: _cut(each.description, 100),
         created_at: db.now_ms(),
       }) {
         added++
@@ -875,34 +817,35 @@ def _copy_labels(work) {
 def _copy_milestones(work) {
   var context = work.context
   var repository = work.repository
-  var page = _page_of(
-    work,
-    '/repos/${work.record.remote_path}/milestones?state=all&sort=due_on&direction=asc&per_page=${_PAGE}',
-  )
-  var items = page.data == nil ? [] : page.data
-  var written = items.map(
-    @(each) => work.written(each.get('creator', nil), nil),
-  )
+  var page = work.source.milestones(work.record.next_page)
+  var written = page.items.map(@(each) => work.written(each.author, nil))
 
   db.write(context.db, @(conn) {
     var added = 0
 
-    for position, each in items {
-      var due = each.get('due_on', nil)
-      var created_at = _moment(each.get('created_at', nil))
+    for position, each in page.items {
+      var number = each.number
+      var created_at = each.created_at or db.now_ms()
+
+      if number == nil {
+        var highest = conn
+            .model(Milestone)
+            .where({ repository_id: repository.id })
+            .max('number')
+
+        number = highest == nil ? 1 : highest + 1
+      }
 
       if db.add_if_missing(conn, 'milestones', {
         repository_id: repository.id,
-        number: each.number,
-        title: _cut(each.get('title', ''), 255),
-        description: each.get('description', nil),
-        due_on: is_string(due) ? due[0, 10] : nil,
-        closed_at: each.get('state', 'open') == 'closed'
-            ? _moment(each.get('closed_at', nil)) or created_at
-            : nil,
+        number,
+        title: _cut(each.title, 255),
+        description: each.description,
+        due_on: each.due_on,
+        closed_at: each.closed_at,
         author_id: written[position].author_id,
         created_at,
-        updated_at: _moment(each.get('updated_at', nil)) or created_at,
+        updated_at: each.updated_at or created_at,
       }) {
         added++
       }
@@ -912,36 +855,20 @@ def _copy_milestones(work) {
   })
 }
 
-# A moment from GitHub in milliseconds, or `nil`.
-def _moment(text) {
-  import ..dates
-
-  return is_string(text) ? dates.moment(text) : nil
-}
-
 def _copy_issues(work) {
   var context = work.context
   var repository = work.repository
-  var page = _page_of(
-    work,
-    '/repos/${work.record.remote_path}/issues?state=all&sort=created&direction=asc&per_page=${_PAGE}',
-  )
-  var items = (page.data == nil ? [] : page.data).filter(
-    @(each) => work.record.has(
-      each.get('pull_request', nil) == nil ? 'issues' : 'pulls',
-    ),
-  )
-  var written = items.map(
-    @(each) => work.written(each.get('user', nil), each.get('body', nil)),
-  )
+  var page = work.source.issues(work.record.next_page, work.record.parts)
+  var items = page.items
+  var written = items.map(@(each) => work.written(each.author, each.text))
   var assignees = items.map(
-    @(each) => each
-        .get('assignees', [])
-        .map(@(user) => work.person(user))
+    @(each) => each.assignees
+        .map(@(person) => work.person(person))
         .compact()
         .map(@(account) => account.id)
         .unique(),
   )
+  var closers = items.map(@(each) => work.person(each.closed_by))
 
   db.write(context.db, @(conn) {
     var labels = {}
@@ -963,7 +890,7 @@ def _copy_issues(work) {
     for milestone in conn.model(Milestone).where({
       repository_id: repository.id,
     }).all() {
-      milestones[milestone.number] = milestone.id
+      milestones[milestone.title] = milestone.id
     }
 
     var ids = []
@@ -975,46 +902,34 @@ def _copy_issues(work) {
         continue
       }
 
-      var is_pull = each.get('pull_request', nil) != nil
-      var created_at = _moment(each.get('created_at', nil)) or db.now_ms()
-      var is_closed = each.get('state', 'open') == 'closed'
-      var closed_at = is_closed
-          ? _moment(each.get('closed_at', nil)) or created_at
-          : nil
-      var milestone = each.get('milestone', nil)
-      var locked = each.get('locked', false) == true
+      var created_at = each.created_at or db.now_ms()
+      var closed_at = each.is_closed ? each.closed_at or created_at : nil
+      var updated_at = each.updated_at or created_at
+      var body = written[position].body
       var issue = conn.model(Issue).create({
         repository_id: repository.id,
-        kind: is_pull ? 'pull' : 'issue',
+        kind: each.is_pull ? 'pull' : 'issue',
         number: each.number,
-        title: _title_of(each.get('title', nil)),
-        body: written[position].body,
+        title: _title_of(each.title),
+        body: each.note == nil ? body : '${each.note}\n\n${body}'.trim(),
         author_id: written[position].author_id,
-        state: is_closed ? 'closed' : 'open',
-        reason: is_closed and !is_pull
-            ? _CLOSE_REASONS.get(each.get('state_reason', nil), 'completed')
+        state: each.is_closed ? 'closed' : 'open',
+        reason: each.is_closed and !each.is_pull
+            ? each.reason or 'completed'
             : nil,
-        milestone_id: is_dict(milestone)
-            ? milestones.get(milestone.get('number', nil), nil)
-            : nil,
-        locked_at: locked
-            ? _moment(each.get('updated_at', nil)) or created_at
-            : nil,
-        lock_reason: locked
-            ? _LOCK_REASONS.get(each.get('active_lock_reason', nil), nil)
-            : nil,
+        milestone_id: milestones.get(_cut(each.milestone, 255), nil),
+        locked_at: each.is_locked ? updated_at : nil,
+        lock_reason: each.is_locked ? each.lock_reason : nil,
         closed_at,
         created_at,
-        updated_at: _moment(each.get('updated_at', nil)) or created_at,
+        updated_at,
       })
 
       ids.append(issue.id)
-      counts[is_pull ? 'pulls' : 'issues']++
+      counts[each.is_pull ? 'pulls' : 'issues']++
 
-      var chosen = each
-          .get('labels', [])
-          .map(@(label) => is_dict(label) ? label.get('name', '') : '${label}')
-          .map(@(name) => labels.get(name.lower(), nil))
+      var chosen = each.labels
+          .map(@(name) => labels.get(_cut(name, 50).lower(), nil))
           .compact()
           .unique()
 
@@ -1034,10 +949,10 @@ def _copy_issues(work) {
         )
       }
 
-      if is_closed and !is_pull {
+      if each.is_closed and !each.is_pull {
         events.append({
           issue_id: issue.id,
-          actor_id: nil,
+          actor_id: closers[position] == nil ? nil : closers[position].id,
           kind: 'closed',
           details: { reason: issue.reason },
           source_id: nil,
@@ -1055,6 +970,7 @@ def _copy_issues(work) {
       issue_texts.put_issues(conn, ids)
     }
 
+    counts.extend(page.get('counts', {}))
     work.advance(conn, page.next, counts)
   })
 }
@@ -1074,17 +990,13 @@ def _title_of(text) {
 def _copy_pulls(work) {
   var context = work.context
   var repository = work.repository
-  var page = _page_of(
-    work,
-    '/repos/${work.record.remote_path}/pulls?state=all&sort=created&direction=asc&per_page=${_PAGE}',
-  )
-  var items = page.data == nil ? [] : page.data
+  var page = work.source.pulls(work.record.next_page)
   var found = {}
 
   for issue in context.db.model(Issue).where({
     repository_id: repository.id,
     kind: 'pull',
-    number: items.map(@(each) => each.number),
+    number: page.items.map(@(each) => each.number),
   }).all() {
     found[issue.number] = issue
   }
@@ -1095,14 +1007,16 @@ def _copy_pulls(work) {
       .pluck('issue_id')
   var rows = []
 
-  for each in items {
+  for each in page.items {
     var issue = found.get(each.number, nil)
 
     if issue == nil or done.contains(issue.id) {
       continue
     }
 
+    work.source.complete(each)
     rows.append(_pull_row(work, issue, each))
+    context.renew()
   }
 
   db.write(context.db, @(conn) {
@@ -1111,14 +1025,24 @@ def _copy_pulls(work) {
     for row in rows {
       conn.model(Pull).create(row.values)
 
+      var changes = {}
+
       if row.values.merged_at != nil {
-        conn.update('issues', { reason: 'merged' }, { id: row.issue.id })
+        changes['reason'] = 'merged'
+      }
+
+      if row.is_missing {
+        changes['body'] = '_The changes of this pull request are no longer available on ${work.source.title}._\n\n${row.issue.body}'
+      }
+
+      if !changes.is_empty() {
+        conn.update('issues', changes, { id: row.issue.id })
       }
 
       if row.issue.state == 'closed' {
         events.append({
           issue_id: row.issue.id,
-          actor_id: row.values.merged_by,
+          actor_id: row.closer,
           kind: row.values.merged_at == nil ? 'closed' : 'merged',
           details: row.values.merged_at == nil
               ? { reason: nil }
@@ -1142,14 +1066,63 @@ def _copy_pulls(work) {
   })
 }
 
-# The values of a pull request from what GitHub says about it.
+# The latest commit of a pull request, or `nil` if it's gone. Commits that no
+# branch has can still be in the fork.
+def _head_of(work, issue, each) {
+  var ref = 'refs/pull/${issue.number}/head'
+  var found = work.known(each.head_commit)
+
+  if found == nil and each.fork != nil and refs.is_valid(each.fork.branch) {
+    catch {
+      remote.fetch(
+        work.context.config,
+        work.folder,
+        Remote(each.fork.address, work.remote.username, work.remote.password),
+        ['+refs/heads/${each.fork.branch}:${ref}'],
+        {
+          on_wait: @{
+            work.context.renew()
+          },
+        },
+      )
+    } as problem {
+      # The fork or its branch was deleted, or the token can't read it.
+      if !instance_of(problem, RemoteError) or
+          !['missing', 'refused', 'other'].contains(problem.kind) {
+        raise problem
+      }
+    }
+
+    found = work.known(each.head_commit)
+  }
+
+  return found
+}
+
+# The values of a pull request from what the other server says about it.
 def _pull_row(work, issue, each) {
   var folder = work.folder
-  var head = each.get('head', {})
-  var base = each.get('base', {})
-  var base_branch = base.get('ref', work.repository.default_branch)
-  var head_commit = _known(folder, head.get('sha', nil))
-  var base_commit = _known(folder, base.get('sha', nil))
+  var ref = 'refs/pull/${issue.number}/head'
+  var base_branch = each.base_branch == nil
+      ? work.repository.default_branch
+      : each.base_branch
+  var head_commit = _head_of(work, issue, each)
+  var base_commit = work.known(each.base_commit)
+  var merge_commit = work.known(each.merge_commit)
+
+  # The commit of a merge still shows the changes after the branch is deleted.
+  if merge_commit != nil and (head_commit == nil or base_commit == nil) {
+    var parents = commits.one(folder, merge_commit).parents
+
+    if head_commit == nil {
+      head_commit = parents.length() > 1 ? parents[1] : merge_commit
+      base_commit = parents.is_empty() ? nil : parents[0]
+    } else if !parents.is_empty() {
+      base_commit = parents[0]
+    }
+  }
+
+  var is_missing = head_commit == nil
 
   if base_commit == nil {
     var branch = refs.branch(folder, base_branch)
@@ -1161,57 +1134,42 @@ def _pull_row(work, issue, each) {
     head_commit = base_commit
   }
 
+  if head_commit != nil and refs.id_of(folder, ref) != head_commit {
+    git.run(['update-ref', ref, head_commit], { folder })
+  }
+
   var values = head_commit == nil
       ? { start_commit: nil, commits: 0, files: 0, additions: 0, deletions: 0 }
       : pulls.measure(folder, base_commit, head_commit)
-  var from = head.get('repo', nil)
-  var is_here = is_dict(from) and
-      '${from.get("full_name", "")}'.lower() == work.record.remote_path.lower()
-  var owner = is_dict(from)
-      ? from.get('owner', {}).get('login', nil)
-      : head.get('user', {}).get('login', nil)
-  var merged_at = _moment(each.get('merged_at', nil))
-  var merger = nil
-  var merge_commit = nil
-
-  if merged_at != nil {
-    merge_commit = _known(folder, each.get('merge_commit_sha', nil))
-
-    var details = work.api
-        .get('/repos/${work.record.remote_path}/pulls/${each.number}')
-        .data
-
-    merger = details == nil ? nil : work.person(details.get('merged_by', nil))
-  }
+  var merger = work.person(each.merged_by)
+  var merger_id = merger == nil ? nil : merger.id
+  var is_merged = each.merged_at != nil
+  var closer = work.person(each.get('closed_by', nil))
 
   values.extend({
     issue_id: issue.id,
     base_branch,
-    head_repository_id: is_here ? work.repository.id : nil,
-    head_owner: owner == nil ? 'ghost' : owner,
-    head_branch: head.get('ref', 'unknown'),
+    head_repository_id: each.is_here ? work.repository.id : nil,
+    head_owner: each.head_owner == nil ? 'ghost' : each.head_owner,
+    head_branch: each.head_branch == nil ? 'unknown' : each.head_branch,
     base_commit,
     head_commit,
-    is_draft: each.get('draft', false) == true,
+    is_draft: each.is_draft,
     allows_edits: false,
-    pushed_at: _moment(each.get('updated_at', nil)),
-    merged_at,
-    merged_by: merger == nil ? nil : merger.id,
-    merged_onto: merged_at == nil ? nil : base_commit,
+    pushed_at: each.updated_at,
+    merged_at: each.merged_at,
+    merged_by: merger_id,
+    merged_onto: is_merged ? base_commit : nil,
     merge_commit,
-    method: merged_at == nil ? nil : _method_of(folder, merge_commit),
+    method: is_merged ? _method_of(folder, merge_commit) : nil,
   })
 
-  return { issue, values }
-}
-
-# The commit, if this repository has it.
-def _known(folder, commit) {
-  if !(is_string(commit)) or !commit.match('/^[0-9a-f]{40}\\z/') {
-    return nil
+  return {
+    issue,
+    values,
+    is_missing,
+    closer: merger_id != nil ? merger_id : closer == nil ? nil : closer.id,
   }
-
-  return git.objects(folder, [commit])[0] == nil ? nil : commit
 }
 
 # A merge commit has two parents. Squashed and rebased changes can't be told
@@ -1226,80 +1184,83 @@ def _method_of(folder, commit) {
   return found != nil and found.parents.length() > 1 ? 'merge' : 'squash'
 }
 
+# The number of the first issue after another one, or `nil`.
+def _issue_after(work, number) {
+  var found = work.context.db
+      .model(Issue)
+      .where({ repository_id: work.repository.id, kind: 'issue' })
+      .where('number > ?', [number])
+      .order('number')
+      .first()
+
+  return found == nil ? nil : found.number
+}
+
 def _copy_comments(work) {
   var context = work.context
-  var repository = work.repository
-  var page = _page_of(
-    work,
-    '/repos/${work.record.remote_path}/issues/comments?sort=created&direction=asc&per_page=${_PAGE}',
+  var page = work.source.comments(
+    work.record.next_page,
+    @(number) => _issue_after(work, number),
   )
-  var items = page.data == nil ? [] : page.data
-  var numbers = items.map(@(each) => _number_in(each.get('issue_url', nil)))
-  var issues_by_number = {}
+  var by_number = {}
 
   for issue in context.db.model(Issue).where({
-    repository_id: repository.id,
-    number: numbers.compact().unique(),
+    repository_id: work.repository.id,
+    number: page.items.map(@(each) => each.number).compact().unique(),
   }).all() {
-    issues_by_number[issue.number] = issue
+    by_number[issue.number] = issue
   }
 
-  var written = items.map(
-    @(each) => work.written(each.get('user', nil), each.get('body', nil)),
-  )
+  var items = page.items.filter(@(each) => by_number.contains(each.number))
+  var written = items.map(@(each) => work.written(each.author, each.text))
 
   db.write(context.db, @(conn) {
-    var ids = []
+    _save_comments(
+      conn,
+      items.map(@(each) => by_number[each.number].id),
+      items,
+      written,
+    )
+    work.advance(conn, page.next, { comments: items.length() })
+  })
+}
 
-    for position, each in items {
-      var issue = issues_by_number.get(numbers[position], nil)
+# Saves comments on issues with the given IDs.
+def _save_comments(conn, issue_ids, items, written) {
+  var ids = []
 
-      if issue == nil {
-        continue
-      }
+  for position, each in items {
+    var created_at = each.created_at or db.now_ms()
 
-      var created_at = _moment(each.get('created_at', nil)) or db.now_ms()
-      var updated_at = _moment(each.get('updated_at', nil))
-      var comment = conn.model(Comment).create({
-        issue_id: issue.id,
+    ids.append(
+      conn.model(Comment).create({
+        issue_id: issue_ids[position],
         author_id: written[position].author_id,
         body: written[position].body,
         via: 'web',
         created_at,
-        edited_at: updated_at != nil and updated_at > created_at + 1000
-            ? updated_at
+        edited_at: each.edited_at != nil and each.edited_at > created_at + 1000
+            ? each.edited_at
             : nil,
-      })
+      }).id,
+    )
+  }
 
-      ids.append(comment.id)
-    }
-
-    if !ids.is_empty() {
-      issue_texts.put_comments(conn, ids)
-    }
-
-    work.advance(conn, page.next, { comments: ids.length() })
-  })
+  if !ids.is_empty() {
+    issue_texts.put_comments(conn, ids)
+  }
 }
 
-# The number at the end of an address, such as of an issue.
-def _number_in(address) {
-  var found = is_string(address) ? address.match('/\\/(\\d+)$/') : false
-
-  return found ? found[1].to_number() : nil
-}
-
-# Copies the reviews and comments on the changes of each pull request. The
-# number of the last one that is done is kept in place of a page.
+# Copies the reviews and comments of each pull request. The number of the last
+# one that is done is kept in place of a page.
 def _copy_reviews(work) {
   var context = work.context
-  var repository = work.repository
   var after = work.record.next_page == nil
       ? 0
       : work.record.next_page.to_number()
   var issue = context.db
       .model(Issue)
-      .where({ repository_id: repository.id, kind: 'pull' })
+      .where({ repository_id: work.repository.id, kind: 'pull' })
       .where('number > ?', [after])
       .order('number')
       .first()
@@ -1313,91 +1274,70 @@ def _copy_reviews(work) {
   }
 
   var pull = context.db.model(Pull).where({ issue_id: issue.id }).first()
-  var path = '/repos/${work.record.remote_path}/pulls/${issue.number}'
   # Reviews need a commit, which a pull request without commits doesn't have.
   var has_reviews = pull != nil and pull.head_commit != nil
-  var reviews = !has_reviews
-      ? []
-      : work.api.all('${path}/reviews?per_page=${_PAGE}')
-  var comments = !has_reviews
-      ? []
-      : work.api.all(
-          '${path}/comments?sort=created&direction=asc&per_page=${_PAGE}',
-        )
-  var reviewed = reviews.map(
-    @(each) => work.written(each.get('user', nil), each.get('body', nil)),
-  )
-  var commented = comments.map(
-    @(each) => work.written(each.get('user', nil), each.get('body', nil)),
+  var found = work.source.conversation(issue.number)
+  var reviews = has_reviews ? found.reviews : []
+  var comments = has_reviews ? found.comments : []
+  var reviewed = reviews.map(@(each) => work.written(each.author, each.text))
+  var commented = comments.map(@(each) => work.written(each.author, each.text))
+  var noted = found.notes.map(@(each) => work.written(each.author, each.text))
+  var places = comments.map(
+    @(each) => each.reply_to == nil ? _thread_place(work, issue, each) : nil,
   )
 
   db.write(context.db, @(conn) {
     var by_review = {}
-    var added = 0
 
     for position, each in reviews {
-      var state = _REVIEW_STATES.get(each.get('state', ''), nil)
-
-      if state == nil {
-        continue
-      }
-
-      var at = _moment(each.get('submitted_at', nil)) or issue.created_at
+      var at = each.at or issue.created_at
       var review = conn.model(Review).create({
         issue_id: issue.id,
         author_id: reviewed[position].author_id,
-        state,
-        body: each.get('body', '') == '' and
-                work.person(each.get('user', nil)) != nil
+        state: each.state,
+        body: (each.text == nil or each.text.is_empty()) and
+                work.person(each.author) != nil
             ? nil
             : reviewed[position].body,
-        commit_id:
-            _known(work.folder, each.get('commit_id', nil)) or pull.head_commit,
+        commit_id: work.known(each.commit) or pull.head_commit,
         via: 'web',
         created_at: at,
         submitted_at: at,
       })
 
       by_review[each.id] = review.id
-      added++
     }
 
     var threads = {}
-    var replies = 0
 
     for position, each in comments {
-      var at = _moment(each.get('created_at', nil)) or issue.created_at
-      var review_id = by_review.get(
-        each.get('pull_request_review_id', nil),
-        nil,
-      )
+      var at = each.at or issue.created_at
+      var review_id = by_review.get(each.review, nil)
 
-      # A comment whose review GitHub didn't list gets a review of its own.
+      # A comment without a review that was listed gets one of its own.
       if review_id == nil {
         review_id = conn.model(Review).create({
           issue_id: issue.id,
           author_id: commented[position].author_id,
           state: 'commented',
           body: nil,
-          commit_id:
-              _known(work.folder, each.get('commit_id', nil)) or
-              pull.head_commit,
+          commit_id: work.known(each.commit) or pull.head_commit,
           via: 'web',
           created_at: at,
           submitted_at: at,
         }).id
       }
 
-      var root = each.get('in_reply_to_id', nil)
-      var thread_id = root == nil ? nil : threads.get(root, nil)
+      var thread_id = each.reply_to == nil
+          ? nil
+          : threads.get(each.reply_to, nil)
 
       if thread_id == nil {
-        thread_id = conn
-            .model(ReviewThread)
-            .create(_thread_place(work, issue, each, at))
-            .id
-      } else {
-        replies++
+        var place = places[position] == nil
+            ? _thread_place(work, issue, each)
+            : places[position]
+
+        thread_id = conn.model(ReviewThread).create(place).id
       }
 
       threads[each.id] = thread_id
@@ -1412,55 +1352,69 @@ def _copy_reviews(work) {
       })
     }
 
+    _save_comments(conn, [issue.id] * found.notes.length(), found.notes, noted)
     work.advance(conn, '${issue.number}', {
-      reviews: added,
+      comments: found.notes.length(),
+      reviews: reviews.length(),
       review_comments: comments.length(),
     })
   })
 }
 
 # Where a conversation about changes is.
-def _thread_place(work, issue, each, at) {
-  var line = each.get('line', nil)
-  var start = each.get('start_line', nil)
-  var first_line = each.get('original_line', nil)
-  var first_start = each.get('original_start_line', nil)
-  var commit = _known(work.folder, each.get('commit_id', nil)) or
-      _known(work.folder, each.get('original_commit_id', nil))
-  var is_file = each.get('subject_type', 'line') == 'file' or
-      (line == nil and first_line == nil)
+def _thread_place(work, issue, each) {
+  var commit = work.known(each.commit) or
+      work.known(each.get('first_commit', nil))
+  var first_start = each.is_file or each.first_start == each.first_line
+      ? nil
+      : each.first_start
+  var excerpt = ''
+
+  if !each.is_file and each.hunk != nil {
+    excerpt = review_threads.excerpt_of_hunk(
+      each.hunk,
+      first_start == nil or each.first_line == nil
+          ? 1
+          : each.first_line - first_start + 1,
+    )
+  } else if !each.is_file and commit != nil and work.known(each.base) != nil {
+    excerpt = review_threads.excerpt_between(
+      work.folder,
+      work.known(each.base),
+      commit,
+      each.path,
+      each.side,
+      first_start,
+      each.first_line,
+    )
+  }
+
+  var resolver = work.person(each.resolved_by)
 
   return {
     issue_id: issue.id,
-    path: each.get('path', ''),
-    side: each.get('side', 'RIGHT') == 'LEFT' ? 'old' : 'new',
-    start_line: is_file or start == line ? nil : start,
-    line: is_file ? nil : line,
-    is_outdated: !is_file and line == nil,
+    path: each.path,
+    side: each.side,
+    start_line: each.is_file or each.start_line == each.line
+        ? nil
+        : each.start_line,
+    line: each.is_file ? nil : each.line,
+    is_outdated: each.is_outdated,
     commit_id: commit,
-    first_path: each.get('path', ''),
-    first_start: is_file or first_start == first_line ? nil : first_start,
-    first_line: is_file ? nil : first_line,
-    excerpt: is_file
-        ? ''
-        : review_threads.excerpt_of_hunk(
-            each.get('diff_hunk', nil),
-            first_start == nil or first_line == nil
-                ? 1
-                : first_line - first_start + 1,
-          ),
-    created_at: at,
+    first_path: each.path,
+    first_start,
+    first_line: each.is_file ? nil : each.first_line,
+    excerpt,
+    resolved_at: each.resolved_at,
+    resolved_by: each.resolved_at == nil or resolver == nil ? nil : resolver.id,
+    created_at: each.at or issue.created_at,
   }
 }
 
 def _copy_releases(work) {
   var context = work.context
   var repository = work.repository
-  var page = _page_of(
-    work,
-    '/repos/${work.record.remote_path}/releases?per_page=${_PAGE}',
-  )
-  var items = page.data == nil ? [] : page.data
+  var page = work.source.releases(work.record.next_page)
   var tags = context.db
       .model(Release)
       .where({ repository_id: repository.id })
@@ -1469,32 +1423,30 @@ def _copy_releases(work) {
 
   # Each release is saved with its files, so one that is half done is copied
   # again.
-  for each in items {
-    var tag = each.get('tag_name', nil)
+  for each in page.items {
+    var tag = each.tag
 
     if !(is_string(tag)) or tag.is_empty() or tags.contains(tag) {
       continue
     }
 
-    var stored = _download_files(work, each.get('assets', []))
-    var written = work.written(each.get('author', nil), each.get('body', nil))
+    var stored = _download_files(work, each.files)
+    var written = work.written(each.author, each.text)
 
     catch {
       db.write(context.db, @(conn) {
-        var created_at = _moment(each.get('created_at', nil)) or db.now_ms()
+        var created_at = each.created_at or db.now_ms()
         var release = conn.model(Release).create({
           repository_id: repository.id,
           tag,
-          target: _cut(each.get('target_commitish', nil), 255),
-          title: _cut(each.get('name', nil), 255),
+          target: _cut(each.target, 255),
+          title: _cut(each.title, 255),
           notes: written.body,
-          is_draft: each.get('draft', false) == true,
-          is_prerelease: each.get('prerelease', false) == true,
+          is_draft: each.is_draft,
+          is_prerelease: each.is_prerelease,
           is_latest: false,
           author_id: written.author_id,
-          published_at: each.get('draft', false) == true
-              ? nil
-              : _moment(each.get('published_at', nil)) or created_at,
+          published_at: each.is_draft ? nil : each.published_at or created_at,
           created_at,
           updated_at: created_at,
         })
@@ -1544,19 +1496,17 @@ def _download_files(work, assets) {
 
   catch {
     for asset in assets {
-      var name = releases_name(asset.get('name', nil))
+      var name = releases_name(asset.name)
 
       if name == nil or names.contains(name.lower()) {
         continue
       }
 
       var path = files.scratch_path()
-      var saved = outgoing.save(
-        context.config,
-        '${work.api.api}/repos/${work.record.remote_path}/releases/assets/${asset.id}',
-        path,
-        { headers: work.api.headers('application/octet-stream'), limit },
-      )
+      var saved = outgoing.save(context.config, asset.address, path, {
+        headers: asset.headers,
+        limit,
+      })
       var key = 'releases/import-${uuid.v4()}'
 
       files.adopt(key, path)
@@ -1564,10 +1514,10 @@ def _download_files(work, assets) {
       stored.append({
         name,
         key,
-        type: _cut(asset.get('content_type', nil), 255),
+        type: _cut(asset.type, 255),
         size: saved.size,
         sha256: saved.sha256,
-        downloads: asset.get('download_count', 0),
+        downloads: asset.downloads,
       })
       context.renew()
     }
