@@ -1,0 +1,511 @@
+/**
+ * @module app.scim.filters
+ *
+ * The filters of SCIM, from section 3.4.2.2 of RFC 7644, such as
+ * `userName eq "ada" and active eq true`.
+ */
+
+import json
+
+import ..dates
+import .problems { ScimError }
+
+var _OPERATORS = ['eq', 'ne', 'co', 'sw', 'ew', 'gt', 'ge', 'lt', 'le', 'pr']
+
+# The most characters and levels of a filter.
+var _LONGEST = 4000
+var _DEEPEST = 20
+
+def _wrong(message) {
+  return ScimError(400, 'invalidFilter', message)
+}
+
+# Splits a filter into words, texts in quotes and brackets.
+def _split(text) {
+  var found = []
+  var at = 0
+
+  while at < text.length() {
+    var rest = text[at,]
+    var part = rest.match(
+      '/^(?:(\\s+)|("(?:[^"\\\\]|\\\\.)*")|([()\\[\\]])|([^\\s()\\[\\]"]+))/',
+    )
+
+    if !part {
+      raise _wrong('The filter has a quote without an end.')
+    }
+
+    if part[0].trim().length() > 0 {
+      found.append(part[0])
+    }
+
+    at += part[0].length()
+  }
+
+  return found
+}
+
+/**
+ * Reads the words of a filter one after the other.
+ */
+class _Reader {
+  var _words
+  var _at = 0
+  var _depth = 0
+
+  @new(words) {
+    self._words = words
+  }
+
+  peek() {
+    return self._at < self._words.length() ? self._words[self._at] : nil
+  }
+
+  take() {
+    var word = self.peek()
+
+    if word == nil {
+      raise _wrong('The filter ends too early.')
+    }
+
+    self._at++
+
+    return word
+  }
+
+  is_next(word) {
+    var next = self.peek()
+
+    return next != nil and next.lower() == word
+  }
+
+  expect(word) {
+    if self.take() != word {
+      raise _wrong('The filter needs a ${word}.')
+    }
+  }
+
+  # One or more parts with `or` between them.
+  any() {
+    self._depth++
+
+    if self._depth > _DEEPEST {
+      raise _wrong('The filter has too many levels.')
+    }
+
+    var items = [self.every()]
+
+    while self.is_next('or') {
+      self.take()
+      items.append(self.every())
+    }
+
+    self._depth--
+
+    return items.length() == 1 ? items[0] : { kind: 'or', items }
+  }
+
+  # One or more parts with `and` between them.
+  every() {
+    var items = [self.one()]
+
+    while self.is_next('and') {
+      self.take()
+      items.append(self.one())
+    }
+
+    return items.length() == 1 ? items[0] : { kind: 'and', items }
+  }
+
+  one() {
+    if self.is_next('not') {
+      self.take()
+      self.expect('(')
+
+      var inner = self.any()
+
+      self.expect(')')
+
+      return { kind: 'not', item: inner }
+    }
+
+    if self.is_next('(') {
+      self.take()
+
+      var inner = self.any()
+
+      self.expect(')')
+
+      return inner
+    }
+
+    var place = self.place()
+    var operator = self.peek()
+
+    # `members[value eq "2"]` alone asks whether there is one.
+    if place.inner != nil and
+        (operator == nil or !_OPERATORS.contains(operator.lower())) {
+      return { kind: 'is', place, operator: 'pr', value: nil }
+    }
+
+    operator = self.take().lower()
+
+    if !_OPERATORS.contains(operator) {
+      raise _wrong('${operator} is not an operator of a filter.')
+    }
+
+    return {
+      kind: 'is',
+      place,
+      operator,
+      value: operator == 'pr' ? nil : self.value(),
+    }
+  }
+
+  # An attribute, such as `userName` or `emails[type eq "work"].value`.
+  place() {
+    var name = self.take()
+
+    if !name.match('/^[A-Za-z][\\w:.$-]*\\z/') {
+      raise _wrong('${name} is not the name of an attribute.')
+    }
+
+    var inner = nil
+    var part = nil
+
+    if self.is_next('[') {
+      self.take()
+      inner = self.any()
+      self.expect(']')
+
+      var next = self.peek()
+
+      if next != nil and next.starts_with('.') {
+        part = self.take()[1,]
+      }
+    }
+
+    return { name, inner, part }
+  }
+
+  value() {
+    var word = self.take()
+
+    if word[0] == '"' {
+      return json.decode(word)
+    }
+
+    using word.lower() {
+      when 'true' {
+        return true
+      }
+      when 'false' {
+        return false
+      }
+      when 'null' {
+        return nil
+      }
+    }
+
+    # Entra leaves out the quotes in some requests.
+    return word.match('/^-?\\d{1,15}(\\.\\d{1,6})?\\z/')
+        ? word.to_number()
+        : word
+  }
+}
+
+/**
+ * Reads a filter.
+ *
+ * @param string text
+ * @returns dict: `kind`, and `items` for `or` and `and`, `item` for `not`, or
+ *    `place`, `operator` and `value` for `is`. A place has the `name` of an
+ *    attribute, the filter in brackets as `inner`, and the `part` after them.
+ * @throws ScimError
+ */
+def parse(text: string) {
+  if text.length() > _LONGEST {
+    raise _wrong('The filter is too long.')
+  }
+
+  var reader = _Reader(_split(text))
+  var found = reader.any()
+
+  if reader.peek() != nil {
+    raise _wrong('The filter has something unexpected: ${reader.peek()}')
+  }
+
+  return found
+}
+
+/**
+ * Reads the path of a partial update, such as `members[value eq "2"]` or
+ * `name.givenName`.
+ *
+ * @param string text
+ * @returns dict: `name`, `inner` and `part`, as the place in `parse()`
+ * @throws ScimError
+ */
+def path_of(text: string) {
+  catch {
+    if text.length() <= _LONGEST {
+      var reader = _Reader(_split(text.trim()))
+      var found = reader.place()
+
+      if reader.peek() == nil {
+        return found
+      }
+    }
+  } as problem {
+    if !instance_of(problem, ScimError) {
+      raise problem
+    }
+  }
+
+  raise ScimError(
+    400,
+    'invalidPath',
+    'The path ${text[0, 100.min(text.length())]} is not valid.',
+  )
+}
+
+/**
+ * A value of a dictionary, whatever the case of its name.
+ *
+ * @param dict values
+ * @param string name
+ * @returns ?string: the key it has there
+ */
+def key_of(values: dict, name: string) {
+  if values.contains(name) {
+    return name
+  }
+
+  var wanted = name.lower()
+
+  for key in values.keys() {
+    if key.lower() == wanted {
+      return key
+    }
+  }
+
+  return nil
+}
+
+# Compares two values. Texts are the same in upper and lower case.
+def _holds(operator, value, wanted) {
+  if operator == 'pr' {
+    return value != nil and value != '' and value != []
+  }
+
+  if is_string(value) and is_string(wanted) {
+    value = value.lower()
+    wanted = wanted.lower()
+
+    using operator {
+      when 'co' {
+        return value.contains(wanted)
+      }
+      when 'sw' {
+        return value.starts_with(wanted)
+      }
+      when 'ew' {
+        return value.ends_with(wanted)
+      }
+    }
+  }
+
+  # Entra sends some booleans as text.
+  if is_bool(value) and is_string(wanted) {
+    wanted = wanted.lower() == 'true'
+  }
+
+  if operator == 'eq' {
+    return value == wanted
+  }
+
+  if operator == 'ne' {
+    return value != wanted
+  }
+
+  raise _wrong('${operator} can\'t be used here.')
+}
+
+/**
+ * Whether an item of a list matches the filter in the brackets of a path.
+ *
+ * @param dict filter: from `parse()`
+ * @param any item
+ * @returns bool
+ */
+def matches(filter: dict, item) {
+  using filter.kind {
+    when 'or' {
+      return filter.items.some(@(each) => matches(each, item))
+    }
+    when 'and' {
+      return filter.items.every(@(each) => matches(each, item))
+    }
+    when 'not' {
+      return !matches(filter.item, item)
+    }
+  }
+
+  if filter.place.inner != nil {
+    raise _wrong('Brackets can\'t be in brackets.')
+  }
+
+  var values = is_dict(item) ? item : { value: item }
+  var key = key_of(values, filter.place.name)
+
+  return _holds(filter.operator, key == nil ? nil : values[key], filter.value)
+}
+
+var _SIGNS = { eq: '=', gt: '>', ge: '>=', lt: '<', le: '<=' }
+
+/**
+ * Turns a filter into a condition for a query.
+ *
+ * @param dict filter: from `parse()`
+ * @param dict columns: how to compare each attribute, by its name in lowercase:
+ *    `kind`, which is `text`, `lower` for a column in lowercase, `exact` for a
+ *    text whose case counts, `number`,
+ *    `moment` or `flag`, and `sql`, a column, or a condition with
+ *    `{condition}` in it that takes the place of the comparison
+ * @returns list: the condition and its values
+ * @throws ScimError
+ */
+def to_sql(filter: dict, columns: dict) {
+  using filter.kind {
+    when 'not' {
+      var inner = to_sql(filter.item, columns)
+
+      return ['not (${inner[0]})', inner[1]]
+    }
+    when 'or', 'and' {
+      var parts = filter.items.map(@(each) => to_sql(each, columns))
+      var values = []
+
+      for part in parts {
+        values.extend(part[1])
+      }
+
+      return [
+        '(' + ' ${filter.kind} '.join(parts.map(@(part) => part[0])) + ')',
+        values,
+      ]
+    }
+  }
+
+  var place = filter.place
+  var name = place.name
+      .replace('/^urn:ietf:params:scim:schemas:core:2\\.0:\\w+:/i', '')
+      .lower()
+
+  # Every person has one address here, so its type doesn't matter.
+  if place.inner != nil and name == 'emails' {
+    name = 'emails.value'
+  } else if place.inner != nil {
+    if place.inner.kind != 'is' or place.part != nil {
+      raise _wrong('This filter isn\'t supported.')
+    }
+
+    return to_sql({
+      kind: 'is',
+      place: {
+        name: '${name}.${place.inner.place.name}',
+        inner: nil,
+        part: nil,
+      },
+      operator: place.inner.operator,
+      value: place.inner.value,
+    }, columns)
+  }
+
+  if !columns.contains(name) {
+    raise _wrong('${place.name} can\'t be used in a filter.')
+  }
+
+  var column = columns[name]
+  var made = _compare(column, filter.operator, filter.value)
+
+  return column.contains('around')
+      ? [column.around.replace('{condition}', made[0], false), made[1]]
+      : made
+}
+
+def _compare(column, operator, value) {
+  var sql = column.sql
+
+  if operator == 'pr' {
+    return ['${sql} is not null', []]
+  }
+
+  if value == nil {
+    return ['${sql} is ${operator == "ne" ? "not " : ""}null', []]
+  }
+
+  using column.kind {
+    when 'flag' {
+      var is_on = is_string(value) ? value.lower() == 'true' : value == true
+
+      if operator != 'eq' and operator != 'ne' {
+        raise _wrong('${operator} can\'t be used for true and false.')
+      }
+
+      return ['${sql} = ${is_on == (operator == "eq") ? "true" : "false"}', []]
+    }
+    when 'number' {
+      var text = '${value}'
+
+      # IDs are text in SCIM. One that can't exist matches nothing.
+      value = text.match('/^\\d{1,15}\\z/') ? text.to_number() : -1
+    }
+    when 'moment' {
+      value = is_string(value) ? dates.moment(value) : nil
+
+      if value == nil {
+        raise _wrong('Use a date such as "2026-12-31T00:00:00Z".')
+      }
+    }
+    default {
+      if !is_string(value) {
+        value = '${value}'
+      }
+
+      if column.kind == 'text' {
+        sql = 'lower(${sql})'
+      }
+
+      if column.kind != 'exact' {
+        value = value.lower()
+      }
+
+      var start = operator == 'co' or operator == 'ew' ? '%' : ''
+      var end = operator == 'co' or operator == 'sw' ? '%' : ''
+
+      if !start.is_empty() or !end.is_empty() {
+        return [
+          "${sql} like ? escape '!'",
+          [start + value.replace('/([%_!])/', '!$1') + end],
+        ]
+      }
+    }
+  }
+
+  if operator == 'ne' {
+    return [
+      '(${sql} is null or ${sql} <> ?)',
+      [value],
+    ]
+  }
+
+  if !_SIGNS.contains(operator) {
+    raise _wrong('${operator} can\'t be used here.')
+  }
+
+  return [
+    '${sql} ${_SIGNS[operator]} ?',
+    [value],
+  ]
+}

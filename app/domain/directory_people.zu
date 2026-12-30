@@ -1,0 +1,398 @@
+/**
+ * @module app.domain.directory_people
+ *
+ * The accounts that an identity provider manages over SCIM. The provider creates
+ * them, changes them and suspends them when someone leaves. It never deletes
+ * them, so their work stays.
+ */
+
+import json
+import uuid
+
+import ..db
+import ..errors { Conflict, Invalid, NotFound, TooLarge }
+import ..models { ExternalIdentity }
+import .accounts
+import .directory_groups
+import .emails
+import .identities
+import .people
+import .team_groups
+
+# The most characters of what a provider sends about someone.
+var _LONGEST = 100000
+
+# What subjects start with when the provider sends no ID of its own.
+var _NO_ID = 'scim:'
+
+/**
+ * The people that a provider manages, without the ones it removed.
+ *
+ * @param Context context
+ * @param AuthSource source
+ * @returns Query
+ */
+def of(context, source) {
+  return context.db
+      .model(ExternalIdentity)
+      .where({ source_id: source.id, removed_at: nil })
+      .where('scim_name is not null')
+}
+
+/**
+ * @param Context context
+ * @param AuthSource source
+ * @param number id
+ * @returns ExternalIdentity
+ * @throws NotFound
+ */
+def find(context, source, id: number) {
+  var found = of(context, source).where({ id }).first()
+
+  if found == nil {
+    raise NotFound('User not found.')
+  }
+
+  return found
+}
+
+def _text(value) {
+  return is_string(value) and !value.trim().is_empty() ? value.trim() : nil
+}
+
+# Entra ID sends booleans as text in some requests.
+def _is_on(value) {
+  return is_string(value) ? value.lower() == 'true' : value == true
+}
+
+# The address of a user: the primary one, or else the one for work.
+def _address_in(resource, login) {
+  var all = resource.get('emails', nil)
+  var found = nil
+
+  if is_list(all) {
+    var usable = all.filter(
+      @(each) => is_dict(each) and _text(each.get('value', nil)) != nil,
+    )
+
+    for test in [
+      @(each) => _is_on(each.get('primary', nil)),
+      @(each) => each.get('type', nil) == 'work',
+      @(_each) => true,
+    ] {
+      if found == nil {
+        found = usable.find(test)
+      }
+    }
+  }
+
+  return found == nil ? login : found.value.trim()
+}
+
+def _name_in(resource) {
+  var parts = resource.get('name', nil)
+
+  parts = is_dict(parts) ? parts : {}
+
+  var both = ' '.join(
+    [
+      _text(parts.get('givenName', nil)),
+      _text(parts.get('familyName', nil)),
+    ].compact(),
+  )
+  var name = _text(resource.get('displayName', nil)) or
+      _text(parts.get('formatted', nil)) or
+      _text(both)
+
+  if name == nil {
+    return nil
+  }
+
+  name = name.replace('/[\\x00-\\x1f\\x7f]+/', ' ').trim()
+
+  return name.length() > 100 ? name[0, 100].trim() : name
+}
+
+# Reads what Gitango uses of a user.
+def _read(resource) {
+  var login = _text(resource.get('userName', nil))
+  var external = resource.get('externalId', nil)
+
+  if login == nil {
+    raise Invalid('A user needs a userName.', 'userName')
+  }
+
+  if login.length() > 255 {
+    raise Invalid(
+      "The userName can't be longer than 255 characters.",
+      'userName',
+    )
+  }
+
+  if external != nil and (!is_string(external) or external.length() > 255) {
+    raise Invalid(
+      'The externalId has to be text with up to 255 characters.',
+      'externalId',
+    )
+  }
+
+  var address = _address_in(resource, login)
+
+  if emails.problem_with(address) != nil {
+    raise Invalid(
+      'A user needs an email address, in emails or as the userName.',
+      'emails',
+    )
+  }
+
+  if json.encode(resource).length() > _LONGEST {
+    raise TooLarge(_LONGEST)
+  }
+
+  return {
+    login,
+    external_id: external == nil or external.is_empty() ? nil : external,
+    email: address,
+    name: _name_in(resource),
+    is_active: resource.contains('active') ? _is_on(resource.active) : nil,
+  }
+}
+
+# The identity that a new user is about: one from a sign in, or one that the
+# provider removed before.
+def _known(context, source, found) {
+  var all = context.db.model(ExternalIdentity).where({ source_id: source.id })
+
+  if found.external_id != nil {
+    return all
+        .where('external_id = ? or subject = ?', [
+          found.external_id,
+          found.external_id,
+        ])
+        .order('id')
+        .first()
+  }
+
+  return all
+      .where(
+        'external_id is null and removed_at is not null and lower(login) = ?',
+        [found.login.lower()],
+      )
+      .order('id')
+      .first()
+}
+
+def _is_present(identity) {
+  return identity.scim_name != nil and identity.removed_at == nil
+}
+
+def _taken(login) {
+  return Conflict('There is already a user named ${login}.')
+}
+
+/**
+ * Adds a user. Someone who signed in before, or whom the provider removed, gets
+ * the account they had.
+ *
+ * @param Context context
+ * @param AuthSource source
+ * @param dict resource: the user as the provider sent it
+ * @returns ExternalIdentity
+ * @throws Invalid
+ * @throws Conflict if the user is known, or the email address belongs to
+ *    someone else
+ */
+def add(context, source, resource: dict) {
+  var found = _read(resource)
+
+  return db.write(context.db, @(conn) {
+    if of(context, source).where({ scim_name: found.login.lower() }).count() >
+        0 {
+      raise _taken(found.login)
+    }
+
+    var identity = _known(context, source, found)
+
+    if identity != nil and _is_present(identity) {
+      raise _taken(found.login)
+    }
+
+    var account = identity == nil
+        ? nil
+        : accounts.find(context, identity.account_id)
+
+    if account == nil {
+      var owner = emails.owner_of(context, found.email)
+
+      if owner != nil {
+        if !source.links_by_email or !owner.is_person() {
+          raise Conflict(
+            'An account with ${found.email} already exists. Its owner can link it to ${source.name} in their settings, or an administrator can let ${source.name} link accounts with the same email address.',
+          )
+        }
+
+        identity = identities.in_source(context, owner, source)
+
+        if identity != nil and _is_present(identity) {
+          raise Conflict(
+            'The account with ${found.email} belongs to the user ${identity.login}.',
+          )
+        }
+
+        account = owner
+      }
+    }
+
+    if account == nil {
+      account = people.create_external(context, {
+        name: identities.free_name(context, found.login),
+        email: found.email,
+        display_name: found.name,
+        is_confirmed: true,
+      })
+    }
+
+    if identity == nil {
+      identity = identities.connect(context, source, account, {
+        subject: found.external_id or '${_NO_ID}${uuid.v4()}',
+        login: found.login,
+        email: found.email,
+      })
+    }
+
+    if found.is_active == nil {
+      found.is_active = true
+    }
+
+    _settle(context, conn, source, identity, account, found, resource, false)
+
+    return identity
+  })
+}
+
+/**
+ * Replaces what the provider said about a user.
+ *
+ * @param Context context
+ * @param AuthSource source
+ * @param ExternalIdentity identity
+ * @param dict resource: the user as it should be now
+ * @throws Invalid
+ * @throws Conflict if the new username or email address is taken, or it would
+ *    suspend the last administrator
+ */
+def change(context, source, identity, resource: dict) {
+  var found = _read(resource)
+
+  db.write(context.db, @(conn) {
+    var account = accounts.find(context, identity.account_id)
+    var lower = found.login.lower()
+
+    if lower != identity.scim_name and
+        of(context, source).where({ scim_name: lower }).count() > 0 {
+      raise _taken(found.login)
+    }
+
+    # Without a value, someone who was suspended stays suspended.
+    if found.is_active == nil {
+      found.is_active = identity.is_active
+    }
+
+    _settle(context, conn, source, identity, account, found, resource, true)
+  })
+}
+
+# Brings an account in line with the user of the provider.
+def _settle(
+  context,
+  conn,
+  source,
+  identity,
+  account,
+  found,
+  resource,
+  can_rename,
+) {
+  emails.replace_primary(context, account, found.email)
+
+  if found.name != nil and found.name != account.display_name {
+    db.change(conn, account, {
+      display_name: found.name,
+      updated_at: db.now_ms(),
+    })
+  }
+
+  # A username that someone chose stays.
+  if can_rename and
+      found.login.lower() != identity.login.lower() and
+      identities.is_name_from(account.name, identity.login) and
+      !identities.is_name_from(account.name, found.login) {
+    people.rename(
+      context,
+      account,
+      identities.free_name(context, found.login, account),
+      source.name,
+    )
+  }
+
+  var kept = resource.clone()
+
+  # Text in any case, as the names of attributes can be.
+  for name in kept.keys() {
+    if ['password', 'id', 'meta', 'schemas', 'groups'].contains(name.lower()) {
+      kept.remove(name)
+    }
+  }
+
+  db.change(conn, identity, {
+    login: found.login,
+    email: found.email,
+    external_id: found.external_id,
+    scim_name: found.login.lower(),
+    resource: kept,
+    is_managed: true,
+    is_active: found.is_active,
+    removed_at: nil,
+    updated_at: db.now_ms(),
+  })
+
+  if !found.is_active {
+    identities.shut_out(context, source, identity, account)
+  } else if identity.suspended_by_source {
+    people.restore(context, account, source.name)
+    db.change(conn, identity, { suspended_by_source: false })
+  }
+}
+
+/**
+ * Removes a user. Their account is suspended and leaves the groups of the
+ * provider. They get it back when the provider adds them again.
+ *
+ * @param Context context
+ * @param AuthSource source
+ * @param ExternalIdentity identity
+ * @throws Conflict if it's the last administrator
+ */
+def remove(context, source, identity) {
+  db.write(context.db, @(conn) {
+    var account = accounts.find(context, identity.account_id)
+    var groups = directory_groups.of_person(context, identity)
+
+    identities.shut_out(context, source, identity, account)
+
+    for group in groups {
+      directory_groups.move(context, group, [], [identity.id])
+    }
+
+    db.change(conn, identity, {
+      is_active: false,
+      scim_name: nil,
+      removed_at: db.now_ms(),
+      updated_at: db.now_ms(),
+    })
+
+    for group in groups {
+      team_groups.sync(context, group)
+    }
+  })
+}

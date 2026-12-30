@@ -1,0 +1,339 @@
+/**
+ * @module app.scim.patches
+ *
+ * Partial updates, from section 3.5.2 of RFC 7644. They accept what Entra ID and
+ * Okta send where it differs from the standard: operations in any case, `"False"`
+ * for false, and names such as `name.givenName` in a value without a path.
+ */
+
+import .filters
+import .problems { ScimError }
+
+# The attributes of a user that have more than one value.
+var _LISTS = [
+  'addresses',
+  'emails',
+  'entitlements',
+  'groups',
+  'ims',
+  'members',
+  'phonenumbers',
+  'photos',
+  'roles',
+  'x509certificates',
+]
+
+var _MOST = 1000
+
+/**
+ * The operations of a request.
+ *
+ * @param dict body
+ * @returns list: of `{ kind, path, value }`, where `kind` is `add`, `replace` or
+ *    `remove`, and `path` is from `filters.path_of()` or `nil`
+ * @throws ScimError
+ */
+def operations_of(body: dict) {
+  var key = filters.key_of(body, 'Operations')
+  var given = key == nil ? nil : body[key]
+
+  if !is_list(given) or given.is_empty() {
+    raise ScimError(400, 'invalidSyntax', 'The request has no Operations.')
+  }
+
+  if given.length() > _MOST {
+    raise ScimError(413, nil, 'A request can have up to ${_MOST} operations.')
+  }
+
+  return given.map(@(each) {
+    if !is_dict(each) or !is_string(each.get('op', nil)) {
+      raise ScimError(400, 'invalidSyntax', 'An operation needs an op.')
+    }
+
+    var kind = each.op.lower()
+    var path = each.get('path', nil)
+
+    if !['add', 'replace', 'remove'].contains(kind) {
+      raise ScimError(
+        400,
+        'invalidSyntax',
+        '${each.op} is not an operation. Use add, replace or remove.',
+      )
+    }
+
+    if path != nil and !is_string(path) {
+      raise ScimError(400, 'invalidPath', 'A path has to be text.')
+    }
+
+    if path != nil and path.trim().is_empty() {
+      path = nil
+    }
+
+    if kind == 'remove' and path == nil {
+      raise ScimError(400, 'noTarget', 'Removing something needs a path.')
+    }
+
+    return {
+      kind,
+      path: path == nil ? nil : filters.path_of(path),
+      value: each.get('value', nil),
+    }
+  })
+}
+
+# The names that Gitango reads, which providers can write in any case.
+var _KNOWN = [
+  'userName',
+  'externalId',
+  'displayName',
+  'active',
+  'emails',
+  'name',
+  'members',
+]
+
+/**
+ * A resource with the names that Gitango reads in their usual case, and without
+ * attributes that have no value.
+ *
+ * @param dict resource
+ * @returns dict
+ */
+def with_known_names(resource: dict) {
+  var out = resource.filter(@(value) => value != nil)
+
+  for name in _KNOWN {
+    var key = filters.key_of(out, name)
+
+    if key != nil and key != name {
+      out[name] = out.remove(key)
+    }
+  }
+
+  return out
+}
+
+# Splits a name into the parts below each other. The attributes of an extension
+# are in a dictionary with the name of its schema, which can have dots in it.
+def _parts_of(name) {
+  var core = name.match(
+    '/^urn:ietf:params:scim:schemas:core:2\\.0:(?:User|Group):(.+)\\z/i',
+  )
+
+  if core {
+    return core[1].split('.')
+  }
+
+  if !name.lower().starts_with('urn:') {
+    return name.split('.')
+  }
+
+  var known = name.match('/^(urn:.+:2\\.0:[A-Za-z]+)(?::(.+))?\\z/i')
+
+  if !known {
+    return [name]
+  }
+
+  return known[2] == nil or known[2].is_empty()
+      ? [known[1]]
+      : [known[1]] + known[2].split('.')
+}
+
+/**
+ * Applies operations to a resource.
+ *
+ * @param dict resource
+ * @param list operations: from `operations_of()`
+ * @throws ScimError
+ */
+def apply(resource: dict, operations: list) {
+  for each in operations {
+    if each.path == nil {
+      if !is_dict(each.value) {
+        raise ScimError(
+          400,
+          'invalidValue',
+          'An operation without a path needs an object as its value.',
+        )
+      }
+
+      for name, value in each.value {
+        if name.lower() != 'schemas' {
+          _change(resource, each.kind, _parts_of(name), nil, nil, value)
+        }
+      }
+    } else {
+      _change(
+        resource,
+        each.kind,
+        _parts_of(each.path.name),
+        each.path.inner,
+        each.path.part,
+        each.value,
+      )
+    }
+  }
+}
+
+def _change(values, kind, parts, inner, part, value) {
+  var name = parts[0]
+  var key = filters.key_of(values, name) or name
+
+  if parts.length() > 1 {
+    var below = values.get(key, nil)
+
+    # `emails.value` without brackets means every address.
+    if is_list(below) {
+      _change_items(values, key, kind, nil, '.'.join(parts[1,]), value)
+
+      return
+    }
+
+    if !is_dict(below) {
+      if kind == 'remove' {
+        return
+      }
+
+      below = {}
+      values[key] = below
+    }
+
+    _change(below, kind, parts[1,], inner, part, value)
+
+    if below.is_empty() {
+      values.remove(key)
+    }
+
+    return
+  }
+
+  if inner != nil {
+    _change_items(values, key, kind, inner, part, value)
+  } else if kind == 'remove' {
+    _remove(values, key, value)
+  } else if kind == 'add' and
+      (_LISTS.contains(key.lower()) or is_list(values.get(key, nil))) {
+    _add(values, key, value)
+  } else if is_dict(value) and is_dict(values.get(key, nil)) {
+    for name, each in value {
+      values[key][filters.key_of(values[key], name) or name] = each
+    }
+  } else if value == nil {
+    if values.contains(key) {
+      values.remove(key)
+    }
+  } else {
+    values[key] = value
+  }
+}
+
+# What makes an item of a list the same as another one.
+def _mark(item) {
+  return is_dict(item) ? item.get('value', nil) : item
+}
+
+def _add(values, key, value) {
+  var list = values.get(key, nil)
+  var kept = is_list(list) ? list.clone() : []
+
+  for item in is_list(value) ? value : value == nil ? [] : [value] {
+    var mark = _mark(item)
+
+    if is_dict(item) and item.get('primary', false) == true {
+      for other in kept {
+        if is_dict(other) and other.contains('primary') {
+          other['primary'] = false
+        }
+      }
+    }
+
+    if mark != nil {
+      kept = kept.filter(@(other) => _mark(other) != mark)
+    }
+
+    kept.append(item)
+  }
+
+  values[key] = kept
+}
+
+# Removes an attribute, or only the given items of a list, as Entra does.
+def _remove(values, key, value) {
+  if !values.contains(key) {
+    return
+  }
+
+  if value != nil and is_list(values[key]) {
+    var marks = (is_list(value) ? value : [value]).map(@(item) => _mark(item))
+
+    values[key] = values[key].filter(@(item) => !marks.contains(_mark(item)))
+
+    if !values[key].is_empty() {
+      return
+    }
+  }
+
+  values.remove(key)
+}
+
+# Changes the items of a list that a filter matches, or all of them.
+def _change_items(values, key, kind, inner, part, value) {
+  var list = values.get(key, nil)
+
+  list = is_list(list) ? list : []
+
+  var found = list.filter(
+    @(item) => inner == nil or filters.matches(inner, item),
+  )
+
+  if kind == 'remove' {
+    if part == nil {
+      values[key] = list.filter(@(item) => !found.contains(item))
+
+      if values[key].is_empty() {
+        values.remove(key)
+      }
+
+      return
+    }
+
+    for item in found {
+      var name = is_dict(item) ? filters.key_of(item, part) : nil
+
+      if name != nil {
+        item.remove(name)
+      }
+    }
+
+    return
+  }
+
+  # Entra changes `emails[type eq "work"].value` before there is a work address.
+  if found.is_empty() {
+    if inner == nil or
+        inner.kind != 'is' or
+        inner.operator != 'eq' or
+        inner.place.inner != nil {
+      raise ScimError(400, 'noTarget', 'Nothing matches the path.')
+    }
+
+    var made = {}
+
+    made[inner.place.name] = inner.value
+    list.append(made)
+    found = [made]
+    values[key] = list
+  }
+
+  for item in found {
+    if part != nil {
+      item[filters.key_of(item, part) or part] = value
+    } else if is_dict(value) {
+      for name, each in value {
+        item[filters.key_of(item, name) or name] = each
+      }
+    } else {
+      item['value'] = value
+    }
+  }
+}

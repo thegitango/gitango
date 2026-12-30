@@ -7,12 +7,14 @@
  * A source describes someone with a profile, a dictionary with:
  *
  * - `subject`: what never changes for them in the source
+ * - `old_subject`: another ID that they can be linked by, if there is one
  * - `login`, `email`, `name`: their name, address and full name there
  * - `is_email_verified`: whether the source vouches for the address
  * - `dn`: their entry, for LDAP directories
  * - `is_allowed`: whether the source lets them sign in here
  * - `is_admin`: whether they should be an administrator, or `nil` when the
  *   source has no rule for it
+ * - `groups`: the names of their groups, or `nil` when they aren't known
  */
 
 import ..db
@@ -20,11 +22,13 @@ import ..errors { Conflict, Forbidden, Invalid, NotFound }
 import ..models { AuthSource, ExternalIdentity }
 import .accounts
 import .audit
+import .directory_groups
 import .emails
 import .names
 import .passkeys
 import .passwords
 import .people
+import .team_groups
 
 # How many numbers to try after a username that's taken.
 var _TRIES = 50
@@ -91,10 +95,7 @@ def arrive(context, source, profile: dict) {
     )
   }
 
-  var identity = context.db.model(ExternalIdentity).where({
-    source_id: source.id,
-    subject: profile.subject,
-  }).first()
+  var identity = _known(context, source, profile)
 
   if identity != nil {
     var account = accounts.find(context, identity.account_id)
@@ -111,7 +112,22 @@ def arrive(context, source, profile: dict) {
     var owner = emails.owner_of(context, address)
 
     if owner != nil and owner.is_person() {
-      if in_source(context, owner, source) != nil {
+      var known = in_source(context, owner, source)
+
+      # The provider added them over SCIM without an ID to compare.
+      if known != nil and
+          known.is_managed and
+          known.external_id == nil and
+          known.used_at == nil and
+          known.removed_at == nil {
+        db.change(context.db, known, { subject: profile.subject })
+        settle(context, source, known, owner, profile)
+        _check_open(owner)
+
+        return owner
+      }
+
+      if known != nil {
         raise Conflict(
           'The account with ${address} is linked to someone else in ${source.name}. Ask your administrator.',
         )
@@ -119,7 +135,7 @@ def arrive(context, source, profile: dict) {
 
       _check_open(owner)
 
-      var linked = _link(context, source, owner, profile)
+      var linked = connect(context, source, owner, profile)
 
       settle(context, source, linked, owner, profile)
 
@@ -147,12 +163,12 @@ def arrive(context, source, profile: dict) {
 
   return db.write(context.db, @(conn) {
     var account = people.create_external(context, {
-      name: _free_name(context, profile),
+      name: free_name(context, profile.login),
       email: address,
       display_name: profile.get('name', nil),
       is_confirmed: profile.is_email_verified,
     })
-    var made = _link(context.acting(account), source, account, profile)
+    var made = connect(context.acting(account), source, account, profile)
 
     settle(context, source, made, account, profile)
 
@@ -182,10 +198,7 @@ def link(context, source, profile: dict) {
     )
   }
 
-  var taken = context.db.model(ExternalIdentity).where({
-    source_id: source.id,
-    subject: profile.subject,
-  }).first()
+  var taken = _known(context, source, profile)
 
   if taken != nil {
     if taken.account_id == account.id {
@@ -203,7 +216,7 @@ def link(context, source, profile: dict) {
     )
   }
 
-  var made = _link(context, source, account, profile)
+  var made = connect(context, source, account, profile)
 
   settle(context, source, made, account, profile)
 
@@ -244,6 +257,12 @@ def unlink(context, account, id: number) {
     account_id: account.id,
   })
 
+  if !is_admin and identity.is_managed and source.has_scim() {
+    raise Forbidden(
+      "${source.name} manages your account, so you can't remove this link. Ask your administrator.",
+    )
+  }
+
   if actor.id == account.id and
       others == 1 and
       !passwords.has_one(context, account) and
@@ -276,17 +295,23 @@ def unlink(context, account, id: number) {
  */
 def settle(context, source, identity, account, profile: dict) {
   db.write(context.db, @(conn) {
-    var values = {
-      login: _cut(profile.login, 255),
-      email: profile.get('email', nil) == nil ? nil : _cut(profile.email, 255),
-      used_at: db.now_ms(),
+    var values = { used_at: db.now_ms() }
+
+    # Over SCIM, the provider says these itself.
+    if !identity.is_managed {
+      values['login'] = _cut(profile.login, 255)
+      values['email'] = profile.get('email', nil) == nil
+          ? nil
+          : _cut(profile.email, 255)
     }
 
     if profile.get('dn', nil) != nil {
       values['dn'] = _cut(profile.dn, 1000)
     }
 
-    if identity.suspended_by_source and profile.is_allowed {
+    if identity.suspended_by_source and
+        identity.is_active and
+        profile.is_allowed {
       people.restore(context, account, source.name)
       values['suspended_by_source'] = false
     }
@@ -309,7 +334,19 @@ def settle(context, source, identity, account, profile: dict) {
       }
     }
 
+    var groups = profile.get('groups', nil)
+
+    if groups != nil and source.is_oidc() {
+      values['claimed_groups'] = groups
+    }
+
     db.change(conn, identity, values)
+
+    if groups != nil {
+      for group in directory_groups.place(context, source, identity, groups) {
+        team_groups.sync(context, group)
+      }
+    }
   })
 }
 
@@ -336,7 +373,47 @@ def shut_out(context, source, identity, account) {
   return true
 }
 
-def _link(context, source, account, profile) {
+# The link of someone who arrives. Providers can send another ID over SCIM than
+# in ID tokens, and the claim to compare can change, so the link is found by
+# each of them and then keeps the current one.
+def _known(context, source, profile) {
+  var all = context.db.model(ExternalIdentity).where({ source_id: source.id })
+  var found = all.where({ subject: profile.subject }).first()
+
+  if found == nil {
+    found = all
+        .where({
+          external_id: profile.subject,
+          is_managed: true,
+          removed_at: nil,
+        })
+        .order('id')
+        .first()
+  }
+
+  var old = profile.get('old_subject', nil)
+
+  if found == nil and old != nil {
+    found = all.where({ subject: old }).first()
+  }
+
+  if found != nil and found.subject != profile.subject {
+    db.change(context.db, found, { subject: profile.subject })
+  }
+
+  return found
+}
+
+/**
+ * Links an account to someone in a source, without checking anything.
+ *
+ * @param Context context
+ * @param AuthSource source
+ * @param Account account
+ * @param dict profile
+ * @returns ExternalIdentity
+ */
+def connect(context, source, account, profile: dict) {
   return db.write(context.db, @(conn) {
     var made = conn.model(ExternalIdentity).create({
       source_id: source.id,
@@ -347,6 +424,8 @@ def _link(context, source, account, profile) {
       email: profile.get('email', nil) == nil ? nil : _cut(profile.email, 255),
       made_admin: false,
       suspended_by_source: false,
+      is_managed: false,
+      is_active: true,
       created_at: db.now_ms(),
     })
 
@@ -385,12 +464,9 @@ def _cut(text, longest) {
   return text.length() > longest ? text[0, longest] : text
 }
 
-# A free username from the name in the source, or from the address: `ada`,
-# then `ada-2` and so on.
-def _free_name(context, profile) {
-  var wanted = profile.login.contains('@')
-      ? profile.login.split('@')[0]
-      : profile.login
+# The start of a username from the name in the source, or from the address.
+def _base_of(login) {
+  var wanted = login.contains('@') ? login.split('@')[0] : login
 
   var base = wanted
       .replace('/[^A-Za-z0-9-]+/', '-')
@@ -405,15 +481,48 @@ def _free_name(context, profile) {
     base = 'user'
   }
 
+  return base
+}
+
+/**
+ * Whether a username was made from a name in a source.
+ *
+ * @param string name
+ * @param string login
+ * @returns bool
+ */
+def is_name_from(name: string, login: string) {
+  var base = _base_of(login).lower()
+  var lower = name.lower()
+
+  return lower == base or
+      (lower.starts_with(base + '-') and
+          !!lower[base.length() + 1,].match('/^[0-9]{1,2}\\z/'))
+}
+
+/**
+ * A free username from the name in the source, or from the address: `ada`, then
+ * `ada-2` and so on.
+ *
+ * @param Context context
+ * @param string login
+ * @param ?Account account: who can use their own previous names
+ * @returns string
+ * @throws Conflict if all of them are taken
+ */
+def free_name(context, login: string, account) {
+  var base = _base_of(login)
+
   iter var i = 1; i <= _TRIES; i++ {
     var name = i == 1 ? base : '${base}-${i}'
 
-    if names.problem_with(name) == nil and names.is_free(context.db, name) {
+    if names.problem_with(name) == nil and
+        names.is_free(context.db, name, account == nil ? nil : account.id) {
       return name
     }
   }
 
   raise Conflict(
-    'All usernames based on ${profile.login} are taken. Ask an administrator to create your account.',
+    'All usernames based on ${login} are taken. Ask an administrator to create your account.',
   )
 }

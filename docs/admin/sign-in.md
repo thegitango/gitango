@@ -32,23 +32,113 @@ the userinfo endpoint of the provider.
 
 | Setting | Default | Description |
 | --- | --- | --- |
+| User ID | `sub` | An ID that never changes. Use `oid` for Microsoft Entra ID. |
 | Username | `preferred_username` | The username of new accounts. If it's missing, Gitango uses the email address. |
 | Email address | `email` | The email address of new accounts |
 | Full name | `name` | The name on the profile of new accounts |
 | Groups | `groups` | Who can sign in, and who becomes an administrator |
 
-Gitango links an account to the `sub` claim, which never changes, so people
-stay linked when their username or address changes at the provider.
+Gitango links an account to the user ID, so people stay linked when their
+username or address changes at the provider. If you change the claim later, people
+who are already linked keep their account.
 
 ### Settings for common providers
 
 | Provider | Issuer | Notes |
 | --- | --- | --- |
-| Microsoft Entra ID | `https://login.microsoftonline.com/<tenant ID>/v2.0` | Add a groups claim in **Token configuration**. Entra sends the object IDs of groups, so use those in the group lists. |
+| Microsoft Entra ID | `https://login.microsoftonline.com/<tenant ID>/v2.0` | Set the user ID claim to `oid`. Add a groups claim in **Token configuration**. Entra sends the object IDs of groups, so use those in the group lists. |
 | Okta | `https://<your org>.okta.com` | Add a groups claim to the ID token of the app. |
 | Google Workspace | `https://accounts.google.com` | Google sends no groups and no username, so new usernames come from the email address. |
 | Keycloak | `https://<host>/realms/<realm>` | Add a **Group Membership** mapper called `groups` with **Full group path** off. |
 | Authentik | `https://<host>/application/o/<app>/` | The `groups` claim is included in the `profile` scope. |
+
+## Manage accounts with SCIM
+
+With SCIM, your provider creates, updates and suspends accounts itself. Someone
+who leaves the company loses access right away, without having to sign in first.
+
+1. Go to **Administration > Sign in** and select your OpenID Connect provider.
+2. Under **SCIM**, select **Create token**.
+3. Copy the address and the token to the settings of your provider.
+   The provider has to reach Gitango over HTTPS.
+
+Gitango shows the token once and only stores a hash of it. To change it, select
+**Replace token**. The old token stops working right away.
+
+| When the provider | Gitango |
+| --- | --- |
+| Adds someone | Creates an account, even if **Create accounts** is off |
+| Changes their name or email address | Changes it on their account. The old email address is removed. |
+| Changes their username | Changes the username, unless someone picked a different one in Gitango |
+| Deactivates or removes someone | Suspends the account and signs them out everywhere. Their work stays. |
+| Adds or activates someone again | Gives them back the same account |
+
+Everyone needs an email address, or a username that is one. Gitango never deletes
+an account because of SCIM, and never suspends the last administrator. An account
+that an administrator suspended stays suspended.
+
+People can't change their name, username or primary email address in Gitango
+while SCIM is on, and can't delete their account. Administrators can still rename an
+account.
+
+### Microsoft Entra ID
+
+1. In **Administration > Sign in**, set the **User ID** claim to `oid`.
+2. In Entra, open the enterprise application and go to **Provisioning**. Choose
+   **Automatic**.
+3. Enter the address as the **Tenant URL** and the token as the **Secret Token**,
+   and select **Test Connection**.
+4. Under **Mappings**, change the source of `externalId` from `mailNickname` to
+   `objectId`. This is how Gitango finds the right account when someone signs in.
+5. Assign people and groups to the application, and start provisioning.
+
+Entra sends changes about every 40 minutes.
+
+### Okta
+
+1. In Okta, open the app, turn on SCIM provisioning and enter the address as the
+   **SCIM connector base URL**.
+2. Enter `userName` as the **Unique identifier field for users**.
+3. Turn on **Push New Users**, **Push Profile Updates** and **Push Groups**.
+4. Choose **HTTP Header** for authentication and enter the token.
+5. Under **Provisioning > To App**, turn on creating, updating and deactivating users.
+6. Choose the groups for your teams under **Push Groups**.
+
+### People who already have an account
+
+If someone has signed in with the provider before, SCIM uses their account. If
+they have an account that isn't linked, the provider gets an error for them until
+they link it in their settings. To link these accounts automatically, turn on
+**Link accounts with the same email address** first.
+
+### Turn SCIM off
+
+Select **Turn off** under **SCIM**. Accounts stay as they are, and people can
+change their details again. Teams that are linked to a group from SCIM keep their
+members, but lose the link.
+
+## Teams from groups
+
+Owners of organizations can let a group of the company directory decide who is in
+a team. To allow it for a source, turn on **Let organizations use its groups for
+teams**. Owners can then see the names of the groups that the provider sends and
+who is in the groups they use.
+
+| Source | When teams change |
+| --- | --- |
+| Provider with SCIM | As soon as the provider sends the change |
+| LDAP directory | In the hourly check, and when someone signs in |
+| Provider without SCIM | When someone signs in |
+
+Without SCIM, the provider has to send a groups claim. Entra leaves the claim out
+for people in more than 200 groups, so their teams don't change. Use SCIM for large
+companies.
+
+In an LDAP directory, only direct members of a group count. Gitango reads the
+attributes `member`, `uniqueMember` and `memberUid`.
+
+To learn how owners link a team, see
+[Teams from your company directory](../guide/organizations.md#teams-from-your-company-directory).
 
 ## LDAP
 
@@ -176,6 +266,7 @@ Administrators can still sign in with their password at
 
 ## Delete a source
 
-Deleting a source removes its links to accounts. The accounts stay. People who
+Deleting a source removes its links to accounts. The accounts stay. Teams that are
+linked to its groups keep their members, but lose the link. People who
 only signed in with that source need another way to sign in, such as a password
 reset link that you create on their page in **Administration > Users**.

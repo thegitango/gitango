@@ -84,6 +84,9 @@ or the group that has access, your account is suspended.
 To remove a link, select **Remove link**. You need another way to sign in
 first, such as a password or a passkey.
 
+If your company manages your account, you can't change your name, username or primary
+email address in Gitango. Ask your administrator to change them.
+
 ## SSH keys
 
 Add an SSH key to push and pull without entering your password. If you don't

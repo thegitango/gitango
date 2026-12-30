@@ -1,0 +1,370 @@
+import http
+import json
+import test { * }
+
+import ..app.db
+import ..app.domain.access_tokens
+import ..app.domain.accounts
+import ..app.domain.auth_sources
+import ..app.domain.members
+import ..app.domain.organizations
+import ..app.domain.team_groups
+import ..app.domain.teams
+import ._support.api { Api }
+import ._support.browser { Browser }
+import ._support.databases { TestDatabase, empty, servers }
+import ._support.gitango { Gitango }
+import ._support.people { PASSWORD, make, visitor, with_mail }
+
+describe('Accounts and teams from the company directory', @{
+  var database = nil
+  var gitango = nil
+  var web = nil
+  var api = nil
+  var conn = nil
+  var context = nil
+  var admin = nil
+  var org = nil
+  var source = nil
+  var browser = nil
+
+  before_all(@{
+    database = TestDatabase(servers()[0])
+    gitango = Gitango(database.settings({ 'api.limit': '0' }))
+    web = http.client(gitango.url)
+    api = Api(gitango)
+    conn = db.open(database.config())
+  })
+
+  after_all(@{
+    for each in [web, api, conn] {
+      if each != nil {
+        each.close()
+      }
+    }
+
+    if gitango != nil {
+      gitango.stop()
+    }
+
+    database.remove()
+  })
+
+  # Ada administers the server and owns the organization.
+  before_each(@{
+    empty(conn, [
+      'teams',
+      'directory_groups',
+      'external_identities',
+      'auth_sources',
+      'sessions',
+      'access_tokens',
+      'settings',
+      'rate_limits',
+      'mails',
+      'held_names',
+      'audit_log',
+      'jobs',
+      'accounts',
+    ])
+    context = visitor(conn, with_mail(database, { url: gitango.url }))
+    admin = context.acting(make(context, 'ada'))
+    org = organizations.create(admin, admin.actor, { name: 'northlight' })
+    teams.create(admin, org, { name: 'web' })
+    source = auth_sources.create(admin, 'oidc', {
+      name: 'Acme',
+      shares_groups: true,
+      settings: { issuer: 'https://login.example.com', client_id: 'gitango' },
+    })
+    browser = enter('ada')
+  })
+
+  after_each(@{
+    if browser != nil {
+      browser.close()
+    }
+  })
+
+  def enter(name) {
+    var found = Browser(gitango.url)
+
+    found.open('/sign-in')
+    found.send('/sign-in', { login: name, password: PASSWORD })
+
+    return found
+  }
+
+  def scim(token, method, path, body) {
+    var options = {
+      headers: { authorization: 'Bearer ${token}' },
+    }
+
+    if body != nil {
+      options['json'] = body
+    }
+
+    return json.decode(
+      web.request(method, '/scim/v2${path}', options).as_text(),
+    )
+  }
+
+  def token_for(name) {
+    var account = accounts.by_name(admin, name)
+
+    api.tokens[name] = access_tokens.make(context.acting(account), account, {
+      name: 'test',
+      scopes: access_tokens.scopes_for(account).keys(),
+      days: 30,
+    }).token
+  }
+
+  describe('SCIM', @{
+    it('is turned on, renewed and turned off in the administration', @{
+      var here = '/admin/sign-in/${source.id}'
+
+      browser.open(here)
+      expect(browser.text()).to_contain('SCIM is off')
+      expect(browser.document.query_selector('#scim-token')).to_be_nil()
+      browser.send('${here}/scim')
+
+      var first = browser.document
+          .query_selector('#scim-token')
+          .get_attribute('value')
+
+      expect(first).to_start_with('gtd_')
+      expect(
+        browser.document.query_selector('#scim-url').get_attribute('value'),
+      ).to_be('${gitango.url}/scim/v2')
+      expect(scim(first, 'GET', '/Users', nil).totalResults).to_be(0)
+
+      browser.open(here)
+      expect(browser.text()).to_contain('SCIM is on')
+      expect(browser.text()).to_contain('Last request')
+      expect(browser.document.query_selector('#scim-token')).to_be_nil()
+      browser.send('${here}/scim')
+      expect(scim(first, 'GET', '/Users', nil).status).to_be('401')
+
+      browser.open(here)
+      browser.send('${here}/scim/off')
+      expect(browser.text()).to_contain('SCIM is off')
+      browser.open('/admin/log')
+      expect(browser.text()).to_contain('SCIM turned off for Acme')
+    })
+
+    it('is turned on and off with the API', @{
+      token_for('ada')
+
+      var made = api.got(
+        'ada',
+        'POST',
+        '/admin/sign-in-sources/${source.id}/scim-token',
+      )
+
+      expect(made.url).to_be('${gitango.url}/scim/v2')
+      expect(scim(made.token, 'GET', '/Users', nil).totalResults).to_be(0)
+
+      var path = '/admin/sign-in-sources/${source.id}'
+      var shown = api.got('ada', 'GET', path)
+
+      expect([shown.scim, shown.shares_groups]).to_equal([true, true])
+      expect(shown.contains('scim_hash')).to_be(false)
+      api.got('ada', 'DELETE', '${path}/scim-token')
+      expect(api.got('ada', 'GET', path).scim).to_be(false)
+      expect(
+        api.got('ada', 'PATCH', path, { shares_groups: false }).shares_groups,
+      ).to_be(false)
+
+      var ldap = auth_sources.create(admin, 'ldap', {
+        name: 'Directory',
+        settings: { address: 'ldaps://ldap.example.com', base_dn: 'dc=x' },
+      })
+
+      expect(
+        api
+            .ask('ada', 'POST', '/admin/sign-in-sources/${ldap.id}/scim-token')
+            .status,
+      )
+          .to_be(409)
+    })
+
+    it('locks what the provider decides in the settings', @{
+      var token = auth_sources.new_scim_token(admin, source)
+
+      make(context, 'grace')
+
+      var address = conn.find_one('emails', {
+        account_id: accounts.by_name(admin, 'grace').id,
+      }).address
+
+      auth_sources.edit(admin, source, { links_by_email: true })
+      scim(token, 'POST', '/Users', {
+        userName: address,
+        externalId: 'g',
+        displayName: 'Grace Hopper',
+      })
+
+      var grace = enter('grace')
+
+      grace.open('/settings/profile')
+      expect(
+        grace.document
+            .query_selector('input[name="display_name"]')
+            .has_attribute('disabled'),
+      )
+          .to_be(true)
+      expect(grace.text()).to_contain('Acme manages your name')
+      grace.send('/settings/profile', { bio: 'Admiral' })
+      expect(accounts.by_name(admin, 'grace').bio).to_be('Admiral')
+      expect(accounts.by_name(admin, 'grace').display_name)
+          .to_be('Grace Hopper')
+      expect(grace.try_to('/settings/profile', { display_name: 'Other' }))
+          .to_be(403)
+
+      grace.open('/settings/account')
+      expect(grace.text()).to_contain('Acme manages your account')
+      expect(grace.text()).not.to_contain('Delete account')
+      expect(grace.try_to('/settings/account/name', { name: 'other' }))
+          .to_be(403)
+      expect(grace.try_to('/settings/account/delete', { confirm: 'grace' }))
+          .to_be(403)
+      grace.open('/settings/security')
+      expect(grace.text()).to_contain('Manages your account')
+      grace.open('/settings/emails')
+      expect(grace.text()).to_contain('Acme manages your primary address')
+      grace.close()
+
+      browser.open('/admin/users/${accounts.by_name(admin, "grace").id}')
+      expect(browser.text()).to_contain('Managed with SCIM')
+      token_for('grace')
+      expect(api.ask('grace', 'PATCH', '/user', { name: 'Other' }).status)
+          .to_be(403)
+    })
+  })
+
+  describe('A team', @{
+    var token = nil
+    var people = nil
+
+    before_each(@{
+      token = auth_sources.new_scim_token(admin, source)
+      people = ['ben', 'cy', 'dee', 'eve', 'fay', 'gus', 'hal'].map(@(name) {
+        return {
+          value: scim(
+            token,
+            'POST',
+            '/Users',
+            { userName: '${name}@example.com', externalId: name },
+          ).id,
+        }
+      })
+      scim(token, 'POST', '/Groups', {
+        displayName: 'Engineers',
+        members: people,
+      })
+    })
+
+    var here = '/orgs/northlight/teams/web'
+
+    it('is linked to a group by an owner', @{
+      browser.open('${here}/settings')
+      expect(
+        browser.document
+            .query_selector('#group-names option')
+            .get_attribute('value'),
+      )
+          .to_be('Engineers')
+      browser.send('${here}/settings/group', { group: 'Typo' })
+      expect(browser.text()).to_contain('Acme has no group named Typo')
+      browser.send('${here}/settings/group', { group: 'Engineers' })
+      expect(browser.text()).to_contain('Team linked to the group')
+      browser.open(here)
+      expect(browser.text()).to_contain('The group Engineers in Acme decides')
+      expect(browser.text()).to_contain('hal')
+      expect(browser.document.query_selector('#add-member')).to_be_nil()
+
+      # Most people leave at once.
+      var group = scim(token, 'GET', '/Groups', nil).Resources[0]
+
+      scim(token, 'PUT', '/Groups/${group.id}', {
+        displayName: 'Engineers',
+        members: [people[0]],
+      })
+      browser.open(here)
+      expect(browser.text()).to_contain('6 of 7 people would leave the team')
+      browser.open('${here}/settings')
+      browser.send('${here}/settings/group/apply')
+      expect(browser.path).to_be(here)
+      expect(browser.text()).not.to_contain('would leave the team')
+      expect(browser.document.query_selector('a[href="/cy"]')).to_be_nil()
+
+      browser.open('${here}/settings')
+      browser.send('${here}/settings/group/remove')
+      browser.open(here)
+      expect(browser.document.query_selector('#add-member')).not.to_be_nil()
+      expect(browser.document.query_selector('a[href="/ben"]')).not.to_be_nil()
+    })
+
+    it('is linked to a group with the API', @{
+      token_for('ada')
+
+      var path = '/orgs/northlight/teams/web/directory-group'
+      var sources = api.got('ada', 'GET', '/orgs/northlight/directory-sources')
+
+      expect(sources.map(@(each) => each.name)).to_equal(['Acme'])
+      expect(api.ask('ada', 'GET', path).status).to_be(404)
+
+      var made = api.got('ada', 'PUT', path, {
+        source_id: sources[0].id,
+        group: 'Engineers',
+      })
+
+      expect([made.group, made.source.slug, made.problem])
+          .to_equal(['Engineers', 'acme', nil])
+      expect(api.got('ada', 'GET', path).group).to_be('Engineers')
+      expect(api.got('ada', 'GET', '/orgs/northlight/teams/web').members_count)
+          .to_be(7)
+      expect(
+        api
+            .ask('ada', 'PUT', '/orgs/northlight/teams/web/memberships/ada', {})
+            .status,
+      )
+          .to_be(409)
+      expect(api.got('ada', 'POST', '${path}/sync').group).to_be('Engineers')
+      api.got('ada', 'DELETE', path)
+      expect(api.ask('ada', 'GET', path).status).to_be(404)
+      expect(
+        api.ask('ada', 'PUT', path, {
+          source_id: 0,
+          group: 'Engineers',
+        }).status,
+      )
+          .to_be(422)
+    })
+
+    it("can't be linked by a maintainer", @{
+      make(context, 'mia')
+
+      var mia = accounts.by_name(admin, 'mia')
+      var team = teams.named(admin, org, 'web')
+
+      members.put(admin, org, mia, 'member')
+      teams.add_member(admin, team, mia, 'maintainer')
+
+      var other = enter('mia')
+
+      other.open('${here}/settings')
+      expect(other.answer.status).to_be(200)
+      expect(other.document.query_selector('#group')).to_be_nil()
+      expect(
+        other.try_to('${here}/settings/group', {
+          source: '${source.id}',
+          group: 'Engineers',
+        }),
+      )
+          .to_be(403)
+      other.close()
+      team_groups.link(admin, team, source.id, 'Engineers')
+      expect(teams.named(admin, org, 'web').is_linked()).to_be(true)
+    })
+  })
+})

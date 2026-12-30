@@ -18,7 +18,8 @@ Bitbucket and GitLab. To install it, see [Installation](docs/admin/install.md).
 * **Pages:** static websites from your repositories, also on your own domains.
 * **Security:** alerts for secrets and vulnerable packages, pushes with secrets are blocked, code
   scanning results from other tools, and advisories.
-* **Sign in:** passkeys, two factor authentication, OpenID Connect and LDAP.
+* **Sign in:** passkeys, two factor authentication, OpenID Connect and LDAP. Your identity
+  provider can manage accounts with SCIM, and its groups can decide who is in a team.
 * **Integrations:** webhooks, a REST API and OAuth apps.
 * **Administration:** automatic HTTPS certificates, backups, an audit log, metrics, S3 storage and
   several nodes behind a load balancer.

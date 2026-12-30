@@ -8,6 +8,9 @@
  * who's allowed and who's an administrator, and only then binds as the
  * person with the password they typed. A failed bind leaves the connection
  * anonymous, so nothing is looked up after it.
+ *
+ * It also reads who is in the groups that teams are linked to. Only direct members
+ * count, so a group in a group isn't followed.
  */
 
 import convert
@@ -15,9 +18,11 @@ import ldap
 
 import ..errors { Conflict, Invalid, Unreachable }
 import ..jobs.queue
-import ..models { ExternalIdentity }
+import ..models { DirectoryGroupMember, ExternalIdentity }
 import .auth_sources
+import .directory_groups
 import .identities
+import .team_groups
 
 # Ten seconds for connecting and for each answer.
 var _TIMEOUT = 10000
@@ -29,6 +34,13 @@ var _MOST_AT_ONCE = 5
 
 # Binary values, such as `objectGUID`, are kept as hexadecimal after this.
 var _BYTES = 'bytes:'
+
+# Where groups have their members: as DNs, or as usernames.
+var _MEMBERS = ['member', 'uniqueMember']
+var _MEMBER_NAMES = 'memberUid'
+
+# The result code of LDAP for a DN that can't be read.
+var _INVALID_DN = 34
 
 /**
  * Checks a username and password against a directory.
@@ -52,6 +64,8 @@ def check_password(context, source, login: string, password: string) {
     }
 
     var profile = _profile(client, source, entry)
+
+    profile['groups'] = _groups_of(context, client, source, profile)
 
     if password.is_empty() {
       return { is_right: false, profile }
@@ -94,6 +108,8 @@ def check_linked(context, source, identity, password: string) {
     }
 
     var profile = _profile(client, source, entry)
+
+    profile['groups'] = _groups_of(context, client, source, profile)
 
     catch {
       client.bind(entry.dn, password)
@@ -255,6 +271,195 @@ def check_accounts(context, source) {
 }
 
 /**
+ * Finds who is in a group of a directory.
+ *
+ * @param Context context
+ * @param AuthSource source
+ * @param string dn: of the group
+ * @returns ?list: IDs of the identities, or `nil` if there's no such group
+ * @throws Unreachable
+ */
+def members_of_group(context, source, dn: string) {
+  return _with(
+    context,
+    source,
+    @(client) => _in_group(client, dn, _linked(context, source), {}),
+  )
+}
+
+def _linked(context, source) {
+  return context.db
+      .model(ExternalIdentity)
+      .where({ source_id: source.id })
+      .order('id')
+      .all()
+}
+
+/**
+ * Reads the groups that teams are linked to, and changes the teams.
+ *
+ * @param Context context
+ * @param AuthSource source
+ * @throws Unreachable when the directory can't be reached
+ */
+def check_groups(context, source) {
+  var groups = directory_groups.linked(context, source)
+
+  if groups.is_empty() {
+    return
+  }
+
+  var linked = _linked(context, source)
+  var found = _with(context, source, @(client) {
+    return groups.map(@(group) {
+      var known = {}
+
+      for row in context.db.model(DirectoryGroupMember).where({
+        group_id: group.id,
+      }).all() {
+        known[row.identity_id] = true
+      }
+
+      return _in_group(client, group.name, linked, known)
+    })
+  })
+
+  for i, group in groups {
+    if found[i] == nil {
+      team_groups.note_problem(
+        context,
+        group,
+        '${source.name} no longer has the group ${group.name}, so nothing was changed.',
+      )
+    } else {
+      directory_groups.set_members(context, group, found[i])
+      team_groups.sync(context, group)
+    }
+  }
+}
+
+# The identities in a group, or `nil` if the group is gone. `known` has the ones
+# that were in it before.
+def _in_group(client, dn, identities, known) {
+  var entry = _entry_at(client, dn, _MEMBERS + [_MEMBER_NAMES])
+
+  if entry == nil {
+    return nil
+  }
+
+  var dns = {}
+  var logins = {}
+
+  for name in _MEMBERS {
+    for value in _all_values(client, dn, entry, name) {
+      dns[_same_dn(value)] = true
+    }
+  }
+
+  for value in entry.values(_MEMBER_NAMES) {
+    logins[value.lower()] = true
+  }
+
+  return identities
+      .filter(@(identity) {
+        if (identity.dn != nil and dns.contains(_same_dn(identity.dn))) or
+            logins.contains(identity.login.lower()) {
+          return true
+        }
+
+        # The same DN can be written in several ways, so the directory decides
+        # before anyone is removed.
+        return known.contains(identity.id) and
+            identity.dn != nil and
+            _matches(client, dn, _member_filter(identity.dn, identity.login))
+      })
+      .map(@(identity) => identity.id)
+}
+
+def _entry_at(client, dn, attributes) {
+  catch {
+    var found = client.search(dn, {
+      scope: 'base',
+      filter: '(objectClass=*)',
+      attributes,
+    })
+
+    return found.is_empty() ? nil : found[0]
+  } as problem {
+    if instance_of(problem, ldap.LdapError) and
+        [ldap.NO_SUCH_OBJECT, _INVALID_DN].contains(problem.code) {
+      return nil
+    }
+
+    raise problem
+  }
+}
+
+# Active Directory sends the members of a large group in parts, with names such
+# as `member;range=0-1499`. The last part ends with `*`.
+def _all_values(client, dn, entry, name) {
+  var out = entry.values(name)
+
+  while true {
+    var part = entry.names().find(
+      @(each) => each.lower().starts_with('${name.lower()};range='),
+    )
+
+    if part == nil {
+      return out
+    }
+
+    out = out + entry.values(part)
+
+    var end = part.match('/-([0-9]+)\\z/')
+
+    if !end {
+      return out
+    }
+
+    entry = _entry_at(client, dn, ['${name};range=${end[1].to_number() + 1}-*'])
+
+    if entry == nil {
+      return out
+    }
+  }
+}
+
+def _same_dn(dn) {
+  return is_bytes(dn)
+      ? ''
+      : dn
+            .lower()
+            .replace('/\\s*([,=+])\\s*/', '$1')
+            .replace('\\2c', '\\,', false)
+}
+
+def _member_filter(dn, login) {
+  var entry = ldap.escape_filter(dn)
+  var name = ldap.escape_filter(login)
+
+  return '(|(member=${entry})(uniqueMember=${entry})(memberUid=${name}))'
+}
+
+# The names of the linked groups that someone is in. If one of them can't be
+# read, it's `nil`, and the hourly check notes the problem.
+def _groups_of(context, client, source, profile) {
+  var names = []
+
+  for group in directory_groups.linked(context, source) {
+    if _entry_at(client, group.name, ['1.1']) == nil {
+      return nil
+    }
+
+    if _matches(client, group.name, _member_filter(profile.dn, profile.login)) {
+      names.append(group.name)
+    }
+  }
+
+  return names
+}
+
+/**
  * Checks the accounts of a directory in the background now, instead of at the
  * next hour.
  *
@@ -292,6 +497,8 @@ def check_all(context, payload) {
 
     catch {
       var counts = check_accounts(context, source)
+
+      check_groups(context, source)
 
       for name in counts.kept {
         context.log.warn('the last administrator is no longer allowed in', {

@@ -1,0 +1,344 @@
+/**
+ * @module app.scim.groups
+ *
+ * `Groups` of SCIM, which teams can be linked to.
+ */
+
+import ..db
+import ..domain.directory_groups
+import ..domain.directory_people
+import ..domain.team_groups
+import ..errors { Conflict, NotFound }
+import .answers
+import .filters
+import .patches
+import .people
+import .problems { ScimError }
+
+var _CORE = 'urn:ietf:params:scim:schemas:core:2.0:Group'
+
+# How many IDs are looked up with one statement.
+var _AT_ONCE = 500
+
+var _COLUMNS = {
+  id: { kind: 'number', sql: 'id' },
+  displayname: { kind: 'text', sql: 'name' },
+  externalid: { kind: 'exact', sql: 'external_id' },
+  members: {
+    kind: 'number',
+    sql: 'identity_id',
+    around: 'id in (select group_id from directory_group_members where {condition})',
+  },
+  'meta.created': { kind: 'moment', sql: 'created_at' },
+  'meta.lastmodified': { kind: 'moment', sql: 'updated_at' },
+}
+
+_COLUMNS['members.value'] = _COLUMNS.members
+
+def _resource(call, group) {
+  var shown = {
+    schemas: [_CORE],
+    id: '${group.id}',
+    displayName: group.name,
+    meta: call.meta(
+      'Group',
+      call.address('/Groups/${group.id}'),
+      group.created_at,
+      group.updated_at,
+    ),
+  }
+
+  if group.external_id != nil {
+    shown['externalId'] = group.external_id
+  }
+
+  if answers.wants(call.request, 'members') {
+    shown['members'] = directory_people
+        .of(call.context, call.source)
+        .where(
+          'id in (select identity_id from directory_group_members where group_id = ?)',
+          [group.id],
+        )
+        .order('id')
+        .all()
+        .map(@(identity) {
+          var member = {
+            value: '${identity.id}',
+            display: identity.login,
+            type: 'User',
+          }
+
+          member['$ref'] = people.address_of(call, identity.id)
+
+          return member
+        })
+  }
+
+  return answers.chosen(call.request, shown)
+}
+
+def _find(call) {
+  var group = directory_groups.by_id(call.context, call.source, call.id())
+
+  if group == nil or !group.is_from_scim {
+    raise NotFound('Group not found.')
+  }
+
+  return group
+}
+
+def _wrong(message) {
+  return ScimError(400, 'invalidValue', message)
+}
+
+def _name_in(value) {
+  if !is_string(value) or value.trim().is_empty() {
+    raise _wrong('A group needs a displayName.')
+  }
+
+  if value.length() > directory_groups.LONGEST {
+    raise _wrong(
+      "The displayName can't be longer than ${directory_groups.LONGEST} characters.",
+    )
+  }
+
+  return value.trim()
+}
+
+def _external_in(value) {
+  if value == nil or value == '' {
+    return nil
+  }
+
+  if !is_string(value) or value.length() > 255 {
+    raise _wrong('The externalId has to be text with up to 255 characters.')
+  }
+
+  return value
+}
+
+# The IDs in a list of members, as Entra ID and Okta send them.
+def _ids_in(value) {
+  if value == nil {
+    return []
+  }
+
+  return (is_list(value) ? value : [value]).map(@(each) {
+    var key = is_dict(each) ? filters.key_of(each, 'value') : nil
+    var id = is_dict(each) ? (key == nil ? nil : each[key]) : each
+    var text = '${id}'
+
+    # An ID that can't exist is found missing later.
+    return text.match('/^[0-9]{1,15}\\z/') ? text.to_number() : 0
+  }).unique()
+}
+
+# Members have to be users that the provider created before.
+def _check_known(call, ids) {
+  var count = 0
+
+  iter var at = 0; at < ids.length(); at += _AT_ONCE {
+    count += directory_people.of(call.context, call.source).where({
+      id: ids[at, (at + _AT_ONCE).min(ids.length())],
+    }).count()
+  }
+
+  if count != ids.length() {
+    raise _wrong('A member of the group is not a user of this server.')
+  }
+}
+
+/**
+ * Lists groups.
+ */
+def index(call) {
+  var page = answers.page_of(
+    call.request,
+    directory_groups.sent_by(call.context, call.source),
+    _COLUMNS,
+  )
+
+  call.give(
+    answers.list_of(
+      page.records.map(@(group) => _resource(call, group)),
+      page.total,
+      page.start,
+    ),
+  )
+}
+
+/**
+ * Shows a group.
+ */
+def show(call) {
+  call.give(_resource(call, _find(call)))
+}
+
+/**
+ * Adds a group.
+ */
+def create(call) {
+  var body = patches.with_known_names(call.body())
+  var name = _name_in(body.get('displayName', nil))
+  var values = {
+    name,
+    external_id: _external_in(body.get('externalId', nil)),
+    is_from_scim: true,
+  }
+  var ids = _ids_in(body.get('members', nil))
+  var context = call.context
+  var made = db.write(context.db, @(_conn) {
+    var group = directory_groups.named(context, call.source, name)
+
+    if group != nil and group.is_from_scim {
+      raise Conflict('There is already a group named ${name}.')
+    }
+
+    _check_known(call, ids)
+
+    # A team can be linked to it since before the provider used SCIM.
+    if group == nil {
+      group = directory_groups.add(context, call.source, values)
+    } else {
+      directory_groups.change(context, group, values)
+    }
+
+    directory_groups.set_members(context, group, ids)
+    team_groups.sync(context, group)
+
+    return group
+  })
+
+  call.response.headers.set('Location', call.address('/Groups/${made.id}'))
+  call.give(_resource(call, made), 201)
+}
+
+/**
+ * Replaces a group and its members.
+ */
+def replace(call) {
+  var body = patches.with_known_names(call.body())
+  var group = _find(call)
+  var name = _name_in(body.get('displayName', nil))
+  var external_id = _external_in(body.get('externalId', nil))
+  var ids = _ids_in(body.get('members', nil))
+
+  db.write(call.context.db, @(_conn) {
+    _check_known(call, ids)
+    directory_groups.change(call.context, group, { name, external_id })
+    directory_groups.set_members(call.context, group, ids)
+    team_groups.sync(call.context, group)
+  })
+  call.give(_resource(call, group))
+}
+
+/**
+ * Changes the name of a group, or adds and removes members.
+ */
+def change(call) {
+  var operations = patches.operations_of(call.body())
+  var group = _find(call)
+
+  db.write(call.context.db, @(_conn) {
+    for each in operations {
+      if each.path != nil {
+        _change(call, group, each.kind, each.path, each.value)
+        continue
+      }
+
+      if !is_dict(each.value) {
+        raise _wrong('An operation without a path needs an object.')
+      }
+
+      for name, value in each.value {
+        _change(call, group, each.kind, filters.path_of(name), value)
+      }
+    }
+
+    team_groups.sync(call.context, group)
+  })
+  call.give_nothing()
+}
+
+def _change(call, group, kind, path, value) {
+  var context = call.context
+  var name = path.name
+      .replace('/^urn:ietf:params:scim:schemas:core:2\\.0:group:/i', '')
+      .lower()
+
+  using name {
+    when 'displayname' {
+      directory_groups.change(context, group, { name: _name_in(value) })
+    }
+    when 'externalid' {
+      directory_groups.change(context, group, {
+        external_id: kind == 'remove' ? nil : _external_in(value),
+      })
+    }
+    when 'members' {
+      _change_members(call, group, kind, path.inner, value)
+    }
+
+    # Okta repeats the ID in some requests.
+    when 'id', 'schemas', 'meta' {}
+    default {
+      raise ScimError(
+        400,
+        'invalidPath',
+        "Groups don't have the attribute ${path.name}.",
+      )
+    }
+  }
+}
+
+def _change_members(call, group, kind, inner, value) {
+  var context = call.context
+
+  if kind == 'remove' {
+    var leaving = inner == nil and value != nil
+        ? _ids_in(value)
+        : directory_groups.member_ids(context, group)
+
+    # Without a filter or a list, everyone is removed.
+    if inner != nil {
+      leaving = leaving.filter(
+        @(id) => filters.matches(inner, { value: '${id}' }),
+      )
+    }
+
+    directory_groups.move(context, group, [], leaving)
+
+    return
+  }
+
+  if inner != nil {
+    raise ScimError(400, 'invalidPath', "A member can't be changed.")
+  }
+
+  var ids = _ids_in(value)
+
+  _check_known(call, ids)
+
+  if kind == 'replace' {
+    directory_groups.set_members(context, group, ids)
+  } else {
+    directory_groups.move(context, group, ids, [])
+  }
+}
+
+/**
+ * Deletes a group. Teams that are linked to it keep their members.
+ */
+def remove(call) {
+  var group = _find(call)
+
+  db.write(call.context.db, @(conn) {
+    team_groups.release(
+      call.context,
+      group,
+      '${call.source.name} deleted the group ${group.name}. The team keeps its members, and you can change them here again.',
+    )
+    group.delete(conn)
+  })
+  call.give_nothing()
+}

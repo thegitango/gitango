@@ -1,0 +1,386 @@
+/**
+ * @module app.domain.team_groups
+ *
+ * Teams whose members come from a group of the company directory.
+ *
+ * People who join the group join the team and its organization. People who leave
+ * it leave the team, but stay in the organization.
+ */
+
+import ..db
+import ..errors { Invalid, NotFound }
+import ..models { AuthSource, DirectoryGroup, ExternalIdentity, Team }
+import .access
+import .accounts
+import .audit
+import .directory_groups
+import .members
+import .teams
+
+# Nothing changes when more than this many people and more than half of the team
+# would leave at once, because that's more likely a mistake in the directory than
+# people leaving. It's the same rule as for the accounts of a directory.
+var _MOST_AT_ONCE = 5
+
+# How many groups the form suggests.
+var _SUGGESTED = 1000
+
+def _team_with(context, id) {
+  return context.db
+      .model(Team)
+      .include(['organization', 'parent_team', 'group'])
+      .find_by({ id })
+}
+
+def _record(context, action, team, details) {
+  var noted = { team: team.name }
+
+  noted.extend(details)
+  audit.record(context, action, team.organization, noted)
+}
+
+/**
+ * The sources whose groups organizations can use.
+ *
+ * @param Context context
+ * @param Account organization
+ * @returns list: each an `AuthSource`
+ * @throws Forbidden for everyone except owners
+ */
+def sources(context, organization) {
+  access.check_owner(context, organization)
+
+  return context.db
+      .model(AuthSource)
+      .where({ is_active: true, shares_groups: true })
+      .order(['position', 'id'])
+      .all()
+}
+
+/**
+ * The names of the groups that a provider sent over SCIM, for suggestions.
+ *
+ * @param Context context
+ * @param AuthSource source
+ * @returns list
+ */
+def names_of(context, source) {
+  return directory_groups
+      .sent_by(context, source)
+      .order('name')
+      .limit(_SUGGESTED)
+      .all()
+      .map(@(group) => group.name)
+}
+
+/**
+ * The group of a team and its source.
+ *
+ * @param Context context
+ * @param Team team
+ * @returns ?dict: `group` and `source`
+ */
+def of(context, team) {
+  if team.group_id == nil {
+    return nil
+  }
+
+  var group = context.db.model(DirectoryGroup).include('source').find_by({
+    id: team.group_id,
+  })
+
+  return group == nil ? nil : { group, source: group.source }
+}
+
+/**
+ * Links a team to a group. The team gets the members of the group.
+ *
+ * @param Context context
+ * @param Team team
+ * @param number source_id
+ * @param string name: the name of the group, its DN for LDAP directories
+ * @throws Forbidden for everyone except owners
+ * @throws Invalid if the group can't be used
+ * @throws Unreachable if the directory doesn't answer
+ */
+def link(context, team, source_id: number, name: string) {
+  import .directories
+
+  var source = nil
+
+  for each in sources(context, team.organization) {
+    if each.id == source_id {
+      source = each
+    }
+  }
+
+  if source == nil {
+    raise Invalid('Select a source.', 'source')
+  }
+
+  var wanted = name.trim()
+
+  if wanted.is_empty() {
+    raise Invalid('Enter the name of a group.', 'group')
+  }
+
+  if wanted.length() > directory_groups.LONGEST {
+    raise Invalid(
+      "The name of a group can't be longer than ${directory_groups.LONGEST} characters.",
+      'group',
+    )
+  }
+
+  var sends_groups = directory_groups.sent_by(context, source).count() > 0
+  var group = directory_groups.named(context, source, wanted)
+
+  if sends_groups and (group == nil or !group.is_from_scim) {
+    raise Invalid(
+      '${source.name} has no group named ${wanted}. Check that your provider sends it to this server.',
+      'group',
+    )
+  }
+
+  var found = nil
+
+  if source.is_ldap() {
+    # Reads the directory before the transaction, because it can take seconds.
+    found = directories.members_of_group(context, source, wanted)
+
+    if found == nil {
+      raise Invalid('${source.name} has no group with this DN.', 'group')
+    }
+  }
+
+  db.write(context.db, @(conn) {
+    if group == nil {
+      group = directory_groups.add(context, source, { name: wanted })
+    }
+
+    if found != nil {
+      directory_groups.set_members(context, group, found)
+    } else if !group.is_from_scim {
+      directory_groups.fill_from_claims(context, source, group)
+    }
+
+    var before = team.group_id
+
+    _set_group(conn, team, group, nil)
+
+    if before != group.id {
+      _record(context, 'team.link_group', team, {
+        group: group.name,
+        source: source.name,
+      })
+      _forget_unused(conn, before)
+    }
+
+    _sync(context, team, group, false)
+  })
+}
+
+# Saving copies the key of the loaded group.
+def _set_group(conn, team, group, problem) {
+  team.group = group
+  db.change(conn, team, {
+    group_id: group == nil ? nil : group.id,
+    group_problem: problem,
+    group_checked_at: nil,
+    updated_at: db.now_ms(),
+  })
+}
+
+# Groups that aren't from SCIM are only kept for teams.
+def _forget_unused(conn, id) {
+  if id == nil or conn.count('teams', { group_id: id }) > 0 {
+    return
+  }
+
+  var group = conn.model(DirectoryGroup).find_by({ id })
+
+  if group != nil and !group.is_from_scim {
+    group.delete(conn)
+  }
+}
+
+/**
+ * Removes the link of a team. Its members stay, and can be changed by hand
+ * again.
+ *
+ * @param Context context
+ * @param Team team
+ * @throws Forbidden for everyone except owners
+ */
+def unlink(context, team) {
+  access.check_owner(context, team.organization)
+
+  if team.group_id == nil {
+    raise NotFound("${team.name} isn't linked to a group.")
+  }
+
+  _unlink(context, team, nil)
+}
+
+def _unlink(context, team, problem) {
+  db.write(context.db, @(conn) {
+    var id = team.group_id
+    var group = conn.model(DirectoryGroup).find_by({ id })
+
+    _set_group(conn, team, nil, problem)
+    _record(context, 'team.unlink_group', team, {
+      group: group == nil ? '' : group.name,
+    })
+    _forget_unused(conn, id)
+  })
+}
+
+/**
+ * Unlinks the teams of a group that's about to be deleted. The teams keep
+ * their members, and their pages say what happened.
+ *
+ * @param Context context
+ * @param DirectoryGroup group
+ * @param string reason: for owners
+ */
+def release(context, group, reason: string) {
+  for row in context.db.find('teams', { group_id: group.id }) {
+    _unlink(context, _team_with(context, row.id), reason)
+  }
+}
+
+/**
+ * Does the same for all groups of a source.
+ *
+ * @param Context context
+ * @param AuthSource source
+ * @param string reason
+ */
+def release_all(context, source, reason: string) {
+  for group in directory_groups.linked(context, source) {
+    release(context, group, reason)
+  }
+}
+
+/**
+ * Applies a change that was held back because many people would leave the team.
+ *
+ * @param Context context
+ * @param Team team
+ * @throws Forbidden for everyone except owners
+ */
+def apply(context, team) {
+  access.check_owner(context, team.organization)
+
+  var found = of(context, team)
+
+  if found == nil {
+    raise NotFound("${team.name} isn't linked to a group.")
+  }
+
+  _sync(context, team, found.group, true)
+}
+
+/**
+ * Brings the teams of a group in line with it.
+ *
+ * @param Context context
+ * @param DirectoryGroup group
+ */
+def sync(context, group) {
+  for row in context.db.find('teams', { group_id: group.id }) {
+    var team = _team_with(context, row.id)
+
+    if team != nil {
+      _sync(context, team, group, false)
+    }
+  }
+}
+
+/**
+ * Notes for the teams of a group why its members couldn't be read.
+ *
+ * @param Context context
+ * @param DirectoryGroup group
+ * @param string problem
+ */
+def note_problem(context, group, problem: string) {
+  context.db.update(
+    'teams',
+    { group_problem: problem, group_checked_at: db.now_ms() },
+    { group_id: group.id },
+  )
+}
+
+def _sync(context, team, group, is_sure) {
+  db.write(context.db, @(conn) {
+    # Two changes of the same group wait for each other here.
+    db.lock(conn, 'teams', team.id)
+
+    var wanted = {}
+    var current = {}
+
+    for id in directory_groups.account_ids(context, group) {
+      wanted[id] = true
+    }
+
+    for row in conn.find('team_members', { team_id: team.id }) {
+      current[row.account_id] = true
+    }
+
+    var joining = wanted.keys().filter(@(id) => !current.contains(id))
+    var leaving = current.keys().filter(@(id) => !wanted.contains(id))
+
+    if !leaving.is_empty() and
+        !group.is_from_scim and
+        !conn.model(AuthSource).find(group.source_id).is_ldap() {
+      leaving = _without_unknown(conn, team, group, leaving)
+    }
+
+    var problem = nil
+
+    if !is_sure and
+        leaving.length() > _MOST_AT_ONCE and
+        leaving.length() * 2 > current.length() {
+      problem = '${leaving.length()} of ${current.length()} people would leave the team, so nothing was changed.'
+    } else {
+      for id in joining {
+        var account = accounts.find(context, id)
+
+        if account != nil {
+          if !members.includes(context, team.organization, account) {
+            members.put(context, team.organization, account, 'member')
+          }
+
+          teams.join(context, team, account)
+        }
+      }
+
+      for id in leaving {
+        teams.leave(context, team, accounts.find(context, id))
+      }
+    }
+
+    team.group = group
+    db.change(conn, team, {
+      group_problem: problem,
+      group_checked_at: db.now_ms(),
+    })
+  })
+}
+
+# Without SCIM, a provider only tells who is in a group when they sign in, so
+# people stay until it's known.
+def _without_unknown(conn, team, group, leaving) {
+  var unknown = conn
+      .model(ExternalIdentity)
+      .where({ source_id: group.source_id })
+      .where(
+        'claimed_groups is null and account_id in ' +
+            '(select account_id from team_members where team_id = ?)',
+        [team.id],
+      )
+      .all()
+      .map(@(identity) => identity.account_id)
+
+  return leaving.filter(@(id) => !unknown.contains(id))
+}

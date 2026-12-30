@@ -6,13 +6,15 @@
  * them, and everyone sees the active ones on the sign in page.
  */
 
+import hash
 import net.tls { TlsConfig }
 import sql { UniqueViolation }
 import validate
 
 import ..db
-import ..errors { Forbidden, Invalid, NotFound }
+import ..errors { Conflict, Forbidden, Invalid, NotFound }
 import ..models { AuthSource, ExternalIdentity }
+import .access_tokens
 import .audit
 import .checks { Checks, line_rules, list_rules, text_rules }
 
@@ -39,6 +41,7 @@ var OIDC_DEFAULTS = {
   issuer: '',
   client_id: '',
   scopes: 'openid profile email',
+  subject_claim: 'sub',
   username_claim: 'preferred_username',
   email_claim: 'email',
   name_claim: 'name',
@@ -70,11 +73,15 @@ var LDAP_DEFAULTS = {
 
 var _NOT_FOUND = 'Sign in source not found.'
 
+# How often the last use of a SCIM token is saved, in milliseconds.
+var _NOTE_EVERY = 60000
+
 # Settings that take a list of groups, and how many there can be.
 var _GROUPS = ['allowed_groups', 'admin_groups']
 var _MOST_GROUPS = 100
 
 var _OIDC_NAMES = [
+  'subject_claim',
   'username_claim',
   'email_claim',
   'name_claim',
@@ -233,8 +240,8 @@ def secret_of(context, source) {
  * @param Context context
  * @param string kind: `oidc` or `ldap`
  * @param dict given: `name`, `slug`, `is_active`, `makes_accounts`,
- *    `links_by_email`, `skips_two_factor`, `secret` and `settings`, a
- *    dictionary with the settings of the kind. Missing ones get their
+ *    `links_by_email`, `skips_two_factor`, `shares_groups`, `secret` and
+ *    `settings`, a dictionary with the settings of the kind. Missing ones get their
  *    defaults.
  * @returns AuthSource
  * @throws Invalid
@@ -284,7 +291,18 @@ def edit(context, source, given: dict) {
   read.values['updated_at'] = db.now_ms()
   _saving(read, @{
     db.write(context.db, @(conn) {
+      var shared = source.shares_groups
+
       db.change(conn, source, read.values)
+
+      if shared and !source.shares_groups {
+        _release_teams(
+          context,
+          source,
+          'An administrator stopped sharing the groups of ${source.name}.',
+        )
+      }
+
       audit.record(context, 'sign_in_source.edit', nil, { source: source.name })
     })
   })
@@ -330,10 +348,106 @@ def delete(context, source) {
   _check_admin(context)
 
   db.write(context.db, @(conn) {
+    _release_teams(context, source, '${source.name} was deleted.')
+    conn.delete('directory_groups', { source_id: source.id })
     conn.delete('external_identities', { source_id: source.id })
     conn.delete('auth_sources', { id: source.id })
     audit.record(context, 'sign_in_source.delete', nil, { source: source.name })
   })
+}
+
+# Teams that are linked to the groups of the source keep their members.
+def _release_teams(context, source, reason) {
+  import .team_groups
+
+  team_groups.release_all(
+    context,
+    source,
+    reason + ' The team keeps its members, and you can change them here again.',
+  )
+}
+
+/**
+ * Creates the token that a provider uses for SCIM. An older one stops working.
+ *
+ * @param Context context
+ * @param AuthSource source
+ * @returns string: the token, which isn't saved
+ * @throws Conflict for LDAP directories, which have no SCIM
+ */
+def new_scim_token(context, source) {
+  _check_admin(context)
+
+  if !source.is_oidc() {
+    raise Conflict('Only OpenID Connect providers can use SCIM.')
+  }
+
+  var text = access_tokens.new_token('directory')
+
+  db.write(context.db, @(conn) {
+    db.change(conn, source, {
+      scim_hash: hash.sha256(text),
+      updated_at: db.now_ms(),
+    })
+    audit.record(context, 'sign_in_source.scim_token', nil, {
+      source: source.name,
+    })
+  })
+
+  return text
+}
+
+/**
+ * Turns SCIM off. The accounts stay as they are, and people can change their
+ * details again.
+ *
+ * @param Context context
+ * @param AuthSource source
+ */
+def stop_scim(context, source) {
+  _check_admin(context)
+
+  if !source.has_scim() {
+    return
+  }
+
+  db.write(context.db, @(conn) {
+    _release_teams(context, source, 'SCIM was turned off for ${source.name}.')
+    conn.delete('directory_groups', { source_id: source.id })
+    db.change(conn, source, {
+      scim_hash: nil,
+      scim_used_at: nil,
+      updated_at: db.now_ms(),
+    })
+    audit.record(context, 'sign_in_source.scim_off', nil, {
+      source: source.name,
+    })
+  })
+}
+
+/**
+ * The source that a SCIM token belongs to.
+ *
+ * @param Context context
+ * @param string text
+ * @returns ?AuthSource
+ */
+def by_scim_token(context, text: string) {
+  if !access_tokens.has_format(text, 'directory') {
+    return nil
+  }
+
+  var source = context.db.model(AuthSource).find_by({
+    scim_hash: hash.sha256(text),
+  })
+  var now = db.now_ms()
+
+  if source != nil and
+      (source.scim_used_at == nil or source.scim_used_at < now - _NOTE_EVERY) {
+    db.change(context.db, source, { scim_used_at: now })
+  }
+
+  return source
 }
 
 /**
@@ -396,6 +510,7 @@ def _read(context, kind, given, source) {
     'makes_accounts',
     'links_by_email',
     'skips_two_factor',
+    'shares_groups',
   ] {
     if given.contains(name) {
       values[name] = checks.flag(name, 'Choose yes or no.')

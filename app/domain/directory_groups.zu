@@ -1,0 +1,348 @@
+/**
+ * @module app.domain.directory_groups
+ *
+ * The groups of sign in sources and who is in them. A provider sends its groups
+ * over SCIM. Other groups are only kept while a team is linked to them: groups
+ * of LDAP directories by their DN, and groups of providers without SCIM by the
+ * value in the groups claim.
+ */
+
+import sql { UniqueViolation }
+
+import ..db
+import ..errors { Conflict }
+import ..models {
+  AuthSource,
+  DirectoryGroup,
+  DirectoryGroupMember,
+  ExternalIdentity,
+}
+
+# How many rows are read or added with one statement.
+var _AT_ONCE = 500
+
+/**
+ * The longest name of a group.
+ *
+ * @type number
+ */
+var LONGEST = 500
+
+/**
+ * A group by its ID.
+ *
+ * @param Context context
+ * @param AuthSource source
+ * @param number id
+ * @returns ?DirectoryGroup
+ */
+def by_id(context, source, id: number) {
+  return context.db.model(DirectoryGroup).find_by({ id, source_id: source.id })
+}
+
+/**
+ * A group by its exact name.
+ *
+ * @param Context context
+ * @param AuthSource source
+ * @param string name
+ * @returns ?DirectoryGroup
+ */
+def named(context, source, name: string) {
+  return context.db.model(DirectoryGroup).find_by({
+    source_id: source.id,
+    name,
+  })
+}
+
+/**
+ * The groups that a provider sent over SCIM.
+ *
+ * @param Context context
+ * @param AuthSource source
+ * @returns Query
+ */
+def sent_by(context, source) {
+  return context.db.model(DirectoryGroup).where({
+    source_id: source.id,
+    is_from_scim: true,
+  })
+}
+
+/**
+ * The groups that a team is linked to.
+ *
+ * @param Context context
+ * @param AuthSource source
+ * @returns list: each a `DirectoryGroup`
+ */
+def linked(context, source) {
+  return context.db
+      .model(DirectoryGroup)
+      .where({ source_id: source.id })
+      .where('id in (select group_id from teams where group_id is not null)')
+      .order('id')
+      .all()
+}
+
+/**
+ * Adds a group.
+ *
+ * @param Context context
+ * @param AuthSource source
+ * @param dict values: `name`, `external_id` and `is_from_scim`
+ * @returns DirectoryGroup
+ * @throws Conflict if there's already one with this name
+ */
+def add(context, source, values: dict) {
+  var now = db.now_ms()
+  var row = { source_id: source.id, created_at: now, updated_at: now }
+
+  row.extend(values)
+
+  return _with_name(values.name, @() {
+    return db.write(
+      context.db,
+      @(conn) => conn.model(DirectoryGroup).create(row),
+    )
+  })
+}
+
+/**
+ * Changes a group.
+ *
+ * @param Context context
+ * @param DirectoryGroup group
+ * @param dict values: any of `name`, `external_id` and `is_from_scim`
+ * @throws Conflict if there's already another one with this name
+ */
+def change(context, group, values: dict) {
+  var changes = values.clone()
+
+  changes['updated_at'] = db.now_ms()
+  _with_name(values.get('name', group.name), @() {
+    db.write(context.db, @(conn) {
+      db.change(conn, group, changes)
+    })
+  })
+}
+
+def _with_name(name, body) {
+  catch {
+    return body()
+  } as problem {
+    if instance_of(problem, UniqueViolation) {
+      raise Conflict('There is already a group named ${name}.')
+    }
+
+    raise problem
+  }
+}
+
+/**
+ * The groups that someone is in.
+ *
+ * @param Context context
+ * @param ExternalIdentity identity
+ * @returns list: each a `DirectoryGroup`
+ */
+def of_person(context, identity) {
+  return context.db
+      .model(DirectoryGroup)
+      .where(
+        'id in (select group_id from directory_group_members where identity_id = ?)',
+        [identity.id],
+      )
+      .order('id')
+      .all()
+}
+
+/**
+ * The IDs of the identities in a group.
+ *
+ * @param Context context
+ * @param DirectoryGroup group
+ * @returns list
+ */
+def member_ids(context, group) {
+  return context.db
+      .model(DirectoryGroupMember)
+      .where({ group_id: group.id })
+      .order('identity_id')
+      .all()
+      .map(@(each) => each.identity_id)
+}
+
+/**
+ * Adds identities to a group and removes others.
+ *
+ * @param Context context
+ * @param DirectoryGroup group
+ * @param list joining: IDs of identities
+ * @param list leaving: IDs of identities
+ * @returns bool: whether something changed
+ */
+def move(context, group, joining: list, leaving: list) {
+  if joining.is_empty() and leaving.is_empty() {
+    return false
+  }
+
+  return db.write(context.db, @(conn) {
+    # Two requests for the same group wait for each other.
+    db.lock(conn, 'directory_groups', group.id)
+
+    var known = {}
+    var changed = false
+
+    for id in member_ids(context, group) {
+      known[id] = true
+    }
+
+    for part in _parts(leaving.filter(@(id) => known.contains(id)).unique()) {
+      conn.delete('directory_group_members', {
+        group_id: group.id,
+        identity_id: part,
+      })
+      changed = true
+    }
+
+    for id in leaving {
+      if known.contains(id) {
+        known.remove(id)
+      }
+    }
+
+    for id in joining.unique() {
+      if !known.contains(id) {
+        conn.model(DirectoryGroupMember).create({
+          group_id: group.id,
+          identity_id: id,
+        })
+        changed = true
+      }
+    }
+
+    if changed {
+      db.change(conn, group, { updated_at: db.now_ms() })
+    }
+
+    return changed
+  })
+}
+
+/**
+ * Makes these identities the only ones in a group.
+ *
+ * @param Context context
+ * @param DirectoryGroup group
+ * @param list wanted: IDs of identities
+ * @returns bool: whether something changed
+ */
+def set_members(context, group, wanted: list) {
+  return db.write(context.db, @(conn) {
+    var ids = {}
+
+    for id in wanted {
+      ids[id] = true
+    }
+
+    return move(
+      context,
+      group,
+      wanted,
+      member_ids(context, group).filter(@(id) => !ids.contains(id)),
+    )
+  })
+}
+
+/**
+ * Puts someone in the groups that their provider or directory named when they
+ * signed in, and in no other linked group. Groups from SCIM aren't changed,
+ * because the provider sends their members itself.
+ *
+ * @param Context context
+ * @param AuthSource source
+ * @param ExternalIdentity identity
+ * @param list names
+ * @returns list: the groups that changed
+ */
+def place(context, source, identity, names: list) {
+  return linked(context, source).filter(@(group) {
+    if group.is_from_scim {
+      return false
+    }
+
+    return names.contains(group.name)
+        ? move(context, group, [identity.id], [])
+        : move(context, group, [], [identity.id])
+  })
+}
+
+/**
+ * Fills a group with the people whose last ID token had it.
+ *
+ * @param Context context
+ * @param AuthSource source
+ * @param DirectoryGroup group
+ */
+def fill_from_claims(context, source, group) {
+  var found = []
+  var last = 0
+
+  while true {
+    var some = context.db
+        .model(ExternalIdentity)
+        .where({ source_id: source.id })
+        .where('id > ? and claimed_groups is not null', [last])
+        .order('id')
+        .limit(_AT_ONCE)
+        .all()
+
+    for identity in some {
+      if (identity.claimed_groups or []).contains(group.name) {
+        found.append(identity.id)
+      }
+    }
+
+    if some.length() < _AT_ONCE {
+      break
+    }
+
+    last = some.last().id
+  }
+
+  set_members(context, group, found)
+}
+
+/**
+ * The accounts of the people in a group.
+ *
+ * @param Context context
+ * @param DirectoryGroup group
+ * @returns list: IDs of accounts
+ */
+def account_ids(context, group) {
+  return context.db
+      .model(ExternalIdentity)
+      .where('removed_at is null')
+      .where(
+        'id in (select identity_id from directory_group_members where group_id = ?)',
+        [group.id],
+      )
+      .order('id')
+      .all()
+      .map(@(identity) => identity.account_id)
+}
+
+# Splits a list, because databases limit the values of a statement.
+def _parts(list) {
+  var out = []
+  var at = 0
+
+  while at < list.length() {
+    out.append(list[at, (at + _AT_ONCE).min(list.length())])
+    at += _AT_ONCE
+  }
+
+  return out
+}

@@ -1,0 +1,1097 @@
+import base64
+import http
+import json
+import test { * }
+import url
+
+import ..app.db
+import ..app.domain.access_tokens
+import ..app.domain.accounts
+import ..app.domain.auth_sources
+import ..app.domain.emails
+import ..app.domain.identities
+import ..app.domain.members
+import ..app.domain.organizations
+import ..app.domain.people
+import ..app.domain.repositories
+import ..app.domain.team_groups
+import ..app.domain.teams
+import ..app.errors { Conflict, Forbidden, Invalid }
+import ..app.models { Account, AuditEntry, ExternalIdentity }
+import ._support.browser { Browser }
+import ._support.databases { TestDatabase, empty, label, servers }
+import ._support.gitango { Gitango }
+import ._support.oidc_provider { OidcProvider }
+import ._support.people { PASSWORD, make, visitor, with_mail }
+
+var USER = 'urn:ietf:params:scim:schemas:core:2.0:User'
+var GROUP = 'urn:ietf:params:scim:schemas:core:2.0:Group'
+var PATCH = 'urn:ietf:params:scim:api:messages:2.0:PatchOp'
+var ENTERPRISE = 'urn:ietf:params:scim:schemas:extension:enterprise:2.0:User'
+
+for each in servers() {
+  var server = each
+
+  describe('SCIM on ${label(server)}', @{
+
+    var database = nil
+    var gitango = nil
+    var provider = nil
+    var web = nil
+    var conn = nil
+    var context = nil
+    var ada = nil
+    var admin = nil
+    var source = nil
+    var token = nil
+
+    before_all(@{
+      database = TestDatabase(server)
+      gitango = Gitango(database.settings({ 'api.limit': '0' }))
+      provider = OidcProvider()
+      web = http.client(gitango.url, { follow_redirects: false })
+      conn = db.open(database.config())
+    })
+
+    after_all(@{
+      if web != nil {
+        web.close()
+      }
+
+      if conn != nil {
+        conn.close()
+      }
+
+      if gitango != nil {
+        gitango.stop()
+      }
+
+      if provider != nil {
+        provider.stop()
+      }
+
+      database.remove()
+    })
+
+    # Ada is the administrator, and Acme is the provider.
+    before_each(@{
+      empty(conn, [
+        'teams',
+        'directory_groups',
+        'external_identities',
+        'auth_sources',
+        'repositories',
+        'sessions',
+        'settings',
+        'rate_limits',
+        'mail_links',
+        'mails',
+        'held_names',
+        'audit_log',
+        'jobs',
+        'accounts',
+      ])
+
+      context = visitor(conn, with_mail(database, { url: gitango.url }))
+      ada = make(context, 'ada')
+      admin = context.acting(ada)
+      source = auth_sources.create(admin, 'oidc', {
+        name: 'Acme',
+        shares_groups: true,
+        secret: provider.client_secret,
+        settings: {
+          issuer: provider.issuer,
+          client_id: provider.client_id,
+          subject_claim: 'oid',
+        },
+      })
+      token = auth_sources.new_scim_token(admin, source)
+    })
+
+    def scim(method, path, body) {
+      var options = {
+        headers: {
+          authorization: 'Bearer ${token}',
+          'content-type': 'application/scim+json',
+        },
+      }
+
+      if body != nil {
+        options['body'] = json.encode(body)
+      }
+
+      return web.request(method, '/scim/v2${path}', options)
+    }
+
+    # Sends a request that has to work, and returns its body.
+    def done(method, path, body, status) {
+      var answer = scim(method, path, body)
+
+      expect([answer.status, answer.status >= 300 ? answer.as_text() : ''])
+          .to_equal([status, ''])
+
+      if status == 204 {
+        expect(answer.as_text()).to_be('')
+
+        return nil
+      }
+
+      expect(answer.headers.get('content-type'))
+          .to_start_with('application/scim+json')
+
+      return json.decode(answer.as_text())
+    }
+
+    def refused(method, path, body, status, reason) {
+      var answer = scim(method, path, body)
+      var sent = json.decode(answer.as_text())
+
+      expect([answer.status, sent.get('scimType', nil), sent.status])
+          .to_equal([status, reason, '${status}'])
+      expect(sent.schemas)
+          .to_equal(['urn:ietf:params:scim:api:messages:2.0:Error'])
+
+      return sent.detail
+    }
+
+    # A user as Entra ID sends it.
+    def grace(more) {
+      var given = {
+        schemas: [USER, ENTERPRISE],
+        externalId: '0a21f0f2-8d2a-4f8e-bf98-7363c4aed4ef',
+        userName: 'grace@example.com',
+        active: true,
+        displayName: 'Grace Hopper',
+        emails: [
+          { primary: true, type: 'work', value: 'grace@example.com' },
+        ],
+        name: {
+          formatted: 'Grace Hopper',
+          familyName: 'Hopper',
+          givenName: 'Grace',
+        },
+      }
+
+      if more != nil {
+        given.extend(more)
+      }
+
+      return given
+    }
+
+    def simple(name) {
+      return done('POST', '/Users', {
+        schemas: [USER],
+        externalId: 'id-${name}',
+        userName: '${name}@example.com',
+      }, 201)
+    }
+
+    def found(filter) {
+      return done(
+        'GET',
+        '/Users?filter=${url.encode(filter)}',
+        nil,
+        200,
+      ).Resources
+    }
+
+    def account(name) {
+      return accounts.by_name(admin, name)
+    }
+
+    def patch(operations) {
+      return {
+        schemas: [PATCH],
+        Operations: operations,
+      }
+    }
+
+    describe('users', @{
+      it('go through the requests of Entra ID', @{
+        var none = done(
+          'GET',
+          '/Users?filter=userName%20eq%20%22non-existent%22',
+          nil,
+          200,
+        )
+
+        expect([none.totalResults, none.Resources, none.startIndex])
+            .to_equal([0, [], 1])
+
+        var sent = grace(nil)
+
+        sent[ENTERPRISE] = { department: 'Engines' }
+        sent['password'] = 'never kept'
+
+        var made = done('POST', '/Users', sent, 201)
+
+        expect(made.schemas).to_equal([USER, ENTERPRISE])
+        expect(made[ENTERPRISE]).to_equal({ department: 'Engines' })
+        expect(made.contains('password')).to_be(false)
+        expect(made.meta.resourceType).to_be('User')
+        expect(made.meta.location)
+            .to_be('${gitango.url}/scim/v2/Users/${made.id}')
+
+        var person = account('grace')
+
+        expect(person.display_name).to_be('Grace Hopper')
+        expect(emails.primary(admin, person).address).to_be('grace@example.com')
+        expect(emails.primary(admin, person).is_confirmed()).to_be(true)
+
+        expect(done('GET', '/Users/${made.id}', nil, 200)).to_equal(made)
+        expect(found('userName eq "GRACE@example.com"').length()).to_be(1)
+        expect(
+          found('externalId eq "0a21f0f2-8d2a-4f8e-bf98-7363c4aed4ef"')[0].id,
+        ).to_be(made.id)
+        expect(
+          found('emails[type eq "work"].value eq "grace@example.com"')[0].id,
+        ).to_be(made.id)
+        expect(found('displayName co "HOPP"')[0].id).to_be(made.id)
+        expect(found('active eq false').length()).to_be(0)
+
+        var changed = done(
+          'PATCH',
+          '/Users/${made.id}',
+          patch([
+            {
+              op: 'Replace',
+              path: 'emails[type eq "work"].value',
+              value: 'hopper@example.com',
+            },
+            { op: 'Replace', path: 'name.familyName', value: 'Murray' },
+            { op: 'Replace', path: 'displayName', value: 'Grace Murray' },
+          ]),
+          200,
+        )
+
+        expect(changed.name.familyName).to_be('Murray')
+        expect(account('grace').display_name).to_be('Grace Murray')
+        expect(emails.of(admin, person).map(@(email) => email.address))
+            .to_equal(['hopper@example.com'])
+
+        changed = done(
+          'PATCH',
+          '/Users/${made.id}',
+          patch([
+            { op: 'Replace', path: 'userName', value: 'hopper@example.com' },
+          ]),
+          200,
+        )
+        expect(changed.userName).to_be('hopper@example.com')
+        expect(account('hopper').id).to_be(person.id)
+
+        changed = done(
+          'PATCH',
+          '/Users/${made.id}',
+          patch([
+            { op: 'Replace', path: 'active', value: 'False' },
+          ]),
+          200,
+        )
+        expect(changed.active).to_be(false)
+        expect(account('hopper').is_suspended()).to_be(true)
+        expect(found('userName eq "hopper@example.com"')[0].active).to_be(false)
+
+        done('DELETE', '/Users/${made.id}', nil, 204)
+        refused('GET', '/Users/${made.id}', nil, 404, nil)
+        refused('DELETE', '/Users/${made.id}', nil, 404, nil)
+        expect(account('hopper').is_suspended()).to_be(true)
+      })
+
+      it('go through the requests of Okta', @{
+        var made = done('POST', '/Users', {
+          schemas: [USER],
+          userName: 'grace@example.com',
+          name: { givenName: 'Grace', familyName: 'Hopper' },
+          emails: [
+            { primary: true, value: 'grace@example.com', type: 'work' },
+          ],
+          displayName: 'Grace Hopper',
+          locale: 'en-US',
+          externalId: '00ujl29u0le5T6Aj10h7',
+          groups: [],
+          password: '1mz050nq',
+          active: true,
+        }, 201)
+
+        expect(made.locale).to_be('en-US')
+
+        var list = done('GET', '/Users?startIndex=1&count=2', nil, 200)
+
+        expect([list.totalResults, list.itemsPerPage]).to_equal([1, 1])
+
+        var next = made.clone()
+
+        next['displayName'] = 'Admiral Hopper'
+        done('PUT', '/Users/${made.id}', next, 200)
+        expect(account('grace').display_name).to_be('Admiral Hopper')
+
+        var changed = done(
+          'PATCH',
+          '/Users/${made.id}',
+          patch([
+            {
+              op: 'replace',
+              value: { active: false },
+            },
+          ]),
+          200,
+        )
+
+        expect(changed.active).to_be(false)
+        expect(account('grace').is_suspended()).to_be(true)
+        done(
+          'PATCH',
+          '/Users/${made.id}',
+          patch([
+            {
+              op: 'replace',
+              value: { active: true },
+            },
+          ]),
+          200,
+        )
+        expect(account('grace').is_suspended()).to_be(false)
+      })
+
+      it('are listed in pages without the attributes that are left out', @{
+        for name in ['ben', 'cy', 'dee'] {
+          simple(name)
+        }
+
+        var page = done('GET', '/Users?startIndex=2&count=1', nil, 200)
+
+        expect([page.totalResults, page.startIndex, page.itemsPerPage])
+            .to_equal([3, 2, 1])
+        expect(page.Resources[0].userName).to_be('cy@example.com')
+        expect(done('GET', '/Users?count=0', nil, 200).Resources).to_equal([])
+        expect(done('GET', '/Users?startIndex=9', nil, 200).Resources)
+            .to_equal([])
+        expect(
+          done(
+            'GET',
+            '/Users?count=1&attributes=userName',
+            nil,
+            200,
+          ).Resources[0].keys().sort(),
+        )
+            .to_equal(['id', 'schemas', 'userName'])
+        refused('GET', '/Users?filter=nonsense', nil, 400, 'invalidFilter')
+        refused('GET', '/Users?count=many', nil, 400, 'invalidValue')
+      })
+
+      it('are refused when they are wrong or taken', @{
+        var made = done('POST', '/Users', grace(nil), 201)
+
+        refused('POST', '/Users', grace(nil), 409, 'uniqueness')
+        refused(
+          'POST',
+          '/Users',
+          grace({ userName: 'other@example.com' }),
+          409,
+          'uniqueness',
+        )
+        refused(
+          'POST',
+          '/Users',
+          grace({ externalId: 'x', userName: 'other@example.com' }),
+          409,
+          'uniqueness',
+        )
+        refused('POST', '/Users', { userName: '' }, 400, 'invalidValue')
+        refused('POST', '/Users', { userName: 'cy' }, 400, 'invalidValue')
+        refused('GET', '/Users/0', nil, 404, nil)
+        refused('GET', '/Users/abc', nil, 404, nil)
+        refused('PATCH', '/Users/${made.id}', {}, 400, 'invalidSyntax')
+
+        var other = simple('cy')
+
+        refused(
+          'PATCH',
+          '/Users/${other.id}',
+          patch([
+            { op: 'replace', path: 'userName', value: 'grace@example.com' },
+          ]),
+          409,
+          nil,
+        )
+        expect(found('userName eq "cy@example.com"').length()).to_be(1)
+
+        # An address of someone who isn't from the provider.
+        expect(
+          refused(
+            'POST',
+            '/Users',
+            { userName: emails.primary(admin, ada).address, externalId: 'a' },
+            409,
+            'uniqueness',
+          ),
+        )
+            .to_contain('already exists')
+        expect(account('ada').is_suspended()).to_be(false)
+      })
+
+      it('get their account back when they return', @{
+        var made = done('POST', '/Users', grace(nil), 201)
+        var person = account('grace')
+
+        done('DELETE', '/Users/${made.id}', nil, 204)
+
+        # Someone else who gets the old address isn't the same person.
+        refused(
+          'POST',
+          '/Users',
+          grace({ externalId: 'someone-else' }),
+          409,
+          'uniqueness',
+        )
+
+        var again = done('POST', '/Users', grace(nil), 201)
+
+        expect(again.id).to_be(made.id)
+        expect(account('grace').id).to_be(person.id)
+        expect(account('grace').is_suspended()).to_be(false)
+      })
+
+      it("don't lift the suspension of an administrator", @{
+        var made = done('POST', '/Users', grace(nil), 201)
+
+        people.suspend(admin, account('grace'))
+        done(
+          'PATCH',
+          '/Users/${made.id}',
+          patch([
+            {
+              op: 'replace',
+              value: { active: false },
+            },
+          ]),
+          200,
+        )
+        done(
+          'PATCH',
+          '/Users/${made.id}',
+          patch([
+            {
+              op: 'replace',
+              value: { active: true },
+            },
+          ]),
+          200,
+        )
+        expect(account('grace').is_suspended()).to_be(true)
+      })
+
+      it("can't be the last administrator who leaves", @{
+        var made = done('POST', '/Users', grace(nil), 201)
+
+        people.set_admin(admin, account('grace'), true)
+        people.set_admin(context.acting(account('grace')), ada, false)
+        refused('DELETE', '/Users/${made.id}', nil, 409, nil)
+        refused(
+          'PATCH',
+          '/Users/${made.id}',
+          patch([
+            {
+              op: 'replace',
+              value: { active: false, displayName: 'Gone' },
+            },
+          ]),
+          409,
+          nil,
+        )
+        expect(account('grace').is_suspended()).to_be(false)
+        expect(account('grace').display_name).to_be('Grace Hopper')
+        expect(done('GET', '/Users/${made.id}', nil, 200).active).to_be(true)
+      })
+
+      it('adopt accounts with the same address only when that is on', @{
+        var ben = make(context, 'ben')
+        var address = emails.primary(admin, ben).address
+
+        refused('POST', '/Users', { userName: address }, 409, 'uniqueness')
+        auth_sources.edit(admin, source, { links_by_email: true })
+
+        done('POST', '/Users', { userName: address, externalId: 'b' }, 201)
+
+        var link = conn.model(ExternalIdentity).find_by({ account_id: ben.id })
+
+        expect([link.external_id, link.is_managed]).to_equal(['b', true])
+        expect(account('ben').id).to_be(ben.id)
+      })
+    })
+
+    it('needs the token of the source', @{
+      for sent in [
+        nil,
+        'Bearer ',
+        'Bearer nonsense',
+        'Bearer ${access_tokens.new_token("directory")}',
+        'Bearer ${access_tokens.new_token("personal")}',
+      ] {
+        for path in ['/Users', '/Groups', '/ServiceProviderConfig'] {
+          var answer = web.get('/scim/v2${path}', {
+            headers: sent == nil ? {} : { authorization: sent },
+          })
+
+          expect(answer.status).to_be(401)
+          expect(answer.headers.get('www-authenticate')).to_contain('Bearer')
+        }
+      }
+
+      var old = token
+
+      token = auth_sources.new_scim_token(admin, source)
+      done('GET', '/Users', nil, 200)
+      token = old
+      refused('GET', '/Users', nil, 401, nil)
+    })
+
+    it('keeps the users and groups of sources apart', @{
+      var made = done('POST', '/Users', grace(nil), 201)
+      var group = done('POST', '/Groups', {
+        displayName: 'Engineers',
+        members: [
+          { value: made.id },
+        ],
+      }, 201)
+      var other = auth_sources.create(admin, 'oidc', {
+        name: 'Other',
+        settings: { issuer: 'https://other.example.com', client_id: 'x' },
+      })
+
+      token = auth_sources.new_scim_token(admin, other)
+      expect(done('GET', '/Users', nil, 200).totalResults).to_be(0)
+      expect(done('GET', '/Groups', nil, 200).totalResults).to_be(0)
+
+      for method in ['GET', 'DELETE'] {
+        refused(method, '/Users/${made.id}', nil, 404, nil)
+        refused(method, '/Groups/${group.id}', nil, 404, nil)
+      }
+
+      refused(
+        'POST',
+        '/Groups',
+        {
+          displayName: 'Mine',
+          members: [
+            { value: made.id },
+          ],
+        },
+        400,
+        'invalidValue',
+      )
+    })
+
+    it('describes itself', @{
+      var about = done('GET', '/ServiceProviderConfig', nil, 200)
+
+      expect([about.patch.supported, about.bulk.supported])
+          .to_equal([true, false])
+      expect(done('GET', '/Schemas', nil, 200).Resources.map(@(one) => one.id))
+          .to_equal([USER, ENTERPRISE, GROUP])
+      expect(done('GET', '/Schemas/${GROUP}', nil, 200).name).to_be('Group')
+      expect(
+        done(
+          'GET',
+          '/ResourceTypes',
+          nil,
+          200,
+        ).Resources.map(@(one) => one.endpoint),
+      )
+          .to_equal(['/Users', '/Groups'])
+      expect(done('GET', '/ResourceTypes/User', nil, 200).schema).to_be(USER)
+      refused('GET', '/Schemas/other', nil, 404, nil)
+    })
+
+    describe('people', @{
+
+      # Signs in through the provider, and returns the browser.
+      def through(claims) {
+        var person = {
+          sub: 'pairwise-1',
+          oid: '0a21f0f2-8d2a-4f8e-bf98-7363c4aed4ef',
+          preferred_username: 'grace@example.com',
+          email: 'grace@example.com',
+          email_verified: true,
+          name: 'Grace Hopper',
+        }
+
+        person.extend(claims)
+        provider.plan({ person, only_userinfo: [], refuse: nil })
+
+        var browser = Browser(gitango.url)
+
+        browser.open('/sign-in/with/acme')
+        browser.open(provider.approve(browser.leaves_to()))
+
+        return browser
+      }
+
+      it('sign in to the account that the provider created', @{
+        done('POST', '/Users', grace(nil), 201)
+
+        var browser = through({})
+
+        expect(browser.path).to_be('/')
+        browser.close()
+        expect(conn.count('accounts', { kind: 'person' })).to_be(2)
+      })
+
+      it('sign in to it with an ID that only the claim has', @{
+        auth_sources.edit(admin, source, {
+          settings: { subject_claim: 'sub' },
+        })
+        through({ sub: 'pairwise-1' }).close()
+
+        var before = conn.model(ExternalIdentity).find_by({
+          subject: 'pairwise-1',
+        })
+
+        # The administrator corrects the claim, and the next sign in finds the
+        # old link.
+        auth_sources.edit(admin, source, {
+          settings: { subject_claim: 'oid' },
+        })
+        through({ sub: 'pairwise-1' }).close()
+
+        var made = done('POST', '/Users', grace(nil), 201)
+
+        expect(made.id).to_be('${before.id}')
+        expect(conn.count('accounts', { kind: 'person' })).to_be(2)
+      })
+
+      it('lose their access everywhere when they are removed', @{
+        var made = done('POST', '/Users', grace(nil), 201)
+        var person = account('grace')
+        var own = context.acting(person)
+        var repository = repositories.create(own, {
+          name: 'engine',
+          visibility: 'private',
+        })
+        var key = access_tokens.make(own, person, {
+          name: 'laptop',
+          scopes: ['repo:read', 'account:read'],
+          days: 30,
+        }).token
+        var browser = through({})
+        var tries = @() {
+          var basic = {
+            headers: {
+              authorization:
+                  'Basic ' + base64.encode('grace:${key}'.to_bytes()),
+            },
+          }
+
+          browser.open('/grace/engine')
+
+          return [
+            browser.answer.status,
+            web.get('/api/v1/user', {
+              headers: { authorization: 'Bearer ${key}' },
+            }).status,
+            web
+                .get(
+                  '/grace/engine.git/info/refs?service=git-upload-pack',
+                  basic,
+                )
+                .status,
+          ]
+        }
+
+        expect(tries()).to_equal([200, 200, 200])
+        done('DELETE', '/Users/${made.id}', nil, 204)
+
+        var after = tries()
+
+        expect(after[0] == 200 and browser.path == '/grace/engine').to_be(false)
+        expect(after[1,]).to_equal([401, 401])
+        browser.close()
+
+        # Signing in again doesn't undo it.
+        through({}).close()
+        expect(account('grace').is_suspended()).to_be(true)
+        expect(repositories.by_id(admin, repository.id) == nil).to_be(false)
+      })
+
+      it("can't change what the provider decides", @{
+        done('POST', '/Users', grace(nil), 201)
+
+        var person = account('grace')
+        var own = context.acting(person)
+        var link = conn.model(ExternalIdentity).find_by({
+          account_id: person.id,
+        })
+
+        expect(@() => people.rename(own, person, 'admiral'))
+            .to_raise_instance_of(Forbidden)
+        expect(@() => people.edit(own, person, { display_name: 'Other' }))
+            .to_raise_instance_of(Forbidden)
+        expect(@() => people.delete(own, person))
+            .to_raise_instance_of(Forbidden)
+
+        expect(@() => identities.unlink(own, person, link.id))
+            .to_raise_instance_of(Forbidden)
+
+        people.edit(own, person, { display_name: 'Grace Hopper', bio: 'Hi' })
+        expect(person.bio).to_be('Hi')
+        people.rename(admin, person, 'admiral')
+
+        # Without SCIM, it's up to them again.
+        auth_sources.stop_scim(admin, source)
+        people.edit(own, person, { display_name: 'Other' })
+        expect(person.display_name).to_be('Other')
+      })
+
+      it('keep a username that they chose', @{
+        var made = done('POST', '/Users', grace(nil), 201)
+
+        people.rename(admin, account('grace'), 'admiral')
+        done(
+          'PATCH',
+          '/Users/${made.id}',
+          patch([
+            { op: 'replace', path: 'userName', value: 'hopper@example.com' },
+          ]),
+          200,
+        )
+        expect(account('admiral') == nil).to_be(false)
+      })
+    })
+
+    describe('groups', @{
+      var org = nil
+      var as_owner = nil
+
+      before_each(@{
+        org = organizations.create(admin, ada, { name: 'northlight' })
+        as_owner = admin
+      })
+
+      def team(name) {
+        teams.create(as_owner, org, { name })
+
+        return teams.named(as_owner, org, name)
+      }
+
+      def names_in(name) {
+        return conn
+            .model(Account)
+            .where(
+              'id in (select account_id from team_members where team_id = ?)',
+              [teams.named(as_owner, org, name).id],
+            )
+            .order('name')
+            .all()
+            .map(@(each) => each.name)
+      }
+
+      def members_of(name) {
+        return done(
+          'GET',
+          '/Groups/${name}',
+          nil,
+          200,
+        ).members.map(@(member) => member.value)
+      }
+
+      it('go through the requests of Entra ID and Okta', @{
+        var ben = simple('ben')
+        var cy = simple('cy')
+        var made = done('POST', '/Groups', {
+          schemas: [GROUP, 'http://schemas.example.com/Group'],
+          externalId: '8aa1a0c0-c4c3-4bc0-b4a5-2ef676900159',
+          displayName: 'Engineers',
+          meta: { resourceType: 'Group' },
+        }, 201)
+        var here = '/Groups/${made.id}'
+
+        expect(made.members).to_equal([])
+
+        var list = done(
+          'GET',
+          '/Groups?excludedAttributes=members&filter=' +
+              url.encode('displayName eq "Engineers"'),
+          nil,
+          200,
+        )
+
+        expect(list.Resources[0].id).to_be(made.id)
+        expect(list.Resources[0].contains('members')).to_be(false)
+
+        var item = { value: ben.id }
+
+        item['$ref'] = nil
+        done(
+          'PATCH',
+          here,
+          patch([
+            {
+              op: 'Add',
+              path: 'members',
+              value: [item],
+            },
+          ]),
+          204,
+        )
+        expect(members_of(made.id)).to_equal([ben.id])
+        done(
+          'PATCH',
+          here,
+          patch([
+            {
+              op: 'replace',
+              path: 'members',
+              value: [
+                { value: ben.id, display: 'ben' },
+                { value: cy.id },
+              ],
+            },
+          ]),
+          204,
+        )
+        expect(members_of(made.id)).to_equal([ben.id, cy.id])
+        expect(
+          done(
+            'GET',
+            '/Groups?filter=' + url.encode('members eq "${cy.id}"'),
+            nil,
+            200,
+          ).totalResults,
+        )
+            .to_be(1)
+        done(
+          'PATCH',
+          here,
+          patch([
+            { op: 'remove', path: 'members[value eq "${cy.id}"]' },
+          ]),
+          204,
+        )
+        expect(members_of(made.id)).to_equal([ben.id])
+        done(
+          'PATCH',
+          here,
+          patch([
+            {
+              op: 'Remove',
+              path: 'members',
+              value: [item],
+            },
+          ]),
+          204,
+        )
+        expect(members_of(made.id)).to_equal([])
+        done(
+          'PATCH',
+          here,
+          patch([
+            {
+              op: 'replace',
+              value: { id: made.id, displayName: 'Builders' },
+            },
+          ]),
+          204,
+        )
+        expect(
+          done('PUT', here, {
+            displayName: 'Builders',
+            members: [
+              { value: cy.id },
+            ],
+          }, 200).members[0].display,
+        ).to_be('cy@example.com')
+        refused(
+          'POST',
+          '/Groups',
+          { displayName: 'Builders' },
+          409,
+          'uniqueness',
+        )
+        refused(
+          'PATCH',
+          here,
+          patch([
+            {
+              op: 'add',
+              path: 'members',
+              value: [
+                { value: '999999' },
+              ],
+            },
+          ]),
+          400,
+          'invalidValue',
+        )
+        done('DELETE', here, nil, 204)
+        refused('GET', here, nil, 404, nil)
+      })
+
+      it('decide who is in a team', @{
+        var ben = simple('ben')
+        var cy = simple('cy')
+        var web_team = team('web')
+
+        teams.add_member(as_owner, web_team, ada, 'maintainer')
+
+        var group = done('POST', '/Groups', {
+          displayName: 'Engineers',
+          members: [
+            { value: ben.id },
+          ],
+        }, 201)
+        var here = '/Groups/${group.id}'
+
+        expect(@() => team_groups.link(as_owner, web_team, source.id, 'Typo'))
+            .to_raise_instance_of(Invalid)
+        team_groups.link(as_owner, web_team, source.id, 'Engineers')
+        expect(names_in('web')).to_equal(['ben'])
+        expect(members.includes(admin, org, account('ben'))).to_be(true)
+
+        done(
+          'PATCH',
+          here,
+          patch([
+            {
+              op: 'add',
+              path: 'members',
+              value: [
+                { value: cy.id },
+              ],
+            },
+          ]),
+          204,
+        )
+        expect(names_in('web')).to_equal(['ben', 'cy'])
+        done('DELETE', '/Users/${ben.id}', nil, 204)
+        expect(names_in('web')).to_equal(['cy'])
+        expect(members.includes(admin, org, account('ben'))).to_be(true)
+
+        # By hand, only roles can change.
+        web_team = teams.named(as_owner, org, 'web')
+        expect(@() => teams.add_member(as_owner, web_team, ada, 'member'))
+            .to_raise_instance_of(Conflict)
+        expect(@() => teams.remove_member(as_owner, web_team, account('cy')))
+            .to_raise_instance_of(Conflict)
+        expect(
+          @() => teams.remove_member(
+            context.acting(account('cy')),
+            web_team,
+            account('cy'),
+          ),
+        )
+            .to_raise_instance_of(Conflict)
+        teams.add_member(as_owner, web_team, account('cy'), 'maintainer')
+        teams.add_to(as_owner, org, ada, [web_team.id])
+        expect(names_in('web')).to_equal(['cy'])
+
+        # Maintainers can't choose the group.
+        expect(
+          @() => team_groups.unlink(context.acting(account('cy')), web_team),
+        ).to_raise_instance_of(Forbidden)
+
+        done('DELETE', here, nil, 204)
+        web_team = teams.named(as_owner, org, 'web')
+        expect(web_team.is_linked()).to_be(false)
+        expect(web_team.group_problem).to_contain('deleted the group')
+        expect(names_in('web')).to_equal(['cy'])
+        teams.remove_member(as_owner, web_team, account('cy'))
+        expect(
+          conn.model(AuditEntry).where({
+            action: 'team.add_member',
+            actor_name: 'Acme',
+          }).count(),
+        )
+            .to_be(1)
+      })
+
+      it("don't empty a team by accident", @{
+        var ids = []
+
+        for i in 1..8 {
+          ids.append({ value: simple('user${i}').id })
+        }
+
+        var group = done('POST', '/Groups', {
+          displayName: 'Engineers',
+          members: ids,
+        }, 201)
+
+        team_groups.link(as_owner, team('web'), source.id, 'Engineers')
+        expect(names_in('web').length()).to_be(ids.length())
+        done('PUT', '/Groups/${group.id}', {
+          displayName: 'Engineers',
+          members: [ids[0]],
+        }, 200)
+        expect(names_in('web').length()).to_be(ids.length())
+
+        var web_team = teams.named(as_owner, org, 'web')
+
+        expect(web_team.group_problem).to_contain('nothing was changed')
+        team_groups.apply(as_owner, web_team)
+        expect(names_in('web')).to_equal(['user1'])
+        expect(teams.named(as_owner, org, 'web').group_problem).to_be(nil)
+      })
+
+      it('need the permission of an administrator', @{
+        done('POST', '/Groups', { displayName: 'Engineers' }, 201)
+
+        var web_team = team('web')
+
+        team_groups.link(as_owner, web_team, source.id, 'Engineers')
+        auth_sources.edit(admin, source, { shares_groups: false })
+        web_team = teams.named(as_owner, org, 'web')
+        expect(web_team.is_linked()).to_be(false)
+        expect(
+          @() => team_groups.link(as_owner, web_team, source.id, 'Engineers'),
+        ).to_raise_instance_of(Invalid)
+      })
+
+      it('come from the groups claim without SCIM', @{
+        auth_sources.stop_scim(admin, source)
+
+        var sign_in = @(name, groups) {
+          var person = {
+            sub: 'sub-${name}',
+            oid: 'oid-${name}',
+            preferred_username: name,
+            email: '${name}@example.com',
+            email_verified: true,
+          }
+
+          if groups != nil {
+            person['groups'] = groups
+          } else {
+            person['_claim_names'] = { groups: 'src1' }
+          }
+
+          provider.plan({ person, only_userinfo: [], refuse: nil })
+
+          var browser = Browser(gitango.url)
+
+          browser.open('/sign-in/with/acme')
+          browser.open(provider.approve(browser.leaves_to()))
+          browser.close()
+        }
+
+        sign_in('ben', ['g1'])
+        sign_in('cy', ['g2'])
+        team_groups.link(as_owner, team('web'), source.id, 'g1')
+        expect(names_in('web')).to_equal(['ben'])
+        sign_in('cy', ['g1', 'g2'])
+        expect(names_in('web')).to_equal(['ben', 'cy'])
+        sign_in('ben', [])
+        expect(names_in('web')).to_equal(['cy'])
+
+        # Too many groups for the token, so nothing is known.
+        sign_in('cy', nil)
+        expect(names_in('web')).to_equal(['cy'])
+
+        team_groups.unlink(as_owner, teams.named(as_owner, org, 'web'))
+        expect(names_in('web')).to_equal(['cy'])
+        expect(conn.count('directory_groups', nil)).to_be(0)
+      })
+    })
+  })
+}

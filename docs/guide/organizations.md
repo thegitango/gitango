@@ -72,6 +72,31 @@ repository and its child team `API` can write to it, people in `API` can push.
 
 Secret teams can't have a parent or child teams.
 
+### Teams from your company directory
+
+A group in your company directory can decide who is in a team. Your administrator
+has to allow it first, and only owners can set it up.
+
+1. Open the team and go to **Settings**.
+2. Under **Directory group**, choose the source and enter the name of the group.
+   For an LDAP directory, enter its DN, such as `cn=web,ou=groups,dc=example,dc=com`.
+3. Select **Link group**.
+
+People in the group join the team and the organization as soon as they have an
+account. Members of the team who aren't in the group leave the team. People who leave
+the group later leave the team, but stay in the organization.
+
+You can't add or remove members of a linked team in Gitango, but you can still make
+them maintainers. Repositories and child teams work as before.
+
+If more than 5 people and more than half of the team would leave at once, nothing
+changes and the team shows an error, because a mistake in the directory is the more
+likely cause. If the change is right, select **Update members** in the settings of the
+team.
+
+To change members in Gitango again, select **Remove link**. The team keeps its
+members.
+
 ## Access to repositories
 
 People get the highest level from all of these:
