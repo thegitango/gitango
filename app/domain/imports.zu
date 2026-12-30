@@ -62,6 +62,7 @@ import .review_threads
 var KINDS = {
   git: 'Any Git server',
   github: 'GitHub or GitHub Enterprise Server',
+  gitlab: 'GitLab',
 }
 
 /**
@@ -78,8 +79,8 @@ var PARTS = {
   releases: 'Releases and their files',
 }
 
-# The parts that need the API of GitHub.
-var _GITHUB_ONLY = ['wiki', 'issues', 'pulls', 'releases']
+# The parts that need the API of the other server.
+var _NEED_API = ['wiki', 'issues', 'pulls', 'releases']
 
 # The steps in order, and the parts that each one needs. `nil` means always.
 var _STEPS = [
@@ -99,6 +100,10 @@ var _STEPS = [
   [
     'milestones',
     ['issues', 'pulls'],
+  ],
+  [
+    'numbers',
+    ['pulls'],
   ],
   [
     'issues',
@@ -134,6 +139,7 @@ var STEP_NAMES = {
   wiki: 'Copying the wiki',
   labels: 'Copying labels',
   milestones: 'Copying milestones',
+  numbers: 'Reading the numbers of issues',
   issues: 'Copying issues and pull requests',
   pulls: 'Copying the branches of pull requests',
   comments: 'Copying comments',
@@ -183,6 +189,7 @@ def start(context, given: dict) {
   var parts = []
   var is_mirror = given.get('is_mirror', false) == true
   var interval = nil
+  var has_api = importing.PLACES.contains(kind)
 
   return repositories.add_imported(
     context,
@@ -221,17 +228,17 @@ def start(context, given: dict) {
           []
 
       for part in wanted {
-        if kind != 'github' and _GITHUB_ONLY.contains(part) {
+        if !has_api and _NEED_API.contains(part) {
           checks.add(
             'parts',
-            'Only an import from GitHub can copy ${PARTS[part].lower()}.',
+            "An import from any Git server can't copy ${PARTS[part].lower()}. Choose the server that it's on.",
           )
         } else {
           parts.append(part)
         }
       }
 
-      if kind == 'github' {
+      if has_api {
         catch {
           place = importing.PLACES[kind](source.address)
         } as problem {
@@ -244,7 +251,7 @@ def start(context, given: dict) {
           checks.add('is_mirror', 'Mirrors are turned off on this server.')
         }
 
-        if kind == 'github' and parts.some(@(part) => part != 'lfs') {
+        if has_api and parts.some(@(part) => part != 'lfs') {
           checks.add(
             'is_mirror',
             'A mirror only copies branches, tags and files in Git LFS. Choose Any Git server.',
@@ -266,8 +273,8 @@ def start(context, given: dict) {
         is_mirror,
 
         # Issues about a mirror usually belong to the other server.
-        has_issues: kind == 'github' ? parts.contains('issues') : !is_mirror,
-        has_wiki: !is_mirror or kind == 'github',
+        has_issues: has_api ? parts.contains('issues') : !is_mirror,
+        has_wiki: !is_mirror or has_api,
       }
     },
     @(conn, repository) {
@@ -279,9 +286,9 @@ def start(context, given: dict) {
       conn.model(RepoImport).create({
         repository_id: repository.id,
         kind,
-        source: kind == 'github' ? place.web : source.address,
-        api: kind == 'github' ? place.api : nil,
-        remote_path: kind == 'github' ? place.path : nil,
+        source: has_api ? place.web : source.address,
+        api: has_api ? place.api : nil,
+        remote_path: has_api ? place.path : nil,
         username: credentials.username,
         secret,
         parts,
@@ -306,7 +313,7 @@ def start(context, given: dict) {
 
       audit.record(context, 'repository.import', repository.owner, {
         repository: repository.path(),
-        source: kind == 'github' ? place.web : source.address,
+        source: has_api ? place.web : source.address,
       })
       _enqueue(conn, repository.id, 0)
     },
@@ -855,6 +862,21 @@ def _copy_milestones(work) {
   })
 }
 
+# Remembers the highest numbers before the first text with a number is copied.
+def _read_numbers(work) {
+  var found = work.source.prepare(
+    work.record.next_page,
+    work.record.parts,
+    work.record.numbers,
+  )
+
+  db.write(work.context.db, @(conn) {
+    db.change(conn, work.record, { numbers: found.numbers })
+    work.advance(conn, found.next, {})
+  })
+  work.source.remember(found.numbers)
+}
+
 def _copy_issues(work) {
   var context = work.context
   var repository = work.repository
@@ -1276,7 +1298,10 @@ def _copy_reviews(work) {
   var pull = context.db.model(Pull).where({ issue_id: issue.id }).first()
   # Reviews need a commit, which a pull request without commits doesn't have.
   var has_reviews = pull != nil and pull.head_commit != nil
-  var found = work.source.conversation(issue.number)
+  var found = work.source.conversation(
+    issue.number,
+    pull == nil ? nil : pull.head_commit,
+  )
   var reviews = has_reviews ? found.reviews : []
   var comments = has_reviews ? found.comments : []
   var reviewed = reviews.map(@(each) => work.written(each.author, each.text))
@@ -1430,8 +1455,16 @@ def _copy_releases(work) {
       continue
     }
 
-    var stored = _download_files(work, each.files)
-    var written = work.written(each.author, each.text)
+    var gone = []
+    var stored = _download_files(work, each.files, gone)
+    var text = each.text or ''
+
+    if !gone.is_empty() {
+      text = '${text}\n\n_These files are no longer available on ${work.source.title}: ${", ".join(gone)}_'
+          .trim()
+    }
+
+    var written = work.written(each.author, text)
 
     catch {
       db.write(context.db, @(conn) {
@@ -1439,7 +1472,7 @@ def _copy_releases(work) {
         var release = conn.model(Release).create({
           repository_id: repository.id,
           tag,
-          target: _cut(each.target, 255),
+          target: _cut(each.target or repository.default_branch or tag, 255),
           title: _cut(each.title, 255),
           notes: written.body,
           is_draft: each.is_draft,
@@ -1486,8 +1519,9 @@ def _copy_releases(work) {
   })
 }
 
-# Downloads the files of a release into the storage.
-def _download_files(work, assets) {
+# Downloads the files of a release into the storage. Adds the names of the ones
+# that the server no longer has to `gone`.
+def _download_files(work, assets, gone) {
   var context = work.context
   var files = storage.open(context.config)
   var limit = remote_lfs.largest_file(context.config)
@@ -1503,10 +1537,23 @@ def _download_files(work, assets) {
       }
 
       var path = files.scratch_path()
-      var saved = outgoing.save(context.config, asset.address, path, {
-        headers: asset.headers,
-        limit,
-      })
+      var saved = nil
+
+      catch {
+        saved = outgoing.save(context.config, asset.address, path, {
+          headers: asset.headers,
+          limit,
+        })
+      } as problem {
+        if !instance_of(problem, Unreachable) or
+            ![404, 410].contains(problem.answered) {
+          raise problem
+        }
+
+        gone.append('`${name}`')
+        continue
+      }
+
       var key = 'releases/import-${uuid.v4()}'
 
       files.adopt(key, path)
@@ -1514,7 +1561,7 @@ def _download_files(work, assets) {
       stored.append({
         name,
         key,
-        type: _cut(asset.type, 255),
+        type: _cut(asset.type or 'application/octet-stream', 255),
         size: saved.size,
         sha256: saved.sha256,
         downloads: asset.downloads,
@@ -1563,6 +1610,7 @@ def _finish(work) {
       .max('number')
 
   _count_comments(context, repository)
+  _forget_refs(work)
 
   if record.has('releases') {
     _choose_latest(context, repository)
@@ -1587,6 +1635,21 @@ def _finish(work) {
       mirrors.after_import(conn, repository)
     }
   })
+}
+
+# Deletes the refs that only the import needed.
+def _forget_refs(work) {
+  var found = git.lines(
+    ['for-each-ref', '--format=delete %(refname)', 'refs/import'],
+    { folder: work.folder },
+  )
+
+  if !found.is_empty() {
+    git.run(
+      ['update-ref', '--stdin'],
+      { folder: work.folder, input: '\n'.join(found) + '\n' },
+    )
+  }
 }
 
 # Sets how many comments each imported issue has.
@@ -1638,6 +1701,7 @@ var _RUNNERS = {
   wiki: _copy_wiki,
   labels: _copy_labels,
   milestones: _copy_milestones,
+  numbers: _read_numbers,
   issues: _copy_issues,
   pulls: _copy_pulls,
   comments: _copy_comments,
@@ -1679,5 +1743,6 @@ def progress(record) {
     step: STEP_NAMES.get(record.step, record.step),
     copied,
     missing_lfs: counts.get('lfs_missing', 0),
+    confidential: counts.get('confidential', 0),
   }
 }

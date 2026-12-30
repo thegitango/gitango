@@ -1,0 +1,865 @@
+import json
+import os
+import test { * }
+
+import ..app.db
+import ..app.domain.imports
+import ..app.domain.repositories
+import ..app.git
+import ..app.git.refs
+import ..app.git.remote { Remote }
+import ..app.git.store
+import ..app.importing.gitlab { place_of }
+import ..app.importing.texts
+import ..app.models {
+  Comment,
+  Issue,
+  Label,
+  Milestone,
+  Pull,
+  Release,
+  ReleaseFile,
+  RepoImport,
+  Review,
+  ReviewComment,
+  ReviewThread,
+}
+import ..app.storage
+import ._support.databases { TestDatabase, empty, label, servers }
+import ._support.fake_forge { FakeForge }
+import ._support.git { Client }
+import ._support.gitango { free_port }
+import ._support.people { make, problems_of, visitor, with_mail }
+import ._support.work { finish_jobs }
+
+var TOKEN = 'glpat-kept0secret0in0tests'
+var AT = '2026-03-01T10:00:00.000Z'
+var LATER = '2026-03-02T10:00:00.000Z'
+var PROJECT = '/api/v4/projects/acme/tools/engine'
+
+def _head(client, place) {
+  return client.must(['rev-parse', 'HEAD'], place).trim()
+}
+
+/**
+ * Writes a project of GitLab to `gitlab/` in the client's folder.
+ *
+ * It has the issues #1 to #3 and the merge requests !1, !2, !4 and !5. GitLab
+ * deleted the commits of !1, which was merged, and of !5, which was closed. !2
+ * comes from a fork.
+ */
+def _make_gitlab(client, address) {
+  client.must(['init', '--quiet', 'engine'])
+  client.commit('engine', 'README.md', '# Engine\n')
+
+  var first = _head(client, 'engine')
+
+  client.must(['checkout', '--quiet', '-b', 'feature'], 'engine')
+  client.commit('engine', 'a.txt', 'one\ntwo\nthree\n')
+
+  var feature = _head(client, 'engine')
+
+  client.must(['checkout', '--quiet', '-b', 'fix', first], 'engine')
+  client.commit('engine', 'b.txt', 'from a fork\n')
+
+  var fork = _head(client, 'engine')
+
+  client.must(['checkout', '--quiet', 'main'], 'engine')
+  client.must([
+    'merge',
+    '--quiet',
+    '--no-ff',
+    '-m',
+    'Merge feature',
+    'feature',
+  ], 'engine')
+
+  var merged = _head(client, 'engine')
+
+  client.must(['checkout', '--quiet', '-b', 'next'], 'engine')
+  client.commit('engine', 'c.txt', 'next\n')
+
+  var next = _head(client, 'engine')
+
+  client.must(['checkout', '--quiet', 'main'], 'engine')
+  client.must(['tag', 'v1.0'], 'engine')
+
+  var bare = 'gitlab/git/acme/tools/engine.git'
+
+  client.must(['clone', '--quiet', '--bare', 'engine', bare])
+  client.must(['update-ref', 'refs/merge-requests/2/head', fork], bare)
+  client.must(['update-ref', 'refs/merge-requests/4/head', next], bare)
+  client.must(['update-ref', '-d', 'refs/heads/fix'], bare)
+  client.must(['update-ref', '-d', 'refs/heads/feature'], bare)
+  client.must(['update-server-info'], bare)
+
+  client.must(['init', '--quiet', 'wiki'])
+  client.commit('wiki', 'home.md', '# Welcome\n')
+  client.must([
+    'clone',
+    '--quiet',
+    '--bare',
+    'wiki',
+    'gitlab/git/acme/tools/engine.wiki.git',
+  ])
+  client.must(['update-server-info'], 'gitlab/git/acme/tools/engine.wiki.git')
+
+  var ada = { id: 11, username: 'ada-gl', name: 'Ada' }
+  var ben = { id: 12, username: 'ben', name: 'Ben' }
+  var stranger = { id: 13, username: 'stranger', name: 'Stranger' }
+  var ghost = { id: 1, username: 'ghost', name: 'Ghost User' }
+  var note = @(id, author, body, more) {
+    var made = {
+      id,
+      author,
+      body,
+      system: false,
+      internal: false,
+      created_at: LATER,
+      updated_at: LATER,
+    }
+
+    made.extend(more)
+
+    return made
+  }
+  var place = @(head, old_line, new_line) => {
+    base_sha: first,
+    start_sha: first,
+    head_sha: head,
+    old_path: 'a.txt',
+    new_path: 'a.txt',
+    position_type: 'text',
+    old_line,
+    new_line,
+  }
+  var request = @(iid, more) {
+    var made = {
+      iid,
+      title: 'Merge request ${iid}',
+      description: '',
+      state: 'opened',
+      author: ada,
+      assignees: [],
+      labels: [],
+      source_project_id: 7,
+      target_project_id: 7,
+      source_branch: 'feature',
+      target_branch: 'main',
+      draft: false,
+      created_at: AT,
+      updated_at: LATER,
+    }
+
+    made.extend(more)
+
+    return made
+  }
+  var requests = [
+    request(1, {
+      title: 'Add the feature',
+      description: 'Closes #1, after !2 and other/project!2.\n\n`!2` stays.',
+      state: 'merged',
+      author: stranger,
+      merged_at: LATER,
+      merge_user: ada,
+      sha: feature,
+      merge_commit_sha: merged,
+      labels: ['bug'],
+    }),
+    request(2, {
+      title: 'Fix it from a fork',
+      source_project_id: 9,
+      source_branch: 'fix',
+      sha: fork,
+      author: ben,
+      draft: true,
+    }),
+    request(4, { source_branch: 'next', sha: next }),
+    request(5, {
+      title: 'Given up',
+      state: 'closed',
+      closed_at: LATER,
+      closed_by: ben,
+      source_branch: 'gone',
+      sha: '1234567890123456789012345678901234567890',
+      author: ghost,
+    }),
+  ]
+  var issues = [
+    {
+      iid: 1,
+      title: 'Crash on start',
+      description: 'See !1 and [the log](/uploads/abc/log.txt).\r\n\r\n```\n!1\n```',
+      state: 'opened',
+      author: ada,
+      assignees: [ben],
+      labels: ['bug', 'team'],
+      milestone: { iid: 1, title: 'Version 1' },
+      created_at: AT,
+      updated_at: LATER,
+    },
+    {
+      iid: 2,
+      title: 'An old idea',
+      description: nil,
+      state: 'closed',
+      closed_at: LATER,
+      closed_by: ben,
+      author: stranger,
+      assignees: [],
+      labels: [],
+      milestone: { iid: 1, title: 'Autumn' },
+      discussion_locked: true,
+      created_at: AT,
+      updated_at: LATER,
+    },
+    {
+      iid: 3,
+      title: 'The password is in the log',
+      description: 'A secret',
+      state: 'opened',
+      confidential: true,
+      author: ada,
+      assignees: [],
+      labels: [],
+      created_at: AT,
+      updated_at: LATER,
+    },
+  ]
+  var answers = {
+    '${PROJECT}': {
+      id: 7,
+      path_with_namespace: 'acme/tools/engine',
+      default_branch: 'main',
+      description: 'Runs the machines',
+    },
+    '/api/v4/projects/9': { id: 9, path_with_namespace: 'ben/engine' },
+    '/api/v4/users/11': { id: 11, public_email: 'ada@example.com' },
+    '/api/v4/users/12': { id: 12, public_email: '' },
+    '/api/v4/users/13': { id: 13, public_email: 'stranger@elsewhere.example' },
+    '${PROJECT}/labels': [
+      { name: 'bug', color: '#D73A4A', description: 'Something is wrong' },
+      { name: 'team', color: '#0075ca', description: nil },
+    ],
+    '${PROJECT}/milestones': [
+      {
+        iid: 1,
+        project_id: 7,
+        title: 'Version 1',
+        state: 'active',
+        due_date: '2026-12-31',
+        created_at: AT,
+        updated_at: AT,
+      },
+    ],
+    '${PROJECT}/milestones?include_ancestors=true': [
+      {
+        iid: 1,
+        project_id: 7,
+        title: 'Version 1',
+        state: 'active',
+        created_at: AT,
+        updated_at: AT,
+      },
+      {
+        iid: 1,
+        group_id: 3,
+        title: 'Autumn',
+        state: 'closed',
+        created_at: AT,
+        updated_at: LATER,
+      },
+    ],
+    '${PROJECT}/issues': issues,
+    '${PROJECT}/merge_requests': requests,
+    '${PROJECT}/issues/1/notes': [
+      note(100, ben, 'Same here, see acme/tools/engine!2.', {}),
+      note(101, ada, 'added ~bug label', { system: true }),
+      note(102, ada, 'Only for us', { internal: true }),
+    ],
+    '${PROJECT}/issues/2/notes': [],
+    '${PROJECT}/merge_requests/1/approvals': {
+      approved_by: [
+        { user: ben, approved_at: LATER },
+      ],
+    },
+    '${PROJECT}/merge_requests/1/discussions': [
+      {
+        id: 'a',
+        individual_note: true,
+        notes: [note(200, stranger, 'Ready for review.', {})],
+      },
+      {
+        id: 'b',
+        individual_note: false,
+        notes: [
+          note(201, ben, 'Should this be four?', {
+            type: 'DiffNote',
+            position: place(feature, nil, 2),
+            resolved: true,
+            resolved_by: ada,
+            resolved_at: LATER,
+          }),
+          note(202, stranger, 'Two is right.', {
+            type: 'DiffNote',
+            position: place(feature, nil, 2),
+          }),
+        ],
+      },
+      {
+        id: 'c',
+        individual_note: false,
+        notes: [
+          note(
+            203,
+            ben,
+            'This was in an old version.\n\n```suggestion:-0+0\nfour\n```',
+            { type: 'DiffNote', position: place(first, nil, 9) },
+          ),
+        ],
+      },
+      {
+        id: 'd',
+        individual_note: true,
+        notes: [
+          note(204, ada, 'approved this merge request', { system: true }),
+        ],
+      },
+    ],
+    '${PROJECT}/merge_requests/2/discussions': [],
+    '${PROJECT}/merge_requests/4/discussions': [],
+    '${PROJECT}/merge_requests/5/discussions': [
+      {
+        id: 'e',
+        individual_note: true,
+        notes: [note(205, ben, 'We do this another way.', {})],
+      },
+    ],
+    '${PROJECT}/releases': [
+      {
+        tag_name: 'v1.0',
+        name: 'Version 1.0',
+        description: 'With !1.',
+        author: ada,
+        created_at: AT,
+        released_at: LATER,
+        upcoming_release: false,
+        assets: {
+          links: [
+            {
+              name: 'engine.tar.gz',
+              # GitLab writes the address from its own settings.
+              url: 'https://gitlab.internal/api/v4/projects/7/packages/generic/engine/1.0/engine.tar.gz',
+            },
+            {
+              name: 'old.zip',
+              url: 'https://gitlab.internal/api/v4/projects/7/packages/generic/engine/0.9/old.zip',
+            },
+            { name: 'Manual', url: 'https://docs.example.com/engine' },
+          ],
+        },
+      },
+    ],
+  }
+
+  for each in requests {
+    var details = each.clone()
+
+    if each.iid != 5 {
+      details['diff_refs'] = {
+        base_sha: each.iid == 4 ? merged : first,
+        head_sha: each.sha,
+      }
+    }
+
+    answers['${PROJECT}/merge_requests/${each.iid}'] = details
+  }
+
+  var basic = Remote(address, nil, TOKEN).authorization()
+
+  client.save(
+    'gitlab/forge.json',
+    json.encode({
+      api: '/api/v4',
+      pages: 'link',
+      size: 2,
+      authorizations: ['Bearer ${TOKEN}', basic],
+      files: {
+        '/api/v4/projects/7/packages/generic/engine/1.0/engine.tar.gz': 'the files of version 1.0',
+      },
+      answers,
+    }),
+  )
+
+  return { first, feature, fork, merged, next }
+}
+
+describe('Addresses on GitLab', @{
+  it('finds projects in groups', @{
+    expect(place_of('https://gitlab.com/acme/tools/engine.git')).to_equal({
+      api: 'https://gitlab.com/api/v4',
+      path: 'acme/tools/engine',
+      web: 'https://gitlab.com/acme/tools/engine',
+    })
+    expect(place_of('http://git.acme.com:8080/ada/engine/-/merge_requests/3'))
+        .to_equal({
+          api: 'http://git.acme.com:8080/api/v4',
+          path: 'ada/engine',
+          web: 'http://git.acme.com:8080/ada/engine',
+        })
+  })
+
+  it('refuses other addresses', @{
+    for address in [
+      'https://gitlab.com/acme',
+      'https://gitlab.com/',
+      'https://gitlab.com/ada/eng%2Fine',
+    ] {
+      expect(@() => place_of(address)).to_raise()
+    }
+  })
+})
+
+describe('Text from other servers', @{
+  var loud = @(part) => part.upper()
+
+  it('leaves code alone', @{
+    for given, wanted in {
+      'one `two` three': 'ONE `two` THREE',
+      'a ``b ` c`` d': 'A ``b ` c`` D',
+      'an ` open one': 'AN ` OPEN ONE',
+      'a\n```js\nb\n```\nc': 'A\n```js\nb\n```\nC',
+      '~~~\na\n```\nb\n~~~\nc': '~~~\na\n```\nb\n~~~\nC',
+      '```\nnever closed': '```\nnever closed',
+      '````\n```\na\n````\nb': '````\n```\na\n````\nB',
+    } {
+      expect(texts.outside_code(given, loud)).to_be(wanted)
+    }
+  })
+})
+
+for each in servers() {
+  var server = each
+
+  describe('Imports from GitLab on ${label(server)}', @{
+    var database = nil
+    var gitlab = nil
+    var client = nil
+    var made = nil
+    var conn = nil
+    var settings = nil
+    var by = {}
+
+    before_all(@{
+      var port = free_port()
+
+      database = TestDatabase(server)
+      conn = database.open()
+      settings = with_mail(database, {
+        'outgoing.allowed_networks': ['127.0.0.0/8'],
+      })
+      client = Client()
+      made = _make_gitlab(client, 'http://127.0.0.1:${port}')
+      gitlab = FakeForge(os.join_paths(client.folder, 'gitlab'), port)
+    })
+
+    after_all(@{
+      if gitlab != nil {
+        gitlab.stop()
+      }
+
+      if client != nil {
+        client.remove()
+      }
+
+      if conn != nil {
+        conn.close()
+      }
+
+      database.remove()
+    })
+
+    before_each(@{
+      empty(conn, [
+        'rate_limits',
+        'held_names',
+        'jobs',
+        'mails',
+        'repositories',
+        'accounts',
+      ])
+      conn.delete('settings', { name: 'first.account' })
+
+      var context = visitor(conn, settings)
+
+      by = {}
+
+      for name in ['ada', 'ben'] {
+        by[name] = context.acting(make(context, name))
+      }
+
+      gitlab.plan({ limit_after: nil, is_down: false })
+    })
+
+    def start(more) {
+      var given = {
+        name: 'engine',
+        kind: 'gitlab',
+        address: '${gitlab.address}/acme/tools/engine',
+        password: TOKEN,
+        parts: ['wiki', 'issues', 'pulls', 'releases'],
+        visibility: 'private',
+      }
+
+      given.extend(more)
+
+      return imports.start(by.ada, given)
+    }
+
+    def work() {
+      finish_jobs(conn, settings)
+    }
+
+    def fresh(repository) {
+      return repositories.by_id(by.ada, repository.id)
+    }
+
+    def record_of(repository) {
+      return conn.model(RepoImport).where({
+        repository_id: repository.id,
+      }).first()
+    }
+
+    def issue(repository, number) {
+      return conn.model(Issue).where({
+        repository_id: repository.id,
+        number,
+      }).first()
+    }
+
+    def pull(repository, number) {
+      return conn.model(Pull).where({
+        issue_id: issue(repository, number).id,
+      }).first()
+    }
+
+    def numbers(repository, kind) {
+      return conn
+          .model(Issue)
+          .where({ repository_id: repository.id, kind })
+          .order('number')
+          .pluck('number')
+    }
+
+    it('copies a project with its issues and merge requests', @{
+      var repository = start({})
+
+      work()
+      repository = fresh(repository)
+      expect(record_of(repository).problem).to_be(nil)
+      expect(repository.state).to_be('ready')
+      expect(repository.default_branch).to_be('main')
+      expect(repository.description).to_be('Runs the machines')
+      expect(repository.has_wiki).to_be(true)
+
+      # The last issue is #3, so !1 and !2 come after !5.
+      expect(numbers(repository, 'issue')).to_equal([1, 2])
+      expect(numbers(repository, 'pull')).to_equal([4, 5, 6, 7])
+      expect(repository.next_number).to_be(8)
+
+      var stranger = '_Written by [stranger](${gitlab.address}/stranger) on GitLab._'
+      var crash = issue(repository, 1)
+
+      expect(crash.author_id).to_be(by.ada.actor.id)
+      expect(crash.body).to_be(
+        'See #6 and [the log](${gitlab.address}/acme/tools/engine/uploads/abc/log.txt).\n\n```\n!1\n```',
+      )
+
+      var feature = issue(repository, 6)
+
+      expect([feature.title, feature.state, feature.reason])
+          .to_equal(['Add the feature', 'closed', 'merged'])
+      expect(feature.body).to_be(
+        '_This was merge request !1 on GitLab._\n\n${stranger}\n\nCloses #1, after #7 and other/project!2.\n\n`!2` stays.',
+      )
+
+      var idea = issue(repository, 2)
+
+      expect([idea.state, idea.reason, idea.body, idea.locked_at != nil])
+          .to_equal(['closed', 'completed', stranger, true])
+
+      # Milestones of groups come after the ones of the project.
+      var milestones = conn
+          .model(Milestone)
+          .where({ repository_id: repository.id })
+          .order('number')
+          .all()
+
+      expect(
+        milestones.map(@(found) => [found.number, found.title, found.due_on]),
+      ).to_equal([
+        [1, 'Version 1', '2026-12-31'],
+        [2, 'Autumn', nil],
+      ])
+      expect([crash.milestone_id, idea.milestone_id])
+          .to_equal([milestones[0].id, milestones[1].id])
+      expect(
+        conn
+            .model(Label)
+            .where({ repository_id: repository.id })
+            .order('name')
+            .all()
+            .map(@(found) => [found.name, found.color]),
+      )
+          .to_equal([
+            ['bug', 'd73a4a'],
+            ['team', '0075ca'],
+          ])
+
+      # Notes of the system and internal ones stay out.
+      expect(conn.model(Comment).where({ issue_id: crash.id }).pluck('body'))
+          .to_equal(['Same here, see #7.'])
+      expect(crash.comments).to_be(1)
+
+      var release = conn.model(Release).where({
+        repository_id: repository.id,
+      }).first()
+
+      expect([release.tag, release.is_latest, release.notes]).to_equal([
+        'v1.0',
+        true,
+        'With #6.\n\n**Links**\n\n* [Manual](https://docs.example.com/engine)\n\n_These files are no longer available on GitLab: `old.zip`_',
+      ])
+
+      var attached = conn.model(ReleaseFile).where({
+        release_id: release.id,
+      }).first()
+
+      expect(storage.open(settings).read(attached.storage_key).to_string())
+          .to_be('the files of version 1.0')
+    })
+
+    it('finds the changes of merge requests whose commits are gone', @{
+      var repository = start({})
+
+      work()
+
+      var folder = store.path_of(settings, repository.id)
+      var merged = pull(repository, 6)
+
+      expect([
+        merged.head_commit,
+        merged.base_commit,
+        merged.merge_commit,
+        merged.method,
+        merged.commits,
+        merged.files,
+        merged.merged_by,
+      ])
+          .to_equal([
+            made.feature,
+            made.first,
+            made.merged,
+            'merge',
+            1,
+            1,
+            by.ada.actor.id,
+          ])
+
+      var forked = pull(repository, 7)
+
+      expect([
+        forked.head_repository_id,
+        forked.head_owner,
+        forked.head_commit,
+        forked.is_draft,
+        forked.commits,
+      ])
+          .to_equal([nil, 'ben', made.fork, true, 1])
+      expect(pull(repository, 4).head_commit).to_be(made.next)
+
+      # Nothing has the commits of this one anymore.
+      var gone = issue(repository, 5)
+
+      expect([gone.state, gone.reason, pull(repository, 5).commits])
+          .to_equal(['closed', nil, 0])
+      expect(gone.body).to_be(
+        '_The changes of this pull request are no longer available on GitLab._\n\n_Written by a deleted user on GitLab._',
+      )
+      expect(conn.model(Comment).where({ issue_id: gone.id }).pluck('body'))
+          .to_equal(['We do this another way.'])
+
+      for number, commit in {
+        '4': made.next,
+        '6': made.feature,
+        '7': made.fork,
+      } {
+        expect(refs.id_of(folder, 'refs/pull/${number}/head')).to_be(commit)
+      }
+
+      expect(
+        git.lines(
+          ['for-each-ref', '--format=%(refname)', 'refs/import'],
+          { folder },
+        ),
+      )
+          .to_equal([])
+    })
+
+    it('copies approvals and conversations about changes', @{
+      var repository = start({})
+
+      work()
+
+      var feature = issue(repository, 6)
+      var approvals = conn.model(Review).where({
+        issue_id: feature.id,
+        state: 'approved',
+      }).all()
+
+      expect(approvals.map(@(found) => [found.author_id, found.commit_id]))
+          .to_equal([
+            [by.ben.actor.id, made.feature],
+          ])
+
+      var threads = conn
+          .model(ReviewThread)
+          .where({ issue_id: feature.id })
+          .order('id')
+          .all()
+
+      expect(
+        threads.map(
+          @(found) => [
+            found.path,
+            found.side,
+            found.line,
+            found.first_line,
+            found.is_outdated,
+            found.resolved_by,
+          ],
+        ),
+      )
+          .to_equal([
+            ['a.txt', 'new', 2, 2, false, by.ada.actor.id],
+            ['a.txt', 'new', nil, 9, true, nil],
+          ])
+      expect(threads[0].excerpt).to_contain('+two')
+      expect(threads[0].excerpt).not.to_contain('+three')
+      expect(threads[1].excerpt).to_be('')
+
+      var said = conn
+          .model(ReviewComment)
+          .where({ issue_id: feature.id })
+          .order('id')
+          .all()
+
+      expect(said.map(@(found) => found.thread_id))
+          .to_equal([threads[0].id, threads[0].id, threads[1].id])
+      expect(said[2].body).to_end_with('```suggestion\nfour\n```')
+      expect(conn.model(Comment).where({ issue_id: feature.id }).count())
+          .to_be(1)
+    })
+
+    it('says how many confidential issues were left out', @{
+      var repository = start({})
+
+      work()
+
+      var progress = imports.progress(record_of(repository))
+
+      expect(progress.confidential).to_be(1)
+      expect(
+        conn
+            .model(Issue)
+            .where({ repository_id: repository.id })
+            .pluck('title')
+            .contains('The password is in the log'),
+      )
+          .to_be(false)
+    })
+
+    it('keeps the numbers if only one kind is copied', @{
+      var pulls = start({
+        name: 'only-pulls',
+        parts: ['pulls'],
+      })
+      var issues = start({
+        name: 'only-issues',
+        parts: ['issues'],
+      })
+
+      work()
+      expect(numbers(pulls, 'pull')).to_equal([1, 2, 4, 5])
+      expect(numbers(pulls, 'issue')).to_equal([])
+      expect(issue(pulls, 1).body)
+          .to_contain('Closes #1, after #2 and other/project!2.')
+      expect(numbers(issues, 'issue')).to_equal([1, 2])
+      expect(numbers(issues, 'pull')).to_equal([])
+    })
+
+    it('goes on where it stopped, without copying anything twice', @{
+      var before = gitlab.seen().api
+      var whole = start({ name: 'whole' })
+
+      work()
+
+      var requests = gitlab.seen().api - before
+      var totals = @(repository) {
+        var ids = conn
+            .model(Issue)
+            .where({ repository_id: repository.id })
+            .order('number')
+            .pluck('id')
+
+        return [
+          conn.model(Issue).where({ id: ids }).order('number').pluck('number'),
+          conn.model(Comment).where({ issue_id: ids }).count(),
+          conn.model(Review).where({ issue_id: ids }).count(),
+          conn.model(ReviewComment).where({ issue_id: ids }).count(),
+          conn.model(Milestone).where({ repository_id: repository.id }).count(),
+          conn.model(Release).where({ repository_id: repository.id }).count(),
+        ]
+      }
+      var wanted = totals(whole)
+
+      # Stops after different numbers of requests, so each step is hit.
+      expect(requests).to_be_greater_than(30)
+
+      for position, after in [1, 4, 8, 12, 16, 20, 24, 28, requests - 1] {
+        gitlab.plan({ limit_after: gitlab.seen().api + after })
+
+        var repository = start({ name: 'part-${position}' })
+
+        work()
+        expect(fresh(repository).state).to_be('preparing')
+        conn.update('jobs', { run_at: db.now_ms() }, { kind: 'repos.import' })
+        work()
+        expect(fresh(repository).state).to_be('ready')
+        expect(totals(repository)).to_equal(wanted)
+      }
+    })
+
+    it('says what is wrong with the address or the token', @{
+      expect(
+        problems_of(@() => start({ address: '${gitlab.address}/engine' }))
+            .address,
+      )
+          .to_contain('such as https://gitlab.com/ada/engine')
+      expect(problems_of(@() => start({ is_mirror: true })).is_mirror)
+          .to_contain('Choose Any Git server')
+
+      var repository = start({ password: 'glpat-wrong' })
+
+      work()
+      expect(fresh(repository).state).to_be('failed')
+      expect(record_of(repository).problem)
+          .to_be('127.0.0.1 rejected the username and password.')
+
+      imports.retry(by.ada, fresh(repository), { password: TOKEN })
+      work()
+      expect(fresh(repository).state).to_be('ready')
+    })
+  })
+}

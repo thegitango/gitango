@@ -1,0 +1,280 @@
+/**
+ * A small GitLab or Bitbucket for tests of imports: their REST APIs, files, and
+ * Git over plain HTTP from bare repositories.
+ *
+ * The test writes `forge.json` to a folder, and the repositories to `git/` in
+ * it under their paths, then starts `FakeForge` with that folder. The file has:
+ *
+ * - `answers`: what the API returns for each path. A list is sent in pages. A
+ *   path with a query, such as `/milestones?include_ancestors=true`, counts
+ *   before the one without it.
+ * - `pages`: how lists are split: `link` for GitLab, `next` for Bitbucket Cloud
+ *   and `start` for Bitbucket Data Center
+ * - `api`: how the paths of the API start
+ * - `size`: the most items on a page
+ * - `authorizations`: the `Authorization` headers that are accepted
+ * - `files`: the content of files by their path
+ */
+
+import http
+import json
+import os
+
+import .gitango { free_port }
+
+class Forge {
+  var base
+  var folder
+  var state
+  var plan = { limit_after: nil, is_down: false }
+  var seen = { api: 0, git: 0, paths: [], refused: 0 }
+
+  @new(base: string, folder: string) {
+    self.base = base
+    self.folder = folder
+    self.state = json.decode(file(os.join_paths(folder, 'forge.json')).read())
+  }
+
+  # Whether the request signs in, if the server needs that.
+  is_allowed(request) {
+    var wanted = self.state.get('authorizations', [])
+
+    if wanted.is_empty() or
+        wanted.contains(request.header('authorization', '')) {
+      return true
+    }
+
+    self.seen.refused++
+
+    return false
+  }
+
+  answer(request, response) {
+    var path = request.path
+
+    if path.starts_with(self.state.api + '/') {
+      self.answer_api(request, response, path)
+    } else if self.state.get('files', {}).contains(path) {
+      response.header('content-type', 'application/octet-stream')
+      response.write(self.state.files[path].to_bytes())
+    } else {
+      self.answer_git(request, response, path)
+    }
+  }
+
+  answer_api(request, response, path) {
+    if !self.is_allowed(request) {
+      response.json({ message: '401 Unauthorized' }, 401)
+
+      return
+    }
+
+    self.seen.api++
+    self.seen.paths.append(path)
+
+    if self.plan.limit_after != nil and self.seen.api > self.plan.limit_after {
+      self.plan.limit_after = nil
+      response.headers.set('retry-after', '1')
+      response.json({ message: 'Too many requests' }, 429)
+
+      return
+    }
+
+    if self.plan.is_down {
+      response.json({ message: 'Unavailable' }, 503)
+
+      return
+    }
+
+    var files = self.state.get('files', {})
+
+    if files.contains(path) {
+      response.header('content-type', 'application/octet-stream')
+      response.write(files[path].to_bytes())
+
+      return
+    }
+
+    var answers = self.state.answers
+    var name = path.replace('%2F', '/', false)
+    var found = answers.get(name, nil)
+
+    for key, value in answers {
+      var parts = key.split('?')
+
+      if parts.length() == 2 and parts[0] == name {
+        var pair = parts[1].split('=')
+
+        if request.query_param(pair[0], '') == pair[1] {
+          found = value
+        }
+      }
+    }
+
+    if found == nil {
+      response.json({ message: '404 Not found' }, 404)
+    } else if is_list(found) {
+      self.answer_page(request, response, path, found)
+    } else {
+      response.json(found)
+    }
+  }
+
+  answer_page(request, response, path, items) {
+    var size = self.state.get('size', 100)
+    var kind = self.state.pages
+    var start = kind == 'start'
+        ? request.query_param('start', '0').to_number()
+        : (request.query_param('page', '1').to_number() - 1) * size
+    var end = (start + size).min(items.length())
+    var some = start >= items.length() ? [] : items[start, end]
+    var is_last = end >= items.length()
+    var query = []
+
+    for name, values in request.query {
+      if name != 'page' {
+        for value in values {
+          query.append('${name}=${value}')
+        }
+      }
+    }
+
+    query.append('page=${(start / size).floor() + 2}')
+
+    var next = '${self.base}${path}?${"&".join(query)}'
+
+    if kind == 'link' {
+      if !is_last {
+        response.headers.set('link', '<${next}>; rel="next"')
+      }
+
+      response.json(some)
+    } else if kind == 'next' {
+      var page = { values: some, pagelen: size }
+
+      if !is_last {
+        page['next'] = next
+      }
+
+      response.json(page)
+    } else {
+      response.json({
+        values: some,
+        isLastPage: is_last,
+        nextPageStart: is_last ? nil : end,
+      })
+    }
+  }
+
+  # Git over plain HTTP: the files of the bare repository as they are.
+  answer_git(request, response, path) {
+    if !self.is_allowed(request) {
+      response.headers.set('www-authenticate', 'Basic realm="Forge"')
+      response.text('Unauthorized', 401)
+
+      return
+    }
+
+    var place = os.join_paths(self.folder, 'git', path.ltrim('/'))
+
+    self.seen.git++
+
+    if path.contains('..') or !file(place).exists() or os.is_dir(place) {
+      response.text('Not Found', 404)
+
+      return
+    }
+
+    response.file(place)
+  }
+}
+
+/**
+ * Runs the server in its own process.
+ */
+class FakeForge {
+
+  /** The address of the server, such as `http://127.0.0.1:41234`. */
+  var address
+
+  var _process
+  var _http
+
+  /**
+   * @param string folder: with `forge.json` and the `git` folder
+   * @param number port: from `free_port()`, because the answers have addresses
+   */
+  @new(folder: string, port: number) {
+    self.address = 'http://127.0.0.1:${port}'
+    self._http = http.client(nil, { follow_redirects: false })
+    self._process = os.spawn(
+      os.exe_path,
+      ['run', __file__, '${port}', folder],
+      { stdin: 'null', stdout: 'null' },
+    )
+
+    var give_up_at = time() + 20
+
+    while time() < give_up_at and self._process.try_wait() == nil {
+      catch {
+        self._http.get('${self.address}/seen')
+
+        return
+      } as _starting
+
+      os.sleep(0.02)
+    }
+
+    raise Error('the fake forge did not start')
+  }
+
+  /**
+   * Changes how it answers.
+   *
+   * @param dict changes: `limit_after`, how many requests to the API are
+   *    answered before one is rejected for the rate limit, and `is_down`
+   */
+  plan(changes: dict) {
+    self._http.put('${self.address}/plan', changes).raise_for_status()
+  }
+
+  /**
+   * @returns dict: how many requests it had for the `api` and `git`, how many
+   *    were `refused`, and the `paths` of the API
+   */
+  seen() {
+    return self._http.get('${self.address}/seen').as_dict()
+  }
+
+  stop() {
+    if self._process.try_wait() == nil {
+      self._process.kill(15)
+    }
+
+    self._process.wait()
+  }
+}
+
+if __root__ == __file__ {
+  var port = os.args[2].to_number()
+  var forge = Forge('http://127.0.0.1:${port}', os.args[3])
+  var server = http.server(port, '127.0.0.1')
+
+  server.put('/plan', @(request, response) {
+    for name, value in request.json_body() {
+      forge.plan[name] = value
+    }
+
+    response.json(forge.plan)
+  })
+
+  server.get('/seen', @(request, response) {
+    response.json(forge.seen)
+  })
+
+  server.get('/' + '*path', @(request, response) {
+    forge.answer(request, response)
+  })
+
+  server.listen()
+}

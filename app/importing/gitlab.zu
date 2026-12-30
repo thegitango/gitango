@@ -1,0 +1,641 @@
+/**
+ * @module app.importing.gitlab
+ *
+ * Projects on GitLab.com and self-managed GitLab.
+ *
+ * GitLab counts issues and merge requests separately, so an issue and a merge
+ * request can have the same number. Here they share their numbers. Issues keep
+ * theirs. If the last issue is #120, merge requests up to !120 get new numbers
+ * after the highest one of the project, and later ones keep theirs.
+ */
+
+import url
+
+import ..git.remote { Remote, RemoteError }
+import .rest { Rest }
+import .source { moment_of, Source }
+import .texts
+
+# How many items there are on each page.
+var _PAGE = 100
+
+# Stands in front of a page of the second list of a step that has two.
+var _SECOND = 'second:'
+
+# The account that GitLab gives the work of deleted people to.
+var _GHOST = 'ghost'
+
+/**
+ * Where a project on GitLab is.
+ *
+ * @param string address: of the project, such as
+ *    `https://gitlab.com/acme/tools/engine`
+ * @returns dict: `api`, the address of the API, `path`, the groups and name,
+ *    such as `acme/tools/engine`, and `web`, the address of its page
+ * @throws RemoteError
+ */
+def place_of(address: string) {
+  var parsed = url.parse(address)
+  var path = (parsed.path == nil ? '' : parsed.path).split('/-/')[0]
+  var parts = path.trim('/').split('/').filter(@(part) => !part.is_empty())
+
+  if parts.length() < 2 or
+      !parts.every(@(part) => part.match('/^[\\w.-]+\\z/') ? true : false) {
+    raise RemoteError(
+      'Enter the address of a project on GitLab, such as https://gitlab.com/ada/engine.',
+      'invalid',
+    )
+  }
+
+  var name = parts.last()
+
+  if name.ends_with('.git') {
+    parts[-1] = name[0, name.length() - 4]
+  }
+
+  var host = parsed.host.contains(':')
+      ? '[${parsed.host.lower()}]'
+      : parsed.host.lower()
+  var port = parsed.port != nil and parsed.port != 0 ? ':${parsed.port}' : ''
+  var server = '${parsed.scheme}://${host}${port}'
+
+  return {
+    api: '${server}/api/v4',
+    path: '/'.join(parts),
+    web: '${server}/${"/".join(parts)}',
+  }
+}
+
+/**
+ * A project on GitLab.
+ */
+class GitLab < Source {
+  var title = 'GitLab'
+  var _project
+  var _numbers
+  var _projects = {}
+
+  /**
+   * @param Config config
+   * @param RepoImport record
+   * @param ?string password
+   */
+  @new(config, record, password: ?string) {
+    parent(record, password)
+
+    var headers = { Accept: 'application/json' }
+
+    if password != nil and !password.is_empty() {
+      headers['Authorization'] = 'Bearer ${password}'
+    }
+
+    self.rest = Rest(config, self.title, record.api, headers)
+    self._project = '/projects/${self.path.replace("/", "%2F", false)}'
+    self._numbers = record.numbers
+    self._projects = {}
+  }
+
+  wiki() {
+    return Remote('${self.web}.wiki.git', self.username, self.password)
+  }
+
+  # GitLab numbers merge requests differently, so their commits go to a place of
+  # their own first.
+  refspecs() {
+    return ['+refs/merge-requests/*/head:refs/import/*']
+  }
+
+  about() {
+    var found = self.rest.get(self._project).data
+
+    return found == nil
+        ? nil
+        : {
+            default_branch: found.get('default_branch', nil),
+            description: found.get('description', nil),
+            website: nil,
+          }
+  }
+
+  # Someone on GitLab, or `nil` if their account was deleted.
+  _person(user) {
+    var name = is_dict(user) ? user.get('username', nil) : nil
+
+    return name == nil or name == _GHOST
+        ? nil
+        : {
+            key: '${user.id}',
+            name,
+            url: '${"/".join(self.web.split("/")[0, 3])}/${name}',
+            username: name,
+          }
+  }
+
+  email_of(person: dict) {
+    var details = self.rest.get('/users/${person.key}').data
+
+    return details == nil ? nil : details.get('public_email', nil)
+  }
+
+  # Reads a page of a list, and turns each item into its values.
+  _page(next, first, read) {
+    var page = self.rest.get(next == nil ? '${self._project}${first}' : next)
+
+    return {
+      items: (page.data == nil ? [] : page.data).map(@(each) => read(each)),
+      next: self._own(page.next),
+    }
+  }
+
+  # GitLab uses the address from its own settings in links, which can have
+  # another host or `http` in it.
+  _own(address) {
+    if address == nil {
+      return nil
+    }
+
+    var at = address.index_of('/api/v4/')
+
+    return at == -1 ? address : self.rest.api + address[at + 7,]
+  }
+
+  # Reads two lists one after the other. `next` starts with `_SECOND` in the
+  # second one.
+  _two(next, one, other) {
+    if next != nil and next.starts_with(_SECOND) {
+      var rest = next[_SECOND.length(),]
+      var page = other(rest.is_empty() ? nil : rest)
+
+      page['next'] = page.next == nil ? nil : _SECOND + page.next
+
+      return page
+    }
+
+    var page = one(next)
+
+    if page.next == nil {
+      page['next'] = _SECOND
+    }
+
+    return page
+  }
+
+  # The number here of a merge request.
+  _number_of(iid) {
+    var numbers = self._numbers
+
+    return numbers == nil or iid > numbers.issues
+        ? iid
+        : numbers.issues.max(numbers.pulls) + iid
+  }
+
+  # The number on GitLab of a pull request.
+  _iid_of(number) {
+    var numbers = self._numbers
+
+    if numbers == nil {
+      return number
+    }
+
+    var highest = numbers.issues.max(numbers.pulls)
+
+    return number > highest ? number - highest : number
+  }
+
+  # Finds the highest numbers. GitLab can't sort by number, and imported
+  # projects have dates in any order, so this reads all of them.
+  prepare(next: ?string, parts: list, numbers: ?dict) {
+    if !parts.contains('issues') or !parts.contains('pulls') {
+      return { numbers: nil, next: nil }
+    }
+
+    var found = numbers == nil ? { issues: 0, pulls: 0 } : numbers.clone()
+    var highest = @(name) {
+      return @(each) {
+        found[name] = found[name].max(each.iid)
+
+        return nil
+      }
+    }
+    var page = self._two(
+      next,
+      @(at) => self._page(at, '/issues?per_page=${_PAGE}', highest('issues')),
+      @(at) => self._page(
+        at,
+        '/merge_requests?state=all&view=simple&per_page=${_PAGE}',
+        highest('pulls'),
+      ),
+    )
+
+    return { numbers: found, next: page.next }
+  }
+
+  remember(numbers: ?dict) {
+    self._numbers = numbers
+  }
+
+  # Text from GitLab, with the numbers that merge requests have here.
+  _text(text) {
+    if !(is_string(text)) or text.is_empty() {
+      return text
+    }
+
+    # GitLab writes how many lines a suggestion replaces. These replace the
+    # lines of the comment, as they do here.
+    var changed = text.replace('/^( {0,3}`{3,}suggestion):-0\\+0\\s*$/m', '$1')
+
+    return texts.outside_code(changed, @(part) {
+      return part
+          .replace_with(
+            '/(?<![\\w\\/!])(?:([\\w.-]+(?:\\/[\\w.-]+)+))?!(\\d{1,9})(?!\\w)/',
+            @(all, path, iid, _at, _whole) {
+              return path != nil and
+                      !path.is_empty() and
+                      path.lower() != self.path.lower()
+                  ? all
+                  : '#${self._number_of(iid.to_number())}'
+            },
+          )
+          .replace('/\\]\\(\\/uploads\\//', '](${self.web}/uploads/')
+    })
+  }
+
+  labels(next: ?string) {
+    return self._page(next, '/labels?per_page=${_PAGE}', @(each) {
+      var color = each.get('color', nil)
+
+      return {
+        name: each.get('name', nil),
+        color: is_string(color) ? color.ltrim('#') : nil,
+        description: each.get('description', nil),
+      }
+    })
+  }
+
+  # The milestones of the project keep their numbers. The ones of its groups
+  # come after them, because they can have the same numbers.
+  milestones(next: ?string) {
+    var page = self._two(
+      next,
+      @(at) => self._page(
+        at,
+        '/milestones?per_page=${_PAGE}',
+        @(each) => self._milestone(each, each.iid),
+      ),
+      @(at) => self._page(
+        at,
+        '/milestones?include_ancestors=true&per_page=${_PAGE}',
+        @(each) => each.get('group_id', nil) == nil
+            ? nil
+            : self._milestone(each, nil),
+      ),
+    )
+
+    page['items'] = page.items.compact()
+
+    return page
+  }
+
+  _milestone(each, number) {
+    var updated_at = moment_of(each.get('updated_at', nil))
+
+    return {
+      number,
+      title: each.get('title', ''),
+      description: self._text(each.get('description', nil)),
+      due_on: each.get('due_date', nil),
+      closed_at: each.get('state', 'active') == 'closed' ? updated_at : nil,
+      author: nil,
+      created_at: moment_of(each.get('created_at', nil)),
+      updated_at,
+    }
+  }
+
+  issues(next: ?string, parts: list) {
+    var order = 'order_by=created_at&sort=asc&per_page=${_PAGE}'
+    var issues = @(at) => self._page(
+      at,
+      '/issues?${order}',
+      @(each) => self._issue(each, false),
+    )
+    var pulls = @(at) => self._page(
+      at,
+      '/merge_requests?state=all&${order}',
+      @(each) => self._issue(each, true),
+    )
+    var page = !parts.contains('pulls')
+        ? issues(next)
+        : !parts.contains('issues')
+        ? pulls(next)
+        : self._two(next, issues, pulls)
+
+    # Everyone who can see the repository here could read these.
+    var confidential = page.items
+        .filter(@(each) => each.is_confidential)
+        .length()
+
+    page['items'] = page.items.filter(
+      @(each) => !each.is_confidential and !each.is_new,
+    )
+
+    if confidential > 0 {
+      page['counts'] = { confidential }
+    }
+
+    return page
+  }
+
+  _issue(each, is_pull) {
+    var milestone = each.get('milestone', nil)
+    var number = is_pull ? self._number_of(each.iid) : each.iid
+    var is_closed = !['opened', 'locked'].contains(each.get('state', 'opened'))
+    var numbers = self._numbers
+
+    return {
+      number,
+      is_pull,
+      title: each.get('title', nil),
+      text: self._text(each.get('description', nil)),
+      author: self._person(each.get('author', nil)),
+      is_closed,
+      reason: nil,
+      closed_at:
+          moment_of(each.get('merged_at', nil)) or
+          moment_of(each.get('closed_at', nil)) or
+          moment_of(each.get('updated_at', nil)),
+      closed_by: self._person(each.get('closed_by', nil)),
+      created_at: moment_of(each.get('created_at', nil)),
+      updated_at: moment_of(each.get('updated_at', nil)),
+      milestone: is_dict(milestone) ? milestone.get('title', nil) : nil,
+      is_locked: each.get('discussion_locked', false) == true,
+      lock_reason: nil,
+      labels: each.get('labels', []),
+      assignees: each.get('assignees', []).map(@(user) => self._person(user)),
+      note: is_pull and number != each.iid
+          ? '_This was merge request !${each.iid} on GitLab._'
+          : nil,
+      is_confidential: each.get('confidential', false) == true,
+
+      # Its number wasn't known when the numbers were given out.
+      is_new:
+          numbers != nil and
+          each.iid > (is_pull ? numbers.pulls : numbers.issues),
+    }
+  }
+
+  pulls(next: ?string) {
+    return self._page(
+      next,
+      '/merge_requests?state=all&order_by=created_at&sort=asc&per_page=${_PAGE}',
+      @(each) => self._pull(each),
+    )
+  }
+
+  _pull(each) {
+    var merged_at = moment_of(each.get('merged_at', nil))
+
+    if each.get('state', 'opened') != 'merged' {
+      merged_at = nil
+    } else if merged_at == nil {
+      merged_at = moment_of(each.get('updated_at', nil))
+    }
+
+    return {
+      number: self._number_of(each.iid),
+      iid: each.iid,
+      source_id: each.get('source_project_id', nil),
+      head_branch: each.get('source_branch', nil),
+      head_commit: each.get('sha', nil),
+      head_owner: self.path.split('/')[0],
+      is_here:
+          each.get('source_project_id', nil) ==
+          each.get('target_project_id', 0),
+      fork: nil,
+      base_branch: each.get('target_branch', nil),
+      base_commit: nil,
+      is_draft: each.get('draft', each.get('work_in_progress', false)) == true,
+      updated_at: moment_of(each.get('updated_at', nil)),
+      closed_by: self._person(each.get('closed_by', nil)),
+      merged_at,
+      merged_by: merged_at == nil
+          ? nil
+          : self._person(
+              each.get('merge_user', nil) or each.get('merged_by', nil),
+            ),
+      merge_commit: merged_at == nil
+          ? nil
+          : each.get('merge_commit_sha', nil) or
+                each.get('squash_commit_sha', nil),
+    }
+  }
+
+  # The list doesn't have the commit where the changes start, or the owner of a
+  # fork.
+  complete(pull: dict) {
+    var details = self.rest
+        .get('${self._project}/merge_requests/${pull.iid}')
+        .data
+    var commits = details == nil ? nil : details.get('diff_refs', nil)
+
+    if is_dict(commits) {
+      pull['base_commit'] = commits.get('base_sha', nil)
+    }
+
+    if pull.is_here {
+      return
+    }
+
+    var id = '${pull.source_id}'
+
+    if !self._projects.contains(id) {
+      self._projects[id] = pull.source_id == nil
+          ? nil
+          : self.rest.get('/projects/${id}').data
+    }
+
+    var project = self._projects[id]
+
+    pull['head_owner'] = project == nil
+        ? nil
+        : project.get('path_with_namespace', '').split('/')[0]
+  }
+
+  # Comments that everyone on GitLab could read.
+  _is_shown(note) {
+    return note.get('system', false) != true and
+        note.get('internal', false) != true and
+        note.get('confidential', false) != true
+  }
+
+  _note(note, number) {
+    return {
+      number,
+      author: self._person(note.get('author', nil)),
+      text: self._text(note.get('body', nil)),
+      created_at: moment_of(note.get('created_at', nil)),
+      edited_at: moment_of(note.get('last_edited_at', nil)),
+    }
+  }
+
+  comments(next: ?string, issue_after) {
+    var number = issue_after(next == nil ? 0 : next.to_number())
+
+    if number == nil {
+      return { items: [], next: nil }
+    }
+
+    return {
+      items: self.rest
+          .all(
+            '${self._project}/issues/${number}/notes?order_by=created_at&sort=asc&per_page=${_PAGE}',
+          )
+          .filter(@(note) => self._is_shown(note))
+          .map(@(note) => self._note(note, number)),
+      next: '${number}',
+    }
+  }
+
+  conversation(number: number, head: ?string) {
+    var path = '${self._project}/merge_requests/${self._iid_of(number)}'
+    var approvals = self.rest.get('${path}/approvals').data
+    var comments = []
+    var notes = []
+
+    for discussion in self.rest.all('${path}/discussions?per_page=${_PAGE}') {
+      var root = nil
+
+      for note in discussion.get('notes', []) {
+        if !self._is_shown(note) {
+          continue
+        }
+
+        var place = note.get('position', nil)
+
+        if root == nil and is_dict(place) {
+          root = note.id
+          comments.append(self._comment(note, place, head, nil))
+        } else if root != nil {
+          comments.append(
+            self._comment(note, is_dict(place) ? place : {}, head, root),
+          )
+        } else {
+          notes.append(self._note(note, number))
+        }
+      }
+    }
+
+    return {
+      reviews: (approvals == nil ? [] : approvals.get('approved_by', [])).map(
+        @(each) => self._approval(each, head),
+      ),
+      comments,
+      notes: notes.sort(
+        @(one, other) => (one.created_at or 0) - (other.created_at or 0),
+      ),
+    }
+  }
+
+  _approval(each, head) {
+    var user = each.get('user', nil) or {}
+
+    return {
+      id: 'approval-${user.get("id", 0)}',
+      author: self._person(user),
+      state: 'approved',
+      text: nil,
+      commit: head,
+      at: moment_of(each.get('approved_at', nil)),
+    }
+  }
+
+  _comment(note, place, head, root) {
+    var line = place.get('new_line', nil)
+    var side = line == nil ? 'old' : 'new'
+
+    if line == nil {
+      line = place.get('old_line', nil)
+    }
+
+    var range = place.get('line_range', nil)
+    var start = is_dict(range) and is_dict(range.get('start', nil))
+        ? range.start.get('${side}_line', nil)
+        : nil
+
+    if start != nil and (line == nil or start >= line) {
+      start = nil
+    }
+
+    var commit = place.get('head_sha', nil)
+    var is_file = line == nil
+    var is_outdated = !is_file and commit != head
+
+    return {
+      id: note.id,
+      review: nil,
+      reply_to: root,
+      author: self._person(note.get('author', nil)),
+      text: self._text(note.get('body', nil)),
+      at: moment_of(note.get('created_at', nil)),
+      path: place.get(side == 'old' ? 'old_path' : 'new_path', '') or '',
+      side: is_file ? 'new' : side,
+      start_line: is_outdated ? nil : start,
+      line: is_outdated ? nil : line,
+      first_start: start,
+      first_line: line,
+      is_file,
+      is_outdated,
+      commit,
+      base: place.get('base_sha', nil),
+      hunk: nil,
+      resolved_at: note.get('resolved', false) == true
+          ? moment_of(note.get('resolved_at', nil)) or
+                moment_of(note.get('updated_at', nil))
+          : nil,
+      resolved_by: self._person(note.get('resolved_by', nil)),
+    }
+  }
+
+  releases(next: ?string) {
+    return self._page(next, '/releases?per_page=${_PAGE}', @(each) {
+      var links = each.get('assets', {}).get('links', [])
+      var files = []
+      var others = []
+
+      # Only files that the API has can be downloaded with the token.
+      for link in links {
+        var address = self._own(link.get('url', ''))
+
+        if address.starts_with(self.rest.api + '/') {
+          files.append({
+            name: link.get('name', nil),
+            type: nil,
+            downloads: 0,
+            address,
+            headers: self.rest.headers('*/*'),
+          })
+        } else {
+          others.append('* [${link.get("name", address)}](${address})')
+        }
+      }
+
+      var text = self._text(each.get('description', nil)) or ''
+
+      if !others.is_empty() {
+        text = (text + '\n\n**Links**\n\n' + '\n'.join(others)).trim()
+      }
+
+      return {
+        tag: each.get('tag_name', nil),
+        target: nil,
+        title: each.get('name', nil),
+        text,
+        author: self._person(each.get('author', nil)),
+        is_draft: false,
+        is_prerelease: each.get('upcoming_release', false) == true,
+        created_at: moment_of(each.get('created_at', nil)),
+        published_at: moment_of(each.get('released_at', nil)),
+        files,
+      }
+    })
+  }
+}
