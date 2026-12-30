@@ -1,0 +1,980 @@
+import json
+import os
+import test { * }
+
+import ..app.db
+import ..app.domain.imports
+import ..app.domain.repositories
+import ..app.git
+import ..app.git.refs
+import ..app.git.remote { Remote }
+import ..app.git.store
+import ..app.importing.bitbucket { place_of }
+import ..app.models {
+  Comment,
+  Issue,
+  Pull,
+  RepoImport,
+  Review,
+  ReviewComment,
+  ReviewThread,
+}
+import ._support.databases { TestDatabase, empty, label, servers }
+import ._support.fake_forge { FakeForge }
+import ._support.git { Client }
+import ._support.gitango { free_port }
+import ._support.people { make, problems_of, visitor, with_mail }
+import ._support.work { finish_jobs }
+
+var TOKEN = 'ATCTT-kept0secret0in0tests'
+var AT = '2026-03-01T10:00:00.000000+00:00'
+var LATER = '2026-03-02T10:00:00.000000+00:00'
+var AT_MS = 1772359200000
+var LATER_MS = 1772445600000
+var CLOUD = '/2.0/repositories/acme/engine'
+var SERVER = '/rest/api/latest/projects/ENG/repos/engine'
+
+def _head(client, place) {
+  return client.must(['rev-parse', 'HEAD'], place).trim()
+}
+
+/**
+ * Makes `engine` with a merged branch `feature`, which is gone, an open branch
+ * `next`, and `fork` with the branch `fix`.
+ */
+def _make_code(client) {
+  client.must(['init', '--quiet', 'engine'])
+  client.commit('engine', 'README.md', '# Engine\n')
+
+  var first = _head(client, 'engine')
+
+  client.must(['checkout', '--quiet', '-b', 'feature'], 'engine')
+  client.commit('engine', 'a.txt', 'one\ntwo\nthree\n')
+
+  var feature = _head(client, 'engine')
+
+  client.must(['checkout', '--quiet', '-b', 'fix', first], 'engine')
+  client.commit('engine', 'b.txt', 'from a fork\n')
+
+  var fix = _head(client, 'engine')
+
+  client.must(['checkout', '--quiet', 'main'], 'engine')
+  client.must([
+    'merge',
+    '--quiet',
+    '--no-ff',
+    '-m',
+    'Merge feature',
+    'feature',
+  ], 'engine')
+
+  var merged = _head(client, 'engine')
+
+  client.must(['checkout', '--quiet', '-b', 'next'], 'engine')
+  client.commit('engine', 'c.txt', 'next\n')
+
+  var next = _head(client, 'engine')
+
+  client.must(['checkout', '--quiet', 'main'], 'engine')
+
+  return { first, feature, fix, merged, next }
+}
+
+# Makes a bare repository, without the branches that the server deleted.
+def _publish(client, place, gone) {
+  client.must(['clone', '--quiet', '--bare', 'engine', place])
+
+  for branch in gone {
+    client.must(['update-ref', '-d', 'refs/heads/${branch}'], place)
+  }
+
+  client.must(['update-server-info'], place)
+}
+
+/**
+ * Writes a workspace of Bitbucket Cloud to `cloud/`. #1 was merged, #2 is open
+ * and comes from a fork, #3 was declined and its commits are gone, and #4 is
+ * open.
+ */
+def _make_cloud(client, made) {
+  _publish(client, 'cloud/git/acme/engine.git', ['feature', 'fix'])
+  _publish(client, 'cloud/git/ben/engine.git', ['feature', 'next'])
+
+  var user = @(name, id) => {
+    display_name: name,
+    nickname: name.lower(),
+    uuid: '{${id}}',
+    account_id: '557058:${id}',
+  }
+  var ada = user('Ada', 'a1')
+  var ben = user('Ben', 'b2')
+  var stranger = user('Str [a] nger', 'c3')
+  var short = @(commit) => commit[0, 12]
+  var request = @(id, more) {
+    var found = {
+      id,
+      title: 'Pull request ${id}',
+      summary: { raw: '' },
+      state: 'OPEN',
+      draft: false,
+      author: ada,
+      comment_count: 0,
+      task_count: 0,
+      source: {
+        branch: { name: 'feature' },
+        commit: { hash: short(made.feature) },
+        repository: { full_name: 'acme/engine' },
+      },
+      destination: {
+        branch: { name: 'main' },
+        commit: { hash: short(made.first) },
+        repository: { full_name: 'acme/engine' },
+      },
+      merge_commit: nil,
+      closed_by: nil,
+      created_on: AT,
+      updated_on: LATER,
+    }
+
+    found.extend(more)
+
+    return found
+  }
+  var comment = @(id, author, raw, more) {
+    var found = {
+      id,
+      user: author,
+      content: { raw },
+      deleted: false,
+      pending: false,
+      created_on: LATER,
+      updated_on: LATER,
+    }
+
+    found.extend(more)
+
+    return found
+  }
+  var code = @(from, to) => {
+    code: {
+      href: 'https://api.bitbucket.org/2.0/repositories/acme/engine/diff/acme/engine:${short(from)}..${short(to)}?path=a.txt',
+    },
+  }
+  var requests = [
+    request(1, {
+      title: 'Add the feature',
+      summary: {
+        raw: 'Asked by @{557058:b2} and @{557058:zz}, see `@{557058:b2}`.',
+      },
+      state: 'MERGED',
+      author: stranger,
+      comment_count: 6,
+      task_count: 2,
+      merge_commit: { hash: short(made.merged) },
+      closed_by: ada,
+      closed_on: LATER,
+
+      # The branch has the merge already.
+      destination: {
+        branch: { name: 'main' },
+        commit: { hash: short(made.merged) },
+        repository: { full_name: 'acme/engine' },
+      },
+    }),
+    request(2, {
+      draft: true,
+      author: ben,
+      source: {
+        branch: { name: 'fix' },
+        commit: { hash: short(made.fix) },
+        repository: { full_name: 'ben/engine' },
+      },
+    }),
+    request(3, {
+      state: 'DECLINED',
+      closed_by: ben,
+      source: {
+        branch: { name: 'gone' },
+        commit: { hash: '123456789012' },
+        repository: nil,
+      },
+      author: nil,
+    }),
+    request(4, {
+      source: {
+        branch: { name: 'next' },
+        commit: { hash: short(made.next) },
+        repository: { full_name: 'acme/engine' },
+      },
+      destination: {
+        branch: { name: 'main' },
+        commit: { hash: short(made.merged) },
+        repository: { full_name: 'acme/engine' },
+      },
+    }),
+  ]
+  var answers = {
+    '${CLOUD}': {
+      full_name: 'acme/engine',
+      description: 'Runs the machines',
+      website: 'https://engine.example.com',
+      mainbranch: { name: 'main' },
+    },
+    '${CLOUD}/commits': [
+      {
+        author: { raw: 'Someone else <ada@example.com>', user: nil },
+      },
+      {
+        author: { raw: 'Ada <ada@example.com>', user: ada },
+      },
+      {
+        author: { raw: 'Ben <ben@example.com>', user: ben },
+      },
+      {
+        author: { raw: 'Ben <old@example.com>', user: ben },
+      },
+      {
+        author: { raw: 'Stranger', user: stranger },
+      },
+    ],
+    '${CLOUD}/pullrequests': requests,
+    '${CLOUD}/pullrequests/1/comments': [
+      comment(10, stranger, 'Ready for review.', {}),
+      comment(11, ben, 'Should this be four?', {
+        inline: { path: 'a.txt', from: nil, to: 2, outdated: false },
+        links: code(made.feature, made.first),
+        resolution: { user: ada, created_on: LATER },
+      }),
+      comment(12, stranger, 'Two is right.', {
+        inline: { path: 'a.txt', from: nil, to: 2, outdated: false },
+        links: code(made.feature, made.first),
+        'parent': { id: 11 },
+      }),
+      comment(13, ben, '', {
+        deleted: true,
+        inline: { path: 'a.txt', from: nil, to: 9, outdated: true },
+        links: code(made.first, made.first),
+      }),
+      comment(14, ada, 'An answer to a deleted comment', {
+        inline: { path: 'a.txt', from: nil, to: 9, outdated: true },
+        links: code(made.first, made.first),
+        'parent': { id: 13 },
+      }),
+      comment(15, ben, 'And an answer to that', {
+        inline: { path: 'a.txt', from: nil, to: 9, outdated: true },
+        links: code(made.first, made.first),
+        'parent': { id: 14 },
+      }),
+      comment(16, ada, 'Not sent yet', { pending: true }),
+    ],
+    '${CLOUD}/pullrequests/1/tasks': [
+      {
+        id: 1,
+        state: 'RESOLVED',
+        content: { raw: 'Count again' },
+        creator: ben,
+        comment: { id: 11 },
+        created_on: LATER,
+      },
+      {
+        id: 2,
+        state: 'UNRESOLVED',
+        content: { raw: 'Write the manual' },
+        creator: ada,
+        created_on: '2026-03-03T10:00:00.000000+00:00',
+      },
+    ],
+  }
+
+  for each in requests {
+    var details = each.clone()
+
+    details['participants'] = each.id == 1
+        ? [
+            {
+              user: ben,
+              approved: true,
+              state: 'approved',
+              participated_on: LATER,
+            },
+            { user: ada, approved: false, state: nil, participated_on: nil },
+          ]
+        : each.id == 4
+        ? [
+            {
+              user: ben,
+              approved: false,
+              state: 'changes_requested',
+              participated_on: LATER,
+            },
+          ]
+        : []
+    answers['${CLOUD}/pullrequests/${each.id}'] = details
+  }
+
+  client.save(
+    'cloud/forge.json',
+    json.encode({
+      api: '/2.0',
+      pages: 'next',
+      size: 2,
+      authorizations: [
+        'Bearer ${TOKEN}',
+        Remote('http://a/b', 'x-token-auth', TOKEN).authorization(),
+        Remote('http://a/b', 'ada@example.com', TOKEN).authorization(),
+        Remote(
+          'http://a/b',
+          'x-bitbucket-api-token-auth',
+          TOKEN,
+        ).authorization(),
+      ],
+      answers,
+    }),
+  )
+}
+
+/**
+ * Writes a project of Bitbucket Data Center to `server/`, with the same pull
+ * requests as `_make_cloud()`.
+ */
+def _make_server(client, made) {
+  var place = 'server/git/scm/eng/engine.git'
+
+  _publish(client, place, ['feature'])
+  client.must(['update-ref', '-d', 'refs/heads/fix'], place)
+  client.must(['update-ref', 'refs/pull-requests/1/from', made.feature], place)
+  client.must(['update-ref', 'refs/pull-requests/2/from', made.fix], place)
+  client.must(['update-ref', 'refs/pull-requests/4/from', made.next], place)
+  client.must(['update-server-info'], place)
+
+  var ada = {
+    name: 'ada-dc',
+    slug: 'ada-dc',
+    displayName: 'Ada',
+    emailAddress: 'ada@example.com',
+  }
+  var ben = { name: 'ben', slug: 'ben', displayName: 'Ben' }
+  var stranger = {
+    name: 'stranger',
+    slug: 'stranger',
+    displayName: 'Stranger',
+    emailAddress: 'stranger@elsewhere.example',
+  }
+  var home = {
+    id: 7,
+    slug: 'engine',
+    project: { key: 'ENG' },
+  }
+  var fork = {
+    id: 9,
+    slug: 'engine',
+    project: { key: '~BEN' },
+  }
+  var ref = @(name, commit, repository) => {
+    id: 'refs/heads/${name}',
+    displayId: name,
+    latestCommit: commit,
+    repository,
+  }
+  var request = @(id, from, base, more) {
+    var found = {
+      id,
+      title: 'Pull request ${id}',
+      state: 'OPEN',
+      draft: false,
+      author: { user: ada },
+      reviewers: [],
+      fromRef: from,
+      toRef: ref('main', base, home),
+      createdDate: AT_MS,
+      updatedDate: LATER_MS,
+    }
+
+    found.extend(more)
+
+    return found
+  }
+  var comment = @(id, author, text, more) {
+    var found = {
+      id,
+      author,
+      text,
+      severity: 'NORMAL',
+      state: 'OPEN',
+      createdDate: LATER_MS + id,
+      updatedDate: LATER_MS + id,
+      comments: [],
+    }
+
+    found.extend(more)
+
+    return found
+  }
+  var said = @(value, anchor) => {
+    action: 'COMMENTED',
+    commentAction: 'ADDED',
+    user: value.author,
+    createdDate: value.createdDate,
+    comment: value,
+    commentAnchor: anchor,
+  }
+  var answer = comment(22, stranger, 'Two is right.', {
+    comments: [comment(23, ben, 'You are right.', {})],
+  })
+  var requests = [
+    request(1, ref('feature', made.feature, home), made.first, {
+      title: 'Add the feature',
+      description: 'See [the log](attachment:7/ab12%2Flog.txt).',
+      state: 'MERGED',
+      author: { user: stranger },
+      closedDate: LATER_MS,
+      reviewers: [
+        { user: ben, status: 'APPROVED', lastReviewedCommit: made.feature },
+        { user: ada, status: 'UNAPPROVED' },
+      ],
+      properties: {
+        mergeCommit: { id: made.merged },
+      },
+    }),
+    request(2, ref('fix', made.fix, fork), made.first, {
+      draft: true,
+      author: { user: ben },
+    }),
+    request(
+      3,
+      ref('gone', '1234567890123456789012345678901234567890', home),
+      made.first,
+      { state: 'DECLINED', closedDate: LATER_MS },
+    ),
+    request(4, ref('next', made.next, home), made.merged, {
+      reviewers: [
+        { user: ben, status: 'NEEDS_WORK' },
+      ],
+    }),
+  ]
+  var answers = {
+    '${SERVER}': { slug: 'engine', description: 'Runs the machines' },
+    '${SERVER}/pull-requests': requests,
+    '${SERVER}/pull-requests/1/activities': [
+      { action: 'MERGED', user: ada, createdDate: LATER_MS + 90 },
+      { action: 'APPROVED', user: ben, createdDate: LATER_MS + 50 },
+      said(answer, nil),
+      said(comment(24, ben, 'This was in an old version.', {}), {
+        path: 'a.txt',
+        line: 9,
+        lineType: 'ADDED',
+        fileType: 'TO',
+        fromHash: made.first,
+        toHash: made.first,
+        orphaned: true,
+      }),
+      said(
+        comment(21, ben, 'Should this be four?', {
+          comments: [answer],
+          threadResolved: true,
+          threadResolver: ada,
+          threadResolvedDate: LATER_MS + 80,
+        }),
+        {
+          path: 'a.txt',
+          line: 2,
+          lineType: 'ADDED',
+          fileType: 'TO',
+          fromHash: made.first,
+          toHash: made.feature,
+          multilineMarker: { startLine: 1, startLineType: 'ADDED' },
+        },
+      ),
+      said(
+        comment(26, ada, 'Write the manual', {
+          severity: 'BLOCKER',
+          state: 'RESOLVED',
+        }),
+        nil,
+      ),
+      said(comment(20, stranger, 'Ready for review.', {}), nil),
+      { action: 'OPENED', user: stranger, createdDate: AT_MS },
+    ],
+    '${SERVER}/pull-requests/2/activities': [],
+    '${SERVER}/pull-requests/3/activities': [
+      { action: 'DECLINED', user: ben, createdDate: LATER_MS },
+    ],
+    '${SERVER}/pull-requests/4/activities': [
+      { action: 'REVIEWED', user: ben, createdDate: LATER_MS },
+    ],
+  }
+
+  for each in requests {
+    answers['${SERVER}/pull-requests/${each.id}'] = each
+  }
+
+  client.save(
+    'server/forge.json',
+    json.encode({
+      api: '/rest/api/latest',
+      pages: 'start',
+      size: 2,
+      authorizations: [
+        'Bearer ${TOKEN}',
+        Remote('http://a/b', 'ada-dc', TOKEN).authorization(),
+      ],
+      answers,
+    }),
+  )
+}
+
+describe('Addresses on Bitbucket', @{
+  it('finds repositories on Bitbucket Cloud', @{
+    for address in [
+      'https://bitbucket.org/acme/engine',
+      'https://bitbucket.org/acme/engine.git',
+      'https://www.bitbucket.org/acme/engine/src/main/',
+    ] {
+      expect(place_of(address)).to_equal({
+        api: 'https://api.bitbucket.org/2.0',
+        path: 'acme/engine',
+        web: 'https://bitbucket.org/acme/engine',
+      })
+    }
+  })
+
+  it('finds repositories on Bitbucket Data Center', @{
+    for given, wanted in {
+      'https://git.acme.com/scm/eng/engine.git': ['', 'ENG'],
+      'https://git.acme.com/projects/ENG/repos/engine/browse': ['', 'ENG'],
+      'https://git.acme.com/bitbucket/scm/~ada/engine.git': [
+        '/bitbucket',
+        '~ada',
+      ],
+      'https://git.acme.com/users/ada/repos/engine': ['', '~ada'],
+    } {
+      var server = 'https://git.acme.com${wanted[0]}'
+
+      expect(place_of(given)).to_equal({
+        api: '${server}/rest/api/latest',
+        path: '${wanted[1]}/engine',
+        web: '${server}/projects/${wanted[1]}/repos/engine',
+      })
+    }
+  })
+
+  it('refuses other addresses', @{
+    for address in [
+      'https://bitbucket.org/acme',
+      'https://bitbucket.org/../engine',
+      'https://git.acme.com/ada/engine',
+      'https://git.acme.com/scm/eng',
+      'https://git.acme.com/projects/ENG/repos/a%2Fb',
+    ] {
+      expect(@() => place_of(address)).to_raise()
+    }
+  })
+})
+
+for each in servers() {
+  var server = each
+
+  describe('Imports from Bitbucket on ${label(server)}', @{
+    var database = nil
+    var cloud = nil
+    var center = nil
+    var client = nil
+    var made = nil
+    var conn = nil
+    var settings = nil
+    var by = {}
+
+    before_all(@{
+      database = TestDatabase(server)
+      conn = database.open()
+      settings = with_mail(database, {
+        'outgoing.allowed_networks': ['127.0.0.0/8'],
+      })
+      client = Client()
+      made = _make_code(client)
+      _make_cloud(client, made)
+      _make_server(client, made)
+      cloud = FakeForge(os.join_paths(client.folder, 'cloud'), free_port())
+      center = FakeForge(os.join_paths(client.folder, 'server'), free_port())
+    })
+
+    after_all(@{
+      for forge in [cloud, center] {
+        if forge != nil {
+          forge.stop()
+        }
+      }
+
+      if client != nil {
+        client.remove()
+      }
+
+      if conn != nil {
+        conn.close()
+      }
+
+      database.remove()
+    })
+
+    before_each(@{
+      empty(conn, [
+        'rate_limits',
+        'held_names',
+        'jobs',
+        'mails',
+        'repositories',
+        'accounts',
+      ])
+      conn.delete('settings', { name: 'first.account' })
+
+      var context = visitor(conn, settings)
+
+      by = {}
+
+      for name in ['ada', 'ben'] {
+        by[name] = context.acting(make(context, name))
+      }
+
+      cloud.plan({ limit_after: nil, is_down: false })
+      center.plan({ limit_after: nil, is_down: false })
+    })
+
+    def start(more) {
+      var given = {
+        name: 'engine',
+        kind: 'bitbucket',
+        address: '${center.address}/scm/eng/engine.git',
+        password: TOKEN,
+        parts: ['pulls'],
+        visibility: 'private',
+      }
+
+      given.extend(more)
+
+      return imports.start(by.ada, given)
+    }
+
+    # Tests don't use the internet, so this one reads from the server here.
+    def start_cloud(more) {
+      var repository = start(more)
+
+      conn.update(
+        'repo_imports',
+        {
+          source: '${cloud.address}/acme/engine',
+          api: '${cloud.address}/2.0',
+          remote_path: 'acme/engine',
+        },
+        { repository_id: repository.id },
+      )
+
+      return repository
+    }
+
+    def work() {
+      finish_jobs(conn, settings)
+    }
+
+    def fresh(repository) {
+      return repositories.by_id(by.ada, repository.id)
+    }
+
+    def record_of(repository) {
+      return conn.model(RepoImport).where({
+        repository_id: repository.id,
+      }).first()
+    }
+
+    def issue(repository, number) {
+      return conn.model(Issue).where({
+        repository_id: repository.id,
+        number,
+      }).first()
+    }
+
+    def pull(repository, number) {
+      return conn.model(Pull).where({
+        issue_id: issue(repository, number).id,
+      }).first()
+    }
+
+    def threads_of(repository, number) {
+      return conn
+          .model(ReviewThread)
+          .where({ issue_id: issue(repository, number).id })
+          .order('id')
+          .all()
+    }
+
+    def said_in(repository, number) {
+      return conn
+          .model(ReviewComment)
+          .where({ issue_id: issue(repository, number).id })
+          .order('id')
+          .all()
+    }
+
+    def notes_of(repository, number) {
+      return conn
+          .model(Comment)
+          .where({ issue_id: issue(repository, number).id })
+          .order('id')
+          .pluck('body')
+    }
+
+    def reviews_of(repository, number, state) {
+      return conn
+          .model(Review)
+          .where({ issue_id: issue(repository, number).id, state })
+          .all()
+          .map(@(found) => [found.author_id, found.commit_id])
+    }
+
+    # What is the same on both products.
+    def check_pulls(repository) {
+      var folder = store.path_of(settings, repository.id)
+
+      expect(record_of(repository).problem).to_be(nil)
+      expect(repository.state).to_be('ready')
+      expect(repository.default_branch).to_be('main')
+      expect(repository.description).to_be('Runs the machines')
+      expect(repository.next_number).to_be(5)
+
+      var merged = pull(repository, 1)
+
+      expect([
+        merged.head_commit,
+        merged.base_commit,
+        merged.merge_commit,
+        merged.method,
+        merged.commits,
+        merged.files,
+        merged.merged_by,
+        merged.merged_at,
+      ])
+          .to_equal([
+            made.feature,
+            made.first,
+            made.merged,
+            'merge',
+            1,
+            1,
+            by.ada.actor.id,
+            LATER_MS,
+          ])
+
+      var forked = pull(repository, 2)
+
+      expect([
+        forked.head_repository_id,
+        forked.head_owner,
+        forked.head_branch,
+        forked.head_commit,
+        forked.is_draft,
+        forked.commits,
+      ])
+          .to_equal([nil, 'ben', 'fix', made.fix, true, 1])
+      expect(issue(repository, 2).author_id).to_be(by.ben.actor.id)
+
+      var declined = issue(repository, 3)
+
+      expect([declined.state, declined.reason, pull(repository, 3).commits])
+          .to_equal(['closed', nil, 0])
+      expect(declined.body).to_start_with(
+        '_The changes of this pull request are no longer available on Bitbucket._',
+      )
+      expect([pull(repository, 4).head_commit, pull(repository, 4).base_commit])
+          .to_equal([made.next, made.merged])
+
+      for number, commit in {
+        '1': made.feature,
+        '2': made.fix,
+        '4': made.next,
+      } {
+        expect(refs.id_of(folder, 'refs/pull/${number}/head')).to_be(commit)
+      }
+
+      expect(
+        git.lines(
+          ['for-each-ref', '--format=%(refname)', 'refs/import'],
+          { folder },
+        ),
+      )
+          .to_equal([])
+      expect(reviews_of(repository, 1, 'approved'))
+          .to_equal([
+            [by.ben.actor.id, made.feature],
+          ])
+      expect(reviews_of(repository, 4, 'changes_requested'))
+          .to_equal([
+            [by.ben.actor.id, made.next],
+          ])
+    }
+
+    it('copies pull requests from Bitbucket Cloud', @{
+      var repository = start_cloud({})
+
+      work()
+      repository = fresh(repository)
+      check_pulls(repository)
+      expect(repository.website).to_be('https://engine.example.com')
+      expect(issue(repository, 1).body).to_be(
+        '_Written by [Str \\[a\\] nger](https://bitbucket.org/%7Bc3%7D) on Bitbucket._\n\nAsked by Ben and someone, see `@{557058:b2}`.',
+      )
+      expect(notes_of(repository, 1).length()).to_be(2)
+      expect(notes_of(repository, 1)[0]).to_end_with('Ready for review.')
+      expect(notes_of(repository, 1)[1]).to_be('- [ ] Write the manual')
+
+      var threads = threads_of(repository, 1)
+
+      expect(
+        threads.map(
+          @(found) => [
+            found.path,
+            found.side,
+            found.line,
+            found.first_line,
+            found.is_outdated,
+            found.resolved_by,
+          ],
+        ),
+      )
+          .to_equal([
+            ['a.txt', 'new', 2, 2, false, by.ada.actor.id],
+            ['a.txt', 'new', nil, 9, true, nil],
+          ])
+      expect(threads[0].excerpt).to_contain('+two')
+
+      # A deleted comment leaves its answers in one conversation.
+      var said = said_in(repository, 1)
+
+      expect(
+        said.map(@(found) => found.thread_id),
+      ).to_equal([threads[0].id, threads[0].id, threads[1].id, threads[1].id])
+      expect(said[0].body).to_be('Should this be four?\n\n- [x] Count again')
+      expect(said[2].body).to_be('An answer to a deleted comment')
+
+      # The addresses of people aren't kept.
+      expect(record_of(repository).numbers).to_be(nil)
+      expect(record_of(repository).secret).to_be(nil)
+    })
+
+    it('copies pull requests from Bitbucket Data Center', @{
+      var repository = start({})
+
+      work()
+      repository = fresh(repository)
+      check_pulls(repository)
+      expect(record_of(repository).source)
+          .to_be('${center.address}/projects/ENG/repos/engine')
+      expect(issue(repository, 1).body).to_be(
+        '_Written by [Stranger](${center.address}/users/stranger) on Bitbucket._\n\nSee [the log](${center.address}/rest/api/latest/projects/ENG/repos/engine/attachments/ab12%2Flog.txt).',
+      )
+      expect(notes_of(repository, 1).length()).to_be(2)
+      expect(notes_of(repository, 1)[1]).to_be('- [x] Write the manual')
+
+      var threads = threads_of(repository, 1)
+
+      expect(
+        threads.map(
+          @(found) => [
+            found.start_line,
+            found.line,
+            found.first_line,
+            found.is_outdated,
+            found.resolved_by,
+          ],
+        ),
+      )
+          .to_equal([
+            [1, 2, 2, false, by.ada.actor.id],
+            [nil, nil, 9, true, nil],
+          ])
+      expect(threads[0].excerpt).to_contain('+one')
+
+      var said = said_in(repository, 1)
+
+      expect(
+        said.map(@(found) => found.thread_id),
+      ).to_equal([threads[0].id, threads[0].id, threads[0].id, threads[1].id])
+      expect(said[2].body).to_be('You are right.')
+    })
+
+    it('signs in with a username too', @{
+      var cloudy = start_cloud({ name: 'cloudy', username: 'ada@example.com' })
+      var central = start({ name: 'central', username: 'ada-dc' })
+
+      work()
+      expect(fresh(cloudy).state).to_be('ready')
+      expect(fresh(central).state).to_be('ready')
+    })
+
+    for each in ['Cloud', 'Data Center'] {
+      var product = each
+
+      it('goes on where it stopped on Bitbucket ${product}', @{
+        var is_cloud = product == 'Cloud'
+        var forge = is_cloud ? cloud : center
+        var begin = is_cloud ? start_cloud : start
+        var totals = @(repository) {
+          var ids = conn
+              .model(Issue)
+              .where({ repository_id: repository.id })
+              .pluck('id')
+
+          return [
+            ids.length(),
+            conn.model(Pull).where({ issue_id: ids }).count(),
+            conn.model(Comment).where({ issue_id: ids }).count(),
+            conn.model(Review).where({ issue_id: ids }).count(),
+            conn.model(ReviewThread).where({ issue_id: ids }).count(),
+            conn.model(ReviewComment).where({ issue_id: ids }).count(),
+          ]
+        }
+        var before = forge.seen().api
+        var whole = begin({ name: 'whole' })
+
+        work()
+
+        var requests = forge.seen().api - before
+        var wanted = totals(whole)
+
+        expect(requests).to_be_greater_than(12)
+
+        for after in [1, 3, 5, 7, 9, 11, requests - 1] {
+          forge.plan({ limit_after: forge.seen().api + after })
+
+          var repository = begin({ name: 'part-${after}' })
+
+          work()
+          expect(fresh(repository).state).to_be('preparing')
+          conn.update('jobs', { run_at: db.now_ms() }, { kind: 'repos.import' })
+          work()
+          expect(fresh(repository).state).to_be('ready')
+          expect(totals(repository)).to_equal(wanted)
+        }
+      })
+    }
+
+    it('says what Bitbucket does not have', @{
+      expect(
+        problems_of(
+          @() => start({
+            parts: ['issues'],
+          }),
+        ).parts,
+      ).to_be("An import from Bitbucket Cloud or Bitbucket Data Center can't copy issues, with labels and milestones.")
+      expect(
+        problems_of(@() => start({ address: '${center.address}/ada/engine' }))
+            .address,
+      )
+          .to_contain('Enter the address of a repository on Bitbucket')
+
+      var repository = start({ password: 'wrong' })
+
+      work()
+      expect(fresh(repository).state).to_be('failed')
+      expect(record_of(repository).problem).not.to_contain('wrong')
+    })
+  })
+}

@@ -121,11 +121,11 @@ See [Git over SSH](ssh.md).
 | --- | --- | --- |
 | `git.max_file_size` | `104857600` | Maximum size of a single file in a push, in bytes. Set to `0` for no limit. |
 | `git.max_push_size` | `2147483648` | Maximum size of a push, in bytes. Set to `0` for no limit. |
-| `lfs.max_file_size` | `5368709120` | Maximum size of a file in Git LFS, in bytes. Set to `0` for no limit. Files of releases that are imported from GitHub have the same limit. |
+| `lfs.max_file_size` | `5368709120` | Maximum size of a file in Git LFS, in bytes. Set to `0` for no limit. Files of releases that are imported from another server have the same limit. |
 
 ## Imports and mirrors
 
-People can [import repositories](../guide/import.md) from other Git servers and GitHub, and keep them as mirrors. The size limits of pushes don't apply to imports and mirrors.
+People can [import repositories](../guide/import.md) from other Git servers, and keep them as mirrors. The size limits of pushes don't apply to imports and mirrors.
 
 | Setting | Default | Description |
 | --- | --- | --- |

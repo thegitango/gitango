@@ -1,0 +1,980 @@
+/**
+ * @module app.importing.bitbucket
+ *
+ * Repositories on Bitbucket Cloud and Bitbucket Data Center. They're different
+ * products with different APIs. Neither has issues, wikis or releases to copy,
+ * and pull requests keep their numbers.
+ */
+
+import url
+
+import ..git.remote { Remote, RemoteError }
+import .rest { Rest }
+import .source { moment_of, NOTHING, Source }
+import .texts
+
+var _CLOUD = 'bitbucket.org'
+var _CLOUD_API = 'https://api.bitbucket.org/2.0'
+
+# How many pages of 100 commits are read to find the addresses of people. The
+# API allows 1,000 requests in an hour.
+var _COMMIT_PAGES = 50
+
+var _INVALID = 'Enter the address of a repository on Bitbucket, such as https://bitbucket.org/ada/engine or https://git.example.com/scm/ada/engine.git.'
+
+/**
+ * Where a repository on Bitbucket is.
+ *
+ * @param string address: of its page or for Git, such as
+ *    `https://bitbucket.org/ada/engine` or
+ *    `https://git.acme.com/projects/ENG/repos/engine/browse`
+ * @returns dict: `api`, the address of the API, `path`, the workspace or project
+ *    and the name, and `web`, the address of its page
+ * @throws RemoteError
+ */
+def place_of(address: string) {
+  var parsed = url.parse(address)
+  var parts = (parsed.path == nil ? '' : parsed.path)
+      .split('/')
+      .filter(@(part) => !part.is_empty())
+  var host = parsed.host.contains(':')
+      ? '[${parsed.host.lower()}]'
+      : parsed.host.lower()
+
+  if host == _CLOUD or host == 'www.' + _CLOUD {
+    if parts.length() < 2 {
+      raise RemoteError(_INVALID, 'invalid')
+    }
+
+    var path = '${_name_in(parts[0])}/${_name_in(parts[1])}'
+
+    return { api: _CLOUD_API, path, web: 'https://${_CLOUD}/${path}' }
+  }
+
+  var port = parsed.port != nil and parsed.port != 0 ? ':${parsed.port}' : ''
+  var server = '${parsed.scheme}://${host}${port}'
+
+  # The server can be in a folder of the host, such as `/bitbucket`.
+  for at, part in parts {
+    var rest = parts[at + 1,]
+    var project = nil
+    var name = nil
+
+    if part == 'scm' and rest.length() >= 2 {
+      project = rest[0]
+      name = rest[1]
+    } else if ['projects', 'users'].contains(part) and
+        rest.length() >= 3 and
+        rest[1] == 'repos' {
+      project = part == 'users' ? '~' + rest[0] : rest[0]
+      name = rest[2]
+    }
+
+    if project != nil {
+      var folder = at == 0 ? '' : '/' + '/'.join(parts[0, at])
+
+      # Keys of projects are in capitals, but Git addresses often aren't.
+      var key = _name_in(project)
+      key = key.starts_with('~') ? key : key.upper()
+
+      var slug = _name_in(name)
+
+      return {
+        api: '${server}${folder}/rest/api/latest',
+        path: '${key}/${slug}',
+        web: '${server}${folder}/projects/${key}/repos/${slug}',
+      }
+    }
+  }
+
+  raise RemoteError(_INVALID, 'invalid')
+}
+
+# A part of an address, without `.git` at the end.
+def _name_in(part) {
+  var name = part.ends_with('.git') ? part[0, part.length() - 4] : part
+
+  if !name.match('/^~?[\\w.-]+\\z/') or name == '.' or name == '..' {
+    raise RemoteError(_INVALID, 'invalid')
+  }
+
+  return name
+}
+
+/**
+ * What an import reads from Bitbucket.
+ *
+ * @param Config config
+ * @param RepoImport record
+ * @param ?string password
+ * @returns Source
+ */
+def source_of(config, record, password: ?string) {
+  return record.api.ends_with('/rest/api/latest')
+      ? BitbucketServer(config, record, password)
+      : BitbucketCloud(config, record, password)
+}
+
+# The headers that sign in to an API. A token doesn't need a username.
+def _headers_of(source) {
+  var headers = { Accept: 'application/json' }
+
+  if source.password != nil and !source.password.is_empty() {
+    headers['Authorization'] = source.username == nil or
+            source.username.is_empty()
+        ? 'Bearer ${source.password}'
+        : Remote(source.web, source.username, source.password).authorization()
+  }
+
+  return headers
+}
+
+# Text with a line for each task about it.
+def _with_tasks(text, tasks) {
+  if tasks.is_empty() {
+    return text
+  }
+
+  var lines = tasks.map(@(task) {
+    var mark = task.is_done ? '- [x] ' : '- [ ] '
+
+    return mark + task.text.trim().replace('\n', '\n  ', false)
+  })
+
+  return (text + '\n\n' + '\n'.join(lines)).trim()
+}
+
+# Gives each answer the first comment of its conversation in `reply_to`. If that
+# one was deleted, the first answer takes its place.
+def _thread(comments) {
+  var parents = {}
+  var firsts = {}
+  var kept = []
+
+  for each in comments {
+    parents[each.id] = each.reply_to
+  }
+
+  for each in comments {
+    var root = each.id
+
+    while parents.get(root, nil) != nil {
+      root = parents[root]
+    }
+
+    if each.is_deleted {
+      continue
+    }
+
+    each['reply_to'] = firsts.get(root, nil)
+
+    if each.reply_to == nil {
+      firsts[root] = each.id
+    }
+
+    kept.append(each)
+  }
+
+  return kept
+}
+
+# An issue for a pull request, with what both products have.
+def _issue(number, title, text, author, is_closed, dates) {
+  return {
+    number,
+    is_pull: true,
+    title,
+    text,
+    author,
+    is_closed,
+    reason: nil,
+    closed_at: is_closed
+        ? dates.get('closed_at', nil) or dates.updated_at
+        : nil,
+    closed_by: nil,
+    created_at: dates.created_at,
+    updated_at: dates.updated_at,
+    milestone: nil,
+    is_locked: false,
+    lock_reason: nil,
+    labels: [],
+    assignees: [],
+    note: nil,
+  }
+}
+
+/**
+ * A repository on bitbucket.org.
+ */
+class BitbucketCloud < Source {
+  var title = 'Bitbucket'
+  var _repository
+  var _people = {}
+
+  # The first page of all pull requests.
+  var _pulls
+
+  /**
+   * @param Config config
+   * @param RepoImport record
+   * @param ?string password
+   */
+  @new(config, record, password: ?string) {
+    parent(record, password)
+    self.rest = Rest(config, self.title, record.api, _headers_of(self))
+    self._repository = '/repositories/${self.path}'
+    self._pulls = '${self._repository}/pullrequests?state=OPEN&state=MERGED&state=DECLINED&state=SUPERSEDED&sort=id&pagelen=50'
+    self.remember(record.numbers)
+  }
+
+  # Git needs a fixed username with each kind of token.
+  at(address: string) {
+    var username = self.username
+
+    if self.password != nil and !self.password.is_empty() {
+      if username == nil or username.is_empty() {
+        username = 'x-token-auth'
+      } else if username.contains('@') {
+        username = 'x-bitbucket-api-token-auth'
+      }
+    }
+
+    return Remote(address, username, self.password)
+  }
+
+  about() {
+    var found = self.rest.get(self._repository).data
+
+    if found == nil {
+      return nil
+    }
+
+    var branch = found.get('mainbranch', nil)
+
+    return {
+      default_branch: is_dict(branch) ? branch.get('name', nil) : nil,
+      description: found.get('description', nil),
+      website: found.get('website', nil),
+    }
+  }
+
+  # Someone on Bitbucket. Names aren't unique, so there's no username.
+  _person(user) {
+    var key = is_dict(user)
+        ? user.get('account_id', nil) or user.get('uuid', nil)
+        : nil
+
+    if key == nil {
+      return nil
+    }
+
+    var name = user.get('display_name', nil) or
+        user.get('nickname', nil) or
+        'Someone'
+
+    if !self._people.contains(key) {
+      self._people[key] = { name, email: nil }
+    }
+
+    return {
+      key,
+      name,
+      url: 'https://${_CLOUD}/${user.get("uuid", "").replace("{", "%7B", false).replace("}", "%7D", false)}',
+      username: nil,
+    }
+  }
+
+  # Bitbucket doesn't give out addresses, but it does say whose commits have
+  # which address.
+  email_of(person: dict) {
+    return self._people.contains(person.key)
+        ? self._people[person.key].email
+        : nil
+  }
+
+  # Finds the addresses of people in the latest commits.
+  prepare(next: ?string, parts: list, numbers: ?dict) {
+    var found = numbers == nil ? { pages: 0, people: {} } : numbers
+    var page = self.rest
+        .get(next == nil ? '${self._repository}/commits?pagelen=100' : next)
+        .data
+    var people = found.people.clone()
+
+    for each in page == nil ? [] : page.get('values', []) {
+      var author = each.get('author', nil)
+      var user = is_dict(author) ? author.get('user', nil) : nil
+      var person = self._person(user)
+
+      if person == nil or people.contains(person.key) {
+        continue
+      }
+
+      var email = author.get('raw', '').match('/<([^<>\\s]+@[^<>\\s]+)>\\s*$/')
+
+      if email {
+        people[person.key] = { name: person.name, email: email[1] }
+      }
+    }
+
+    var pages = found.pages + 1
+
+    return {
+      numbers: { pages, people },
+      next: page == nil or pages >= _COMMIT_PAGES ? nil : page.get('next', nil),
+    }
+  }
+
+  remember(numbers: ?dict) {
+    self._people = numbers == nil ? {} : numbers.people.clone()
+  }
+
+  # People are mentioned with the ID of their account.
+  _text(content) {
+    var text = is_dict(content) ? content.get('raw', nil) : content
+
+    if !(is_string(text)) {
+      return nil
+    }
+
+    return texts.outside_code(text, @(part) {
+      return part.replace_with('/@\\{([^{}]+)\\}/', @(_all, id, _at, _whole) {
+        for key in [id, '{' + id + '}'] {
+          if self._people.contains(key) {
+            return self._people[key].name
+          }
+        }
+
+        return 'someone'
+      })
+    })
+  }
+
+  _page(next, read) {
+    var page = self.rest.get(next == nil ? self._pulls : next).data
+
+    return page == nil
+        ? NOTHING
+        : {
+            items: page.get('values', []).map(read),
+            next: page.get('next', nil),
+          }
+  }
+
+  issues(next: ?string, parts: list) {
+    return !parts.contains('pulls')
+        ? NOTHING
+        : self._page(next, @(each) {
+            var author = self._person(each.get('author', nil))
+
+            for reviewer in each.get('reviewers', nil) or [] {
+              self._person(reviewer)
+            }
+
+            return _issue(
+              each.id,
+              each.get('title', nil),
+              self._text(
+                each.get('summary', nil) or each.get('description', nil),
+              ),
+              author,
+              each.get('state', 'OPEN') != 'OPEN',
+              {
+                created_at: moment_of(each.get('created_on', nil)),
+                updated_at: moment_of(each.get('updated_on', nil)),
+                closed_at: moment_of(each.get('closed_on', nil)),
+              },
+            )
+          })
+  }
+
+  pulls(next: ?string) {
+    return self._page(next, @(each) {
+      var head = each.get('source', nil) or {}
+      var base = each.get('destination', nil) or {}
+      var from = head.get('repository', nil)
+      var name = is_dict(from) ? from.get('full_name', nil) : nil
+      var is_here = name != nil and name.lower() == self.path.lower()
+      var branch = _part(head, 'branch', 'name')
+      var is_merged = each.get('state', 'OPEN') == 'MERGED'
+      var closer = self._person(each.get('closed_by', nil))
+      var updated_at = moment_of(each.get('updated_on', nil))
+      var is_safe = name != nil and name.match('/^[\\w.-]+\\/[\\w.-]+\\z/')
+
+      return {
+        number: each.id,
+        head_branch: branch,
+        head_commit: _part(head, 'commit', 'hash'),
+        head_owner: name == nil ? nil : name.split('/')[0],
+        is_here,
+        fork: is_here or !is_safe or branch == nil
+            ? nil
+            : { address: self._address_of(name), branch },
+        base_branch: _part(base, 'branch', 'name'),
+        base_commit: _part(base, 'commit', 'hash'),
+        is_draft: each.get('draft', false) == true,
+        updated_at,
+        closed_by: closer,
+        merged_at: is_merged
+            ? moment_of(each.get('closed_on', nil)) or updated_at
+            : nil,
+        merged_by: is_merged ? closer : nil,
+        merge_commit: is_merged ? _part(each, 'merge_commit', 'hash') : nil,
+      }
+    })
+  }
+
+  # The address of another repository on the same server.
+  _address_of(name) {
+    return '${self.web[0, self.web.length() - self.path.length()]}${name}.git'
+  }
+
+  # Reads every page of a list.
+  _all(target) {
+    var found = []
+    var next = target
+
+    while next != nil {
+      var page = self.rest.get(next).data
+
+      if page == nil {
+        return found
+      }
+
+      found.extend(page.get('values', []))
+      next = page.get('next', nil)
+    }
+
+    return found
+  }
+
+  conversation(number: number, head: ?string) {
+    var path = '${self._repository}/pullrequests/${number}'
+    var pull = self.rest.get(path).data
+
+    if pull == nil {
+      return { reviews: [], comments: [], notes: [] }
+    }
+
+    var given = pull.get('comment_count', 1) == 0
+        ? []
+        : self._all('${path}/comments?pagelen=100&sort=created_on')
+    var tasks = pull.get('task_count', 1) == 0
+        ? []
+        : self._all('${path}/tasks?pagelen=100')
+    var participants = pull.get('participants', nil) or []
+
+    # Everyone's name has to be known before the first mention.
+    for each in participants + given {
+      self._person(each.get('user', nil))
+    }
+
+    var by_comment = {}
+    var notes = []
+
+    for task in tasks {
+      if task.get('pending', false) == true {
+        continue
+      }
+
+      var about = _part(task, 'comment', 'id')
+      var item = {
+        text: self._text(task.get('content', nil)) or '',
+        is_done: task.get('state', '') == 'RESOLVED',
+      }
+
+      if about != nil {
+        by_comment[about] = by_comment.get(about, []) + [item]
+      } else {
+        notes.append({
+          number,
+          author: self._person(task.get('creator', nil)),
+          text: _with_tasks('', [item]),
+          created_at: moment_of(task.get('created_on', nil)),
+          edited_at: nil,
+        })
+      }
+    }
+
+    var comments = []
+
+    for each in given {
+      if each.get('pending', false) == true {
+        continue
+      }
+
+      var is_deleted = each.get('deleted', false) == true
+      var text = _with_tasks(
+        self._text(each.get('content', nil)) or '',
+        by_comment.get(each.id, []),
+      )
+
+      if is_dict(each.get('inline', nil)) {
+        var comment = self._comment(each, text, head)
+
+        comment['is_deleted'] = is_deleted
+        comments.append(comment)
+      } else if !is_deleted {
+        notes.append({
+          number,
+          author: self._person(each.get('user', nil)),
+          text,
+          created_at: moment_of(each.get('created_on', nil)),
+          edited_at: nil,
+        })
+      }
+    }
+
+    return {
+      reviews: participants
+          .filter(
+            @(each) => each.get('approved', false) == true or
+                each.get('state', nil) == 'changes_requested',
+          )
+          .map(@(each) {
+            var author = self._person(each.get('user', nil))
+
+            return {
+              id: 'review-${author == nil ? "" : author.key}',
+              author,
+              state: each.get('state', nil) == 'changes_requested'
+                  ? 'changes_requested'
+                  : 'approved',
+              text: nil,
+              commit: head,
+              at:
+                  moment_of(each.get('participated_on', nil)) or
+                  moment_of(pull.get('updated_on', nil)),
+            }
+          }),
+      comments: _thread(comments),
+      notes: notes.sort(
+        @(one, other) => (one.created_at or 0) - (other.created_at or 0),
+      ),
+    }
+  }
+
+  _comment(each, text, head) {
+    var place = each.inline
+    var side = place.get('to', nil) == nil ? 'old' : 'new'
+    var line = place.get(side == 'new' ? 'to' : 'from', nil)
+    var start = place.get(side == 'new' ? 'start_to' : 'start_from', nil)
+    var links = each.get('links', nil) or {}
+    var seen = (_part(links, 'code', 'href') or '').match(
+      '/:([0-9a-f]{7,40})(?:\\.\\.|%2E%2E|%0D)([0-9a-f]{7,40})/i',
+    )
+    var commit = seen ? seen[1] : head
+    var is_outdated = line != nil and
+        (place.get('outdated', false) == true or
+            head != nil and !head.starts_with(commit))
+    var resolution = each.get('resolution', nil)
+
+    if start != nil and (line == nil or start >= line) {
+      start = nil
+    }
+
+    return {
+      id: each.id,
+      review: nil,
+      reply_to: _part(each, 'parent', 'id'),
+      author: self._person(each.get('user', nil)),
+      text,
+      at: moment_of(each.get('created_on', nil)),
+      path: place.get('path', nil) or '',
+      side: line == nil ? 'new' : side,
+      start_line: is_outdated ? nil : start,
+      line: is_outdated ? nil : line,
+      first_start: start,
+      first_line: line,
+      is_file: line == nil,
+      is_outdated,
+      commit,
+      base: seen ? seen[2] : nil,
+      hunk: nil,
+      resolved_at: is_dict(resolution)
+          ? moment_of(resolution.get('created_on', nil)) or
+                moment_of(each.get('updated_on', nil))
+          : nil,
+      resolved_by: is_dict(resolution)
+          ? self._person(resolution.get('user', nil))
+          : nil,
+    }
+  }
+}
+
+# A value in a dictionary in another one, or `nil`.
+def _part(values, name, inner) {
+  var found = values.get(name, nil)
+
+  return is_dict(found) ? found.get(inner, nil) : nil
+}
+
+/**
+ * A repository on Bitbucket Data Center or Bitbucket Server.
+ */
+class BitbucketServer < Source {
+  var title = 'Bitbucket'
+  var _server
+  var _project
+  var _slug
+  var _repository
+
+  /**
+   * @param Config config
+   * @param RepoImport record
+   * @param ?string password
+   */
+  @new(config, record, password: ?string) {
+    parent(record, password)
+
+    var names = self.path.split('/')
+
+    self._project = names[0]
+    self._slug = names[1]
+    self._server = record
+        .api[0, record.api.length() - '/rest/api/latest'.length()]
+    self._repository = '/projects/${self._project}/repos/${self._slug}'
+    self.rest = Rest(config, self.title, record.api, _headers_of(self))
+  }
+
+  # Git accepts tokens the same way as the API.
+  at(address: string) {
+    var found = Remote(address, self.username, self.password)
+
+    found.is_bearer = found.username == nil and found.password != nil
+
+    return found
+  }
+
+  remote() {
+    return self.at(
+      '${self._server}/scm/${self._project.lower()}/${self._slug}.git',
+    )
+  }
+
+  refspecs() {
+    return ['+refs/pull-requests/*/from:refs/import/*']
+  }
+
+  about() {
+    var found = self.rest.get(self._repository).data
+
+    # Git says what the main branch is.
+    return found == nil
+        ? nil
+        : {
+            default_branch: nil,
+            description: found.get('description', nil),
+            website: nil,
+          }
+  }
+
+  _person(user) {
+    var name = is_dict(user) ? user.get('name', nil) : nil
+
+    return name == nil
+        ? nil
+        : {
+            key: name,
+            name: user.get('displayName', nil) or name,
+            url: '${self._server}/users/${user.get("slug", name)}',
+            username: name,
+            email: user.get('emailAddress', nil),
+          }
+  }
+
+  # Files in text belong to the repository there.
+  _text(text) {
+    return !(is_string(text))
+        ? nil
+        : texts.outside_code(
+            text,
+            @(part) => part.replace(
+              '/\\]\\(attachment:\\d+\\/([^)\\s]+)\\)/',
+              '](${self.rest.api}${self._repository}/attachments/$1)',
+            ),
+          )
+  }
+
+  # Reads a page. `next` is the position where it starts.
+  _values(target, next) {
+    var start = next == nil ? '' : '&start=${next}'
+    var page = self.rest
+        .get('${target}${target.contains("?") ? "&" : "?"}limit=100${start}')
+        .data
+
+    if page == nil {
+      return NOTHING
+    }
+
+    var after = page.get('nextPageStart', nil)
+
+    return {
+      items: page.get('values', []),
+      next: page.get('isLastPage', true) or after == nil ? nil : '${after}',
+    }
+  }
+
+  _all(target) {
+    var found = []
+    var next = nil
+
+    while true {
+      var page = self._values(target, next)
+
+      found.extend(page.items)
+      next = page.next
+
+      if next == nil {
+        return found
+      }
+    }
+  }
+
+  _page(next, read) {
+    var page = self._values(
+      '${self._repository}/pull-requests?state=ALL&order=OLDEST',
+      next,
+    )
+
+    return { items: page.items.map(read), next: page.next }
+  }
+
+  issues(next: ?string, parts: list) {
+    return !parts.contains('pulls')
+        ? NOTHING
+        : self._page(
+            next,
+            @(each) => _issue(
+              each.id,
+              each.get('title', nil),
+              self._text(each.get('description', nil)),
+              self._person(_part(each, 'author', 'user')),
+              each.get('state', 'OPEN') != 'OPEN',
+              {
+                created_at: each.get('createdDate', nil),
+                updated_at: each.get('updatedDate', nil),
+                closed_at: each.get('closedDate', nil),
+              },
+            ),
+          )
+  }
+
+  pulls(next: ?string) {
+    return self._page(next, @(each) {
+      var head = each.get('fromRef', nil) or {}
+      var base = each.get('toRef', nil) or {}
+      var from = head.get('repository', nil) or {}
+      var project = _part(from, 'project', 'key')
+      var is_merged = each.get('state', 'OPEN') == 'MERGED'
+
+      return {
+        number: each.id,
+        state: each.get('state', 'OPEN'),
+        head_branch: head.get('displayId', nil),
+        head_commit: head.get('latestCommit', nil),
+        head_owner: project == nil ? nil : project.ltrim('~').lower(),
+        is_here: from.get('id', nil) == _part(base, 'repository', 'id'),
+        fork: nil,
+        base_branch: base.get('displayId', nil),
+        base_commit: base.get('latestCommit', nil),
+        is_draft: each.get('draft', false) == true,
+        updated_at: each.get('updatedDate', nil),
+        closed_by: nil,
+        merged_at: is_merged
+            ? each.get('closedDate', nil) or each.get('updatedDate', nil)
+            : nil,
+        merged_by: nil,
+        merge_commit: is_merged
+            ? _part(each.get('properties', nil) or {}, 'mergeCommit', 'id')
+            : nil,
+      }
+    })
+  }
+
+  _activities(number) {
+    return '${self._repository}/pull-requests/${number}/activities'
+  }
+
+  # The list doesn't say who closed a pull request. The latest activities come
+  # first, so it's on the first page.
+  complete(pull: dict) {
+    if pull.state == 'OPEN' {
+      return
+    }
+
+    for each in self._values(self._activities(pull.number), nil).items {
+      if each.get('action', '') == pull.state {
+        var person = self._person(each.get('user', nil))
+
+        pull['closed_by'] = person
+
+        if pull.merged_at != nil {
+          pull['merged_by'] = person
+          pull['merge_commit'] = pull.merge_commit or
+              _part(each, 'commit', 'id')
+        }
+
+        return
+      }
+    }
+  }
+
+  conversation(number: number, head: ?string) {
+    var pull = self.rest.get('${self._repository}/pull-requests/${number}').data
+    var activities = self._all(self._activities(number)).reverse()
+    var reviewed = {}
+    var answers = []
+    var comments = []
+    var notes = []
+    var seen = []
+
+    # An answer can also have an activity of its own.
+    for each in activities {
+      if each.get('action', '') == 'COMMENTED' and is_dict(each.comment) {
+        for answer in _answers(each.comment) {
+          answers.append(answer.id)
+        }
+      } else if ['APPROVED', 'REVIEWED'].contains(each.get('action', '')) {
+        reviewed[_part(each, 'user', 'name')] = each.get('createdDate', nil)
+      }
+    }
+
+    for each in activities {
+      if each.get('action', '') != 'COMMENTED' or !is_dict(each.comment) {
+        continue
+      }
+
+      var comment = each.comment
+
+      if answers.contains(comment.id) or seen.contains(comment.id) {
+        continue
+      }
+
+      seen.append(comment.id)
+
+      var place = each.get('commentAnchor', nil) or comment.get('anchor', nil)
+      var all = ([comment] + _answers(comment)).filter(
+        @(one) => one.get('state', '') != 'PENDING' and
+            one.get('pending', false) != true,
+      )
+
+      for one in all {
+        if is_dict(place) {
+          comments.append(
+            self._comment(
+              one,
+              comment,
+              place,
+              head,
+              one.id == all[0].id ? nil : all[0].id,
+            ),
+          )
+        } else {
+          notes.append({
+            number,
+            author: self._person(one.get('author', nil)),
+            text: self._said(one),
+            created_at: one.get('createdDate', nil),
+            edited_at: nil,
+          })
+        }
+      }
+    }
+
+    return {
+      reviews: (pull == nil ? [] : pull.get('reviewers', nil) or [])
+          .filter(
+            @(each) => [
+              'APPROVED',
+              'NEEDS_WORK',
+            ].contains(each.get('status', '')),
+          )
+          .map(
+            @(each) => {
+              id: 'review-${_part(each, "user", "name")}',
+              author: self._person(each.get('user', nil)),
+              state: each.status == 'APPROVED'
+                  ? 'approved'
+                  : 'changes_requested',
+              text: nil,
+              commit: each.get('lastReviewedCommit', nil) or head,
+              at: reviewed.get(_part(each, 'user', 'name'), nil),
+            },
+          ),
+      comments,
+      notes: notes.sort(
+        @(one, other) => (one.created_at or 0) - (other.created_at or 0),
+      ),
+    }
+  }
+
+  # The text of a comment. Tasks are comments that block the merge.
+  _said(comment) {
+    var text = self._text(comment.get('text', nil)) or ''
+
+    return comment.get('severity', 'NORMAL') == 'BLOCKER'
+        ? _with_tasks('', [
+            { text, is_done: comment.get('state', 'OPEN') == 'RESOLVED' },
+          ])
+        : text
+  }
+
+  _comment(each, root, place, head, reply_to) {
+    var side = place.get('fileType', 'TO') == 'FROM' ? 'old' : 'new'
+    var line = place.get('line', nil)
+    var start = _part(place, 'multilineMarker', 'startLine')
+    var is_outdated = line != nil and place.get('orphaned', false) == true
+    var path = place.get(side == 'old' ? 'srcPath' : 'path', nil) or
+        place.get('path', nil)
+
+    if is_dict(path) {
+      path = '/'.join(path.get('components', []))
+    }
+
+    if start != nil and (line == nil or start >= line) {
+      start = nil
+    }
+
+    var is_resolved = root.get('threadResolved', false) == true
+
+    return {
+      id: each.id,
+      review: nil,
+      reply_to,
+      author: self._person(each.get('author', nil)),
+      text: self._said(each),
+      at: each.get('createdDate', nil),
+      path: path or '',
+      side: line == nil ? 'new' : side,
+      start_line: is_outdated ? nil : start,
+      line: is_outdated ? nil : line,
+      first_start: start,
+      first_line: line,
+      is_file: line == nil,
+      is_outdated,
+      commit: place.get('toHash', nil) or head,
+      base: place.get('fromHash', nil),
+      hunk: nil,
+      resolved_at: is_resolved
+          ? root.get('threadResolvedDate', nil) or root.get('updatedDate', nil)
+          : nil,
+      resolved_by: is_resolved
+          ? self._person(root.get('threadResolver', nil))
+          : nil,
+    }
+  }
+}
+
+# The answers to a comment and to its answers, oldest first.
+def _answers(comment) {
+  var found = []
+
+  for each in comment.get('comments', nil) or [] {
+    found.append(each)
+    found.extend(_answers(each))
+  }
+
+  return found.sort(
+    @(one, other) => one.get('createdDate', 0) - other.get('createdDate', 0),
+  )
+}

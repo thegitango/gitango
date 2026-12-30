@@ -20,6 +20,7 @@ import ..db
 import ..errors { Conflict, Invalid }
 import ..git
 import ..git.commits
+import ..git.merges
 import ..git.refs
 import ..git.remote
 import ..git.remote { Remote, RemoteError }
@@ -63,6 +64,7 @@ var KINDS = {
   git: 'Any Git server',
   github: 'GitHub or GitHub Enterprise Server',
   gitlab: 'GitLab',
+  bitbucket: 'Bitbucket Cloud or Bitbucket Data Center',
 }
 
 /**
@@ -78,9 +80,6 @@ var PARTS = {
   pulls: 'Pull requests and reviews',
   releases: 'Releases and their files',
 }
-
-# The parts that need the API of the other server.
-var _NEED_API = ['wiki', 'issues', 'pulls', 'releases']
 
 # The steps in order, and the parts that each one needs. `nil` means always.
 var _STEPS = [
@@ -139,7 +138,7 @@ var STEP_NAMES = {
   wiki: 'Copying the wiki',
   labels: 'Copying labels',
   milestones: 'Copying milestones',
-  numbers: 'Reading the numbers of issues',
+  numbers: 'Preparing issues and pull requests',
   issues: 'Copying issues and pull requests',
   pulls: 'Copying the branches of pull requests',
   comments: 'Copying comments',
@@ -228,10 +227,12 @@ def start(context, given: dict) {
           []
 
       for part in wanted {
-        if !has_api and _NEED_API.contains(part) {
+        if !importing.OFFERS[kind].contains(part) {
           checks.add(
             'parts',
-            "An import from any Git server can't copy ${PARTS[part].lower()}. Choose the server that it's on.",
+            has_api
+                ? "An import from ${KINDS[kind]} can't copy ${PARTS[part].lower()}."
+                : "An import from any Git server can't copy ${PARTS[part].lower()}. Choose the server that it's on.",
           )
         } else {
           parts.append(part)
@@ -273,7 +274,9 @@ def start(context, given: dict) {
         is_mirror,
 
         # Issues about a mirror usually belong to the other server.
-        has_issues: has_api ? parts.contains('issues') : !is_mirror,
+        has_issues: importing.OFFERS[kind].contains('issues')
+            ? parts.contains('issues')
+            : !is_mirror,
         has_wiki: !is_mirror or has_api,
       }
     },
@@ -490,7 +493,7 @@ class Work {
 
     var line = person == nil
         ? '_Written by a deleted user on ${self.source.title}._'
-        : '_Written by [${person.name}](${person.url}) on ${self.source.title}._'
+        : '_Written by [${_plain(person.name)}](${person.url}) on ${self.source.title}._'
 
     return {
       author_id: self.record.started_by == nil
@@ -698,6 +701,16 @@ def _copy_code(work) {
   })
 }
 
+# A name that Markdown shows as it is.
+def _plain(name) {
+  return name
+      .replace('/[\\r\\n]+/', ' ')
+      .replace_with(
+        '/[\\\\`*_\\[\\]<>~]/',
+        @(found, _at, _whole) => '\\' + found,
+      )
+}
+
 def _cut(text, longest) {
   return is_string(text) ? text[0, text.length().min(longest)] : nil
 }
@@ -862,7 +875,8 @@ def _copy_milestones(work) {
   })
 }
 
-# Remembers the highest numbers before the first text with a number is copied.
+# Remembers what the source needs, such as the highest numbers, before the first
+# text is copied.
 def _read_numbers(work) {
   var found = work.source.prepare(
     work.record.next_page,
@@ -1099,7 +1113,7 @@ def _head_of(work, issue, each) {
       remote.fetch(
         work.context.config,
         work.folder,
-        Remote(each.fork.address, work.remote.username, work.remote.password),
+        work.source.at(each.fork.address),
         ['+refs/heads/${each.fork.branch}:${ref}'],
         {
           on_wait: @{
@@ -1145,6 +1159,16 @@ def _pull_row(work, issue, each) {
   }
 
   var is_missing = head_commit == nil
+
+  # The base can be a commit from after the merge, which has all the changes.
+  if merge_commit != nil and
+      head_commit != nil and
+      base_commit != nil and
+      merges.is_ancestor(folder, head_commit, base_commit, nil) {
+    var parents = commits.one(folder, merge_commit).parents
+
+    base_commit = parents.is_empty() ? nil : parents[0]
+  }
 
   if base_commit == nil {
     var branch = refs.branch(folder, base_branch)
@@ -1308,7 +1332,9 @@ def _copy_reviews(work) {
   var commented = comments.map(@(each) => work.written(each.author, each.text))
   var noted = found.notes.map(@(each) => work.written(each.author, each.text))
   var places = comments.map(
-    @(each) => each.reply_to == nil ? _thread_place(work, issue, each) : nil,
+    @(each) => each.reply_to == nil
+        ? _thread_place(work, issue, pull, each)
+        : nil,
   )
 
   db.write(context.db, @(conn) {
@@ -1359,7 +1385,7 @@ def _copy_reviews(work) {
 
       if thread_id == nil {
         var place = places[position] == nil
-            ? _thread_place(work, issue, each)
+            ? _thread_place(work, issue, pull, each)
             : places[position]
 
         thread_id = conn.model(ReviewThread).create(place).id
@@ -1387,13 +1413,14 @@ def _copy_reviews(work) {
 }
 
 # Where a conversation about changes is.
-def _thread_place(work, issue, each) {
+def _thread_place(work, issue, pull, each) {
   var commit = work.known(each.commit) or
       work.known(each.get('first_commit', nil))
   var first_start = each.is_file or each.first_start == each.first_line
       ? nil
       : each.first_start
   var excerpt = ''
+  var base = work.known(each.base) or pull.start_commit
 
   if !each.is_file and each.hunk != nil {
     excerpt = review_threads.excerpt_of_hunk(
@@ -1402,10 +1429,10 @@ def _thread_place(work, issue, each) {
           ? 1
           : each.first_line - first_start + 1,
     )
-  } else if !each.is_file and commit != nil and work.known(each.base) != nil {
+  } else if !each.is_file and commit != nil and base != nil {
     excerpt = review_threads.excerpt_between(
       work.folder,
-      work.known(each.base),
+      base,
       commit,
       each.path,
       each.side,
@@ -1626,6 +1653,7 @@ def _finish(work) {
     db.change(conn, record, {
       secret: nil,
       next_page: nil,
+      numbers: nil,
       finished_at: db.now_ms(),
     })
 
@@ -1739,10 +1767,21 @@ def progress(record) {
     }
   }
 
-  return {
-    step: STEP_NAMES.get(record.step, record.step),
-    copied,
-    missing_lfs: counts.get('lfs_missing', 0),
-    confidential: counts.get('confidential', 0),
+  var left_out = []
+
+  for name, words_of in {
+    confidential: ['confidential issue', 'confidential issues'],
+    lfs_missing: [
+      "file in Git LFS that the other server doesn't have",
+      "files in Git LFS that the other server doesn't have",
+    ],
+  } {
+    var number = counts.get(name, 0)
+
+    if number > 0 {
+      left_out.append(words.counted(number, words_of[0], words_of[1]))
+    }
   }
+
+  return { step: STEP_NAMES.get(record.step, record.step), copied, left_out }
 }

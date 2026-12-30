@@ -35,8 +35,11 @@ Bitbucket and GitLab. To install it, see [Installation](docs/admin/install.md).
 * **From GitHub**, the importer copies code, issues, pull requests, reviews, releases and the wiki.
   Most repositories and their workflows work without changes. See
   [Move from GitHub](docs/guide/move-from-github.md).
-* **From GitLab and Bitbucket**, it copies branches, tags and the history. Issues and pull requests
-  aren't copied.
+* **From GitLab**, it copies code, issues, merge requests, approvals, releases and the wiki.
+* **From Bitbucket Cloud and Data Center**, it copies code and pull requests with their comments
+  and approvals.
+* **From any other Git server**, it copies branches, tags and the history. See
+  [Import a repository](docs/guide/import.md).
 
 ### Known limits
 
