@@ -14,6 +14,7 @@
 
 import ..db
 import ..errors { Forbidden, NotFound }
+import ..networks
 import .access_tokens
 
 /**
@@ -116,14 +117,132 @@ def _levels_in(context, repositories) {
   return found
 }
 
+# The SQL condition for the rows of `org_settings` of organizations that don't allow
+# a place, from `networks.key_of()`. They can let in their own runners from anywhere.
+def _not_allowed(place, runner_id) {
+  var condition = 'limits_networks = true and not exists (' +
+      'select 1 from allowed_networks where org_id = org_settings.account_id ' +
+      "and first_address <= '${place}' and last_address >= '${place}')"
+
+  return runner_id == nil
+      ? condition
+      : condition +
+            ' and not (allows_runners = true and exists (' +
+            'select 1 from runners where runners.id = ${runner_id} and (' +
+            'runners.owner_id = org_settings.account_id or runners.repository_id in ' +
+            '(select id from repositories where owner_id = org_settings.account_id))))'
+}
+
+# The same for where the request comes from, or `nil` if there's no request.
+def _outside(context) {
+  var place = context.place()
+
+  if place == nil {
+    return nil
+  }
+
+  return _not_allowed(
+    place,
+    context.job == nil or context.job.job == nil
+        ? nil
+        : context.job.job.runner_id,
+  )
+}
+
+/**
+ * The SQL condition for the rows of `org_settings` of organizations whose private
+ * content the current user can't open now: they require two factor authentication
+ * that the user doesn't have, or don't allow their network.
+ *
+ * @param Context context
+ * @returns ?string: `nil` if there are none
+ */
+def closed(context) {
+  var found = [
+    context.is_protected() ? nil : 'needs_two_factor = true',
+    _outside(context),
+  ].compact()
+
+  return found.is_empty()
+      ? nil
+      : ' or '.join(found.map(@(condition) => '(${condition})'))
+}
+
+/**
+ * The end of an SQL condition that leaves out what belongs to these organizations.
+ *
+ * @param Context context
+ * @returns string: ` and owner_id not in ...`, or empty
+ */
+def unlocked(context) {
+  return _except(closed(context))
+}
+
+/**
+ * The same for only the organizations that don't allow the network of the request,
+ * which also hides what's internal.
+ *
+ * @param Context context
+ * @returns string
+ */
+def inside(context) {
+  return _except(_outside(context))
+}
+
+def _except(condition) {
+  return condition == nil
+      ? ''
+      : ' and owner_id not in ' +
+            '(select account_id from org_settings where ${condition})'
+}
+
+/**
+ * Whether an account allows the network that the request comes from.
+ *
+ * @param Context context
+ * @param number owner_id: of a user or an organization
+ * @returns bool
+ */
+def allows_network(context, owner_id: number) {
+  return _allows(context, owner_id, _outside(context))
+}
+
+def _allows(context, owner_id, outside) {
+  return outside == nil or
+      context.db.fetch_all(
+        'select account_id from org_settings where account_id = ? and ${outside}',
+        [owner_id],
+      ).is_empty()
+}
+
+/**
+ * Whether a runner can get what's in a repository.
+ *
+ * @param Context context
+ * @param number runner_id
+ * @param ?string address: where the runner sends its requests from
+ * @param Repository repository
+ * @returns bool
+ */
+def allows_runner(context, runner_id: ?number, address: ?string, repository) {
+  return repository.visibility == 'public' or
+      _allows(
+        context,
+        repository.owner_id,
+        _not_allowed(networks.key_of(address), runner_id),
+      )
+}
+
 # The user's role in some organizations and what it allows, by the ID of the
 # organization. `role` is `nil` if they aren't a member.
 def _roles_in(context, ids) {
   var found = {}
+  var outside = _outside(context) or '1 = 0'
 
   for row in context.db.fetch_all(
     'select org_settings.account_id, base_level, creators, role, ' +
-        'case when needs_two_factor = true then 1 else 0 end as is_strict ' +
+        'case when needs_two_factor = true then 1 else 0 end as is_strict, ' +
+        'case when ${outside} then 1 else 0 end as is_outside ' +
         'from org_settings left join org_members ' +
         'on org_id = org_settings.account_id and org_members.account_id = ? ' +
         'where org_settings.account_id in (${db.marks(ids)})',
@@ -138,8 +257,13 @@ def _roles_in(context, ids) {
           ? nil
           : row.base_level,
 
-      # Whether the user has to turn on two factor authentication first.
-      is_blocked: row.is_strict == 1 and !context.is_protected(),
+      # Why the user can't open private content now: `network`, `two_factor` or
+      # `nil`.
+      lock: row.is_outside == 1
+          ? 'network'
+          : row.is_strict == 1 and !context.is_protected()
+          ? 'two_factor'
+          : nil,
     }
   }
 
@@ -147,8 +271,8 @@ def _roles_in(context, ids) {
 }
 
 # What the user may do in each repository, without the limits of a token:
-# `level`, and `blocked`, the level they would have with two factor
-# authentication if the organization requires it.
+# `level`, `lock`, as in `_roles_in()`, and `blocked`, the level they would have
+# without the lock.
 def _standings(context, repositories) {
   var actor = context.actor
   var others = repositories.filter(
@@ -164,7 +288,7 @@ def _standings(context, repositories) {
 
   return repositories.map(@(repository) {
     if repository.owner_id == actor.id {
-      return { level: 'admin', blocked: nil }
+      return { level: 'admin', blocked: nil, lock: nil }
     }
 
     var open = repository.visibility == 'private' ? nil : 'read'
@@ -174,9 +298,17 @@ def _standings(context, repositories) {
       role == nil ? nil : role.level,
     )
 
-    return role != nil and role.is_blocked
-        ? { level: open, blocked: given }
-        : { level: _higher(given, open), blocked: nil }
+    if role == nil or role.lock == nil {
+      return { level: _higher(given, open), blocked: nil, lock: nil }
+    }
+
+    return {
+      level: role.lock == 'network' and repository.visibility == 'internal'
+          ? nil
+          : open,
+      blocked: given,
+      lock: role.lock,
+    }
   })
 }
 
@@ -201,6 +333,13 @@ def _limited(context, repository, level) {
   }
 
   return token.allows('repo:read') ? _lower(level, 'read') : nil
+}
+
+# Whether a job or a deploy key belongs to a repository.
+def _is_for(context, repository) {
+  var holder = context.job or context.deploy_key
+
+  return holder != nil and holder.repository_id == repository.id
 }
 
 /**
@@ -235,10 +374,9 @@ def levels_of(context, repositories: list) {
 
     if is_user {
       level = _limited(context, repository, standings[i].level)
-    } else if job != nil {
-      level = job.repository_id == repository.id ? job.level : nil
-    } else if key != nil and key.repository_id == repository.id {
-      level = key.can_write ? 'write' : 'read'
+    } else if _is_for(context, repository) and
+        allows_network(context, repository.owner_id) {
+      level = job != nil ? job.level : key.can_write ? 'write' : 'read'
     }
 
     return _higher(level, repository.visibility == 'public' ? 'read' : nil)
@@ -268,11 +406,38 @@ def can(context, repository, least: string) {
   return includes(level_of(context, repository), least)
 }
 
-# The error for an organization that requires two factor authentication.
-def _locked(organization) {
-  return Forbidden(
-    '${organization.name} requires two factor authentication. Turn it on in your security settings to get access.',
-  )
+/**
+ * Why someone can't open the private content of an organization.
+ *
+ * @param Context context
+ * @param Account organization
+ * @param string lock: from `standing_in()`
+ * @returns string
+ */
+def why_locked(context, organization, lock: string) {
+  return lock == 'network'
+      ? "${organization.name} only allows access from its own networks, and your address ${context.address} isn't in them."
+      : '${organization.name} requires two factor authentication. Turn it on in your security settings to get access.'
+}
+
+def _locked(context, organization, lock) {
+  return Forbidden(why_locked(context, organization, lock))
+}
+
+/**
+ * Raises an error if the current user belongs to an organization whose private
+ * content they can't open now. Others are told that it doesn't exist.
+ *
+ * @param Context context
+ * @param Account owner: of something that the user can't see
+ * @throws Forbidden
+ */
+def explain(context, owner) {
+  var lock = owner.is_organization() ? standing_in(context, owner).lock : nil
+
+  if lock != nil {
+    raise _locked(context, owner, lock)
+  }
 }
 
 /**
@@ -307,6 +472,11 @@ def check(context, repository, least: string) {
 }
 
 def _refuse(context, repository, least, level) {
+  if _is_for(context, repository) and
+      !allows_network(context, repository.owner_id) {
+    raise _locked(context, repository.owner, 'network')
+  }
+
   if context.job != nil and
       (level != nil or context.job.repository_id == repository.id) {
     context.job.refuse(repository)
@@ -316,11 +486,11 @@ def _refuse(context, repository, least, level) {
           context.actor.is_suspended() or
           context.deploy_key != nil or
           context.job != nil
-      ? { level: nil, blocked: nil }
+      ? { level: nil, blocked: nil, lock: nil }
       : _standings(context, [repository])[0]
 
   if standing.blocked != nil and includes(standing.blocked, least) {
-    raise _locked(repository.owner)
+    raise _locked(context, repository.owner, standing.lock)
   }
 
   if level == nil {
@@ -351,12 +521,7 @@ def _refuse(context, repository, least, level) {
  */
 def ways(context) {
   var id = context.actor.id
-
-  # Organizations that require two factor authentication don't count without it.
-  var unlocked = context.is_protected()
-      ? ''
-      : ' and owner_id not in ' +
-            '(select account_id from org_settings where needs_two_factor = true)'
+  var open = unlocked(context)
 
   return {
     owner: [
@@ -365,7 +530,7 @@ def ways(context) {
     ],
     collaborator: [
       'id in (select repository_id from collaborators where account_id = ?)' +
-          unlocked,
+          open,
       [id],
     ],
     organization_member: [
@@ -374,7 +539,7 @@ def ways(context) {
           'on org_settings.account_id = org_id ' +
           'where org_members.account_id = ? ' +
           "and (role = 'owner' or base_level <> 'none')))" +
-          unlocked,
+          open,
       [id, id],
     ],
   }
@@ -411,7 +576,7 @@ def visible(context) {
 
   if context.job != nil {
     return [
-      "visibility = 'public' or id = ?",
+      "visibility = 'public' or (id = ?${inside(context)})",
       [context.job.level == nil ? 0 : context.job.repository_id],
     ]
   }
@@ -424,7 +589,7 @@ def visible(context) {
 
   var granted = either(
     [
-          ["visibility = 'internal'", []],
+          ["visibility = 'internal'${inside(context)}", []],
         ] +
         ways(context).values(),
   )
@@ -449,26 +614,31 @@ def visible(context) {
  * @param Context context
  * @param Account organization
  * @returns dict: `role`, which is `owner`, `member` or `nil`, `can_create`,
- *    whether they can create repositories, and `is_blocked`, whether they have
- *    to turn on two factor authentication first. Until then, `role` is `nil`.
+ *    whether they can create repositories, and `lock`, why a member can't work in
+ *    it now: `two_factor` if they have to turn on two factor authentication,
+ *    `network` if their network isn't allowed, or `nil`. With a lock, `role` is
+ *    `nil`. `is_closed` is the same for everyone, such as people who were added to a
+ *    single project.
  */
 def standing_in(context, organization) {
   var found = context.actor == nil or context.actor.is_suspended()
       ? nil
       : _roles_in(context, [organization.id]).get(organization.id, nil)
 
-  if found == nil or found.role == nil or found.is_blocked {
+  if found == nil or found.role == nil or found.lock != nil {
     return {
       role: nil,
       can_create: false,
-      is_blocked: found != nil and found.role != nil,
+      lock: found == nil or found.role == nil ? nil : found.lock,
+      is_closed: found != nil and found.lock != nil,
     }
   }
 
   return {
     role: found.role,
     can_create: found.role == 'owner' or found.creators == 'members',
-    is_blocked: false,
+    lock: nil,
+    is_closed: false,
   }
 }
 
@@ -512,8 +682,8 @@ def check_owner(context, organization) {
 def _check_role(context, organization, roles) {
   var standing = standing_in(context, organization)
 
-  if standing.is_blocked {
-    raise _locked(organization)
+  if standing.lock != nil {
+    raise _locked(context, organization, standing.lock)
   }
 
   if standing.role == nil {

@@ -1,0 +1,443 @@
+import http
+import os
+import test { * }
+
+import ..app.domain.access
+import ..app.domain.access_tokens
+import ..app.domain.allowed_networks
+import ..app.domain.collaborators
+import ..app.domain.context { Context }
+import ..app.domain.deploy_keys
+import ..app.domain.members
+import ..app.domain.organizations
+import ..app.domain.projects
+import ..app.domain.repositories
+import ..app.domain.runner_jobs
+import ..app.domain.ssh_keys
+import ..app.errors { Conflict, Forbidden, NotFound }
+import ..app.models { Runner, WorkflowJob }
+import ..app.paths
+import ._support.actions { JOB, Workbench }
+import ._support.api { Api }
+import ._support.browser { Browser }
+import ._support.databases { label, servers }
+import ._support.git { Client }
+import ._support.gitango { free_port }
+import ._support.people { PASSWORD, problems_of }
+
+var INSIDE = '10.1.2.3'
+var OUTSIDE = '203.0.113.9'
+
+for each in servers() {
+  var server = each
+
+  describe('The IP allowlist on ${label(server)}', @{
+    var bench = nil
+    var ssh_port = nil
+    var by = nil
+    var org = nil
+    var secret = nil
+    var inner = nil
+    var open = nil
+
+    before_all(@{
+      bench = Workbench(server)
+      ssh_port = free_port()
+      bench.serve({
+        'ssh.port': '${ssh_port}',
+        'web.trusted_proxies': '127.0.0.0/8, ::1',
+      })
+    })
+
+    after_all(@{
+      bench.close()
+    })
+
+    # Ada owns the organization, Ben is a member, and Cy was added to one repository.
+    before_each(@{
+      bench.reset()
+      by = bench.by
+      org = organizations.create(by.ada, by.ada.actor, { name: 'acme' })
+      members.put(by.ada, org, by.ben.actor, 'member')
+      secret = make('secret', 'private')
+      inner = make('inner', 'internal')
+      open = make('open', 'public')
+      collaborators.put(by.ada, secret, by.cy.actor, 'write', by.ada.actor)
+    })
+
+    def make(name, visibility) {
+      return repositories.create(by.ada, {
+        owner: org,
+        name,
+        visibility,
+        readme: true,
+      })
+    }
+
+    # Someone who sends a request from an address.
+    def at(name, address) {
+      return Context(bench.conn, bench.settings, by[name].actor, address)
+    }
+
+    def limit() {
+      allowed_networks.add(by.ada, org, { network: '10.0.0.0/8' })
+      allowed_networks.change(by.ada, org, { limits_networks: true })
+    }
+
+    def levels(context) {
+      return access.levels_of(context, [secret, inner, open])
+    }
+
+    def seen(context) {
+      return repositories
+          .listed(context, { owner: org, size: 50 })
+          .records
+          .map(@(repository) => repository.name)
+          .sort()
+    }
+
+    it('only counts while it is on', @{
+      allowed_networks.add(by.ada, org, { network: '10.0.0.0/8' })
+      expect(levels(at('ben', OUTSIDE))).to_equal(['read', 'read', 'read'])
+      allowed_networks.change(by.ada, org, { limits_networks: true })
+      expect(levels(at('ben', OUTSIDE))).to_equal([nil, nil, 'read'])
+      allowed_networks.change(by.ada, org, { limits_networks: false })
+      expect(levels(at('ben', OUTSIDE))).to_equal(['read', 'read', 'read'])
+    })
+
+    it('leaves only public repositories to other networks', @{
+      limit()
+
+      expect(levels(at('ada', INSIDE))).to_equal(['admin', 'admin', 'admin'])
+      expect(levels(at('cy', INSIDE))).to_equal(['write', 'read', 'read'])
+      expect(levels(at('ada', OUTSIDE))).to_equal([nil, nil, 'read'])
+      expect(levels(at('cy', OUTSIDE))).to_equal([nil, nil, 'read'])
+      expect(levels(at('dee', OUTSIDE))).to_equal([nil, nil, 'read'])
+      expect(seen(at('ada', INSIDE))).to_equal(['inner', 'open', 'secret'])
+      expect(seen(at('ada', OUTSIDE))).to_equal(['open'])
+      expect(seen(at('dee', INSIDE))).to_equal(['inner', 'open'])
+      expect(seen(at('dee', OUTSIDE))).to_equal(['open'])
+
+      # An address that can't be read isn't in any network.
+      expect(levels(at('ada', 'fe80::1%en0'))).to_equal([nil, nil, 'read'])
+
+      # What the server does later has no address.
+      expect(levels(by.ben)).to_equal(['read', 'read', 'read'])
+    })
+
+    it('tells members why, and others nothing', @{
+      limit()
+
+      var problem = nil
+
+      catch {
+        access.check(at('ben', OUTSIDE), secret, 'read')
+      } as problem
+      expect(problem.message).to_be(
+        "acme only allows access from its own networks, and your address ${OUTSIDE} isn't in them.",
+      )
+      expect(@{
+        access.check(at('cy', OUTSIDE), secret, 'write')
+      }).to_raise_instance_of(Forbidden)
+      expect(@{
+        access.check(at('dee', OUTSIDE), secret, 'read')
+      }).to_raise_instance_of(NotFound)
+      expect(access.standing_in(at('ben', OUTSIDE), org).lock).to_be('network')
+      expect(
+        organizations
+            .locked_for(at('ben', OUTSIDE))
+            .network
+            .map(@(each) => each.name),
+      )
+          .to_equal(['acme'])
+      expect(organizations.locked_for(at('ben', INSIDE)).network).to_equal([])
+    })
+
+    it('looks at the address of the sender, not at who else is asked about', @{
+      limit()
+
+      var outside = at('dee', OUTSIDE)
+
+      expect(access.level_of(outside.acting(by.cy.actor), secret))
+          .to_be('write')
+      expect(access.level_of(outside.acting(by.dee.actor), inner)).to_be_nil()
+    })
+
+    it('covers projects and packages', @{
+      limit()
+
+      var plan = projects.create(by.ada, org, { title: 'Plan' })
+
+      expect(projects.role_of(at('ada', INSIDE), plan)).to_be('admin')
+      expect(projects.role_of(at('ada', OUTSIDE), plan)).to_be_nil()
+
+      projects.grant_person(by.ada, plan, by.cy.actor, 'write')
+      expect(projects.role_of(at('cy', INSIDE), plan)).to_be('write')
+      expect(projects.role_of(at('cy', OUTSIDE), plan)).to_be_nil()
+      expect(@{
+        projects.check(at('ada', OUTSIDE), plan, 'read')
+      }).to_raise_instance_of(Forbidden)
+    })
+
+    it("can't lock out the owner who changes it", @{
+      expect(@{
+        allowed_networks.change(by.ada, org, { limits_networks: true })
+      }).to_raise_instance_of(Conflict)
+
+      var here = at('ada', INSIDE)
+      var far = allowed_networks.add(here, org, { network: '192.0.2.0/24' })
+
+      expect(@{
+        allowed_networks.change(here, org, { limits_networks: true })
+      }).to_raise_instance_of(Conflict)
+      expect(organizations.settings_of(here, org).limits_networks).to_be_false()
+
+      var near = allowed_networks.add(here, org, { network: INSIDE })
+
+      allowed_networks.change(here, org, { limits_networks: true })
+      expect(bench.last_entry()[0]).to_be('organization.networks_on')
+      expect(@{
+        allowed_networks.remove(here, org, near.id)
+      }).to_raise_instance_of(Conflict)
+      allowed_networks.remove(here, org, far.id)
+      expect(bench.last_entry())
+          .to_equal([
+            'organization.network_remove',
+            { network: '192.0.2.0/24' },
+          ])
+      expect(allowed_networks.of(here, org).map(@(each) => each.network))
+          .to_equal([INSIDE])
+    })
+
+    it('checks what is added', @{
+      expect(
+        problems_of(@{
+          allowed_networks.add(by.ada, org, { network: 'office' })
+        }).keys(),
+      ).to_equal(['network'])
+      allowed_networks.add(by.ada, org, { network: '10.4.0.0/8' })
+      expect(
+        problems_of(@{
+          allowed_networks.add(by.ada, org, { network: '10.0.0.0/8' })
+        }),
+      ).to_equal({ network: '10.0.0.0/8 is already in the list.' })
+      expect(@{
+        allowed_networks.add(by.ben, org, { network: '10.0.0.0/9' })
+      }).to_raise_instance_of(Forbidden)
+    })
+
+    it('keeps jobs of private repositories from runners outside', @{
+      var text = 'on: push\njobs:\n  build:\n${JOB}'
+
+      bench.commit(
+        'ada',
+        'main',
+        { '.tango/workflows/test.yml': text },
+        { 'in': secret },
+      )
+
+      var own = bench.runner({ place: org })
+      var common = bench.runner({ place: 'server', name: 'common' })
+
+      limit()
+
+      var ask = @(runner, address) {
+        return runner_jobs.ask(
+          Context(bench.conn, bench.settings, nil, address),
+          bench.conn.model(Runner).include('group').find_by({ id: runner.id }),
+          { jobs: [] },
+        ).job
+      }
+      var job = bench.conn.model(WorkflowJob).first()
+
+      expect(ask(own, OUTSIDE)).to_be_nil()
+      expect(ask(common, OUTSIDE)).to_be_nil()
+      expect(runner_jobs.why_queued(by.ada, secret, job)).to_be(
+        "acme doesn't allow the network of the runners with the label ubuntu-latest.",
+      )
+      allowed_networks.change(by.ada, org, { allows_runners: true })
+      expect(ask(common, OUTSIDE)).to_be_nil()
+
+      var order = ask(own, OUTSIDE)
+
+      expect(order.id).to_be(job.id)
+
+      # The token of the job works from there too, until the option is off.
+      var token = order.contexts.secrets.TANGO_TOKEN
+      var status = @(address) {
+        return bench_client().get(
+          '/api/v1/repos/acme/secret/contents/README.md',
+          {
+            headers: {
+              authorization: 'Bearer ${token}',
+              'x-forwarded-for': address,
+            },
+          },
+        ).status
+      }
+
+      expect(status(OUTSIDE)).to_be(200)
+      allowed_networks.change(by.ada, org, { allows_runners: false })
+      expect(status(OUTSIDE)).to_be(403)
+      expect(status(INSIDE)).to_be(200)
+    })
+
+    def bench_client() {
+      return http.HttpClient(bench.server.url, { follow_redirects: false })
+    }
+
+    it('covers Git over HTTPS and SSH, also with deploy keys', @{
+      var client = Client()
+      var token = access_tokens.make(by.ada, by.ada.actor, {
+        name: 'git',
+        scopes: ['repo:write'],
+        days: 30,
+      }).token
+      var address = bench.server.url.replace(
+        'http://',
+        'http://ada:${token}@',
+        false,
+      )
+      var from = @(place, words) {
+        return client.git(
+          ['-c', 'http.extraHeader=X-Forwarded-For: ${place}'] + words,
+        )
+      }
+
+      limit()
+
+      var refused = from(OUTSIDE, ['ls-remote', '${address}/acme/secret.git'])
+
+      expect(refused.status).not.to_be(0)
+      expect(refused.said).to_contain('403')
+      expect(from(INSIDE, ['ls-remote', '${address}/acme/secret.git']).status)
+          .to_be(0)
+      expect(from(OUTSIDE, ['ls-remote', '${address}/acme/open.git']).status)
+          .to_be(0)
+      expect(from(OUTSIDE, ['clone', '-q', '${address}/acme/open.git']).status)
+          .to_be(0)
+      client.must(['commit', '-q', '--allow-empty', '-m', 'More'], 'open')
+
+      var push = @(place) => client.git([
+        '-c',
+        'http.extraHeader=X-Forwarded-For: ${place}',
+        'push',
+        '-q',
+        'origin',
+        'main',
+      ], 'open').status
+
+      expect(push(OUTSIDE)).not.to_be(0)
+      expect(push(INSIDE)).to_be(0)
+
+      # Connections over SSH come from this machine.
+      var key = client.use_key()
+      var place = 'ssh://git@127.0.0.1:${ssh_port}/acme/secret.git'
+
+      ssh_keys.add(by.ada, by.ada.actor, { title: 'laptop', content: key })
+      refused = client.git(['ls-remote', place])
+      expect(refused.status).not.to_be(0)
+      expect(refused.said)
+          .to_contain('only allows access from its own networks')
+
+      var home = allowed_networks.add(by.ada, org, { network: '127.0.0.1' })
+
+      expect(client.git(['ls-remote', place]).status).to_be(0)
+      bench.conn.delete('ssh_keys')
+      deploy_keys.add(by.ada, secret, { title: 'deploy', content: key })
+      expect(client.git(['ls-remote', place]).status).to_be(0)
+      allowed_networks.remove(by.ada, org, home.id)
+      expect(client.git(['ls-remote', place]).status).not.to_be(0)
+      client.remove()
+    })
+
+    it('is managed with the API', @{
+      var api = Api(bench.server)
+      var here = '/orgs/acme/ip-allowlist'
+
+      api.tokens['ada'] = access_tokens.make(by.ada, by.ada.actor, {
+        name: 'api',
+        scopes: ['org:admin'],
+        days: 30,
+      }).token
+
+      var made = api.got('ada', 'POST', '${here}/networks', {
+        network: '203.0.113.0/24',
+        name: 'Berlin office',
+      })
+
+      expect([made.network, made.name])
+          .to_equal(['203.0.113.0/24', 'Berlin office'])
+      expect(api.ask('ada', 'PATCH', here, { enabled: true }).status).to_be(409)
+      api.got('ada', 'PATCH', here, { allows_runners: true })
+
+      var found = api.got('ada', 'GET', here)
+
+      expect([found.enabled, found.allows_runners]).to_equal([false, true])
+      expect(found.networks.map(@(each) => each.id)).to_equal([made.id])
+      api.got('ada', 'DELETE', '${here}/networks/${made.id}')
+      expect(api.got('ada', 'GET', here).networks).to_equal([])
+      expect(api.ask('ada', 'DELETE', '${here}/networks/${made.id}').status)
+          .to_be(404)
+      api.close()
+    })
+
+    it('is managed on its page, and turned off on the server', @{
+      var browser = Browser(bench.server.url)
+      var here = '/orgs/acme/settings/networks'
+
+      browser.open('/sign-in')
+      browser.send('/sign-in', { login: 'ada', password: PASSWORD })
+      browser.open(here)
+      expect(browser.text()).to_contain('No networks')
+      browser.send('${here}/add', { network: '10.0.0.0', name: 'Office' })
+      expect(browser.text()).to_contain('Network 10.0.0.0 added')
+      browser.send(here, { limits_networks: '1' })
+      expect(browser.text()).to_contain('This would lock you out')
+
+      for network in ['127.0.0.0/8', '::1'] {
+        browser.open(here)
+        browser.send('${here}/add', { network })
+      }
+
+      browser.send(here, { limits_networks: '1' })
+      expect(browser.text()).to_contain('Changes saved')
+
+      # The owner is somewhere else now.
+      for network in allowed_networks.of(by.ada, org) {
+        if network.network != '10.0.0.0' {
+          allowed_networks.remove(by.ada, org, network.id)
+        }
+      }
+
+      expect(browser.open(here)).to_be(403)
+      expect(browser.text())
+          .to_contain('only allows access from its own networks')
+      browser.open('/')
+      expect(
+        browser.text(),
+      ).to_contain("You can't open private content of acme from this network")
+      browser.open('/orgs/acme/people')
+      browser.open('/acme')
+      expect(browser.document.query_selector('a[href="/acme/secret"]'))
+          .to_be_nil()
+
+      var words = ['admin', 'org', 'allow-all-networks', 'acme']
+
+      for name, value in bench.database.settings(nil) {
+        words.extend(['--set', '${name}=${value}'])
+      }
+
+      var ran = os.spawn(os.exe_path, ['run', paths.root()] + words, {
+        stdout: 'pipe',
+        stderr: 'pipe',
+      })
+
+      ran.wait()
+      expect(ran.read_stdout().to_string())
+          .to_contain('The IP allowlist of acme is off.')
+      expect(browser.open(here)).to_be(200)
+      browser.close()
+    })
+  })
+}

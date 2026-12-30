@@ -97,6 +97,54 @@ team.
 To change members in Gitango again, select **Remove link**. The team keeps its
 members.
 
+## IP allowlist
+
+With an IP allowlist, private and internal content of your organization can only be
+opened from the networks you choose, such as your offices and your VPN. Only owners
+can change it.
+
+1. Go to **Settings > IP allowlist**. The page shows your own address.
+2. Add your networks, such as `203.0.113.7`, `203.0.113.0/24` or `2001:db8::/32`.
+3. Turn on **Only allow access from these networks**. This only works if your own
+   address is in the list, so you can't lock yourself out.
+
+From any other network:
+
+* Private and internal repositories, packages, projects and private Pages sites are
+  closed. This applies to the website, the API, Git over HTTPS and SSH, Git LFS, deploy
+  keys and access tokens.
+* Public repositories can still be read, but no one can push to them or change their
+  settings. People can still open issues and comment.
+* Teams, members only pages and the settings of the organization are closed.
+
+Members who try it see that their network isn't allowed. Everyone else gets the same
+"not found" as for a repository that doesn't exist.
+
+The list doesn't cover emails, webhooks, and copies that people already have, such as
+clones and forks in their own accounts.
+
+### Runners
+
+A job of a private or internal repository only starts on a runner whose address is in
+the list. If your runners are elsewhere, turn on **Allow the runners of your
+organization from any address**. This covers the runners you added to the organization
+and its repositories, but not the runners of the server.
+
+### Behind a load balancer
+
+Gitango must see the real addresses of visitors. If the page shows the address of your
+load balancer as your own, ask your administrator to set up
+[trusted proxies](../admin/https.md#behind-a-load-balancer) first. Otherwise the list lets in everyone or no
+one.
+
+### If everyone is locked out
+
+An administrator can turn the list off on the server:
+
+```console
+$ gitango admin org allow-all-networks acme
+```
+
 ## Access to repositories
 
 People get the highest level from all of these:

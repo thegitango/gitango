@@ -32,6 +32,7 @@ being a member. See [Managing repositories](repositories.md#private-repositories
 | `gitango admin org list` | List organizations. Use `--find` to filter by name. |
 | `gitango admin org create <name> --owner <username>` | Create an organization. Use `--display-name` to set its display name. |
 | `gitango admin org add-owner <name> --user <username>` | Make a user an owner. |
+| `gitango admin org allow-all-networks <name>` | Turn off the [IP allowlist](../guide/organizations.md#ip-allowlist), for example when all owners are locked out. |
 | `gitango admin org delete <name>` | Delete an organization with its repositories and teams. Use `--yes` to skip the confirmation prompt. |
 
 Deleting an organization can't be undone. Its name can't be used again for 90

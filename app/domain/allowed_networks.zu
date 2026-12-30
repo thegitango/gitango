@@ -1,0 +1,193 @@
+/**
+ * @module app.domain.allowed_networks
+ *
+ * The networks that can open the private content of an organization. The list only
+ * counts while it's on. `app.domain.access` checks it with every request.
+ */
+
+import ..db
+import ..errors { Conflict, Invalid, NotFound }
+import ..models { AllowedNetwork }
+import ..networks
+import .access
+import .audit
+import .organizations
+
+/**
+ * The most networks that an organization can have.
+ *
+ * @type number
+ */
+var MOST = 300
+
+# The longest name of a network, in characters.
+var _LONGEST = 100
+
+/**
+ * The networks of an organization.
+ *
+ * @param Context context
+ * @param Account organization
+ * @returns list: of `AllowedNetwork`, in the order of their addresses
+ */
+def of(context, organization) {
+  access.check_owner(context, organization)
+
+  return context.db
+      .model(AllowedNetwork)
+      .where({ org_id: organization.id })
+      .order(['first_address', 'last_address desc'])
+      .all()
+}
+
+# Raises an error if the current user can't open the organization anymore. The
+# change is undone then.
+def _check_own(context, organization) {
+  if !access.allows_network(context, organization.id) {
+    raise Conflict(
+      "This would lock you out, because no network in the list has your address ${context.address}.",
+    )
+  }
+}
+
+/**
+ * Adds a network.
+ *
+ * @param Context context
+ * @param Account organization
+ * @param dict given: `network`, an address or a range such as `10.0.0.0/8`, and
+ *    `name`
+ * @returns AllowedNetwork
+ * @throws Invalid
+ * @throws Conflict if the list is full
+ */
+def add(context, organization, given: dict) {
+  access.check_owner(context, organization)
+
+  var text = given.get('network', nil) or ''
+  var range = networks.range_of(text)
+  var name = (given.get('name', nil) or '').trim()
+
+  if range == nil {
+    raise Invalid(
+      text.trim().is_empty()
+          ? 'Enter an address or a network.'
+          : 'Enter an address such as 203.0.113.7, or a network such as 203.0.113.0/24.',
+      'network',
+    )
+  }
+
+  if name.length() > _LONGEST or name.match('/[\\r\\n]/') {
+    raise Invalid('Use one line with up to ${_LONGEST} characters.', 'name')
+  }
+
+  return db.write(context.db, @(conn) {
+    # Two owners can add one at the same moment.
+    db.lock(conn, 'accounts', organization.id)
+
+    var key = { org_id: organization.id }
+
+    if conn.count('allowed_networks', key) >= MOST {
+      raise Conflict('An organization can have up to ${MOST} networks.')
+    }
+
+    key['network'] = range.network
+
+    if conn.count('allowed_networks', key) > 0 {
+      raise Invalid('${range.network} is already in the list.', 'network')
+    }
+
+    key.extend({
+      first_address: range.first,
+      last_address: range.last,
+      name,
+      created_at: db.now_ms(),
+    })
+
+    var made = conn.model(AllowedNetwork).create(key)
+
+    audit.record(context, 'organization.network_add', organization, {
+      network: range.network,
+    })
+
+    return made
+  })
+}
+
+/**
+ * Removes a network.
+ *
+ * @param Context context
+ * @param Account organization
+ * @param number id
+ * @throws NotFound
+ * @throws Conflict if the user would lock themselves out
+ */
+def remove(context, organization, id: number) {
+  access.check_owner(context, organization)
+
+  db.write(context.db, @(conn) {
+    var found = conn.model(AllowedNetwork).find_by({
+      id,
+      org_id: organization.id,
+    })
+
+    if found == nil {
+      raise NotFound('Network not found.')
+    }
+
+    conn.delete('allowed_networks', { id })
+    _check_own(context, organization)
+    audit.record(context, 'organization.network_remove', organization, {
+      network: found.network,
+    })
+  })
+}
+
+/**
+ * Turns the list on or off.
+ *
+ * @param Context context
+ * @param Account organization
+ * @param dict given: any of `limits_networks`, whether only the networks in the list
+ *    can open private content, and `allows_runners`, whether the organization's own
+ *    runners can open it from anywhere
+ * @throws Conflict if the user would lock themselves out
+ */
+def change(context, organization, given: dict) {
+  access.check_owner(context, organization)
+
+  db.write(context.db, @(conn) {
+    db.lock(conn, 'accounts', organization.id)
+
+    var current = organizations.settings_of(context, organization)
+
+    # Each change has its own entry in the log.
+    for name, action in {
+      allows_runners: 'network_runners',
+      limits_networks: 'networks',
+    } {
+      if given.get(name, nil) == nil or given[name] == getprop(current, name) {
+        continue
+      }
+
+      var values = { updated_at: db.now_ms() }
+
+      values[name] = given[name]
+      db.change(conn, current, values)
+      audit.record(
+        context,
+        'organization.${action}_${given[name] ? "on" : "off"}',
+        organization,
+      )
+    }
+
+    if current.limits_networks {
+      if conn.count('allowed_networks', { org_id: organization.id }) == 0 {
+        raise Conflict('Add a network first.')
+      }
+
+      _check_own(context, organization)
+    }
+  })
+}
