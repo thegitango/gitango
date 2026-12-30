@@ -104,6 +104,9 @@ and Bitbucket deletes them with the branch. Gitango finds the changes in the
 branches or in the merge commit if they're still there. Otherwise the conversation
 is copied, and the pull request says that its changes are no longer available.
 
+The same goes for comments on lines. If the commit was deleted, for example after a force
+push, the comment is copied without the lines around it.
+
 ## GitHub
 
 ### Tokens
