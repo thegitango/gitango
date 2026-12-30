@@ -53,8 +53,16 @@ than the one of the last issue. Otherwise it gets a new one after the highest
 number of the project, and its page says which number it had. For example, if the
 last issue is `#120` and the last merge request is `!80`, then `!5` becomes `#125`.
 
-The import changes `!5` to the new number in descriptions and comments. It can't
-change commit messages.
+This also applies when no issue has the number anymore, because the issue was deleted.
+All merge requests up to the last issue follow the same rule, so you can always work
+out the new number of an old link: add the highest number of the project to it.
+
+The import changes `!5` to the new number in descriptions, comments, milestones and
+release notes, so mentions still link to the right pull request. These stay as they
+are:
+
+* Commit messages, because changing them would change every commit after them.
+* Code, and links with the full address of GitLab, which still open GitLab.
 
 ### What's left out
 
