@@ -1,0 +1,700 @@
+import compress.gzip
+import hash
+import isolate
+import json
+import os
+import test { * }
+
+import ..app.config
+import ..app.db
+import ..app.domain.audit
+import ..app.domain.audit_streams
+import ..app.domain.context { Context }
+import ..app.domain.keychain
+import ..app.errors { Forbidden, NotFound, Unreachable }
+import ..app.jobs.handlers
+import ..app.jobs.worker
+import ..app.logs
+import ..app.models { Account, AuditEntry, AuditStream, AuditWaiting, Job }
+import ._support.databases { TestDatabase, empty, label, servers }
+import ._support.object_store {
+  ACCESS_KEY,
+  ObjectStore,
+  SECRET_KEY,
+  is_available,
+}
+import ._support.people { make, problems_of, sent_mail, visitor, with_mail }
+import ._support.receiver { Receiver }
+import ._support.syslog_server { SyslogServer }
+import ._support.work { finish_jobs }
+
+var _HOUR = 3600000
+
+# Adds entries in transactions that end at random moments. Every fifth one is
+# cancelled. Sends the numbers of the ones that stay.
+def add_many(settings, name, count, results) {
+  var conn = db.open(settings)
+  var context = Context(conn, settings, nil, nil)
+  var kept = []
+
+  iter var i = 0; i < count; i++ {
+    catch {
+      db.write(conn, @(_conn) {
+        audit.record(context, 'invitation.send', nil, {
+          address: '${name}-${i}',
+        })
+        os.sleep(rand(0, 8) / 1000)
+
+        if i % 5 == 4 {
+          raise Error('cancelled')
+        }
+      })
+      kept.append('${name}-${i}')
+    } as problem
+
+    if problem != nil and problem.message != 'cancelled' {
+      raise problem
+    }
+  }
+
+  conn.close()
+  results.send(kept)
+}
+
+# Runs jobs like a worker until it's told to stop.
+def work_along(settings, name, halt) {
+  var conn = db.open(settings)
+  var log = logs.named(name)
+
+  while !halt.is_closed() {
+    if !worker.work_once(conn, settings, log, name, handlers.HANDLERS) {
+      os.sleep(0.01)
+    }
+  }
+
+  conn.close()
+}
+
+for each in servers() {
+  var server = each
+
+  describe('Audit log streams on ${label(server)}', @{
+    var database = nil
+    var receiver = nil
+    var conn = nil
+    var settings = nil
+    var ada = nil
+    var ben = nil
+
+    before_all(@{
+      database = TestDatabase(server)
+      conn = database.open()
+      receiver = Receiver(database.folder())
+      settings = with_mail(database, { url: 'https://git.example.com' })
+    })
+
+    after_all(@{
+      if receiver != nil {
+        receiver.stop()
+      }
+
+      if conn != nil {
+        conn.close()
+      }
+
+      database.remove()
+    })
+
+    before_each(@{
+      empty(conn, [
+        'mails',
+        'jobs',
+        'rate_limits',
+        'held_names',
+        'accounts',
+        'audit_waiting',
+        'audit_streams',
+        'audit_log',
+      ])
+      conn.delete('settings', { name: 'first.account' })
+      receiver.clear()
+
+      var as_visitor = visitor(conn, settings)
+
+      ada = as_visitor.acting(make(as_visitor, 'ada'))
+      ben = as_visitor.acting(make(as_visitor, 'ben'))
+      conn.delete('jobs', nil)
+      conn.delete('mails', nil)
+    })
+
+    # A stream to the receiver.
+    def stream_to(path, more) {
+      var given = { name: 'Security team', url: receiver.url + path }
+
+      if more != nil {
+        given.extend(more)
+      }
+
+      return audit_streams.create(ada, 'https', given)
+    }
+
+    def fresh(stream) {
+      return conn.model(AuditStream).find_by({ id: stream.id })
+    }
+
+    # The entries that arrived at a path.
+    def arrived(path) {
+      var found = []
+
+      for request in receiver.received() {
+        if request.path == path {
+          for line in request.body.trim().split('\n') {
+            found.append(json.decode(line))
+          }
+        }
+      }
+
+      return found
+    }
+
+    def texts(path) {
+      return arrived(path).map(@(entry) => entry.text)
+    }
+
+    def note(address) {
+      return audit.record(ada, 'invitation.send', nil, { address })
+    }
+
+    # Looks at all streams now, as it happens every 30 seconds.
+    def look() {
+      conn.insert_many('jobs', [
+        {
+          queue: 'audit',
+          kind: 'audit.due',
+          payload: '{}',
+          state: 'ready',
+          priority: 5,
+          attempts: 0,
+          max_attempts: 1,
+          run_at: 0,
+          created_at: 0,
+        },
+      ])
+      finish_jobs(conn, settings)
+    }
+
+    it('send new entries as signed JSON lines', @{
+      note('before@example.com')
+
+      var stream = stream_to('/audit', { secret: 'a shared secret' })
+
+      note('one@example.com')
+      note('two@example.com')
+      look()
+
+      expect(texts('/audit')).to_equal([
+        'Audit log stream Security team added',
+        'Invitation sent to one@example.com',
+        'Invitation sent to two@example.com',
+      ])
+
+      var request = receiver.received()[0]
+      var last = arrived('/audit').last()
+      var entry = conn.model(AuditEntry).order('id desc').first()
+      var signature = 'sha256=' +
+          hash.hmac_sha256('a shared secret', request.body)
+
+      expect(request.headers['x-gitango-signature-256']).to_be(signature)
+      expect(request.headers['x-hub-signature-256']).to_be(signature)
+      expect(request.headers['content-type']).to_be('application/x-ndjson')
+      expect([last.id, last.action, last.actor, last.server]).to_equal([
+        entry.id,
+        'invitation.send',
+        'ada',
+        'https://git.example.com',
+      ])
+      expect(last.details).to_equal({ address: 'two@example.com' })
+      expect(conn.model(AuditWaiting).count()).to_be(0)
+
+      stream = fresh(stream)
+      expect(stream.sent_at).not.to_be_nil()
+      expect(stream.problem).to_be_nil()
+      expect(stream.sending_until).to_be_nil()
+
+      # Nothing is sent twice.
+      look()
+      expect(arrived('/audit')).to_have_length(3)
+    })
+
+    it('keep nothing of a change that was cancelled', @{
+      stream_to('/audit')
+      finish_jobs(conn, settings)
+
+      catch {
+        db.write(conn, @(_conn) {
+          note('never@example.com')
+
+          raise Error('cancelled')
+        })
+      } as _cancelled
+
+      expect(conn.model(AuditWaiting).count()).to_be(0)
+    })
+
+    # SQLite makes a change wait for the one before, so this can't happen there.
+    if server != nil {
+      it('send an entry that becomes visible after later ones', @{
+        stream_to('/audit')
+        finish_jobs(conn, settings)
+        receiver.clear()
+
+        var other = db.open(settings)
+        var slow = Context(other, settings, nil, nil)
+        var first = nil
+
+        db.write(other, @(_conn) {
+          first = audit.record(slow, 'invitation.send', nil, {
+            address: 'first@example.com',
+          })
+
+          var second = note('second@example.com')
+
+          expect(second.id).to_be_greater_than(first.id)
+          look()
+          expect(arrived('/audit').map(@(entry) => entry.id))
+              .to_equal([second.id])
+        })
+        other.close()
+        look()
+        expect(arrived('/audit').map(@(entry) => entry.id))
+            .to_equal([first.id + 1, first.id])
+      })
+    }
+
+    it(
+      'keep entries while the target fails, and tell administrators after an hour',
+      @{
+        var stream = stream_to('/audit')
+
+        finish_jobs(conn, settings)
+        receiver.clear()
+        receiver.offer('/audit', 'No', 503)
+        note('one@example.com')
+        look()
+        stream = fresh(stream)
+        expect(stream.problem).to_be('The server responded with 503.')
+        expect(stream.failures).to_be(1)
+        expect(stream.next_at).to_be_greater_than(db.now_ms() + 20000)
+        expect(audit_streams.delay_of(ada, stream).waiting).to_be(1)
+
+        # It waits before it tries again.
+        receiver.clear()
+        look()
+        expect(receiver.received()).to_be_empty()
+        expect(sent_mail(conn, 'stream_failing')).to_be_empty()
+
+        db.change(conn, stream, {
+          next_at: nil,
+          failing_since: db.now_ms() - _HOUR - 1000,
+        })
+        look()
+
+        var mails = sent_mail(conn, 'stream_failing')
+
+        expect(mails).to_have_length(1)
+        expect(mails[0].recipient).to_be('ada@example.com')
+        expect(mails[0].body_text).to_contain('1 entry is waiting to be sent.')
+        expect(mails[0].body_text).to_contain('The server responded with 503.')
+
+        # Only one email for the same problem.
+        db.change(conn, fresh(stream), { next_at: nil })
+        look()
+        expect(sent_mail(conn, 'stream_failing')).to_have_length(1)
+
+        receiver.clear()
+        receiver.offer('/audit', 'Yes', 200)
+        note('two@example.com')
+        db.change(conn, fresh(stream), { next_at: nil })
+        look()
+        expect(texts('/audit')).to_equal([
+          'Invitation sent to one@example.com',
+          'Invitation sent to two@example.com',
+        ])
+        stream = fresh(stream)
+        expect([stream.problem, stream.failures, stream.told_at])
+            .to_equal([nil, 0, nil])
+      },
+    )
+
+    it('tell the old target about a change first', @{
+      var stream = stream_to('/old')
+
+      finish_jobs(conn, settings)
+      receiver.clear()
+      receiver.offer('/old', 'No', 503)
+      note('waiting@example.com')
+      look()
+      receiver.clear()
+      receiver.offer('/old', 'Yes', 200)
+
+      audit_streams.edit(ada, fresh(stream), { url: receiver.url + '/new' })
+      note('later@example.com')
+      finish_jobs(conn, settings)
+      look()
+
+      var before = [
+        'Invitation sent to waiting@example.com',
+        'Audit log stream Security team changed',
+      ]
+
+      expect(receiver.received()[0].path).to_be('/old')
+      expect(texts('/old')).to_equal(before)
+      expect(texts('/new'))
+          .to_equal(before + ['Invitation sent to later@example.com'])
+      expect(audit_streams.listed(ada)).to_have_length(1)
+
+      # The row for the old target goes when it has nothing left to do.
+      expect(conn.model(AuditStream).count()).to_be(2)
+      conn.update(
+        'audit_streams',
+        { updated_at: db.now_ms() - _HOUR },
+        { is_closing: true },
+      )
+      look()
+      expect(conn.model(AuditStream).count()).to_be(1)
+    })
+
+    it('keep entries for later while they are off', @{
+      var stream = stream_to('/audit')
+
+      finish_jobs(conn, settings)
+      receiver.clear()
+      audit_streams.edit(ada, stream, { is_active: false })
+      note('one@example.com')
+      look()
+      expect(texts('/audit'))
+          .to_equal(['Audit log stream Security team turned off'])
+
+      # Another name doesn't send them either.
+      audit_streams.edit(ada, fresh(stream), { name: 'Auditors' })
+      look()
+      expect(arrived('/audit')).to_have_length(1)
+
+      audit_streams.edit(ada, fresh(stream), { is_active: true })
+      look()
+      expect(texts('/audit')).to_equal([
+        'Audit log stream Security team turned off',
+        'Invitation sent to one@example.com',
+        'Audit log stream Security team changed',
+        'Audit log stream Auditors turned on',
+      ])
+    })
+
+    it('tell the target when they are deleted', @{
+      var stream = stream_to('/audit')
+
+      finish_jobs(conn, settings)
+      receiver.clear()
+      note('one@example.com')
+      audit_streams.delete(ada, stream)
+      note('after@example.com')
+      look()
+      expect(texts('/audit')).to_equal([
+        'Invitation sent to one@example.com',
+        'Audit log stream Security team deleted',
+      ])
+      expect(audit_streams.listed(ada)).to_be_empty()
+      expect(@{
+        audit_streams.find(ada, stream.id)
+      }).to_raise_instance_of(NotFound)
+    })
+
+    it('send a test entry at once', @{
+      var stream = stream_to('/audit')
+
+      finish_jobs(conn, settings)
+      receiver.clear()
+      audit_streams.test(ada, stream)
+      expect(texts('/audit'))
+          .to_equal(['Test entry sent to the audit log stream Security team'])
+      look()
+      expect(arrived('/audit')).to_have_length(1)
+
+      receiver.offer('/audit', 'No', 403)
+      expect(@{
+        audit_streams.test(ada, stream)
+      }).to_raise_instance_of(Unreachable)
+      receiver.offer('/audit', 'Yes', 200)
+    })
+
+    it('send events to Splunk', @{
+      receiver.offer('/services/collector/event', '{"text":"Success","code":0}')
+
+      var stream = audit_streams.create(ada, 'splunk', {
+        name: 'Splunk',
+        url: receiver.url + '/',
+        index: 'git',
+        secret: 'the-splunk-token',
+      })
+
+      finish_jobs(conn, settings)
+
+      var request = receiver.received()[0]
+      var event = json.decode(request.body)
+
+      expect(request.path).to_be('/services/collector/event')
+      expect(request.headers.authorization).to_be('Splunk the-splunk-token')
+      expect([event.host, event.source, event.sourcetype, event.index])
+          .to_equal(['git.example.com', 'gitango', 'gitango:audit', 'git'])
+      expect(event.time).to_be_greater_than(1700000000)
+      expect(event.time).to_be_less_than(100000000000)
+      expect(event.event.text).to_be('Audit log stream Splunk added')
+
+      receiver.offer(
+        '/services/collector/event',
+        '{"text":"Incorrect index","code":7}',
+        400,
+      )
+      note('one@example.com')
+      look()
+      expect(fresh(stream).problem)
+          .to_be('Splunk responded with 400: Incorrect index.')
+    })
+
+    it('deliver every entry when the target stops and starts under load', @{
+      stream_to('/load')
+      finish_jobs(conn, settings)
+
+      var results = isolate.channel()
+      var halt = isolate.channel()
+      var workers = [1, 2].map(
+        @(number) => isolate.spawn(
+          work_along,
+          settings,
+          'worker-${number}',
+          halt,
+        ),
+      )
+      var names = ['a', 'b', 'c', 'd']
+      var writers = names.map(
+        @(name) => isolate.spawn(add_many, settings, name, 60, results),
+      )
+      var wanted = []
+      var is_down = false
+      var ends_at = time() + 60
+      var left = names.length()
+
+      while left > 0 or conn.model(AuditWaiting).count() > 0 {
+        if time() > ends_at {
+          fail('${conn.model(AuditWaiting).count()} entries are still waiting')
+        }
+
+        var kept = results.try_recv()
+
+        if kept != nil {
+          wanted.extend(kept)
+          left--
+        }
+
+        # The target stops and starts, and comes back at the end.
+        is_down = left > 0 and !is_down
+        receiver.offer('/load', 'Hm', is_down ? 503 : 200)
+        conn.update('audit_streams', { next_at: nil }, nil)
+        audit_streams.queue_due(ada, {})
+        os.sleep(0.05)
+      }
+
+      halt.close()
+      writers.each(@(writer) => writer.join())
+      workers.each(@(one) => one.join())
+
+      var addresses = arrived('/load')
+          .map(@(entry) => entry.details.get('address', nil))
+          .compact()
+          .unique()
+
+      expect(wanted).to_have_length(4 * 48)
+      expect(addresses.sort()).to_equal(wanted.sort())
+    })
+
+    it('are only for administrators', @{
+      expect(@{
+        audit_streams.listed(ben)
+      }).to_raise_instance_of(Forbidden)
+      expect(@{
+        audit_streams.create(ben, 'https', {
+          name: 'Mine',
+          url: receiver.url + '/ben',
+        })
+      }).to_raise_instance_of(Forbidden)
+    })
+
+    it('check their settings', @{
+      expect(
+        problems_of(@{
+          audit_streams.create(ada, 'https', {
+            name: '',
+            url: 'http://logs.example.com',
+            ca_pem: 'no certificate',
+          })
+        }),
+      ).to_equal({ name: 'Enter a name.', url: 'The address has to start with https://, unless it runs on this machine.', ca_pem: 'Paste one or more certificates in PEM format.' })
+      expect(
+        problems_of(@{
+          audit_streams.create(ada, 'splunk', {
+            name: 'Splunk',
+            url: 'https://ada:secret@splunk.example.com',
+          })
+        }),
+      ).to_equal({ url: "The address can't contain a username or password.", secret: 'Enter the token of the HTTP Event Collector.' })
+      expect(
+        problems_of(@{
+          audit_streams.create(ada, 'syslog', {
+            name: 'Syslog',
+            address: 'logs.example.com:99999',
+          })
+        }),
+      ).to_equal({ address: 'Enter a host name or an IP address, such as logs.example.com:6514.' })
+      expect(
+        problems_of(@{
+          audit_streams.create(ada, 's3', { name: 'Bucket' })
+        }).keys().sort(),
+      ).to_equal(['access_key', 'bucket', 'endpoint', 'secret'])
+      expect(conn.model(AuditStream).count()).to_be(0)
+    })
+
+    it('keep working after the encryption key was changed', @{
+      stream_to('/audit', { secret: 'a shared secret' })
+      keychain.change(ada)
+      receiver.clear()
+      look()
+
+      var request = receiver.received()[0]
+
+      expect(request.headers['x-gitango-signature-256'])
+          .to_be('sha256=' + hash.hmac_sha256('a shared secret', request.body))
+    })
+  })
+}
+
+# The format is the same with every database.
+describe('Targets of audit log streams', @{
+  var database = nil
+  var conn = nil
+  var settings = nil
+  var ada = nil
+
+  before_all(@{
+    database = TestDatabase(nil)
+    conn = database.open()
+    settings = with_mail(database, { url: 'https://git.example.com' })
+
+    var as_visitor = visitor(conn, settings)
+
+    ada = as_visitor.acting(make(as_visitor, 'ada'))
+  })
+
+  after_all(@{
+    conn.close()
+    database.remove()
+  })
+
+  it('get syslog messages over TLS', @{
+    var syslog = SyslogServer(database.folder())
+    var problem = nil
+
+    catch {
+      var stream = audit_streams.create(ada, 'syslog', {
+        name: 'Büro',
+        address: 'localhost:${syslog.port}',
+        ca_pem: syslog.certificate,
+      })
+
+      finish_jobs(conn, settings)
+      audit_streams.test(ada, stream)
+
+      var messages = syslog.messages()
+
+      expect(messages).to_have_length(2)
+
+      var parts = messages[0].match(
+        '/^<109>1 (\\S+) git\\.example\\.com gitango - audit - (\\{.*\\})\\z/',
+      )
+
+      expect(parts ? true : false).to_be_true()
+      expect(parts[1])
+          .to_match('/^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\dZ$/')
+      expect(json.decode(parts[2]).text).to_be('Audit log stream Büro added')
+
+      # Silence isn't a success, although everything was sent.
+      syslog.break_down(true)
+      expect(@{
+        audit_streams.test(ada, stream)
+      }).to_raise_instance_of(Unreachable)
+      syslog.break_down(false)
+
+      # Its certificate isn't trusted without the authority.
+      audit_streams.edit(ada, stream, { ca_pem: '' })
+      expect(@{
+        audit_streams.test(ada, stream)
+      }).to_raise_instance_of(Unreachable)
+    } as problem
+
+    syslog.stop()
+
+    if problem != nil {
+      raise problem
+    }
+  })
+
+  if is_available() {
+    it('get compressed files by date', @{
+      var store = ObjectStore()
+      var problem = nil
+
+      catch {
+        var bucket = store.make('audit')
+
+        audit_streams.create(ada, 's3', {
+          name: 'Archive',
+          endpoint: store.endpoint,
+          bucket: 'audit',
+          prefix: '/gitango/',
+          access_key: ACCESS_KEY,
+          secret: SECRET_KEY,
+          path_style: true,
+        })
+        audit.record(ada, 'invitation.send', nil, {
+          address: 'one@example.com',
+        })
+        finish_jobs(conn, settings)
+
+        var keys = bucket.list('').objects.map(@(found) => found.key)
+
+        expect(keys).to_have_length(1)
+        expect(keys[0]).to_match(
+          '/^gitango\\/\\d{4}\\/\\d\\d\\/\\d\\d\\/\\d+-\\d+\\.jsonl\\.gz$/',
+        )
+
+        var lines = gzip
+            .decompress(bucket.get(keys[0]))
+            .to_string()
+            .trim()
+            .split('\n')
+
+        expect(lines.map(@(line) => json.decode(line).text)).to_equal([
+          'Audit log stream Archive added',
+          'Invitation sent to one@example.com',
+        ])
+      } as problem
+
+      store.stop()
+
+      if problem != nil {
+        raise problem
+      }
+    })
+  } else {
+    skip('get compressed files by date', @{})
+  }
+})

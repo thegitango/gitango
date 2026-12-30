@@ -22,8 +22,9 @@ Bitbucket and GitLab. To install it, see [Installation](docs/admin/install.md).
   provider can manage accounts with SCIM, and its groups can decide who is in a team.
   Organizations can limit access to their own networks.
 * **Integrations:** webhooks, a REST API and OAuth apps.
-* **Administration:** automatic HTTPS certificates, backups, an audit log, metrics, S3 storage and
-  several nodes behind a load balancer.
+* **Administration:** automatic HTTPS certificates, backups, an audit log that
+  can be sent to Splunk, syslog and S3, metrics, S3 storage and several nodes behind a load
+  balancer.
 
 ### Requirements
 

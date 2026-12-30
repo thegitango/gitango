@@ -1,0 +1,734 @@
+/**
+ * @module app.domain.audit_streams
+ *
+ * Sends the audit log to other systems.
+ *
+ * `audit.record()` puts each entry on the waiting list of every stream, in the
+ * same transaction. A job sends the entries and removes them from the list once
+ * the target has accepted them. An entry can arrive twice, if a worker stops in
+ * between, but never gets lost.
+ *
+ * A stream that was deleted keeps its row for a while, so that its target learns
+ * about that. A stream that gets another target leaves such a row for the old one.
+ */
+
+import net.tls { TlsConfig }
+
+import ..db
+import ..errors { Forbidden, NotFound, Unreachable }
+import ..jobs.queue
+import ..mail
+import ..mail.messages
+import ..models { Account, AuditEntry, AuditStream, AuditWaiting }
+import .audit
+import .checks { Checks, is_https, line_rules, text_rules }
+import .emails
+import .stream_targets
+
+/**
+ * The kinds of targets, with their names.
+ *
+ * @type dict
+ */
+var KINDS = {
+  https: 'HTTPS',
+  splunk: 'Splunk',
+  syslog: 'Syslog',
+  s3: 'S3 bucket',
+}
+
+/**
+ * The settings of each kind with their defaults.
+ *
+ * @type dict
+ */
+var DEFAULTS = {
+  https: { url: '', ca_pem: '' },
+  splunk: { url: '', index: '', ca_pem: '' },
+  syslog: { address: '', ca_pem: '' },
+  s3: {
+    endpoint: '',
+    bucket: '',
+    region: 'us-east-1',
+    access_key: '',
+    prefix: '',
+    path_style: false,
+    ca_pem: '',
+  },
+}
+
+# The message without a secret, for the kinds that need one.
+var _NEEDS_SECRET = {
+  splunk: 'Enter the token of the HTTP Event Collector.',
+  s3: 'Enter the secret access key.',
+}
+
+# How many entries are sent at once, and roughly how large they can be together
+# in characters. Splunk Cloud takes 1 MB.
+var _MOST = 500
+var _LARGEST = 700000
+
+# How long a worker has a stream, in milliseconds. It's renewed for each part.
+var _CLAIM = 120000
+
+# How long one job sends before it leaves the rest to the next one, in seconds.
+var _SHIFT = 240
+
+# The longest pause after a failure, in seconds.
+var _LONGEST_PAUSE = 300
+
+# After how long administrators get an email, in milliseconds.
+var _PATIENCE = 3600000
+
+# How long a stream still sends its last entries after it was turned off, and
+# after it was deleted or got another target, in milliseconds.
+var _LAST_CALL = 3600000
+var _CLOSING = 86400000
+
+# How long a new target waits for the old one at most, in milliseconds.
+var _HANDOVER = 60000
+
+# How long a stream that was deleted stays at least, in milliseconds. Someone's
+# change that began before can still add an entry.
+var _SETTLE = 600000
+
+var _NOT_FOUND = 'Audit log stream not found.'
+
+def _check_admin(context) {
+  if context.actor == nil or
+      !context.actor.is_admin or
+      (context.token != nil and !context.token.allows('server:admin')) {
+    raise Forbidden('Only administrators can do this.')
+  }
+}
+
+/**
+ * All streams.
+ *
+ * @param Context context
+ * @returns list: each an `AuditStream`
+ */
+def listed(context) {
+  _check_admin(context)
+
+  return context.db.model(AuditStream).where({ is_closing: false }).order([
+    'name',
+    'id',
+  ]).all()
+}
+
+/**
+ * @param Context context
+ * @param number id
+ * @returns AuditStream
+ * @throws NotFound
+ */
+def find(context, id: number) {
+  _check_admin(context)
+
+  var found = context.db.model(AuditStream).where({
+    id,
+    is_closing: false,
+  }).first()
+
+  if found == nil {
+    raise NotFound(_NOT_FOUND)
+  }
+
+  return found
+}
+
+/**
+ * How far behind a stream is.
+ *
+ * @param Context context
+ * @param AuditStream stream
+ * @returns dict: `waiting`, how many entries it still has to send, and `since`,
+ *    when the oldest of them was added, or `nil`
+ */
+def delay_of(context, stream) {
+  var waiting = context.db.model(AuditWaiting).where({ stream_id: stream.id })
+  var count = waiting.count()
+
+  if count == 0 {
+    return { waiting: 0, since: nil }
+  }
+
+  var first = context.db
+      .model(AuditWaiting)
+      .where({ stream_id: stream.id })
+      .order('entry_id')
+      .first()
+  var entry = first == nil
+      ? nil
+      : context.db.model(AuditEntry).find_by({ id: first.entry_id })
+
+  return { waiting: count, since: entry == nil ? nil : entry.created_at }
+}
+
+# Checks a setting, and keeps it in `settings` without spaces around it.
+def _setting(checks, settings, name, rules) {
+  var text = checks.value(name, settings.get(name, nil), rules) or ''
+
+  settings[name] = text
+
+  return text.is_empty() ? nil : text
+}
+
+def _address(checks, settings, name, missing) {
+  var address = _setting(
+    checks,
+    settings,
+    name,
+    line_rules('The address', 2000, missing).custom(
+      is_https,
+      'The address has to start with https://, unless it runs on this machine.',
+    ),
+  )
+
+  if address != nil and address.match('/^https?:\\/\\/[^\\/?#]*@/i') {
+    checks.add(name, "The address can't contain a username or password.")
+  }
+}
+
+def _settings_in(checks, kind, given, stream) {
+  var settings = DEFAULTS[kind].clone()
+
+  if stream != nil {
+    settings.extend(stream.settings or {})
+  }
+
+  for name in DEFAULTS[kind].keys() {
+    if given.contains(name) {
+      settings[name] = given[name]
+    }
+  }
+
+  if kind == 'https' {
+    _address(
+      checks,
+      settings,
+      'url',
+      'Enter the address that gets the entries.',
+    )
+  } else if kind == 'splunk' {
+    _address(
+      checks,
+      settings,
+      'url',
+      'Enter the address of the HTTP Event Collector.',
+    )
+    _setting(checks, settings, 'index', line_rules('The index', 255))
+  } else if kind == 'syslog' {
+    var address = _setting(
+      checks,
+      settings,
+      'address',
+      line_rules('The address', 300, 'Enter the address of the syslog server.'),
+    )
+
+    if address != nil and stream_targets.syslog_place(address) == nil {
+      checks.add(
+        'address',
+        'Enter a host name or an IP address, such as logs.example.com:6514.',
+      )
+    }
+  } else {
+    _address(checks, settings, 'endpoint', 'Enter the address of the S3 API.')
+
+    var bucket = _setting(
+      checks,
+      settings,
+      'bucket',
+      line_rules('The bucket', 255, 'Enter the name of the bucket.'),
+    )
+
+    if bucket != nil and bucket.contains('/') {
+      checks.add('bucket', "The name of a bucket can't contain a slash.")
+    }
+
+    _setting(
+      checks,
+      settings,
+      'region',
+      line_rules('The region', 100, 'Enter the region of the bucket.'),
+    )
+    _setting(
+      checks,
+      settings,
+      'access_key',
+      line_rules('The access key', 255, 'Enter the access key ID.'),
+    )
+    _setting(checks, settings, 'prefix', line_rules('The folder', 255))
+    settings['path_style'] = settings.path_style == true
+  }
+
+  var pem = _setting(
+    checks,
+    settings,
+    'ca_pem',
+    text_rules('The certificate', 100000),
+  )
+
+  if pem != nil {
+    catch {
+      TlsConfig().add_ca_pem(pem)
+    } as _invalid {
+      checks.add('ca_pem', 'Paste one or more certificates in PEM format.')
+    }
+  }
+
+  return settings
+}
+
+def _read(context, kind, given, stream) {
+  var checks = Checks(given)
+  var values = {}
+
+  if stream == nil or given.contains('name') {
+    values['name'] = checks.line('name', 'The name', 100, 'Enter a name.')
+  }
+
+  values['settings'] = _settings_in(checks, kind, given, stream)
+  values['is_active'] = given.get(
+        'is_active',
+        stream == nil or stream.is_active,
+      ) ==
+      true
+
+  if given.contains('secret') {
+    var secret = checks.optional(
+      'secret',
+      given.secret,
+      text_rules('The secret', 1000),
+    )
+
+    values['secret'] = secret == nil or secret.is_empty()
+        ? nil
+        : context.secrets().seal(secret)
+  }
+
+  var has_secret = values.contains('secret')
+      ? values.secret != nil
+      : stream != nil and stream.secret != nil
+
+  if !has_secret and _NEEDS_SECRET.contains(kind) and checks.is_fine('secret') {
+    checks.add('secret', _NEEDS_SECRET[kind])
+  }
+
+  checks.done()
+
+  return values
+}
+
+# Sends now instead of at the next look at all streams. `next` is a stream that
+# has its turn after this one.
+def _send_soon(conn, stream_id, next) {
+  queue.enqueue(
+    conn,
+    'audit.send',
+    { id: stream_id, next },
+    { key: 'audit.send:${stream_id}', priority: 3 },
+  )
+}
+
+/**
+ * Adds a stream. It gets every entry from now on, beginning with the one about
+ * itself.
+ *
+ * @param Context context
+ * @param string kind: one of `KINDS`
+ * @param dict given: `name`, `is_active`, `secret` and the settings of the kind
+ * @returns AuditStream
+ * @throws Invalid
+ */
+def create(context, kind: string, given: dict) {
+  _check_admin(context)
+
+  if !KINDS.contains(kind) {
+    raise NotFound(_NOT_FOUND)
+  }
+
+  var values = _read(context, kind, given, nil)
+  var now = db.now_ms()
+
+  return db.write(context.db, @(conn) {
+    values.extend({ kind, created_at: now, updated_at: now })
+
+    var made = conn.model(AuditStream).create(values)
+
+    audit.record(context, 'audit_stream.create', nil, { stream: made.name })
+    _send_soon(conn, made.id)
+
+    return made
+  })
+}
+
+# Leaves a copy of a stream that sends what's waiting now to the old target.
+def _leave_copy(conn, stream, now) {
+  var copy = conn.model(AuditStream).create({
+    name: stream.name,
+    kind: stream.kind,
+    settings: stream.settings,
+    secret: stream.secret,
+    is_closing: true,
+    closes_at: now + _CLOSING,
+    created_at: now,
+    updated_at: now,
+  })
+
+  # The query builder can't insert the result of a query.
+  conn.exec(
+    'insert into audit_waiting (stream_id, entry_id) select ${copy.id}, entry_id from audit_waiting where stream_id = ?',
+    [stream.id],
+  )
+  _send_soon(conn, copy.id, stream.id)
+}
+
+/**
+ * Changes a stream. Missing values stay as they are. The old target gets the
+ * entry about it, and everything before it that was still waiting.
+ *
+ * @param Context context
+ * @param AuditStream stream
+ * @param dict given: as for `create()`. An empty `secret` removes it.
+ * @throws Invalid
+ */
+def edit(context, stream, given: dict) {
+  _check_admin(context)
+
+  var values = _read(context, stream.kind, given, stream)
+  var now = db.now_ms()
+
+  db.write(context.db, @(conn) {
+    var was_active = stream.is_active
+    var has_moved = values.contains('secret') or
+        DEFAULTS[stream.kind].keys().some(
+          @(name) => values.settings[name] !=
+              (stream.settings or {}).get(name, DEFAULTS[stream.kind][name]),
+        )
+    var action = was_active == values.is_active
+        ? 'edit'
+        : values.is_active
+        ? 'on'
+        : 'off'
+    var entry = audit.record(context, 'audit_stream.${action}', nil, {
+      stream: stream.name,
+    })
+
+    if has_moved and was_active {
+      _leave_copy(conn, stream, now)
+    }
+
+    # Without a copy, it sends its last entries itself.
+    var ends = was_active and !values.is_active and !has_moved
+
+    values.extend({
+      updated_at: now,
+      last_entry: values.is_active
+          ? nil
+          : ends
+          ? entry.id
+          : has_moved
+          ? nil
+          : stream.last_entry,
+      closes_at: values.is_active
+          ? nil
+          : ends
+          ? now + _LAST_CALL
+          : has_moved
+          ? nil
+          : stream.closes_at,
+      next_at: nil,
+    })
+
+    if has_moved or action == 'on' {
+      values.extend({
+        problem: nil,
+        failed_at: nil,
+        failing_since: nil,
+        failures: 0,
+        told_at: nil,
+      })
+    }
+
+    # The old target comes first, and its job starts the one for the new target.
+    var is_second = has_moved and was_active
+
+    if is_second {
+      values['next_at'] = now + _HANDOVER
+    }
+
+    db.change(conn, stream, values)
+
+    if !is_second {
+      _send_soon(conn, stream.id)
+    }
+  })
+}
+
+/**
+ * Deletes a stream. Its target gets the entry about it, and everything before
+ * it that was still waiting, for up to a day.
+ *
+ * @param Context context
+ * @param AuditStream stream
+ */
+def delete(context, stream) {
+  _check_admin(context)
+
+  var now = db.now_ms()
+
+  db.write(context.db, @(conn) {
+    audit.record(context, 'audit_stream.delete', nil, { stream: stream.name })
+    db.change(conn, stream, {
+      is_closing: true,
+      is_active: false,
+      last_entry: nil,
+      closes_at: now + _CLOSING,
+      updated_at: now,
+      next_at: nil,
+    })
+    _send_soon(conn, stream.id)
+  })
+}
+
+/**
+ * Sends an entry about a test to the target of a stream, and waits for the
+ * result. Other streams get the entry later, as usual.
+ *
+ * @param Context context
+ * @param AuditStream stream
+ * @throws Unreachable if the target didn't accept it
+ */
+def test(context, stream) {
+  _check_admin(context)
+
+  var entry = db.write(
+    context.db,
+    @(_conn) => audit.record(context, 'audit_stream.test', nil, {
+      stream: stream.name,
+    }),
+  )
+
+  stream_targets.send(context, stream, [entry])
+  context.db.delete('audit_waiting', {
+    stream_id: stream.id,
+    entry_id: entry.id,
+  })
+}
+
+/**
+ * The job that looks for streams with entries to send, and removes the ones
+ * that are done.
+ *
+ * @param JobContext context
+ * @param dict _payload
+ */
+def queue_due(context, _payload: dict) {
+  var now = db.now_ms()
+
+  for stream in context.db.model(AuditStream).all() {
+    var is_waiting = context.db.model(AuditWaiting).where({
+          stream_id: stream.id,
+        }).first() !=
+        nil
+
+    if stream.is_closing and
+        (now > stream.closes_at or
+            (!is_waiting and now > stream.updated_at + _SETTLE)) {
+      db.write(context.db, @(conn) {
+        conn.delete('audit_waiting', { stream_id: stream.id })
+        conn.delete('audit_streams', { id: stream.id })
+      })
+      continue
+    }
+
+    if is_waiting and
+        _may_send(stream, now) and
+        (stream.next_at == nil or stream.next_at <= now) {
+      _send_soon(context.db, stream.id)
+    }
+  }
+}
+
+def _may_send(stream, now) {
+  return stream.is_active or
+      (stream.closes_at != nil and now <= stream.closes_at)
+}
+
+# The next entries that a stream has to send. IDs whose entry doesn't exist come
+# back in `ids` too, so that they leave the list.
+def _part_for(context, stream) {
+  var query = context.db.model(AuditWaiting).where({ stream_id: stream.id })
+
+  if stream.last_entry != nil {
+    query = query.where('entry_id <= ?', [stream.last_entry])
+  }
+
+  var ids = query.order('entry_id').limit(_MOST).pluck('entry_id')
+
+  if ids.is_empty() {
+    return { ids, entries: [] }
+  }
+
+  var entries = context.db
+      .model(AuditEntry)
+      .where({ id: ids })
+      .order('id')
+      .all()
+  var size = 0
+  var fitting = []
+
+  for entry in entries {
+    size += '${entry.details}'.length() + 500
+
+    if size > _LARGEST and !fitting.is_empty() {
+      return { ids: fitting.map(@(each) => each.id), entries: fitting }
+    }
+
+    fitting.append(entry)
+  }
+
+  return { ids, entries }
+}
+
+/**
+ * The job that sends the waiting entries of a stream.
+ *
+ * @param JobContext context
+ * @param dict payload: the `id` of the stream, and `next`, a stream whose turn
+ *    comes after it, or `nil`
+ */
+def send(context, payload: dict) {
+  var now = db.now_ms()
+
+  # Two jobs would send the same entries twice.
+  var has_it = context.db
+      .model(AuditStream)
+      .where({ id: payload.id })
+      .where('(sending_until is null or sending_until < ?)', [now])
+      .update({ sending_until: now + _CLAIM })
+
+  if has_it == 0 {
+    return
+  }
+
+  catch {
+    _send_all(context, payload.id)
+  } as problem
+
+  context.db.update('audit_streams', { sending_until: nil }, { id: payload.id })
+
+  if payload.get('next', nil) != nil {
+    _send_soon(context.db, payload.next)
+  }
+
+  if problem != nil {
+    raise problem
+  }
+}
+
+def _send_all(context, id) {
+  var ends_at = time() + _SHIFT
+
+  while time() < ends_at {
+    # It can be changed between two parts.
+    var stream = context.db.model(AuditStream).find_by({ id })
+
+    if stream == nil or !_may_send(stream, db.now_ms()) {
+      return
+    }
+
+    var part = _part_for(context, stream)
+
+    if part.ids.is_empty() {
+      return
+    }
+
+    context.renew()
+    context.db.update(
+      'audit_streams',
+      { sending_until: db.now_ms() + _CLAIM },
+      { id },
+    )
+
+    catch {
+      if !part.entries.is_empty() {
+        stream_targets.send(context, stream, part.entries)
+      }
+    } as problem
+
+    if problem != nil {
+      if !instance_of(problem, Unreachable) {
+        raise problem
+      }
+
+      _note_failure(context, stream, problem.message)
+
+      return
+    }
+
+    context.db.delete('audit_waiting', { stream_id: id, entry_id: part.ids })
+    context.db.update(
+      'audit_streams',
+      {
+        sent_at: db.now_ms(),
+        problem: nil,
+        failed_at: nil,
+        failing_since: nil,
+        failures: 0,
+        told_at: nil,
+        next_at: nil,
+      },
+      { id },
+    )
+  }
+}
+
+def _note_failure(context, stream, message) {
+  var now = db.now_ms()
+  var since = stream.failing_since == nil ? now : stream.failing_since
+  var failures = stream.failures + 1
+  var pause = (30 * 2 ** (failures - 1).min(5)).min(_LONGEST_PAUSE)
+  var is_news = stream.told_at == nil and
+      stream.is_active and
+      now - since >= _PATIENCE
+
+  db.write(context.db, @(conn) {
+    db.change(conn, stream, {
+      problem: message.length() > 500 ? message[0, 500] : message,
+      failed_at: now,
+      failing_since: since,
+      failures,
+      told_at: is_news ? now : stream.told_at,
+      next_at: now + pause * 1000,
+    })
+
+    if is_news {
+      _tell(context, stream)
+    }
+  })
+  context.log.warn('the audit log stream ${stream.id} failed: ${message}')
+}
+
+# Tells every administrator that a stream doesn't work.
+def _tell(context, stream) {
+  var waiting = delay_of(context, stream).waiting
+
+  for admin in context.db.model(Account).where({
+    kind: 'person',
+    is_admin: true,
+    suspended_at: nil,
+  }).all() {
+    var address = emails.primary(context, admin)
+
+    if address != nil and address.confirmed_address != nil {
+      mail.post(
+        context,
+        address.address,
+        messages.stream_failing(context.config, admin, stream, waiting),
+      )
+    }
+  }
+}

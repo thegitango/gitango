@@ -100,7 +100,8 @@ when you start and when you go back to your own account.
 **Administration > Audit log** shows security events for every account,
 including sign ins, password changes, new keys and tokens, and changes made by
 administrators. Changes made from the command line are shown as "Command line".
-You can [export it](console.md#export-the-audit-log) as CSV or JSON.
+You can [export it](console.md#export-the-audit-log) as CSV or JSON, or
+[send every new entry](audit-streams.md) to another system.
 
 ## Rotate the encryption key
 

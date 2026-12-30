@@ -67,6 +67,7 @@ For administrators:
 * [Pages for the server](docs/admin/pages.md)
 * [Package advisories](docs/admin/advisories.md)
 * [Webhooks for the server](docs/admin/webhooks.md)
+* [Audit log streams](docs/admin/audit-streams.md)
 * [OAuth apps](docs/admin/apps.md)
 * [Server settings on the website](docs/admin/console.md)
 * [Monitoring](docs/admin/health.md)

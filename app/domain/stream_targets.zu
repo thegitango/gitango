@@ -1,0 +1,301 @@
+/**
+ * @module app.domain.stream_targets
+ *
+ * Sends entries of the audit log to the target of a stream. Each function
+ * returns when the target has accepted all of them, and raises an error if it's
+ * not sure of that.
+ */
+
+import compress.gzip
+import hash
+import json
+import net { TcpStream }
+import net.tls { TlsConfig, TlsStream }
+import s3
+import url
+import uuid
+
+import ..errors { GitangoError, Unreachable }
+import ..outgoing
+import .audit
+
+# How long a target can take to accept a connection and to answer, in
+# milliseconds.
+var _CONNECT_TIMEOUT = 5000
+var _TIMEOUT = 20000
+
+# How long a syslog server can take to close the connection, in milliseconds.
+var _SYSLOG_TIMEOUT = 5000
+
+# The most that is read of an answer, in bytes.
+var _LONGEST_ANSWER = 65536
+
+# The port of syslog over TLS.
+var _SYSLOG_PORT = 6514
+
+# The priority of syslog messages: the facility "log audit" (13) with the
+# severity "notice" (5).
+var _PRIORITY = 13 * 8 + 5
+
+/**
+ * The host and port in the address of a syslog server.
+ *
+ * @param string address: such as `logs.example.com` or `[2001:db8::1]:6514`
+ * @returns ?dict: `host`, without brackets, and `port`, or `nil` if it's invalid
+ */
+def syslog_place(address: string) {
+  var found = address.match(
+    '/^(?:tls:\\/\\/)?(\\[[0-9a-f:.]+\\]|[a-z0-9_.-]+)(?::(\\d{1,5}))?\\/?\\z/i',
+  )
+
+  if !found {
+    return nil
+  }
+
+  var port = found.get(2, nil) == nil or found[2].is_empty()
+      ? _SYSLOG_PORT
+      : found[2].to_number()
+
+  return port < 1 or port > 65535
+      ? nil
+      : { host: found[1].ltrim('[').rtrim(']'), port }
+}
+
+# The host of this server, which tells the entries of several servers apart.
+def _own_host(config) {
+  return url.parse(config.url('/')).host
+}
+
+# Entries as JSON, one on each line.
+def _lines(config, entries) {
+  var server = config.url()
+
+  return ''.join(
+    entries.map(@(entry) {
+      var row = audit.as_row(entry, true)
+
+      row['server'] = server
+
+      return json.encode(row) + '\n'
+    }),
+  )
+}
+
+def _client(stream) {
+  var client = outgoing.client({
+    follow_redirects: false,
+    connect_timeout: _CONNECT_TIMEOUT,
+    read_timeout: _TIMEOUT,
+    write_timeout: _TIMEOUT,
+    max_body_size: _LONGEST_ANSWER,
+  })
+  var authorities = stream.setting('ca_pem')
+
+  if authorities != nil {
+    client.add_ca(authorities)
+  }
+
+  return client
+}
+
+def _is_fine(response) {
+  return response.status >= 200 and response.status < 300
+}
+
+def _to_https(config, stream, secret, entries) {
+  var body = _lines(config, entries).to_bytes()
+  var headers = {
+    'Content-Type': 'application/x-ndjson',
+    'X-Gitango-Delivery': uuid.v4(),
+  }
+
+  # The same signatures as those of webhooks.
+  if secret != nil {
+    var signature = 'sha256=${hash.hmac_sha256(secret, body)}'
+
+    headers['X-Hub-Signature-256'] = signature
+    headers['X-Gitango-Signature-256'] = signature
+  }
+
+  var response = _client(stream).post(stream.setting('url'), body, { headers })
+
+  if !_is_fine(response) {
+    raise Unreachable('The server responded with ${response.status}.')
+  }
+}
+
+def _to_splunk(config, stream, secret, entries) {
+  var index = stream.setting('index')
+  var host = _own_host(config)
+  var server = config.url()
+  var body = '\n'.join(
+    entries.map(@(entry) {
+      var event = audit.as_row(entry, true)
+
+      event['server'] = server
+
+      var envelope = {
+        time: entry.created_at / 1000,
+        host,
+        source: 'gitango',
+        sourcetype: 'gitango:audit',
+        event,
+      }
+
+      if index != nil {
+        envelope['index'] = index
+      }
+
+      return json.encode(envelope)
+    }),
+  )
+  var address = stream.setting('url').rtrim('/')
+
+  if !address.ends_with('/services/collector/event') {
+    address += '/services/collector/event'
+  }
+
+  var response = _client(stream).post(address, body.to_bytes(), {
+    headers: {
+      Authorization: 'Splunk ${secret}',
+      'Content-Type': 'application/json',
+    },
+  })
+
+  if _is_fine(response) {
+    return
+  }
+
+  var said = nil
+
+  catch {
+    said = json.decode(response.as_text()).get('text', nil)
+  } as _not_json
+
+  raise Unreachable(
+    is_string(said)
+        ? 'Splunk responded with ${response.status}: ${said}.'
+        : 'Splunk responded with ${response.status}.',
+  )
+}
+
+# Messages of RFC 5424. Their length comes first, as RFC 5425 asks for with TLS.
+def _syslog_messages(config, entries) {
+  var host = _own_host(config)
+
+  return ''.join(
+    entries.map(@(entry) {
+      var time = audit.as_row(entry, true).time
+      var text = _lines(config, [entry]).trim()
+      var message = '<${_PRIORITY}>1 ${time} ${host} gitango - audit - ${text}'
+
+      return '${message.to_bytes().length()} ${message}'
+    }),
+  )
+}
+
+def _to_syslog(config, stream, _secret, entries) {
+  var place = syslog_place(stream.setting('address'))
+  var trust = TlsConfig()
+  var authorities = stream.setting('ca_pem')
+
+  if authorities != nil {
+    trust.add_ca_pem(authorities)
+  }
+
+  var socket = TcpStream()
+  var secured = nil
+
+  catch {
+    socket.connect(
+      place.host.contains(':')
+          ? '[${place.host}]:${place.port}'
+          : '${place.host}:${place.port}',
+      _CONNECT_TIMEOUT,
+    )
+    socket.set_read_timeout(_SYSLOG_TIMEOUT)
+    socket.set_write_timeout(_SYSLOG_TIMEOUT)
+    secured = TlsStream.connect(socket, trust, place.host)
+    secured.write_all(_syslog_messages(config, entries))
+    secured.flush()
+
+    # Syslog has no answers. A server closes the connection after it has read
+    # everything, so this waits for that. After an error or silence, the messages
+    # are sent again.
+    secured.shutdown()
+
+    while !secured.read(4096).is_empty() {}
+  } as problem
+
+  if secured == nil {
+    socket.close()
+  } else {
+    secured.close()
+  }
+
+  # Many servers close the connection without saying so in TLS first.
+  if problem != nil and !problem.message.contains('close_notify') {
+    raise problem
+  }
+}
+
+# The name of a file depends only on its entries, so a file that is sent again
+# replaces the first one.
+def _to_s3(config, stream, secret, entries) {
+  var bucket = s3.connect({
+    endpoint: stream.setting('endpoint'),
+    bucket: stream.setting('bucket'),
+    region: stream.setting('region'),
+    access_key: stream.setting('access_key'),
+    secret_key: secret,
+    path_style: stream.setting('path_style') == true,
+    ca_pem: stream.setting('ca_pem'),
+    timeout: _TIMEOUT,
+  })
+  var first = audit.as_row(entries[0], true)
+  var day = first.time[0, 10].replace('-', '/', false)
+  var prefix = stream.setting('prefix')
+  var start = prefix == nil ? '' : prefix.trim('/') + '/'
+
+  bucket.put(
+    '${start}${day}/${first.id}-${entries.last().id}.jsonl.gz',
+    gzip.compress(_lines(config, entries)),
+    { content_type: 'application/gzip' },
+  )
+}
+
+var _SENDERS = {
+  https: _to_https,
+  splunk: _to_splunk,
+  syslog: _to_syslog,
+  s3: _to_s3,
+}
+
+/**
+ * Sends entries to the target of a stream.
+ *
+ * @param Context context
+ * @param AuditStream stream
+ * @param list entries: each an `AuditEntry`, at least one
+ * @throws Unreachable if the target didn't accept them
+ */
+def send(context, stream, entries: list) {
+  var sender = _SENDERS[stream.kind]
+
+  catch {
+    sender(
+      context.config,
+      stream,
+      stream.secret == nil ? nil : context.secrets().open(stream.secret),
+      entries,
+    )
+  } as problem
+
+  if problem == nil {
+    return
+  }
+
+  raise instance_of(problem, GitangoError)
+      ? problem
+      : Unreachable(problem.message)
+}
