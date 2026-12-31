@@ -149,11 +149,11 @@ GITANGO_TEST_DATABASES=postgresql://user:password@localhost:5432 zuri test --job
 wait
 ```
 
-The access tests visit every route with each access level. Run their eleven files at
-the same time:
+The access tests visit every route with each access level. Run their files at the
+same time:
 
 ```sh
-zuri test -m 'access*.test.zu' --jobs 11
+zuri test -m 'access*.test.zu' --jobs 8
 ```
 
 The tests for jobs in containers run if Docker has the images `alpine:latest` and
@@ -197,9 +197,27 @@ Commit messages are a single line of lowercase words, up to 80 characters.
 Run `zuri run tools/commit_message.zu --install` to check this automatically
 when you commit.
 
+### Workflows
+
+Gitango tests and builds itself with its own [Actions](docs/guide/actions.md):
+
+| File | What it does |
+| --- | --- |
+| `.tango/workflows/test.yml` | Tests the packages, and Gitango with SQLite, PostgreSQL, MySQL and MariaDB. It runs for pull requests, pushes to `main` and releases, and every night. |
+| `.tango/workflows/release.yml` | Builds a version when its tag is pushed. See [Publish a version](#publish-a-version). |
+| `.tango/actions/draft-release` | The action that creates the draft of a release. It's written in Zuri. |
+| `.tango/settings.yml` | The [settings](docs/guide/settings-file.md) of the repository: labels, merging, rules and environments. |
+
+They need a [runner](docs/guide/runners.md) with Docker and at least 4 GB of memory for each
+job. Tests that start containers themselves are skipped there, so run them on your computer.
+
+The history contains three made-up tokens from tests. When you push it to a new repository on
+Gitango, [allow them](docs/guide/secrets.md#push-it-anyway) once.
+
 | Folder | Contents |
 | --- | --- |
 | `app` | Application code |
+| `.tango` | Workflows and settings of this repository |
 | `templates`, `assets` | HTML templates, styles and scripts |
 | `migrations` | Database migrations |
 | `packages` | Standalone packages |
@@ -213,28 +231,54 @@ Zuri has to be published first, because `zuri bundle` downloads it for each syst
 
 1. Change the version in `project.toml`, `app/version.zu`, `deploy/compose.yaml`,
    `docs/admin/install.md` and this file, and describe it in `CHANGELOG.md`. The tests check that they match.
-2. Build the files for the download page:
+2. Create the tag and push it. You need admin access:
 
    ```sh
-   zuri restore
-   zuri bundle --format exe --output dist/release \
-     --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu \
-     --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl \
-     --target x86_64-apple-darwin --target aarch64-apple-darwin
-   cp deploy/gitango.service deploy/compose.yaml dist/release
-   cd dist/release
-   for file in gitango-*; do shasum -a 256 "$file" > "$file.sha256"; done
+   git tag -a v0.1.0 -m "Gitango 0.1.0"
+   git push origin v0.1.0
    ```
 
-   Sign and notarize the two files for macOS before you create the checksums.
-3. Create the tag, such as `v0.1.0`.
-4. Build the Docker image for both processors and push it:
+   The workflow **Release** runs all tests, builds the programs and creates a draft release with
+   the notes from `CHANGELOG.md`.
+3. Download the two files for macOS from the draft, and sign and notarize them. Create their
+   checksums again with `shasum -a 256`, and replace the four files in the draft.
+4. Publish the release.
 
-   ```sh
-   zuri bundle --format dir --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl
-   docker buildx build --platform linux/amd64,linux/arm64 -f deploy/Dockerfile \
-     -t ghcr.io/thegitango/gitango:0.1.0 --push .
-   ```
+### Docker image
+
+The workflow also builds the image and pushes it to a registry if you set these in
+**Settings > Secrets and variables**:
+
+| Name | Kind | Value |
+| --- | --- | --- |
+| `IMAGE` | Variable | Name of the image, such as `ghcr.io/thegitango/gitango` |
+| `IMAGE_USER` | Variable | Username for the registry. Not needed for the registry of your own Gitango. |
+| `IMAGE_PASSWORD` | Secret | Password or token for the registry. Not needed for the registry of your own Gitango. |
+
+This job needs a runner with the label `docker` that can [use Docker](docs/guide/runners.md#use-docker-in-jobs).
+
+### Build it yourself
+
+To build the programs without a runner:
+
+```sh
+zuri restore
+zuri bundle --format exe --output dist/release \
+  --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu \
+  --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl \
+  --target x86_64-apple-darwin --target aarch64-apple-darwin
+cp deploy/gitango.service deploy/compose.yaml dist/release
+cd dist/release
+for file in gitango-*; do shasum -a 256 "$file" > "$file.sha256"; done
+```
+
+And the image for both processors:
+
+```sh
+zuri bundle --format dir --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl
+docker buildx build --platform linux/amd64,linux/arm64 -f deploy/Dockerfile \
+  -t ghcr.io/thegitango/gitango:0.1.0 --push .
+```
 
 ## License
 
