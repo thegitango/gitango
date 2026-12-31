@@ -4,7 +4,9 @@
  * `actions/checkout`: gets the repository with Git.
  *
  * Git runs in the container of the job if its image has it, and on the machine of the
- * runner otherwise. The folder is the same.
+ * runner otherwise. There, it works in a folder that the container can't see, and the result
+ * is copied: the settings of a repository can start programs, so Git must not read a folder
+ * that the job can change.
  */
 
 import base64
@@ -40,6 +42,10 @@ class _Checkout {
   var _folder
   var _outside
 
+  # The folder of the repository in the job, and the one that only this machine can see.
+  var _inside
+  var _private
+
   # Whether Git runs on this machine although the job has a container.
   var _is_outside
   var _env = {}
@@ -56,6 +62,7 @@ class _Checkout {
     self._task = task
     self._env = { GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' }
     self._is_outside = task.place.is_container and !task.place.has('git')
+    self._private = task.folders.new_path(nil)
 
     if self._is_outside and os.which('git') == nil {
       raise Invalid(
@@ -136,7 +143,13 @@ class _Checkout {
       raise Invalid('The input path must be a folder in the workspace.')
     }
 
-    self._folder = self._is_outside ? self._outside : inside
+    self._inside = inside
+    self._folder = inside
+
+    if self._is_outside {
+      self._outside = os.join_paths(self._private, uuid.v4())
+      self._folder = self._outside
+    }
   }
 
   # The address of a repository for Git, and how it signs in.
@@ -209,7 +222,7 @@ class _Checkout {
   _prepare_ssh(key) {
     var task = self._task
     var name = uuid.v4()
-    var place = self._is_outside ? task.folders.temp : task.place.folders.temp
+    var place = self._is_outside ? self._private : task.place.folders.temp
     var start = '${place}/${name}'
     var more = task.input('ssh-known-hosts')
 
@@ -299,7 +312,8 @@ class _Checkout {
   _prepare_folder(address) {
     var task = self._task
 
-    if os.dir_exists(os.join_paths(self._outside, '.git')) {
+    if !self._is_outside and
+        os.dir_exists(os.join_paths(self._outside, '.git')) {
       var known = self._git(
         ['config', '--local', '--get', 'remote.origin.url'],
         { can_fail: true, is_quiet: true },
@@ -558,7 +572,49 @@ class _Checkout {
     )
   }
 
+  # Gets the repository. The folder for Git on this machine is deleted in any case.
   check_out() {
+    if self._is_outside {
+      os.create_dir(self._private, 0c700, true)
+    }
+
+    catch {
+      self._check_out()
+    } as problem
+
+    if self._is_outside {
+      os.remove_dir(self._private, true)
+    }
+
+    if problem != nil {
+      raise problem
+    }
+  }
+
+  # Copies the repository from this machine into the container.
+  _hand_over() {
+    var task = self._task
+
+    # Without `clean`, the other files stay if the repository was here already.
+    var done = task.run(
+      [
+        'sh',
+        '-c',
+        'if [ "$1" = false ] && [ -d "$0/.git" ]; then exit 0; fi; mkdir -p "$0" && cd "$0" && find . -mindepth 1 -maxdepth 1 -exec rm -rf {} +',
+        self._inside,
+        task.input('clean'),
+      ],
+      { is_quiet: true },
+    )
+
+    if done.code != 0 {
+      raise Invalid("The folder can't be prepared: ${done.error}")
+    }
+
+    task.hand_over(self._outside, self._inside)
+  }
+
+  _check_out() {
     var task = self._task
     var repository = task.input('repository')
     var depth = task.number('fetch-depth', 0, 1000000000)
@@ -664,7 +720,7 @@ class _Checkout {
     if task.input('persist-credentials') == 'false' {
       self._sign_out(self._server)
       self._delete_keys()
-    } else if self._env.contains('GIT_SSH_COMMAND') {
+    } else if !self._is_outside and self._env.contains('GIT_SSH_COMMAND') {
       self._git([
         'config',
         '--local',
@@ -674,6 +730,10 @@ class _Checkout {
     }
 
     var commit = self._reads(['log', '-1', '--format=%H'])
+
+    if self._is_outside {
+      self._hand_over()
+    }
 
     task.say('${repository} is at ${commit}')
     task.set_output('commit', commit)
@@ -698,12 +758,24 @@ class _Checkout {
   clean_up() {
     var state = self._task.state
 
-    self._delete_keys()
-
     if !state.contains('folder') {
       return
     }
 
+    # Git on this machine must not read this folder. Without Git in the image, nothing else
+    # needs the settings.
+    if self._is_outside {
+      if state.contains('server') {
+        self._task.run(
+          ['rm', '-f', '${self._task.full(state.folder)}/.git/config'],
+          { is_quiet: true },
+        )
+      }
+
+      return
+    }
+
+    self._delete_keys()
     self._find_folder(state.folder)
 
     if !os.dir_exists(os.join_paths(self._outside, '.git')) {
