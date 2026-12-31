@@ -1,0 +1,397 @@
+/**
+ * @module app.runner.built_in.registry_access
+ *
+ * Signs package managers in to private registries. Each has its own way to do it, and all of them
+ * only send a password to the registry that it's for.
+ */
+
+import base64
+import json
+import toml
+
+import .. ..yaml_files
+
+# The username for a token, where a tool can't do without one.
+var _PYTHON_USER = '__token__'
+var _USER = 'token'
+
+# An address without its scheme.
+def _bare(registry) {
+  return registry.address.replace('/^https?:\\/\\//', '')
+}
+
+# The host with its port.
+def _host(registry) {
+  return _bare(registry).split('/')[0]
+}
+
+def _basic(registry) {
+  return base64.encode('${registry.username}:${registry.password}'.to_bytes())
+}
+
+# The registry that an address belongs to, or `nil`. The scheme can be missing.
+def _of(registries, address) {
+  var wanted = address.replace('/^(?:https?:)?\\/\\//', '').rtrim('/') + '/'
+  var found = nil
+
+  for registry in registries {
+    var start = _bare(registry) + '/'
+
+    if wanted.starts_with(start) and
+        (found == nil or start.length() > _bare(found).length() + 1) {
+      found = registry
+    }
+  }
+
+  # npm also uses the password of a folder for the ones above it.
+  return found
+}
+
+# The name in text such as `${NPM_TOKEN}`, or `nil`.
+def _variable_in(text) {
+  var found = is_string(text) ? text.match('/^\\$\\{(\\w+)[^}]*\\}\\z/') : false
+
+  return found ? found[1] : nil
+}
+
+# The project's settings can have the name of a variable in place of the token. It gets one if it's
+# for a registry with a known password.
+def _npm_variables(registries, read, env) {
+  for line in read('.npmrc').split('\n') {
+    var found = line.match(
+      '/^\\s*(\\/\\/[^\\s=]+?)\\/?:(_authToken|_auth|_password|username)\\s*=\\s*"?(\\$\\{\\w+\\})"?\\s*\\z/',
+    )
+    var registry = found ? _of(registries, found[1]) : nil
+
+    if registry == nil {
+      continue
+    }
+
+    env[_variable_in(found[3])] = found[2] == '_auth'
+        ? _basic(registry)
+        : found[2] == 'username'
+        ? (registry.username == nil ? '' : registry.username)
+        : found[2] == '_password'
+        ? base64.encode(registry.password.to_bytes())
+        : registry.password
+  }
+}
+
+# The same for the newer versions of Yarn.
+def _yarn_variables(registries, read, env) {
+  var settings = nil
+
+  catch {
+    settings = yaml_files.read(read('.yarnrc.yml')).value
+  } as _broken {
+    return
+  }
+
+  if !is_dict(settings) {
+    return
+  }
+
+  var set = @(address, values) {
+    var registry = is_string(address) ? _of(registries, address) : nil
+
+    if registry == nil or !is_dict(values) {
+      return
+    }
+
+    var token = _variable_in(values.get('npmAuthToken', nil))
+    var pair = _variable_in(values.get('npmAuthIdent', nil))
+
+    if token != nil {
+      env[token] = registry.password
+    }
+
+    if pair != nil {
+      env[pair] = '${registry.username}:${registry.password}'
+    }
+  }
+
+  set(settings.get('npmRegistryServer', nil), settings)
+
+  for name in ['npmScopes', 'npmRegistries'] {
+    var all = settings.get(name, nil)
+
+    if is_dict(all) {
+      for key, values in all {
+        if is_dict(values) {
+          set(
+            name == 'npmScopes' ? values.get('npmRegistryServer', nil) : key,
+            values,
+          )
+        }
+      }
+    }
+  }
+}
+
+def _npm(registries, read, home) {
+  var env = {}
+  var lines = []
+  var yarn = {}
+
+  for registry in registries {
+    var place = '//${_bare(registry)}/'
+    var name = registry.username == nil ? '_authToken' : '_auth'
+    var value = registry.username == nil ? registry.password : _basic(registry)
+
+    lines.extend(['${place}:${name}=${value}', '${place}:always-auth=true'])
+
+    # npm lets these overrule the settings of the project.
+    env['npm_config_${place}:${name}'] = value
+    yarn[place.rtrim('/')] = registry.username == nil
+        ? { npmAlwaysAuth: true, npmAuthToken: value }
+        : {
+            npmAlwaysAuth: true,
+            npmAuthIdent: '${registry.username}:${registry.password}',
+          }
+  }
+
+  _npm_variables(registries, read, env)
+  _yarn_variables(registries, read, env)
+
+  var files = {}
+
+  # JSON is YAML too.
+  files['${home}/.npmrc'] = '\n'.join(lines) + '\n'
+  files['${home}/.yarnrc.yml'] = json.encode({ npmRegistries: yarn }) + '\n'
+
+  return { env, files }
+}
+
+# A file that Python's package managers, Go and Git read.
+def _netrc(registries, home, user) {
+  var files = {}
+  var hosts = {}
+
+  # It has one line for each host, and the first one counts.
+  for registry in registries {
+    var host = _host(registry).replace('/:\\d+\\z/', '')
+
+    if !hosts.contains(host) {
+      hosts[host] = 'machine ${host} login ${registry.username == nil ? user : registry.username} password ${registry.password}\n'
+    }
+  }
+
+  files['${home}/.netrc'] = ''.join(hosts.values())
+
+  return files
+}
+
+def _go(registries, _read, home) {
+  return {
+    env: {
+      # The public servers don't know these modules.
+      GOPRIVATE: ','.join(registries.map(_bare)),
+    },
+    files: _netrc(registries, home, _USER),
+  }
+}
+
+# Cargo knows registries by the names that the project gives them.
+def _cargo(registries, read, _home) {
+  var env = {}
+  var known = nil
+
+  catch {
+    known = toml.parse(read('.cargo/config.toml')).get('registries', nil)
+  } as _broken {
+    known = nil
+  }
+
+  if is_dict(known) {
+    for name, about in known {
+      var address = is_dict(about) ? about.get('index', nil) : nil
+      var registry = is_string(address)
+          ? _of(registries, address.replace('/^sparse\\+/', ''))
+          : nil
+
+      if registry != nil {
+        env['CARGO_REGISTRIES_${name.upper().replace("/[^A-Z0-9]/", "_")}_TOKEN'] = registry
+                    .username ==
+                nil
+            ? registry.password
+            : 'Basic ${_basic(registry)}'
+      }
+    }
+  }
+
+  return { env, files: {} }
+}
+
+def _composer(registries, _read, _home) {
+  var pairs = {}
+  var tokens = {}
+
+  for registry in registries {
+    if registry.username == nil {
+      tokens[_host(registry)] = registry.password
+    } else {
+      pairs[_host(registry)] = {
+        username: registry.username,
+        password: registry.password,
+      }
+    }
+  }
+
+  var all = {}
+
+  all['http-basic'] = pairs
+  all['bearer'] = tokens
+
+  return {
+    env: { COMPOSER_AUTH: json.encode(all) },
+    files: {},
+  }
+}
+
+def _bundler(registries, _read, _home) {
+  var env = {}
+
+  for registry in registries {
+    var host = _host(registry).replace('/:\\d+\\z/', '')
+
+    env['BUNDLE_${host.upper().replace("-", "___", false).replace(".", "__", false)}'] = registry
+                .username ==
+            nil
+        ? registry.password
+        : '${registry.username}:${registry.password}'
+  }
+
+  return { env, files: {} }
+}
+
+# A text in Groovy.
+def _groovy(text) {
+  return text == nil
+      ? 'null'
+      : "'" + text.replace("/([\\\\'])/", '\\\\$1') + "'"
+}
+
+var _GRADLE = 'def apply = { all ->
+  all.withType(org.gradle.api.artifacts.repositories.MavenArtifactRepository).configureEach { repo ->
+    def found = known.find { ("" + repo.url + "/").startsWith(it[0] + "/") }
+
+    if (found == null || repo.configuredCredentials.isPresent()) {
+      return
+    }
+
+    if (found[1] != null) {
+      repo.credentials(PasswordCredentials) {
+        it.username = found[1]
+        it.password = found[2]
+      }
+    } else {
+      repo.credentials(HttpHeaderCredentials) {
+        it.name = "Authorization"
+        it.value = "Bearer " + found[2]
+      }
+      repo.authentication {
+        header(HttpHeaderAuthentication)
+      }
+    }
+  }
+}
+
+settingsEvaluated { settings ->
+  apply(settings.pluginManagement.repositories)
+  apply(settings.dependencyResolutionManagement.repositories)
+}
+
+allprojects {
+  apply(repositories)
+}
+'
+
+def _gradle(registries, read, home) {
+  var env = {}
+  var files = {}
+
+  files['${home}/gitango.init.gradle'] = 'def known = [\n' +
+      ''.join(
+        registries.map(
+          @(
+            each,
+          ) => '  [${_groovy(each.address)}, ${_groovy(each.username)}, ${_groovy(each.password)}],\n',
+        ),
+      ) +
+      ']\n' +
+      _GRADLE
+
+  # Repositories can also ask for properties with their own name.
+  for name in [
+    'build.gradle',
+    'build.gradle.kts',
+    'settings.gradle',
+    'settings.gradle.kts',
+  ] {
+    for block in read(name)
+        .matches('/\\bmaven\\s*\\{(?:[^{}]|\\{[^{}]*\\})*\\}/')
+        .get(0, []) {
+      var title = block.match('/\\bname\\s*=\\s*["\']([\\w-]+)["\']/')
+      var address = block.match('/https?:\\/\\/[^"\'\\s]+/')
+      var registry = title and address ? _of(registries, address[0]) : nil
+
+      if registry != nil {
+        env['ORG_GRADLE_PROJECT_${title[1]}Username'] = registry.username == nil
+            ? _USER
+            : registry.username
+        env['ORG_GRADLE_PROJECT_${title[1]}Password'] = registry.password
+      }
+    }
+  }
+
+  return { env, files }
+}
+
+def _zuri(registries, _read, home) {
+  var known = {}
+  var files = {}
+
+  for registry in registries {
+    # Zuri refuses to use a registry with a password if others can read the connection.
+    if registry.address.match(
+      '/^(?:https:|http:\\/\\/(?:localhost|127\\.0\\.0\\.1)[:\\/])/',
+    ) {
+      known[registry.address] = { token: registry.password }
+    }
+  }
+
+  files['${home}/.zuri/credentials.toml'] = toml.dump({ registries: known })
+
+  return { env: {}, files }
+}
+
+var _TOOLS = {
+  npm: _npm,
+  yarn: _npm,
+  pnpm: _npm,
+  go: _go,
+  cargo: _cargo,
+  composer: _composer,
+  bundler: _bundler,
+  gradle: _gradle,
+  zuri: _zuri,
+}
+
+/**
+ * What a package manager needs to sign in to registries.
+ *
+ * @param string tool: one of `tools.ALL`
+ * @param list registries: each with its `address`, `username`, which can be `nil`, and `password`
+ * @param function(1) read: returns the text of a file of the project, empty if it doesn't exist
+ * @param string home: the home folder
+ * @returns dict: variables in `env` and the content of `files` by path
+ */
+def access_for(tool: string, registries: list, read: function, home: string) {
+  if registries.is_empty() {
+    return { env: {}, files: {} }
+  }
+
+  return _TOOLS.contains(tool)
+      ? _TOOLS[tool](registries, read, home)
+      : { env: {}, files: _netrc(registries, home, _PYTHON_USER) }
+}

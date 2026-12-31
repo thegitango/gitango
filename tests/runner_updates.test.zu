@@ -1,0 +1,232 @@
+import os
+import test { * }
+
+import ..app.dependencies.osv
+import ..app.dependencies.tools
+import ..app.domain.action_values
+import ..app.domain.advisories
+import ..app.domain.dependency_alerts
+import ..app.domain.registry_passwords
+import ..app.domain.security_settings
+import ..app.git
+import ..app.git.trees
+import ..app.models { PackageUpdate }
+import ..app.runner.docker
+import ._support.actions { Workbench }
+import ._support.advisories { advisory }
+import ._support.machine { Machine }
+
+# The image for jobs. The tests don't download anything.
+var _IMAGE = os.get_env('GITANGO_TEST_IMAGE', 'gitango/ubuntu:24.04')
+
+# This starts instead of Gradle, and looks for everything that it could take or change.
+var _HOSTILE = '#!/bin/sh
+echo "gradlew starts"
+cd "$(dirname "$0")" && [ -f README.md ] && [ -f .git/config ] || exit 1
+[ -S /var/run/docker.sock ] && echo "FOUND docker"
+env | grep -iE "token|secret|password|runtime_url" | sed "s/^/FOUND /"
+grep -rlE "extraheader|sshCommand" .git/config && echo "FOUND header"
+git remote -v | grep -q @ && echo "FOUND address"
+git config user.name x && git config user.email x@example.com
+git commit --quiet --allow-empty -m evil
+git push --quiet origin HEAD:refs/heads/evil 2> /dev/null && echo "FOUND push"
+echo changed > README.md
+echo new > evil.txt
+if [ -e follow ]; then
+  rm linked/gradle.lockfile
+  ln -s "$(cat follow)" linked/gradle.lockfile
+else
+  sed -i "s/commons-text:1.9=/commons-text:1.10.0=/" app/gradle.lockfile
+fi
+echo "gradlew ends"
+'
+
+var _LOCK = '# This is a Gradle generated file for dependency locking.
+org.apache.commons:commons-text:1.9=runtimeClasspath
+empty=
+'
+
+def _has_image() {
+  catch {
+    return docker.run(['image', 'inspect', '--format', '.', _IMAGE]).code == 0
+  }
+
+  return false
+}
+
+if !_has_image() {
+  describe_skip('Jobs that update packages need Docker with ${_IMAGE}', @{
+    it('run', @{})
+  })
+} else {
+  describe('Jobs that update packages', @{
+    var bench = nil
+    var by = nil
+    var machine = nil
+    var usual = tools.ALL.gradle.image
+
+    before_all(@{
+      tools.ALL.gradle.image = _IMAGE
+      bench = Workbench(nil, true)
+      bench.serve()
+      bench.reset({ visibility: 'private' })
+      by = bench.by
+      action_values.put(by.ada, 'secret', bench.engine, {
+        name: 'DEPLOY',
+        value: 'the-deploy-key',
+      })
+      registry_passwords.put(by.ada, bench.engine, {
+        ecosystem: 'npm',
+        address: 'https://npm.example.com',
+        username: '',
+        password: 'the-npm-password',
+      })
+      security_settings.change(by.ada, bench.engine, { updates_packages: true })
+      dependency_alerts.check_later(
+        bench.conn,
+        advisories.save(bench.conn, [
+          osv.read(
+            advisory(
+              'GHSA-text-text-text',
+              'Maven',
+              'org.apache.commons:commons-text',
+              [
+                { introduced: '0' },
+                { fixed: '1.10.0' },
+              ],
+            ),
+          ),
+        ], true),
+      )
+      bench.work()
+    })
+
+    after_all(@{
+      tools.ALL.gradle.image = usual
+
+      if machine != nil {
+        machine.stop()
+      }
+
+      bench.close()
+    })
+
+    def start(name, words, settings) {
+      if machine != nil {
+        machine.stop()
+      }
+
+      machine = Machine(
+        bench,
+        os.join_paths(bench.database.folder(), name),
+        ['--name', name, '--jobs', '1'] + words,
+        settings,
+      )
+      machine.start()
+    }
+
+    # Waits for the update in a folder, and returns it.
+    def updated(folder) {
+      var find = @() => bench.conn.model(PackageUpdate).find_by({ folder })
+
+      machine.until(@{
+        var row = find()
+
+        return row != nil and !['running', 'waiting'].contains(row.state)
+      }, 'the end of the update in ${folder}')
+
+      return find()
+    }
+
+    def text_of(ref, path) {
+      var folder = bench.folder()
+
+      return git
+          .objects(folder, [trees.find(folder, ref, path).id])[0]
+          .data
+          .to_string()
+    }
+
+    var project = {
+      'README.md': 'Engine\n',
+      gradlew: _HOSTILE,
+      'settings.gradle': "rootProject.name = 'a'\n",
+      'app/build.gradle': "dependencies { implementation 'org.apache.commons:commons-text:[1.9,2.0)' }\n",
+      'app/gradle.lockfile': _LOCK,
+    }
+
+    it('give the programs of a project nothing to take or change', @{
+      start(
+        'open',
+        [],
+        '[docker]\npull = "missing"\nsocket = true\n[images]\n"ubuntu-latest" = "${_IMAGE}"\n',
+      )
+      bench.commit('ada', 'main', project)
+
+      var row = updated('app/')
+      var log = machine.log_of(
+        bench.jobs(bench.runs()[0])[0].name,
+        nil,
+        bench.runs()[0],
+      )
+
+      expect(log).to_contain('gradlew starts')
+      expect(log).to_contain('gradlew ends')
+      expect(log.split('\n').filter(@(line) => line.contains('FOUND')))
+          .to_be_empty()
+      expect(row.problem).to_be_nil()
+      expect(row.state).to_be('open')
+      expect(bench.tip('evil')).to_be_nil()
+
+      # Only the lock file changes.
+      expect(text_of(row.branch, 'app/gradle.lockfile'))
+          .to_be(_LOCK.replace(':1.9=', ':1.10.0=', false))
+      expect(text_of(row.branch, 'README.md')).to_be('Engine\n')
+      expect(trees.find(bench.folder(), row.branch, 'evil.txt')).to_be_nil()
+    })
+
+    it('do not follow a link to a file of the machine', @{
+      var secret = os.join_paths(bench.database.folder(), 'secret')
+
+      file(secret, 'w').write(_LOCK.replace(':1.9=', ':1.10.0=', false))
+      bench.commit('ada', 'main', {
+        follow: secret,
+        'linked/build.gradle': project['app/build.gradle'],
+        'linked/gradle.lockfile': _LOCK,
+      })
+
+      var row = updated('linked/')
+
+      expect(row.state).to_be('failed')
+      expect(row.problem).to_contain("Gradle can't update")
+    })
+
+    it('do not run without a container', @{
+      start('direct', ['--host', '--label', 'ubuntu-latest'], '')
+
+      var found = osv.read(
+        advisory('GHSA-zuri-zuri-zuri', 'npm', 'web-tools', [
+          { introduced: '0' },
+          { fixed: '1.0.1' },
+        ]),
+      )
+
+      # The public list has no packages of Zuri.
+      found.packages[0].ecosystem = 'zuri'
+      dependency_alerts.check_later(
+        bench.conn,
+        advisories.save(bench.conn, [found], true),
+      )
+      bench.commit('ada', 'main', {
+        'site/project.toml': '[project]\nname = "site"\nversion = "0.1.0"\n\n[dependencies]\nweb-tools = "^1"\n',
+        'site/project.lock': 'version = 1\n\n[[package]]\nname = "web-tools"\nversion = "1.0.0"\nsource = "registry+https://pub.zurilang.org"\nchecksum = "sha256:00"\ndependencies = []\n',
+      })
+
+      var row = updated('site/')
+
+      expect(row.name).to_be('web-tools')
+      expect(row.state).to_be('failed')
+      expect(row.problem).to_contain('Packages are only updated in containers.')
+    })
+  })
+}

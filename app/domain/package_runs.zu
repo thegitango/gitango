@@ -1,0 +1,344 @@
+/**
+ * @module app.domain.package_runs
+ *
+ * The runs in which package managers update lock files.
+ *
+ * Nothing that such a run returns is trusted: only the lock files are used, and they're checked. If
+ * other files have to change too, Gitango works that out itself.
+ */
+
+import compress.zip { ZipArchive }
+import json
+
+import ..dependencies.edits
+import ..dependencies.edits { Unfixable }
+import ..dependencies.files
+import ..dependencies.tools
+import ..git
+import ..storage
+import .action_settings
+import .artifacts
+import .workflow_runs
+
+# The labels and the time limit of the jobs, in minutes.
+var _LABEL = 'ubuntu-latest'
+var _MINUTES = 30
+
+# The largest result of a job, in bytes.
+var _LARGEST_RESULT = 65536
+
+var _LONGEST_PROBLEM = 1000
+
+# Where a lock file says that a package is downloaded from.
+var _ADDRESSES = [
+  '/"resolved"\\s*:\\s*"(?:[a-z+]+:)?\\/\\/([^\\/"\\s]+)/i',
+  '/^\\s+resolved\\s+"(?:[a-z+]+:)?\\/\\/([^\\/"\\s]+)/mi',
+  '/\\btarball:\\s*["\']?(?:[a-z+]+:)?\\/\\/([^\\/"\'\\s,}]+)/i',
+  '/\\b(?:url|source|registry|git)\\s*=\\s*"(?:[a-z+]+:)?\\/\\/([^\\/"\\s]+)/i',
+  '/^\\s*(?:remote|git|url):\\s*(?:[a-z+]+:)?\\/\\/([^\\/\\s]+)/mi',
+  '/"(?:dist|source)"\\s*:\\s*\\{[^{}]*?"url"\\s*:\\s*"(?:[a-z+]+:)?\\/\\/([^\\/"\\s]+)/i',
+]
+
+/**
+ * What runners have to do for an update, as from `tools.work_for()`.
+ *
+ * @param dict about
+ * @param dict all
+ * @param function(1) read
+ * @returns list: empty if Gitango can change all files itself
+ * @throws Unfixable
+ */
+def work_for(about: dict, all: dict, read: function) {
+  return tools.work_for(about, all, read)
+}
+
+# A value in YAML. Every text in JSON is one.
+def _text(value) {
+  return json.encode(value)
+}
+
+# The workflow of a run, which people can read on its page.
+def _workflow(row, work) {
+  var lines = [
+    'name: Package updates',
+    'run-name: ${_text("Update ${row.name} to ${row.wanted}")}',
+    'on: workflow_dispatch',
+    'permissions:',
+    '  contents: read',
+    '  packages: read',
+    'jobs:',
+  ]
+
+  for position, each in work {
+    lines.extend([
+      '  update-${position}:',
+      '    name: ${_text("${tools.ALL[each.tool].title} (${each.path})")}',
+      '    runs-on: ${_LABEL}',
+      '    timeout-minutes: ${_MINUTES}',
+    ])
+
+    if each.image != nil {
+      lines.append('    container: ${_text(each.image)}')
+    }
+
+    lines.extend([
+      '    steps:',
+      '      - uses: actions/checkout@v4',
+      '        with:',
+      '          persist-credentials: false',
+      '      - uses: gitango/update-package@v1',
+      '        with:',
+      '          part: ${position}',
+    ])
+  }
+
+  return '\n'.join(lines) + '\n'
+}
+
+/**
+ * Starts the run for an update.
+ *
+ * @param Context context: with Gitango's own account
+ * @param Repository repository
+ * @param PackageUpdate row
+ * @param string commit: the one to change
+ * @param list work: from `work_for()`
+ * @returns WorkflowRun
+ * @throws Unfixable
+ */
+def start(context, repository, row, commit: string, work: list) {
+  import .workflow_triggers
+
+  if !action_settings.is_enabled(context, repository) {
+    raise Unfixable(
+      '${tools.ALL[work[0].tool].title} has to update ${work[0].path}, but Actions are turned off for this repository.',
+    )
+  }
+
+  return workflow_triggers.start_update(context, repository, {
+    row,
+    commit,
+    content: _workflow(row, work),
+    work,
+  })
+}
+
+# Reads the ZIP file with the result of a job: the content by name.
+def _unpack(path, limit) {
+  var found = {}
+
+  for item in ZipArchive(path).entries().files {
+    if !item.error.is_empty() or
+        !item.path.match('/^(?:result\\.json|\\d)\\z/') or
+        found.contains(item.path) {
+      raise Unfixable(
+        'The result of the run has files that it should not have.',
+      )
+    }
+
+    var data = bytes(0)
+    var most = item.path == 'result.json' ? _LARGEST_RESULT : limit
+
+    item.each(@(piece) {
+      if data.length() + piece.length() > most {
+        raise Unfixable('The result of the run is too large.')
+      }
+
+      data.extend(piece)
+    })
+    found[item.path] = data
+  }
+
+  return found
+}
+
+# The hosts in a lock file.
+def _hosts(text) {
+  var found = {}
+
+  for pattern in _ADDRESSES {
+    for host in text.matches(pattern).get(1, []) {
+      found[host.lower().split('@').last()] = true
+    }
+  }
+
+  return found.keys()
+}
+
+# What `go.mod` says besides the packages that are needed.
+def _rest_of(text) {
+  var is_inside = false
+
+  return '\n'.join(
+    text
+        .split('\n')
+        .map(@(line) => line.replace('/\\/\\/.*$/', '').trim())
+        .filter(@(line) {
+          if is_inside {
+            is_inside = line != ')'
+
+            return false
+          }
+
+          if line.match('/^require\\s*\\(/') {
+            is_inside = true
+
+            return false
+          }
+
+          return !line.is_empty() and
+              !line.match('/^(?:require|go|toolchain)\\s/')
+        }),
+  )
+}
+
+# Checks a file that a runner has changed.
+def _check(work, path, before, after, name, version) {
+  if after == before {
+    return
+  }
+
+  var new_hosts = _hosts(after)
+  var known = _hosts(before)
+  var added = new_hosts.filter(@(host) => !known.contains(host))
+
+  # A lock file decides where everyone downloads packages from.
+  if !known.is_empty() and !added.is_empty() {
+    raise Unfixable(
+      'The new ${path} downloads packages from ${", ".join(added.take(3))}, which the old one does not. Update it yourself if that is right.',
+    )
+  }
+
+  if path != work.path {
+    return
+  }
+
+  if work.tool == 'go' and _rest_of(before) != _rest_of(after) {
+    raise Unfixable('The new ${path} has other changes than packages.')
+  }
+
+  var old = nil
+
+  catch {
+    old = edits.older_in(path, after, name, version)
+  } as problem {
+    raise Unfixable("The new ${path} can't be read: ${problem.message}")
+  }
+
+  if !old.is_empty() {
+    raise Unfixable('The new ${path} still has ${name} ${old[0]}.')
+  }
+}
+
+/**
+ * What a run has changed.
+ *
+ * @param Context context
+ * @param Repository repository
+ * @param WorkflowRun run
+ * @param dict about: `name` and the `wanted` version
+ * @param string folder: the repository
+ * @param dict all: the files of its commit that list packages, by path
+ * @returns dict: the new content of `files` by path, and the `hashes` for `requirements.txt` by path
+ * @throws Unfixable if it didn't work, or if the result isn't what it should be
+ */
+def result(context, repository, run, about: dict, folder: string, all: dict) {
+  var work = workflow_runs.payload_of(context, run).update.work
+  var ready = {}
+  var found = { files: {}, hashes: {} }
+  var read = @(path) => all.contains(path)
+      ? git.objects(folder, [all[path].id])[0].data.to_string()
+      : ''
+
+  for artifact in artifacts.of_run(context, run.id) {
+    ready[artifact.name] = artifact
+  }
+
+  for position, each in work {
+    var artifact = ready.get('package-update-${position}', nil)
+
+    if artifact == nil {
+      raise Unfixable(
+        run.conclusion == 'cancelled'
+            ? 'Someone cancelled the run.'
+            : 'The run failed. Its log says why.',
+      )
+    }
+
+    var entries = storage
+        .open(context.config)
+        .with_path(
+          artifacts.key_of(artifact),
+          @(path) => _unpack(path, files.LARGEST),
+        )
+    var told = nil
+
+    catch {
+      told = json.decode(entries['result.json'].to_string())
+    } as _broken {
+      raise Unfixable('The result of the run is broken.')
+    }
+
+    if !is_dict(told) {
+      raise Unfixable('The result of the run is broken.')
+    }
+
+    var problem = told.get('problem', nil)
+
+    if is_string(problem) {
+      raise Unfixable(problem[0, problem.length().min(_LONGEST_PROBLEM)])
+    }
+
+    if each.tool == 'hashes' {
+      var hashes = told.get('hashes', nil)
+
+      if !is_list(hashes) or
+          hashes.is_empty() or
+          hashes.length() > 1000 or
+          !hashes.every(
+            @(hash) => is_string(hash) and
+                is_dict(hash.match('/^sha256:[0-9a-f]{64}\\z/')),
+          ) {
+        raise Unfixable('The result of the run is broken.')
+      }
+
+      found.hashes[each.path] = hashes
+      continue
+    }
+
+    for index, path in each.files {
+      var data = entries.get('${index}', nil)
+
+      if data == nil {
+        # Projects without other packages have no `go.sum`.
+        if index == 0 {
+          raise Unfixable('The run returned no ${path}.')
+        }
+
+        continue
+      }
+
+      var text = data.to_string()
+
+      _check(each, path, read(path), text, about.name, about.wanted)
+
+      if text != read(path) {
+        found.files[path] = data
+      }
+    }
+
+    if told.get('is_raised', false) == true {
+      for path, text in tools.raised_for(
+        each.path,
+        about.name,
+        about.wanted,
+        all,
+        read,
+      ) {
+        found.files[path] = text.to_bytes()
+      }
+    }
+  }
+
+  return found
+}

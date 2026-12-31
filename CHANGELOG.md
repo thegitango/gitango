@@ -16,8 +16,8 @@ Bitbucket and GitLab. To install it, see [Installation](docs/admin/install.md).
   or directly on the machine. You can write your own actions in Zuri.
 * **Packages:** container images, npm, PyPI, Maven and Zuri.
 * **Pages:** static websites from your repositories, also on your own domains.
-* **Security:** alerts for secrets and vulnerable packages, pushes with secrets are blocked, code
-  scanning results from other tools, and advisories.
+* **Security:** alerts for secrets and vulnerable packages, pull requests that update vulnerable
+  packages, blocked pushes with secrets, code scanning results from other tools, and advisories.
 * **Sign in:** passkeys, two factor authentication, OpenID Connect and LDAP. Your identity
   provider can manage accounts with SCIM, and its groups can decide who is in a team.
   Organizations can limit access to their own networks.
@@ -48,6 +48,6 @@ Bitbucket and GitLab. To install it, see [Installation](docs/admin/install.md).
 
 * Neither the server nor the runner works on Windows, so jobs with `runs-on: windows-latest`
   don't run.
-* Gitango doesn't open pull requests to update your packages.
+* Pull requests that update packages are only for known vulnerabilities, not for every new version.
 * The steps `init` and `analyze` of `github/codeql-action` aren't supported. You can upload the
   results of CodeQL and other scanners.

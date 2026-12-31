@@ -12,8 +12,8 @@ Self hosted Git repositories built to replace GitHub, Bitbucket and GitLab.
   roadmaps
 * **Packages and Pages** for container images, npm, PyPI, Maven and Zuri packages,
   and static websites
-* **Security** with secret scanning, alerts for vulnerable packages, code scanning
-  and advisories
+* **Security** with secret scanning, alerts and pull requests for vulnerable
+  packages, code scanning and advisories
 * **Teams and sign in** with organizations, passkeys, OpenID Connect and LDAP
 * **Integrations** through webhooks, a REST API and OAuth apps
 

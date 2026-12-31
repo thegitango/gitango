@@ -378,6 +378,13 @@ the yanked one still work. You can give a reason, which pip shows when it instal
 version anyway. Yanking needs the role Write, and **Restore** makes the version available again. For npm,
 use `npm deprecate` instead.
 
+## Let workflows read a package
+
+The workflows of the linked repository can always install a package. For other repositories of the
+same owner, open the package, go to **Settings > Access > Workflows** and add them. Their jobs can
+then read the package with their own token if they have the permission `packages: read`. They can't
+publish or delete versions.
+
 ## Publish from a workflow
 
 Jobs publish with their own token, `${{ secrets.TANGO_TOKEN }}`. Give the job the

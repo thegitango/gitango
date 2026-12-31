@@ -237,5 +237,7 @@ If a runner loses its connection to the server for two minutes, the job it was r
   `docker.all_options` are off and `docker.volumes` has no important folders.
 * Jobs can reach everything in the network of the machine. Put runners for public
   repositories in a network of their own.
+* Jobs that [update vulnerable packages](dependencies.md#pull-requests-with-fixes) never get access
+  to Docker, even if `docker.socket` is on.
 * Jobs of different repositories on the same runner can't see each other's files. With
   `--host`, they can.

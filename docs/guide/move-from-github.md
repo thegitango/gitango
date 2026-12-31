@@ -74,8 +74,10 @@ do webhooks for `secret_scanning_alert` and `dependabot_alert`.
 
 Some things are different:
 
-* Gitango doesn't open pull requests with new versions, so `.github/dependabot.yml` has no
-  effect.
+* Pull requests that update packages are only for known vulnerabilities, and you
+  [turn them on](dependencies.md#pull-requests-with-fixes) in the settings.
+  `.github/dependabot.yml` has no effect. Add its passwords for registries again under **Settings >
+  Security**.
 * Instead of `actions/dependency-review-action`, you can require the check
   [Dependencies](dependencies.md#check-pull-requests).
 

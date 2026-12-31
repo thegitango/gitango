@@ -1,0 +1,758 @@
+/**
+ * @module app.runner.built_in.package_updates
+ *
+ * `gitango/update-package`, which lets a package manager update a lock file.
+ *
+ * The package manager runs in the container of the job, and with it can run code of the package. So
+ * it gets nothing that belongs to the job, and what it leaves behind is only read, through the
+ * container, and checked here and again on the server.
+ */
+
+import json
+import tango.app.artifacts
+
+import .. ..dependencies.edits
+import .. ..dependencies.files
+import .. ..dependencies.tools
+import .. ..errors { Invalid }
+import ..variables { reachable }
+import .registry_access { access_for }
+
+# Variables that commands in the container don't get.
+var _SECRET = '/^(?:ACTIONS_|INPUT_|STATE_)|TOKEN|SECRET|PASSWORD/i'
+
+var _PIP = [
+  'pip',
+  'install',
+  '--quiet',
+  '--disable-pip-version-check',
+  '--root-user-action',
+  'ignore',
+]
+
+# Reads a file in the container, or returns `nil` if it doesn't exist.
+def _read(task, path) {
+  var found = bytes(0)
+  var is_large = false
+  var started = task.start(['cat', '--', path])
+  var code = task.follow(started, @(data, is_error) {
+    if !is_error and !is_large {
+      found.extend(data)
+
+      if found.length() > files.LARGEST {
+        is_large = true
+        started.signal('TERM')
+      }
+    }
+  })
+
+  if is_large {
+    raise Invalid('${path} is larger than ${files.LARGEST // 1048576} MB.')
+  }
+
+  return code == 0 ? found : nil
+}
+
+def _write(task, path, text) {
+  var done = task.run(
+    ['sh', '-c', 'mkdir -p "$(dirname "$0")" && cat > "$0"', path],
+    { input: text, is_quiet: true },
+  )
+
+  if done.code != 0 {
+    raise Invalid("${path} can't be written: ${done.error}")
+  }
+}
+
+/**
+ * How a tool updates a package. The commands run in the folder of the lock file.
+ */
+class _Plan {
+  var task
+  var work
+
+  @new(task, work) {
+    self.task = task
+    self.work = work
+  }
+
+  text(name) {
+    var found = _read(self.task, self.path(name))
+
+    return found == nil ? '' : found.to_string()
+  }
+
+  path(name) {
+    return '${self.task.workspace}/${self.work.folder}${name}'
+  }
+
+  # Variables for the commands.
+  env() {
+    return {}
+  }
+
+  # What has to be installed first: a list of commands.
+  setup() {
+    return []
+  }
+
+  # Commands for the update. `is_raised` says whether the ranges were changed before.
+  steps(_is_raised) {
+    return []
+  }
+}
+
+class _Npm < _Plan {
+  steps(is_raised) {
+    var flags = [
+      '--package-lock-only',
+      '--ignore-scripts',
+      '--no-audit',
+      '--no-fund',
+    ]
+
+    return is_raised
+        ? [
+            ['npm', 'install'] + flags,
+          ]
+        : [
+            ['npm', 'update', self.work.name] + flags,
+          ]
+  }
+}
+
+class _Yarn < _Plan {
+  var _lock
+  var _is_new
+
+  @new(task, work) {
+    parent(task, work)
+    self._lock = self.text('yarn.lock')
+    self._is_new = self._lock.contains('\n__metadata:')
+  }
+
+  env() {
+    return {
+      YARN_ENABLE_SCRIPTS: 'false',
+      YARN_ENABLE_IMMUTABLE_INSTALLS: 'false',
+      YARN_ENABLE_TELEMETRY: '0',
+      YARN_IGNORE_PATH: '0',
+      COREPACK_ENABLE_DOWNLOAD_PROMPT: '0',
+    }
+  }
+
+  setup() {
+    if !self._is_new {
+      return []
+    }
+
+    # The project says which version it uses, or has the program itself.
+    if self.text('package.json').contains('"packageManager"') or
+        self.text('.yarnrc.yml').contains('yarnPath') {
+      return [
+        ['corepack', 'enable'],
+      ]
+    }
+
+    # Newer versions write another format.
+    var found = self._lock.match('/^__metadata:\\s*\\n\\s+version: (\\d+)/m')
+    var format = found ? found[1].to_number() : 8
+    var version = format < 8 ? '3' : format == 8 ? '4.9.2' : '4'
+
+    return [
+      ['corepack', 'enable'],
+      ['corepack', 'install', '--global', 'yarn@${version}'],
+    ]
+  }
+
+  steps(is_raised) {
+    if self._is_new {
+      return is_raised
+          ? [
+              ['yarn', 'install', '--mode=update-lockfile'],
+            ]
+          : [
+              ['yarn', 'up', '-R', self.work.name, '--mode=update-lockfile'],
+            ]
+    }
+
+    # The first version of Yarn has no command for packages that others need. Without its entry,
+    # it looks for the latest version that fits.
+    _write(self.task, self.path('yarn.lock'), self._without(self._lock))
+
+    return [
+      [
+        'yarn',
+        'install',
+        '--ignore-scripts',
+        '--ignore-engines',
+        '--non-interactive',
+        '--no-progress',
+      ],
+    ]
+  }
+
+  _without(text) {
+    var name = self.work.name
+    var is_left_out = false
+
+    return '\n'.join(
+      text.split('\n').filter(@(line) {
+        if !line.is_empty() and
+            !line.starts_with(' ') and
+            !line.starts_with('#') {
+          is_left_out = line.replace('/^"/', '').starts_with('${name}@')
+        }
+
+        return !is_left_out
+      }),
+    )
+  }
+}
+
+class _Pnpm < _Plan {
+  setup() {
+    if self.text('package.json').contains('"packageManager"') {
+      return [
+        ['corepack', 'enable'],
+      ]
+    }
+
+    # Newer versions write another format.
+    var format = self
+        .text('pnpm-lock.yaml')
+        .match('/^lockfileVersion:\\s*[\'"]?(\\d+)(?:\\.(\\d+))?/m')
+    var version = !format
+        ? '10'
+        : format[1] == '5'
+        ? '7'
+        : format[1] == '6'
+        ? '8'
+        : '10'
+
+    return [
+      [
+        'npm',
+        'install',
+        '--global',
+        '--no-audit',
+        '--no-fund',
+        'pnpm@${version}',
+      ],
+    ]
+  }
+
+  env() {
+    return { COREPACK_ENABLE_DOWNLOAD_PROMPT: '0' }
+  }
+
+  steps(is_raised) {
+    var flags = ['--lockfile-only', '--ignore-scripts']
+
+    return is_raised
+        ? [
+            ['pnpm', 'install', '--no-frozen-lockfile'] + flags,
+          ]
+        : [
+            [
+                  'pnpm',
+                  'update',
+                  self.work.name,
+                  '--recursive',
+                  '--no-save',
+                  '--depth',
+                  'Infinity',
+                ] +
+                flags,
+          ]
+  }
+}
+
+class _Poetry < _Plan {
+  setup() {
+    # Newer versions write another format.
+    var version = self
+        .text('poetry.lock')
+        .match('/generated by Poetry (\\d+\\.\\d+(?:\\.\\d+)?)/')
+
+    return [
+      _PIP + ['poetry${version ? "==" + version[1] : ""}'],
+    ]
+  }
+
+  steps(_is_raised) {
+    return [
+      ['poetry', 'update', '--lock', '--no-interaction', self.work.name],
+    ]
+  }
+}
+
+class _Uv < _Plan {
+  setup() {
+    return [
+      _PIP + ['uv'],
+    ]
+  }
+
+  steps(_is_raised) {
+    return [
+      ['uv', 'lock', '--upgrade-package', self.work.name],
+    ]
+  }
+}
+
+class _Pdm < _Plan {
+  setup() {
+    return [
+      _PIP + ['pdm'],
+    ]
+  }
+
+  env() {
+    return { PDM_CHECK_UPDATE: 'false' }
+  }
+
+  steps(_is_raised) {
+    return [
+      ['pdm', 'update', '--no-sync', '--update-reuse', self.work.name],
+    ]
+  }
+}
+
+class _Pipenv < _Plan {
+  setup() {
+    return [
+      _PIP + ['pipenv'],
+    ]
+  }
+
+  env() {
+    return { PIPENV_YES: '1', PIPENV_NOSPIN: '1' }
+  }
+
+  steps(_is_raised) {
+    return [
+      ['pipenv', 'upgrade', '--lock-only', self.work.name],
+    ]
+  }
+}
+
+class _Go < _Plan {
+  env() {
+    return { GOFLAGS: '-mod=mod' }
+  }
+
+  steps(_is_raised) {
+    return [
+      [
+        'go',
+        'get',
+        '${self.work.name}@v${self.work.version.replace("/^v/", "")}',
+      ],
+      ['go', 'mod', 'tidy'],
+    ]
+  }
+}
+
+class _Cargo < _Plan {
+  steps(_is_raised) {
+    return self.work.old.map(
+      @(old) => ['cargo', 'update', '--package', '${self.work.name}@${old}'],
+    )
+  }
+}
+
+class _Composer < _Plan {
+  env() {
+    return { COMPOSER_ALLOW_SUPERUSER: '1', COMPOSER_NO_AUDIT: '1' }
+  }
+
+  steps(_is_raised) {
+    # Composer refuses versions with any known problem and very new ones. If nothing else is left,
+    # a version that only fixes this problem is still better than the old one.
+    return [
+      [
+        'sh',
+        '-c',
+        '"$@" || COMPOSER_NO_SECURITY_BLOCKING=1 "$@"',
+        'sh',
+        'composer',
+        'update',
+        self.work.name,
+        '--with-dependencies',
+        '--no-install',
+        '--no-scripts',
+        '--no-plugins',
+        '--no-interaction',
+        '--ignore-platform-reqs',
+      ],
+    ]
+  }
+}
+
+class _Bundler < _Plan {
+  steps(_is_raised) {
+    return [
+      ['bundle', 'lock', '--update', self.work.name, '--conservative'],
+    ]
+  }
+}
+
+class _Gradle < _Plan {
+  steps(_is_raised) {
+    # The folder of a project in a build with several is its path in Gradle, too.
+    var folder = self.work.folder.rtrim('/')
+    var above = folder.split('/').filter(@(part) => !part.is_empty())
+    var inner = []
+
+    while !above.is_empty() and !self._has_settings(above) {
+      inner.insert(above.pop(), 0)
+    }
+
+    var root = '${self.task.workspace}/${"/".join(above)}'
+    var program = _read(self.task, '${root}/gradlew') == nil
+        ? ['gradle']
+        : ['sh', '${root}/gradlew']
+
+    return [
+      program +
+          (self.task.registries.is_empty()
+              ? []
+              : ['--init-script', '${self.task.home}/gitango.init.gradle']) +
+          [
+            '--project-dir',
+            root,
+            '--no-daemon',
+            '--console=plain',
+            '${''.join(inner.map(@(part) => ":" + part))}:dependencies',
+            '--update-locks',
+            self.work.name,
+          ],
+    ]
+  }
+
+  _has_settings(parts) {
+    var folder = '${self.task.workspace}/${"/".join(parts)}'
+
+    return [
+      'settings.gradle',
+      'settings.gradle.kts',
+    ].some(@(name) => _read(self.task, '${folder}/${name}') != nil)
+  }
+}
+
+class _Zuri < _Plan {
+  steps(is_raised) {
+    return is_raised
+        ? [
+            ['zuri', 'install'],
+          ]
+        : [
+            ['zuri', 'update', self.work.name],
+          ]
+  }
+}
+
+var _PLANS = {
+  npm: _Npm,
+  yarn: _Yarn,
+  pnpm: _Pnpm,
+  poetry: _Poetry,
+  uv: _Uv,
+  pdm: _Pdm,
+  pipenv: _Pipenv,
+  go: _Go,
+  cargo: _Cargo,
+  composer: _Composer,
+  bundler: _Bundler,
+  gradle: _Gradle,
+  zuri: _Zuri,
+}
+
+# How Gradle shows a package that it can't find. It doesn't fail then.
+var _UNRESOLVED = '--- \\S+ FAILED\\b'
+
+# What package managers say if a registry doesn't have a package, or hides it.
+var _REFUSED = '/${_UNRESOLVED}|\\b40[134]\\b|\\bnot found\\b|unauthorized|forbidden|authentication/i'
+
+# Runs commands until one fails. Returns `nil` if all of them worked, and what the last one has
+# said otherwise.
+def _failure_of(task, folder, commands, env) {
+  for words in commands {
+    task.say('\x1b[36;1m${" ".join(words)}\x1b[0m')
+
+    var done = task.run(words, { folder, env })
+
+    if done.code != 0 {
+      task.say('The command failed with exit code ${done.code}.')
+    }
+
+    if done.code != 0 or done.output.match('/${_UNRESOLVED}/') {
+      return '${done.output}\n${done.error}'
+    }
+  }
+
+  return nil
+}
+
+# The lock files after an update, or `nil` if one still has an old version.
+def _result(task, work) {
+  var found = work.files.map(
+    @(path) => _read(task, '${task.workspace}/${path}'),
+  )
+
+  if found[0] == nil {
+    return nil
+  }
+
+  var old = []
+
+  catch {
+    old = edits.older_in(
+      work.path,
+      found[0].to_string(),
+      work.name,
+      work.version,
+    )
+  } as problem {
+    raise Invalid("The new ${work.path} can't be read: ${problem.message}")
+  }
+
+  if !old.is_empty() {
+    task.say('${work.path} still has ${work.name} ${", ".join(old.unique())}.')
+
+    return nil
+  }
+
+  return found
+}
+
+# Asks the registry for the hashes of a Python package.
+def _hashes(task, work) {
+  # The project can have its own registry.
+  var data = _read(task, '${task.workspace}/${work.path}')
+  var options = (data == nil ? '' : data.to_string())
+      .split('\n')
+      .filter(
+        @(line) => !!line.match(
+          '/^\\s*(?:-i|--index-url|--extra-index-url)[\\s=]+https?:\\/\\/\\S+\\s*\\z/',
+        ),
+      )
+
+  if _failure_of(task, nil, [
+        _PIP + ['uv'],
+      ], {}) !=
+      nil {
+    raise Invalid("uv can't be installed.")
+  }
+
+  var done = task.run(
+    [
+      'uv',
+      'pip',
+      'compile',
+      '--generate-hashes',
+      '--no-deps',
+      '--no-header',
+      '--no-annotate',
+      '-',
+    ],
+    {
+      input: '\n'.join(options + ['${work.name}==${work.version}', '']),
+      is_quiet: true,
+    },
+  )
+  var found = done.output
+      .matches('/--hash=(sha256:[0-9a-f]{64})\\b/')
+      .get(1, [])
+
+  if done.code != 0 or found.is_empty() {
+    raise Invalid(
+      'The registry has no files for ${work.name} ${work.version}. ${done.error}'
+          .trim(),
+    )
+  }
+
+  return found.unique()
+}
+
+/**
+ * @param Task task
+ * @throws Invalid if the package can't be updated. The server gets the reason, too.
+ */
+def update(task) {
+  var number = task.number('part', 0, 1000)
+  var part = number == nil ? 0 : number
+  var given = task.tango.event.get('update', nil)
+
+  if given == nil or part >= given.work.length() {
+    raise Invalid(
+      'Only Gitango can use this action, for pull requests that update packages.',
+    )
+  }
+
+  var work = given.work[part]
+  var made = nil
+
+  for name in task.env.keys() {
+    if name.match(_SECRET) {
+      task.env.remove(name)
+    }
+  }
+
+  catch {
+    # The settings of the package managers would replace the ones of the runner's own user.
+    if !task.place.is_container {
+      raise Invalid(
+        "Packages are only updated in containers. Add a runner with Docker that has the label ubuntu-latest, and doesn't use --host.",
+      )
+    }
+
+    made = _update(task, work)
+  } as problem {
+    if instance_of(problem, Invalid) {
+      _send(task, part, { problem: problem.message }, [])
+    }
+
+    raise problem
+  }
+
+  _send(task, part, {
+    is_raised: made.is_raised,
+    hashes: made.hashes,
+  }, made.files)
+  task.say('Updated ${work.name}.')
+}
+
+# Signs the package manager in to registries. Returns the variables that it needs.
+def _sign_in(task, work) {
+  # A registry on the machine of the runner has another name in containers.
+  var registries = task.registries.map(@(registry) {
+    var address = task.place.is_container
+        ? reachable(registry.address)
+        : registry.address
+
+    return { address, username: registry.username, password: registry.password }
+  })
+
+  # The closest file with a name counts, up to the top of the repository.
+  var found = access_for(work.tool, registries, @(name) {
+    var parts = work.folder.split('/').filter(@(part) => !part.is_empty())
+
+    while true {
+      var path = '/'.join([task.workspace] + parts + [name])
+      var data = _read(task, path)
+
+      if data != nil {
+        return data.to_string()
+      }
+
+      if parts.is_empty() {
+        return ''
+      }
+
+      parts.pop()
+    }
+  }, task.home)
+
+  for path, text in found.files {
+    _write(task, path, text)
+  }
+
+  return found.env
+}
+
+# Updates the package: the new `files`, whether the ranges in other files had to change, and the
+# `hashes` for a `requirements.txt`.
+def _update(task, work) {
+  var env = _sign_in(task, work)
+
+  if work.tool == 'hashes' {
+    return { is_raised: false, hashes: _hashes(task, work), files: [] }
+  }
+
+  var title = tools.ALL[work.tool].title
+  var folder = '${task.workspace}/${work.folder}'.rtrim('/')
+  var plan = _PLANS[work.tool](task, work)
+  env.extend(plan.env())
+
+  if _failure_of(task, folder, plan.setup(), env) != nil {
+    raise Invalid("${title} can't be installed.")
+  }
+
+  var failure = _failure_of(task, folder, plan.steps(false), env)
+
+  if failure == nil {
+    var found = _result(task, work)
+
+    if found != nil {
+      return { is_raised: false, hashes: nil, files: found }
+    }
+  }
+
+  if !work.raised.is_empty() {
+    task.say(
+      'Trying again with a new range in ${", ".join(work.raised.keys())}.',
+    )
+
+    var restored = task.run(
+      ['git', '-C', task.workspace, 'checkout', '--', '.'],
+      { is_quiet: true },
+    )
+
+    if restored.code != 0 {
+      raise Invalid("The files can't be restored.")
+    }
+
+    for path, text in work.raised {
+      _write(task, '${task.workspace}/${path}', text)
+    }
+
+    failure = _failure_of(
+      task,
+      folder,
+      _PLANS[work.tool](task, work).steps(true),
+      env,
+    )
+
+    if failure == nil {
+      var found = _result(task, work)
+
+      if found != nil {
+        return { is_raised: true, hashes: nil, files: found }
+      }
+    }
+  }
+
+  var reason = failure != nil and failure.match(_REFUSED)
+      ? "A registry doesn't have a package, or the job can't read it. For a private package on this server, allow this repository in the settings of the package. For one on another server, add the password of its registry."
+      : 'Another package may need the older version.'
+
+  raise Invalid(
+    "${title} can't update ${work.name} to ${work.version} or later. ${reason}",
+  )
+}
+
+# Sends the result to the server.
+def _send(task, part, about, made) {
+  artifacts.create(
+    task,
+    'package-update-${part}',
+    { days: 1, replaces: true },
+    @(writer) {
+      var add = @(name, data) {
+        writer.start_file(name, { size: data.length() })
+        writer.write(data)
+        writer.end_file()
+      }
+
+      add('result.json', json.encode(about).to_bytes())
+
+      for position, data in made {
+        if data != nil {
+          add('${position}', data)
+        }
+      }
+    },
+  )
+}

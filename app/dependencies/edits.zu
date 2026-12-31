@@ -1,0 +1,371 @@
+/**
+ * @module app.dependencies.edits
+ *
+ * Changes the versions in files that people write by hand: workflows, `requirements.txt`, `pom.xml`
+ * and the version catalogs of Gradle. Everything else in them stays as it is.
+ */
+
+import toml
+
+import .files
+import .versions
+
+var _LONGEST_REASON = 500
+
+/**
+ * Why a file can't be changed. The message is shown to people.
+ */
+class Unfixable < Error {
+
+  /**
+   * Whether the change needs the hashes of the new version.
+   * @type bool
+   */
+  var needs_hashes
+
+  @new(message: string, needs_hashes: ?bool) {
+    parent(message[0, message.length().min(_LONGEST_REASON)])
+    self.needs_hashes = needs_hashes == true
+  }
+}
+
+/**
+ * Whether Gitango can change a file without the package manager.
+ *
+ * @param string path
+ * @returns bool
+ */
+def is_editable(path: string) {
+  return _editor_for(path) != nil
+}
+
+def _editor_for(path) {
+  var kind = files.kind_of(path)
+
+  if kind == nil or kind.is_lock {
+    return nil
+  }
+
+  if kind.ecosystem == 'actions' {
+    return _actions
+  }
+
+  if path.ends_with('.txt') {
+    return _requirements
+  }
+
+  return path.split('/').last() == 'pom.xml'
+      ? _pom
+      : path.ends_with('.versions.toml')
+      ? _catalog
+      : nil
+}
+
+/**
+ * The versions of a package in a file that come before another one.
+ *
+ * @param string path
+ * @param string text
+ * @param string name: as `ecosystems.name_of()` returns it
+ * @param string wanted
+ * @returns list
+ */
+def older_in(path: string, text: string, name: string, wanted: string) {
+  var kind = files.kind_of(path)
+  var read = kind.read
+
+  return read(text).packages
+      .filter(
+        @(each) => each.name == name and
+            each.version != nil and
+            _is_older(kind.ecosystem, each.version, wanted),
+      )
+      .map(@(each) => each.version)
+}
+
+def _is_older(ecosystem, version, wanted) {
+  return versions.is_affected(ecosystem, version, [
+    { before: wanted },
+  ], [])
+}
+
+/**
+ * Changes a package to a new version, where the file has an older one.
+ *
+ * @param string path
+ * @param string text
+ * @param string name: as `ecosystems.name_of()` returns it
+ * @param string wanted: the new version
+ * @param dict more: `commit_of`, a function that returns the commit of a tag of an action, or `nil`
+ *    if it doesn't exist, and `hashes`, the ones of the new version of a Python package
+ * @returns string
+ * @throws Unfixable
+ */
+def change(
+  path: string,
+  text: string,
+  name: string,
+  wanted: string,
+  more: dict,
+) {
+  var old = older_in(path, text, name, wanted)
+  var edit = _editor_for(path)
+  var made = edit(text, name, wanted, old, more)
+
+  if made == text or !older_in(path, made, name, wanted).is_empty() {
+    raise Unfixable(
+      "Gitango can't change the version of ${name} in ${path}. Update it yourself.",
+    )
+  }
+
+  return made
+}
+
+# Text that's used in a regular expression.
+def _exactly(text) {
+  return text.replace('/([^A-Za-z0-9_])/', '\\$1')
+}
+
+# A version as detailed as an old one, such as `v4` in place of `v3` for `4.1.7`.
+def _like(old, wanted) {
+  var parts = wanted.replace('/^v/', '').split('.')
+  var size = old.replace('/[-+].*$/', '').split('.').length()
+
+  return (old.starts_with('v') ? 'v' : '') +
+      (size < 3 ? '.'.join(parts.take(size)) : '.'.join(parts))
+}
+
+def _actions(text, name, wanted, old, more) {
+  return '\n'.join(
+    text.split('\n').map(@(line) {
+      # The place in front of the name, the rest of the path, the ref, and what's behind it.
+      var entry = line.match(
+        '/^(\\s*(?:-\\s+)?uses:\\s*[\'"]?)([A-Za-z0-9_.-]+\\/[A-Za-z0-9_.-]+)((?:\\/[^@\\s\'"]+)?@)([^\\s\'"#]+)(.*)\\z/s',
+      )
+
+      if !entry or entry[2].lower() != name {
+        return line
+      }
+
+      var start = entry[1] + entry[2] + entry[3]
+
+      if old.contains(entry[4]) {
+        return start + _like(entry[4], wanted) + entry[5]
+      }
+
+      # Next to a commit, the version is in a comment.
+      var note = entry[5].match(
+        '/^([\'"]?\\s+#\\s*(?:tag\\s*=\\s*)?)(v?\\d+(?:\\.\\d+){0,2})\\b(.*)\\z/s',
+      )
+
+      if !note or !old.contains(note[2]) {
+        return line
+      }
+
+      var tag = _like(note[2], wanted)
+      var find = more.commit_of
+      var commit = find(tag)
+
+      if commit == nil {
+        raise Unfixable(
+          "Gitango can't find the commit of ${name}@${tag}. Update it yourself.",
+        )
+      }
+
+      return start + commit + note[1] + tag + note[3]
+    }),
+  )
+}
+
+def _requirements(text, name, wanted, old, more) {
+  var done = []
+  var lines = text.split('\n')
+  var at = 0
+
+  while at < lines.length() {
+    # A requirement can go on in the next lines.
+    var block = [lines[at]]
+
+    at++
+
+    while block.last().match('/\\\\\\r?\\z/') and at < lines.length() {
+      block.append(lines[at])
+      at++
+    }
+
+    var entry = block[0].match(
+      '/^(\\s*)([A-Za-z0-9][A-Za-z0-9._-]*)(\\s*(?:\\[[^\\]]*\\])?\\s*\\(?\\s*={2,3}\\s*)(v?)([0-9][A-Za-z0-9.!+_-]*)(.*)\\z/s',
+    )
+
+    if !entry or
+        entry[2].lower().replace('/[-_.]+/', '-') != name or
+        !old.contains(entry[5]) {
+      done.extend(block)
+      continue
+    }
+
+    var start = entry[1] + entry[2] + entry[3] + entry[4] + wanted
+
+    if !'\n'.join(block).contains('--hash') {
+      done.append(start + entry[6])
+      done.extend(block[1,])
+      continue
+    }
+
+    var hashes = more.get('hashes', nil)
+
+    if hashes == nil {
+      raise Unfixable('The new version of ${name} needs its hashes.', true)
+    }
+
+    # What's between the version and the hashes, such as `; python_version > "3.9"`.
+    var middle = entry[6].replace('/\\s*(?:--hash.*)?\\\\?\\r?\\z/s', '')
+    var ending = block[0].ends_with('\r') ? '\r' : ''
+
+    done.append('${start}${middle} \\${ending}')
+
+    for position, each in hashes {
+      done.append(
+        '    --hash=${each}${position < hashes.length() - 1 ? " \\" : ""}${ending}',
+      )
+    }
+  }
+
+  return '\n'.join(done)
+}
+
+# The text of an element in a part of a POM, without comments.
+def _element(part, name) {
+  var found = part.match('/<${name}>\\s*([^<]*?)\\s*<\\/${name}>/')
+
+  return found ? found[1] : nil
+}
+
+def _pom(text, name, wanted, old, _more) {
+  var plain = text.replace('/<!--.*?-->/s', '')
+  var fill = @(value) {
+    var property = value == nil ? false : value.match('/^\\$\\{([^}]+)\\}\\z/')
+
+    if !property {
+      return value
+    }
+
+    # The coordinates of the project itself, which can come from the one above it.
+    if property[1].match('/^(?:project|pom)\\./') {
+      var own = plain
+          .replace('/<parent>.*?<\\/parent>/s', '')
+          .replace('/<dependenc(?:y|ies)>.*<\\/dependenc(?:y|ies)>/s', '')
+      var field = property[1].split('.').last()
+      var found = _element(own, field)
+
+      return found == nil ? _element(plain, field) : found
+    }
+
+    return _element(plain, _exactly(property[1]))
+  }
+
+  for block in text.matches('/<dependency>.*?<\\/dependency>/s')[0].unique() {
+    var part = block
+        .replace('/<!--.*?-->/s', '')
+        .replace('/<exclusions>.*?<\\/exclusions>/s', '')
+    var version = _element(part, 'version')
+
+    if version == nil or
+        '${fill(_element(part, "groupId"))}:${fill(_element(part, "artifactId"))}' !=
+            name {
+      continue
+    }
+
+    if old.contains(version) {
+      text = text.replace(
+        block,
+        block.replace_with(
+          '/(<version>\\s*)${_exactly(version)}(\\s*<\\/version>)/',
+          @(_all, start, end, _at, _text) => start + wanted + end,
+        ),
+        false,
+      )
+      continue
+    }
+
+    var property = version.match('/^\\$\\{([^}]+)\\}\\z/')
+
+    if property and old.contains(fill(version)) {
+      var tag = _exactly(property[1])
+
+      text = text.replace_with(
+        '/(<${tag}>\\s*)${_exactly(fill(version))}(\\s*<\\/${tag}>)/',
+        @(_all, start, end, _at, _text) => start + wanted + end,
+      )
+    }
+  }
+
+  return text
+}
+
+# The name of a key in TOML, with or without quotes.
+def _key(name) {
+  return '["\']?${_exactly(name)}["\']?'
+}
+
+def _catalog(text, name, wanted, old, _more) {
+  var content = toml.parse(text)
+  var table = nil
+  var refs = []
+  var aliases = []
+
+  for alias, entry in content.get('libraries', {}) {
+    var module = is_string(entry)
+        ? ':'.join(entry.split(':').take(2))
+        : !is_dict(entry)
+        ? nil
+        : entry.get('module', nil) == nil
+        ? '${entry.get("group", "")}:${entry.get("name", "")}'
+        : entry.module
+
+    if module == name {
+      var version = is_dict(entry) ? entry.get('version', nil) : nil
+
+      if is_dict(version) and version.contains('ref') {
+        refs.append(version.ref)
+      } else {
+        aliases.append(alias)
+      }
+    }
+  }
+
+  var replaced = @(line) {
+    for version in old {
+      line = line.replace_with(
+        '/(["\':])${_exactly(version)}(["\'])/',
+        @(_all, start, end, _at, _text) => start + wanted + end,
+      )
+    }
+
+    return line
+  }
+
+  return '\n'.join(
+    text.split('\n').map(@(line) {
+      var head = line.match('/^\\s*\\[([^\\]]+)\\]/')
+
+      if head {
+        table = head[1].trim()
+
+        return line
+      }
+
+      var names = table == 'versions'
+          ? refs
+          : table == 'libraries'
+          ? aliases
+          : []
+
+      return names.some(
+            @(each) => is_dict(line.match('/^\\s*${_key(each)}\\s*=/')),
+          )
+          ? replaced(line)
+          : line
+    }),
+  )
+}

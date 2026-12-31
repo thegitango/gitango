@@ -1,0 +1,477 @@
+import compress.zip { ZipArchive }
+import hash
+import json
+import os
+import test { * }
+
+import ..app.dependencies.osv
+import ..app.domain.advisories
+import ..app.domain.action_values
+import ..app.domain.artifacts
+import ..app.domain.dependency_alerts
+import ..app.domain.issues
+import ..app.domain.merging
+import ..app.domain.package_updates
+import ..app.domain.registry_passwords
+import ..app.domain.security_settings
+import ..app.errors { Conflict, Forbidden }
+import ..app.git
+import ..app.git.trees
+import ..app.models { CheckRun, Issue, PackageUpdate }
+import ._support.actions { Workbench }
+import ._support.advisories { advisory }
+import ._support.databases { empty, label, servers }
+
+# A lock file of npm with a package that the project needs itself.
+def lock_file(version, host) {
+  return json.encode({
+    lockfileVersion: 3,
+    packages: {
+      '': {
+        dependencies: { left: '^1.0.0' },
+      },
+      'node_modules/left': {
+        version,
+        resolved: 'https://${host == nil ? "registry.npmjs.org" : host}/left.tgz',
+      },
+    },
+  })
+}
+
+var MANIFEST = '{\n  "dependencies": { "left": "^1.0.0" }\n}\n'
+
+for each in servers() {
+  var server = each
+
+  describe('Updates of packages on ${label(server)}', @{
+    var bench = nil
+    var by = nil
+    var conn = nil
+    var engine = nil
+
+    before_all(@{
+      bench = Workbench(server)
+      conn = bench.conn
+    })
+
+    after_all(@{
+      bench.close()
+    })
+
+    before_each(@{
+      empty(conn, ['security_settings', 'advisories', 'advisory_sources'])
+      bench.reset()
+      by = bench.by
+      engine = bench.engine
+    })
+
+    def turn_on() {
+      security_settings.change(by.ada, engine, { updates_packages: true })
+      bench.work()
+    }
+
+    def publish(records) {
+      dependency_alerts.check_later(
+        conn,
+        advisories.save(conn, records.map(osv.read), true),
+      )
+      bench.work()
+    }
+
+    # An advisory about a Python package.
+    def about(name, fixed, more) {
+      return advisory('GHSA-${name}-${fixed}', 'PyPI', name, [
+        { introduced: '0' },
+        { fixed },
+      ], more)
+    }
+
+    def rows() {
+      return conn.model(PackageUpdate).include('issue').order('id').all()
+    }
+
+    def states() {
+      return rows().map(@(row) => '${row.name} ${row.state}')
+    }
+
+    # The pull request of the only update.
+    def pull() {
+      return bench.pull(rows()[0].issue.number)
+    }
+
+    def text_at(commit, path) {
+      var folder = bench.folder()
+
+      return git
+          .objects(folder, [trees.find(folder, commit, path).id])[0]
+          .data
+          .to_string()
+    }
+
+    # The file in the branch of the only update.
+    def updated(path) {
+      return text_at(bench.tip(rows()[0].branch), path)
+    }
+
+    # Lets the job of a run hand in files, and ends it.
+    def hand_in(run, contents, conclusion) {
+      var job = bench.jobs(run)[0]
+
+      bench.start(job.name, run)
+
+      var path = os.join_paths(bench.database.folder(), 'result.zip')
+
+      if file(path).exists() {
+        file(path).delete()
+      }
+
+      var archive = ZipArchive(path)
+
+      for name, content in contents {
+        archive.create_file(name, content)
+      }
+
+      archive.save()
+
+      var data = file(path, 'rb').read()
+      var made = artifacts.reserve(
+        by.visitor,
+        engine,
+        bench.job(job.name, run),
+        { name: 'package-update-0' },
+      )
+
+      artifacts.finish(by.visitor, made, {
+        path,
+        size: data.length(),
+        sha256: hash.sha256(data),
+      })
+      bench.finish(job.name, conclusion, run)
+    }
+
+    # The only run that updates a package.
+    def update_run() {
+      return bench.runs().filter(@(run) => run.is_package_update())[0]
+    }
+
+    def with_npm(files) {
+      turn_on()
+
+      var all = {
+        'package.json': MANIFEST,
+        'package-lock.json': lock_file('1.1.0'),
+      }
+
+      if files != nil {
+        all.extend(files)
+      }
+
+      bench.commit('ada', 'main', all)
+      publish([
+        advisory('GHSA-left', 'npm', 'left', [
+          { introduced: '1.0.0' },
+          { fixed: '1.2.0' },
+        ]),
+      ])
+    }
+
+    it('are only made if the settings say so', @{
+      bench.commit('ada', 'main', { 'requirements.txt': 'left==1.0\n' })
+      publish([about('left', '1.2')])
+      expect(rows()).to_be_empty()
+
+      turn_on()
+      expect(states()).to_equal(['left open'])
+      expect(updated('requirements.txt')).to_be('left==1.2\n')
+      expect(bench.tip('main')).not.to_be(bench.tip(rows()[0].branch))
+    })
+
+    it('describe what they fix', @{
+      turn_on()
+      bench.commit('ada', 'main', { 'api/requirements.txt': 'left==1.0\n' })
+      publish([
+        about('left', '1.2', { summary: 'Reads *any* file' }),
+      ])
+
+      var issue = conn.model(Issue).include('author').find(rows()[0].issue_id)
+
+      expect(issue.title).to_be('Update left from 1.0 to 1.2 in api')
+      expect(issue.author.name).to_be('gitango[bot]')
+      expect(issue.body).to_contain('Reads \\*any\\* file')
+      expect(issue.body).to_contain('`api/requirements.txt`')
+      expect(issue.body).to_contain('https://pypi.org/project/left/1.2/')
+    })
+
+    it('change when a later version is needed', @{
+      turn_on()
+      bench.commit('ada', 'main', { 'requirements.txt': 'left==1.0\n' })
+      publish([about('left', '1.2')])
+
+      var number = rows()[0].issue.number
+
+      publish([about('left', '1.4')])
+      expect(rows()).to_have_length(1)
+      expect(rows()[0].issue.number).to_be(number)
+      expect(rows()[0].issue.title).to_be('Update left from 1.0 to 1.4')
+      expect(updated('requirements.txt')).to_be('left==1.4\n')
+    })
+
+    it('follow the base branch when their files change there', @{
+      turn_on()
+      bench.commit('ada', 'main', { 'requirements.txt': 'left==1.0\n' })
+      publish([about('left', '1.2')])
+
+      var before = rows()[0].head_commit
+
+      bench.commit('ada', 'main', { 'notes.md': 'Hello' })
+      expect(rows()[0].head_commit).to_be(before)
+
+      bench.commit('ada', 'main', {
+        'requirements.txt': 'left==1.0\nright==2.0\n',
+      })
+      expect(rows()[0].head_commit).not.to_be(before)
+      expect(states()).to_equal(['left open'])
+      expect(updated('requirements.txt')).to_be('left==1.2\nright==2.0\n')
+    })
+
+    it('are left alone after someone else added a commit', @{
+      turn_on()
+      bench.commit('ada', 'main', { 'requirements.txt': 'left==1.0\n' })
+      publish([about('left', '1.2')])
+
+      var mine = bench.commit('ben', rows()[0].branch, { 'more.txt': 'Hi' })
+
+      bench.commit('ada', 'main', {
+        'requirements.txt': 'left==1.0\nright==2.0\n',
+      })
+      expect(states()).to_equal(['left taken'])
+      expect(bench.tip(rows()[0].branch)).to_be(mine)
+    })
+
+    it('are not suggested again for a version that was declined', @{
+      turn_on()
+      bench.commit('ada', 'main', { 'requirements.txt': 'left==1.0\n' })
+      publish([about('left', '1.2')])
+
+      var branch = rows()[0].branch
+      var number = rows()[0].issue.number
+
+      issues.close(by.ben, pull().issue)
+      bench.work()
+      expect(states()).to_equal(['left declined'])
+      expect(bench.tip(branch)).to_be_nil()
+
+      bench.commit('ada', 'main', { 'requirements.txt': 'left==1.0\n\n' })
+      expect(states()).to_equal(['left declined'])
+
+      publish([about('left', '1.4')])
+      expect(states()).to_equal(['left open'])
+      expect(rows()[0].issue.number).not.to_be(number)
+    })
+
+    it('are closed when the package was updated in another way', @{
+      turn_on()
+      bench.commit('ada', 'main', { 'requirements.txt': 'left==1.0\n' })
+      publish([about('left', '1.2')])
+
+      var number = rows()[0].issue.number
+      var branch = rows()[0].branch
+
+      bench.commit('ada', 'main', { 'requirements.txt': 'left==1.3\n' })
+      expect(rows()).to_be_empty()
+      expect(bench.pull(number).issue.state).to_be('closed')
+      expect(bench.tip(branch)).to_be_nil()
+    })
+
+    it('are done after the merge', @{
+      turn_on()
+      bench.commit('ada', 'main', { 'requirements.txt': 'left==1.0\n' })
+      publish([about('left', '1.2')])
+      merging.merge(by.ada, pull(), {})
+      bench.work()
+      expect(rows()).to_be_empty()
+      expect(text_at(bench.tip('main'), 'requirements.txt'))
+          .to_be('left==1.2\n')
+    })
+
+    it('are at most ten at a time, the most severe ones first', @{
+      var names = (1..13).to_list().map(@(number) => 'pack${number}')
+
+      turn_on()
+      bench.commit('ada', 'main', {
+        'requirements.txt': ''.join(names.map(@(name) => '${name}==1.0\n')),
+      })
+      publish(
+        names.map(
+          @(name) => about(name, '1.2', {
+            database_specific: {
+              severity: name == 'pack12' ? 'CRITICAL' : 'LOW',
+            },
+          }),
+        ),
+      )
+
+      expect(rows().filter(@(row) => row.state == 'open')).to_have_length(10)
+      expect(states()).to_contain('pack12 open')
+      expect(states()).to_contain('pack11 waiting')
+
+      for row in rows() {
+        if row.name == 'pack1' {
+          issues.close(by.ben, bench.pull(row.issue.number).issue)
+        }
+      }
+
+      bench.work()
+      expect(states()).to_contain('pack10 open')
+      expect(states()).to_contain('pack11 waiting')
+    })
+
+    it('can be asked for by people with write access', @{
+      bench.commit('ada', 'main', { 'requirements.txt': 'left==1.0\n' })
+      publish([about('left', '1.2')])
+
+      var alert = dependency_alerts.find(by.ben, engine, 1)
+
+      expect(@{
+        package_updates.start(by.cy, alert)
+      }).to_raise_instance_of(Forbidden)
+      package_updates.start(by.ben, alert)
+      bench.work()
+      expect(states()).to_equal(['left open'])
+      expect(bench.last_entry()[0]).to_be('package_update.start')
+      expect(@{
+        package_updates.start(by.ben, alert)
+      }).to_raise_instance_of(Conflict)
+    })
+
+    it('let their workflows only read', @{
+      turn_on()
+      bench.workflow(
+        'on: pull_request\npermissions: write-all\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: make\n',
+      )
+      bench.commit('ada', 'main', { 'requirements.txt': 'left==1.0\n' })
+      publish([about('left', '1.2')])
+
+      var run = bench.run()
+
+      expect(run.event).to_be('pull_request')
+      expect(run.is_update).to_be_true()
+
+      bench.commit('ben', rows()[0].branch, { 'more.txt': 'Hi' })
+
+      var later = bench.runs().last()
+
+      expect(later.id).not.to_be(run.id)
+      expect(later.is_update).to_be_false()
+    })
+
+    it('give a runner only what the package manager needs', @{
+      registry_passwords.put(by.ada, engine, {
+        ecosystem: 'npm',
+        address: 'https://npm.example.com',
+        username: '',
+        password: 'npm-password',
+      })
+      registry_passwords.put(by.ada, engine, {
+        ecosystem: 'cargo',
+        address: 'https://cargo.example.com',
+        username: '',
+        password: 'cargo-password',
+      })
+      action_values.put(by.ada, 'secret', engine, {
+        name: 'DEPLOY_KEY',
+        value: 'deploy-secret',
+      })
+      with_npm()
+
+      var order = bench.ask(bench.runner())
+
+      expect(order.is_update).to_be_true()
+      expect(order.permissions).to_equal({ contents: 'read', packages: 'read' })
+      expect(order.contexts.secrets.keys().sort())
+          .to_equal(['GITHUB_TOKEN', 'TANGO_TOKEN'])
+      expect(order.registries.map(@(registry) => registry.address)).to_equal([
+        'https://npm.example.com',
+        'https://git.example.com/packages/npm',
+      ])
+
+      var text = json.encode(order)
+
+      expect(text).to_contain('npm-password')
+      expect(text).not.to_contain('cargo-password')
+      expect(text).not.to_contain('deploy-secret')
+      expect(json.encode(order.contexts)).not.to_contain('npm-password')
+    })
+
+    it('take lock files from a run', @{
+      with_npm()
+
+      var run = update_run()
+
+      expect(states()).to_equal(['left running'])
+      expect(run.is_update).to_be_true()
+      expect(run.title).to_be('Update left to 1.2.0')
+      expect(conn.model(CheckRun).count()).to_be(0)
+
+      hand_in(run, {
+        'result.json': '{"is_raised":false}',
+        '0': lock_file('1.2.3'),
+      })
+      expect(states()).to_equal(['left open'])
+      expect(rows()[0].issue.title).to_be('Update left from 1.1.0 to 1.2.3')
+      expect(updated('package-lock.json')).to_be(lock_file('1.2.3'))
+      expect(updated('package.json')).to_be(MANIFEST)
+      expect(conn.model(CheckRun).where({ commit_id: run.commit_id }).count())
+          .to_be(0)
+    })
+
+    it('say why a package manager failed', @{
+      with_npm()
+      hand_in(update_run(), {
+        'result.json': '{"problem":"Another package needs left 1.1."}',
+      }, 'failure')
+      expect(states()).to_equal(['left failed'])
+      expect(rows()[0].problem).to_be('Another package needs left 1.1.')
+    })
+
+    it('refuse results that are not what they should be', @{
+      var good = '{"is_raised":false}'
+
+      for contents, problem in {
+        old: [
+          { 'result.json': good, '0': lock_file('1.1.9') },
+          'still has',
+        ],
+        host: [
+          { 'result.json': good, '0': lock_file('1.2.0', 'evil.example') },
+          'evil.example',
+        ],
+        broken: [
+          { 'result.json': good, '0': 'no' },
+          "can't be read",
+        ],
+        other: [
+          { 'result.json': good, '0': lock_file('1.2.0'), 'x.sh': 'hi' },
+          'should not have',
+        ],
+        missing: [
+          { 'result.json': good },
+          'returned no',
+        ],
+        json: [
+          { 'result.json': '[]', '0': lock_file('1.2.0') },
+          'broken',
+        ],
+      } {
+        bench.reset()
+        by = bench.by
+        engine = bench.engine
+        with_npm()
+        hand_in(update_run(), problem[0])
+        expect(states()).to_equal(['left failed'])
+        expect(rows()[0].problem).to_contain(problem[1])
+        expect(rows()[0].issue_id).to_be_nil()
+      }
+    })
+  })
+}

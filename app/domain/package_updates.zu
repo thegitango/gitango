@@ -1,0 +1,1069 @@
+/**
+ * @module app.domain.package_updates
+ *
+ * Pull requests that update packages with known problems.
+ *
+ * Each one is for a package in a folder. `plan` compares them with the alerts of a repository,
+ * `make` changes the files, or lets a runner do it, and `finish` takes over what the runner has
+ * changed. Gitango opens the pull request with its own account.
+ */
+
+import hash
+
+import ..db
+import ..dependencies.edits { Unfixable }
+import ..dependencies.edits
+import ..dependencies.ecosystems
+import ..dependencies.files
+import ..dependencies.ranges
+import ..dependencies.tools
+import ..dependencies.versions
+import ..errors { Conflict, Forbidden, Invalid, NotFound }
+import ..git
+import ..git.refs
+import ..git.store
+import ..git.trees
+import ..git.writer
+import ..jobs.queue
+import ..models { Account, DependencyAlert, PackageUpdate, Repository }
+import ..secrets
+import .access
+import .action_sources
+import .bots
+import .job_tokens
+import .repositories
+import .security_settings
+
+/**
+ * How many pull requests with updates a repository can have at the same time.
+ *
+ * @type number
+ */
+var MOST_OPEN = 10
+
+# How many repositories are looked at together.
+var _AT_ONCE = 200
+
+# After this time without a result, an update starts again, in milliseconds.
+var _LOST_AFTER = 172800000
+
+var _LONGEST_PROBLEM = 2000
+
+# Files that don't list packages, but belong to them.
+var _BESIDE = '/(?:^|\\/)(?:go\\.sum|vendor\\/modules\\.txt)\\z/'
+var _MOST_ADVISORIES = 20
+
+# The states in which an update has a pull request or gets one now.
+var _ACTIVE = ['running', 'open', 'taken']
+
+/**
+ * Whether Gitango made the latest commit of a pull request. Its workflows can only read then,
+ * because the new version of the package is code from someone else.
+ *
+ * @param Context context
+ * @param Pull pull
+ * @returns bool
+ */
+def is_own(context, pull) {
+  var author = pull.issue.author_id
+
+  return author != nil and
+      author == pull.pushed_by and
+      author == bots.server(context).id
+}
+
+# Gitango's own account, with write access to one repository.
+def _as_gitango(context, repository) {
+  return job_tokens.acting(context, bots.server(context), repository.id)
+}
+
+/**
+ * Queues the job that looks at the updates of a repository.
+ *
+ * @param Connection conn
+ * @param number id: the repository
+ */
+def plan_later(conn, id: number) {
+  queue.enqueue(
+    conn,
+    'updates.plan',
+    { repository: id },
+    { key: 'updates.plan:${id}', priority: 7 },
+  )
+}
+
+/**
+ * Queues that job for all repositories with alerts, after a change of the settings.
+ *
+ * @param Connection conn
+ * @param ?Repository|Account place: whose settings changed, or `nil` for the ones of the server
+ */
+def plan_all_later(conn, place) {
+  if place != nil and !instance_of(place, Account) {
+    plan_later(conn, place.id)
+
+    return
+  }
+
+  queue.enqueue(
+    conn,
+    'updates.all',
+    { owner: place == nil ? nil : place.id },
+    { priority: 8 },
+  )
+}
+
+/**
+ * The job that looks at the updates of all repositories of an account or of the server.
+ *
+ * @param JobContext context
+ * @param dict payload: `owner`, the ID of the account, or `nil`
+ */
+def plan_all(context, payload: dict) {
+  var last = 0
+
+  while true {
+    var query = context.db.model(Repository).where({ deleted_at: nil }).where(
+      "id > ? and id in (select repository_id from dependency_alerts where state = 'open')",
+      [last],
+    )
+
+    if payload.owner != nil {
+      query.where({ owner_id: payload.owner })
+    }
+
+    var ids = query.order('id').limit(_AT_ONCE).pluck('id')
+
+    for id in ids {
+      last = id
+      plan_later(context.db, id)
+    }
+
+    context.renew()
+
+    if ids.length() < _AT_ONCE {
+      return
+    }
+  }
+}
+
+# The folder whose files belong together. Gradle keeps the versions in a folder of their own.
+def _folder_of(path) {
+  var folder = files.folder_of(path)
+
+  return path.ends_with('.versions.toml')
+      ? folder.replace('/(^|\\/)gradle\\/\\z/', '$1')
+      : folder
+}
+
+def _place_of(ecosystem, name, folder) {
+  return hash.sha256('${ecosystem}\x00${name}\x00${folder}')
+}
+
+# What the open alerts of a repository need, by place.
+def _wanted(context, repository) {
+  var found = {}
+
+  for alert in context.db
+      .model(DependencyAlert)
+      .where({ repository_id: repository.id, state: 'open' })
+      .where_not({ fixed_in: nil })
+      .include('advisory')
+      .order('id')
+      .all() {
+    var folder = _folder_of(alert.path)
+    var key = _place_of(alert.ecosystem, alert.name, folder)
+    var known = found.get(key, nil)
+
+    if known == nil {
+      known = {
+        ecosystem: alert.ecosystem,
+        name: alert.name,
+        folder,
+        level: alert.level,
+        wanted: alert.fixed_in,
+        old_version: alert.version,
+        paths: [],
+        advisories: [],
+      }
+      found[key] = known
+    }
+
+    known.level = known.level.max(alert.level)
+    known.wanted = _later(alert.ecosystem, known.wanted, alert.fixed_in)
+    known.old_version = _earlier(
+      alert.ecosystem,
+      known.old_version,
+      alert.version,
+    )
+
+    if !known.paths.contains(alert.path) {
+      known.paths.append(alert.path)
+    }
+
+    if !known.advisories.some(@(each) => each.id == alert.advisory_id) {
+      known.advisories.append(alert.advisory)
+    }
+  }
+
+  return found
+}
+
+def _later(ecosystem, a, b) {
+  var order = versions.compare(ecosystem, a, b)
+
+  return order != nil and order < 0 ? b : a
+}
+
+def _earlier(ecosystem, a, b) {
+  var order = versions.compare(ecosystem, a, b)
+
+  return order != nil and order > 0 ? b : a
+}
+
+# The files next to the ones with a package, with their hashes. The result of an update depends on
+# them.
+def _files_near(all, about) {
+  var found = {}
+
+  for path, entry in all {
+    if about.paths.contains(path) or
+        (tools.ecosystem_of(path) == about.ecosystem and
+            _folder_of(path) == about.folder) {
+      found[path] = entry.id
+    }
+  }
+
+  return found
+}
+
+# All files of a commit that matter for packages, by path.
+def _package_files(folder, commit) {
+  var found = {}
+
+  for entry in trees.files(folder, commit) {
+    if entry.kind == 'file' and
+        (tools.ecosystem_of(entry.path) != nil or entry.path.match(_BESIDE)) {
+      found[entry.path] = entry
+    }
+  }
+
+  return found
+}
+
+# Whether the files of an update have changed since it was tried. It can have changed files in
+# other folders too.
+def _has_changed(row, all, about) {
+  var near = _files_near(all, about)
+
+  for path, id in row.files {
+    if !all.contains(path) or all[path].id != id {
+      return true
+    }
+  }
+
+  return near.keys().some(@(path) => !row.files.contains(path))
+}
+
+# The pull request of an update, or `nil`.
+def _pull_of(context, row) {
+  import .pulls
+
+  return row.issue_id == nil ? nil : pulls.by_issue(context, row.issue_id)
+}
+
+# Whether a branch only has the commit that Gitango put there.
+def _is_untouched(context, repository, row) {
+  if row.branch == nil {
+    return false
+  }
+
+  var branch = refs.branch(
+    store.path_of(context.config, repository.id),
+    row.branch,
+  )
+
+  return branch != nil and branch.commit == row.head_commit
+}
+
+def _delete_branch(context, repository, row) {
+  import .edits as commits
+
+  if !_is_untouched(context, repository, row) {
+    return
+  }
+
+  catch {
+    commits.delete_branch(
+      _as_gitango(context, repository),
+      repository,
+      row.branch,
+    )
+  } as problem {
+    # A rule can keep people and Gitango from deleting branches.
+    if !_is_refusal(problem) {
+      raise problem
+    }
+  }
+}
+
+def _is_refusal(problem) {
+  return instance_of(problem, Unfixable) or
+      instance_of(problem, Invalid) or
+      instance_of(problem, Conflict) or
+      instance_of(problem, Forbidden) or
+      instance_of(problem, NotFound)
+}
+
+# Closes the pull request of a package that doesn't need the update anymore.
+def _close(context, repository, row, pull) {
+  import .comments
+
+  var bot = _as_gitango(context, repository)
+
+  comments.add(bot, pull.issue, {
+    body: 'The alerts about ${_code(row.name)} are closed, so this update is no longer needed.',
+    then: 'close',
+  })
+  _delete_branch(context, repository, row)
+}
+
+# Notes what people did with the pull request of an update.
+def _follow(context, repository, row, pull) {
+  if pull == nil {
+    # Without a pull request, there's nothing to follow.
+    if row.state == 'open' or row.state == 'taken' {
+      _set(context, row, { state: 'waiting', issue_id: nil })
+    }
+
+    return
+  }
+
+  if pull.is_merged() {
+    # The packages were read again after the merge, and the problem is still there.
+    if row.state != 'running' {
+      _set(context, row, { state: 'waiting', issue_id: nil, declined: nil })
+    }
+  } else if !pull.is_open() {
+    if row.state != 'declined' and row.state != 'waiting' {
+      _set(context, row, { state: 'declined', declined: row.wanted })
+      _delete_branch(context, repository, row)
+    }
+  } else if row.state == 'declined' {
+    _set(context, row, { state: 'open', declined: nil })
+  } else if row.state == 'open' and !_is_untouched(context, repository, row) {
+    _set(context, row, { state: 'taken' })
+  }
+}
+
+def _set(context, row, values) {
+  values['updated_at'] = db.now_ms()
+  db.change(context.db, row, values)
+}
+
+# Whether an update that has ended should be tried again.
+def _starts_again(row, all, about) {
+  if row.state == 'running' {
+    return db.now_ms() - row.updated_at > _LOST_AFTER
+  }
+
+  if row.state == 'declined' {
+    var order = row.declined == nil
+        ? 1
+        : versions.compare(about.ecosystem, about.wanted, row.declined)
+
+    return order != nil and order > 0
+  }
+
+  return (row.state == 'open' or row.state == 'failed') and
+      (row.wanted != about.wanted or _has_changed(row, all, about))
+}
+
+/**
+ * The job that compares the updates of a repository with its alerts, and starts the ones that are
+ * needed.
+ *
+ * @param JobContext context
+ * @param dict payload: `repository`, its ID
+ */
+def plan(context, payload: dict) {
+  var repository = repositories.by_id(context, payload.repository)
+
+  if repository == nil or
+      repository.state != 'ready' or
+      repository.is_deleted() or
+      repository.is_read_only() {
+    return
+  }
+
+  var settings = security_settings.of(context, repository)
+  var rows = context.db
+      .model(PackageUpdate)
+      .where({ repository_id: repository.id })
+      .order('id')
+      .all()
+
+  if rows.is_empty() and !settings.updates_packages {
+    return
+  }
+
+  var folder = store.path_of(context.config, repository.id)
+  var tip = refs.branch(folder, repository.default_branch)
+
+  # The alerts are about an older commit. Another job reads the packages now, and queues this one
+  # again.
+  if tip == nil or repository.packages_commit != tip.commit {
+    return
+  }
+
+  var wanted = _wanted(context, repository)
+  var all = _package_files(folder, tip.commit)
+
+  rows = rows.filter(@(row) {
+    var pull = _pull_of(context, row)
+    var about = wanted.get(row.place_hash, nil)
+
+    context.renew()
+
+    if about == nil {
+      if pull != nil and
+          pull.is_open() and
+          _is_untouched(context, repository, row) {
+        _close(context, repository, row, pull)
+      } else if pull == nil or !pull.is_open() {
+        _delete_branch(context, repository, row)
+      }
+
+      context.db.delete('package_updates', { id: row.id })
+
+      return false
+    }
+
+    _follow(context, repository, row, pull)
+
+    var is_wanted = settings.updates_packages or row.is_manual
+
+    if is_wanted and _starts_again(row, all, about) {
+      _set(context, row, { state: 'waiting' })
+    }
+
+    if row.state == 'waiting' {
+      if !is_wanted {
+        context.db.delete('package_updates', { id: row.id })
+
+        return false
+      }
+
+      _set(context, row, _values_of(about))
+    }
+
+    return true
+  })
+
+  if settings.updates_packages {
+    var known = rows.map(@(row) => row.place_hash)
+
+    for key, about in wanted {
+      if !known.contains(key) {
+        var row = _add(context.db, repository, key, about, false)
+
+        if row != nil {
+          rows.append(row)
+        }
+      }
+    }
+  }
+
+  _start_some(context, rows)
+}
+
+def _values_of(about) {
+  return {
+    level: about.level,
+    wanted: about.wanted,
+    old_version: about.old_version,
+  }
+}
+
+# Adds an update. Returns `nil` if someone else did it at the same time.
+def _add(conn, repository, place_hash, about, is_manual) {
+  var key = { repository_id: repository.id, place_hash }
+  var now = db.now_ms()
+  var values = _values_of(about)
+
+  values.extend(key)
+  values.extend({
+    ecosystem: about.ecosystem,
+    name: about.name,
+    folder: about.folder,
+    state: 'waiting',
+    is_manual,
+    files: {},
+    created_at: now,
+    updated_at: now,
+  })
+
+  if conn.count('package_updates', key) > 0 {
+    return nil
+  }
+
+  return conn.model(PackageUpdate).create(values)
+}
+
+# Starts the most severe updates that wait, while there's room for more pull requests. The ones
+# that already have one don't need any.
+def _start_some(context, rows) {
+  var room = MOST_OPEN -
+      rows
+          .filter(
+            @(row) => _ACTIVE.contains(row.state) or
+                (row.state == 'waiting' and row.issue_id != nil),
+          )
+          .length()
+
+  for row in rows.filter(@(row) => row.state == 'waiting').sort(@(a, b) {
+    if a.is_manual != b.is_manual {
+      return a.is_manual ? -1 : 1
+    }
+
+    return a.level == b.level ? a.id - b.id : b.level - a.level
+  }) {
+    if row.issue_id == nil {
+      if room <= 0 {
+        continue
+      }
+
+      room--
+    }
+
+    db.write(context.db, @(conn) {
+      _set(context, row, { state: 'running', run_id: nil, problem: nil })
+      queue.enqueue(
+        conn,
+        'updates.make',
+        { update: row.id },
+        { key: 'updates.make:${row.id}', priority: 6 },
+      )
+    })
+  }
+}
+
+# An update that's running, with its repository, or `nil` if it isn't needed anymore.
+def _running(context, id) {
+  var row = context.db.model(PackageUpdate).find_by({ id, state: 'running' })
+  var repository = row == nil
+      ? nil
+      : repositories.by_id(context, row.repository_id)
+
+  return repository == nil or
+          repository.is_deleted() or
+          repository.is_read_only()
+      ? nil
+      : { row, repository }
+}
+
+# Does something for an update, and notes why it can't be done.
+def _attempt(context, row, body) {
+  catch {
+    body()
+  } as problem {
+    if !_is_refusal(problem) {
+      raise problem
+    }
+
+    fail(context, row, problem.message)
+  }
+}
+
+/**
+ * Notes why a package can't be updated.
+ *
+ * @param Context context
+ * @param PackageUpdate row
+ * @param string problem
+ */
+def fail(context, row, problem: string) {
+  _set(context, row, {
+    state: 'failed',
+    problem: problem[0, problem.length().min(_LONGEST_PROBLEM)],
+  })
+  plan_later(context.db, row.repository_id)
+}
+
+/**
+ * The job that changes the files of an update. If a package manager has to do it, a runner gets the
+ * work.
+ *
+ * @param JobContext context
+ * @param dict payload: `update`, its ID
+ */
+def make(context, payload: dict) {
+  import .package_runs
+
+  var found = _running(context, payload.update)
+
+  if found == nil or found.row.run_id != nil {
+    return
+  }
+
+  var row = found.row
+  var repository = found.repository
+  var folder = store.path_of(context.config, repository.id)
+  var tip = refs.branch(folder, repository.default_branch)
+  var about = _wanted(context, repository).get(row.place_hash, nil)
+
+  if tip == nil or about == nil {
+    _set(context, row, { state: 'waiting' })
+    plan_later(context.db, repository.id)
+
+    return
+  }
+
+  var all = _package_files(folder, tip.commit)
+  var values = _values_of(about)
+
+  values['files'] = _files_near(all, about)
+  _set(context, row, values)
+
+  _attempt(context, row, @{
+    var work = package_runs.work_for(
+      about,
+      all,
+      @(path) => git.objects(folder, [all[path].id])[0].data.to_string(),
+    )
+
+    if work.is_empty() {
+      _publish(
+        context,
+        repository,
+        row,
+        about,
+        tip.commit,
+        _edited(context, repository, folder, all, about, {}),
+      )
+    } else {
+      package_runs.start(
+        _as_gitango(context, repository),
+        repository,
+        row,
+        tip.commit,
+        work,
+      )
+    }
+  })
+}
+
+# The files that Gitango changes itself, with their new content.
+def _edited(context, repository, folder, all, about, hashes) {
+  var changes = {}
+
+  for path in about.paths {
+    if !all.contains(path) or files.kind_of(path).is_lock {
+      continue
+    }
+
+    var text = git.objects(folder, [all[path].id])[0].data.to_string()
+
+    # Packages with an older version in the file can have more than one alert.
+    if edits.older_in(path, text, about.name, about.wanted).is_empty() {
+      continue
+    }
+
+    # The exact version in a file without a lock file, such as a `package.json`.
+    if !edits.is_editable(path) {
+      var made = ranges.change(path, text, about.name, about.wanted)
+
+      if !edits.older_in(path, made, about.name, about.wanted).is_empty() {
+        raise Unfixable(
+          "Gitango can't change the version of ${about.name} in ${path}. Update it yourself.",
+        )
+      }
+
+      changes[path] = made.to_bytes()
+      continue
+    }
+
+    changes[path] = edits.change(path, text, about.name, about.wanted, {
+      commit_of: @(tag) => action_sources.commit_of_tag(
+        _as_gitango(context, repository),
+        repository,
+        about.name,
+        tag,
+      ),
+      hashes: hashes.get(path, nil),
+    }).to_bytes()
+  }
+
+  return changes
+}
+
+/**
+ * The job that takes over what a runner has changed.
+ *
+ * @param JobContext context
+ * @param dict payload: `run`, the ID of the run
+ */
+def finish(context, payload: dict) {
+  import .package_runs
+  import .workflow_runs
+
+  var id = context.db
+      .model(PackageUpdate)
+      .where({ run_id: payload.run })
+      .pluck('id')
+  var found = id.is_empty() ? nil : _running(context, id[0])
+  var run = found == nil ? nil : workflow_runs.by_id(context, payload.run)
+
+  if run == nil or !run.is_done() {
+    return
+  }
+
+  var row = found.row
+  var repository = found.repository
+  var folder = store.path_of(context.config, repository.id)
+  var about = _wanted(context, repository).get(row.place_hash, nil)
+  var all = _package_files(folder, run.commit_id)
+  var tip = refs.branch(folder, repository.default_branch)
+
+  # Someone changed the same files meanwhile, or the alert is gone.
+  if about == nil or
+      tip == nil or
+      about.wanted != row.wanted or
+      _has_changed(row, _package_files(folder, tip.commit), about) {
+    _set(context, row, { state: 'waiting', run_id: nil })
+    plan_later(context.db, repository.id)
+
+    return
+  }
+
+  _attempt(context, row, @{
+    var result = package_runs.result(
+      context,
+      repository,
+      run,
+      about,
+      folder,
+      all,
+    )
+    var changes = _edited(
+      context,
+      repository,
+      folder,
+      all,
+      about,
+      result.hashes,
+    )
+
+    changes.extend(result.files)
+    _publish(context, repository, row, about, tip.commit, changes)
+  })
+}
+
+def _code(text) {
+  return '`${text.replace("`", "", false)}`'
+}
+
+def _title(about, version) {
+  var place = about.folder.is_empty() ? '' : ' in ${about.folder.rtrim("/")}'
+
+  return 'Update ${about.name} from ${about.old_version} to ${version}${place}'
+}
+
+def _cut(text, size) {
+  return text.length() > size ? text[0, size - 1] + '…' : text
+}
+
+# Markdown shows this text as it is.
+def _plain(text) {
+  return text.replace('/([\\\\`*_{}\\[\\]()#+!|<>~&@-])/', '\\$1')
+}
+
+def _description(context, about, version, changes) {
+  import .advisories
+
+  var lines = [
+    'This updates ${_code(about.name)} from ${_code(about.old_version)} to ${_code(version)}, which fixes:',
+    '',
+  ]
+
+  for advisory in about.advisories.take(_MOST_ADVISORIES) {
+    lines.append(
+      '* [${advisories.title_of(advisory)}](${context.config.url("/advisories/${advisory.code}")}): ${_plain(advisory.summary)}',
+    )
+  }
+
+  var more = about.advisories.length() - _MOST_ADVISORIES
+
+  if more > 0 {
+    lines.append('* And ${more} more')
+  }
+
+  lines.extend(['', 'Changed files:', ''])
+  lines.extend(changes.keys().map(@(path) => '* ${_code(path)}'))
+
+  # Packages of this server have no page elsewhere.
+  var page = about.advisories.every(@(each) => each.repo_advisory_id == nil)
+      ? ecosystems.page_of(about.ecosystem, about.name, version)
+      : nil
+
+  if page != nil {
+    lines.extend([
+      '',
+      '[Release page of ${_plain(about.name)} ${_plain(version)}](${page})',
+    ])
+  }
+
+  lines.extend([
+    '',
+    'Gitango updates this pull request when the changed files get newer in ${_code(about.base)}. ' +
+        "If you add a commit, Gitango doesn't change it anymore. If you close it, Gitango doesn't suggest this version again.",
+  ])
+
+  return '\n'.join(lines)
+}
+
+# The version that a package has after the changes: the lowest one that a file has.
+def _version_after(about, changes) {
+  var found = nil
+
+  for path in about.paths {
+    if !changes.contains(path) {
+      continue
+    }
+
+    var read = files.kind_of(path).read
+
+    for package in read(changes[path].to_string()).packages {
+      if package.name == about.name and
+          package.version != nil and
+          versions.is_version(about.ecosystem, package.version) and
+          !versions.is_affected(about.ecosystem, package.version, [
+            { before: about.wanted },
+          ], []) {
+        found = found == nil
+            ? package.version
+            : _earlier(about.ecosystem, found, package.version)
+      }
+    }
+  }
+
+  return found == nil ? about.wanted : found
+}
+
+# The name of the branch for an update. Its number keeps it apart from similar packages.
+def _branch_for(about, row) {
+  var name = about.name.lower().replace('/[^a-z0-9]+/', '-').trim('-')
+
+  return 'gitango/${about.ecosystem}/${name[0, name.length().min(80)]}-${row.id}'
+}
+
+# Puts the changes into a branch, and opens or updates the pull request.
+def _publish(context, repository, row, about, base, changes) {
+  import .edits as commits
+  import .issues
+  import .pulls
+  import .pushes
+
+  if changes.is_empty() {
+    raise Unfixable('Nothing in ${about.paths[0]} can be changed.')
+  }
+
+  var bot = _as_gitango(context, repository)
+  var folder = store.path_of(context.config, repository.id)
+  var version = _version_after(about, changes)
+  var pull = _pull_of(context, row)
+  var branch = row.branch == nil ? _branch_for(about, row) : row.branch
+  var current = refs.branch(folder, branch)
+
+  # Someone may have added a commit while this was running.
+  if current != nil and current.commit != row.head_commit {
+    _set(context, row, { state: 'taken', branch })
+
+    return
+  }
+
+  var title = _cut(_title(about, version), 250)
+  var builder = writer.CommitBuilder(
+    folder,
+    context.config.path('tmp', 'commit-${secrets.token()}'),
+  )
+
+  catch {
+    var tree = builder.write_tree(
+      base,
+      changes.keys().map(@(path) {
+        var old = trees.find(folder, base, path)
+
+        return {
+          path,
+          id: builder.add(changes[path]),
+          mode: old == nil ? writer.FILE : old.mode,
+        }
+      }),
+    )
+    var commit = commits.add_commit(bot, builder, tree, [base], title)
+
+    # The branch counts as Gitango's before it has the commit, so that nothing in between looks
+    # like the work of someone else.
+    _set(context, row, { branch, head_commit: commit })
+
+    if !pushes.apply(bot, repository, [
+      {
+        ref: 'refs/heads/${branch}',
+        before: current == nil ? store.NOTHING : current.commit,
+        after: commit,
+      },
+    ], builder) {
+      raise Conflict('Someone else changed the branch ${branch}.')
+    }
+  } as problem
+
+  builder.discard()
+
+  if problem != nil {
+    raise problem
+  }
+
+  var paths = _package_files(folder, base)
+  var used = row.files
+
+  for path in changes.keys() {
+    if paths.contains(path) {
+      used[path] = paths[path].id
+    }
+  }
+
+  about['base'] = repository.default_branch
+
+  var text = { title, body: _description(context, about, version, changes) }
+
+  if pull == nil or !pull.is_open() {
+    var wish = text.clone()
+
+    wish.extend({ base: repository.default_branch, head: branch })
+    pull = pulls.create(bot, repository, wish)
+  } else {
+    issues.edit(bot, pull.issue, text)
+  }
+
+  _set(context, row, {
+    state: 'open',
+    issue_id: pull.issue.id,
+    new_version: version,
+    files: used,
+    problem: nil,
+  })
+}
+
+/**
+ * Notes that the state of a pull request has changed. Call this in `db.write()`.
+ *
+ * @param Context context
+ * @param Issue issue: of the kind `pull`
+ */
+def pull_changed(context, issue) {
+  if context.db.count('package_updates', { issue_id: issue.id }) > 0 {
+    plan_later(context.db, issue.repository_id)
+  }
+}
+
+# The update that an alert belongs to.
+def _row_for(context, alert) {
+  return context.db.model(PackageUpdate).include(['issue', 'run']).find_by({
+    repository_id: alert.repository_id,
+    place_hash: _place_of(alert.ecosystem, alert.name, _folder_of(alert.path)),
+  })
+}
+
+/**
+ * The update that fixes an alert.
+ *
+ * @param Context context
+ * @param DependencyAlert alert: from `dependency_alerts.find()`
+ * @returns ?PackageUpdate: with its `issue` and `run`, or `nil`
+ */
+def of_alert(context, alert) {
+  return _row_for(context, alert)
+}
+
+/**
+ * Whether someone can ask for the update that fixes an alert.
+ *
+ * @param Context context
+ * @param DependencyAlert alert
+ * @param ?PackageUpdate row: from `of_alert()`
+ * @returns bool
+ */
+def can_start(context, alert, row) {
+  return alert.state == 'open' and
+      alert.fixed_in != nil and
+      !alert.repository.is_read_only() and
+      access.can(context, alert.repository, 'write') and
+      (row == nil or row.state == 'failed' or row.state == 'declined')
+}
+
+/**
+ * Starts the update that fixes an alert, also if the settings don't do it.
+ *
+ * @param Context context
+ * @param DependencyAlert alert: from `dependency_alerts.find()`
+ * @returns PackageUpdate
+ * @throws Conflict
+ */
+def start(context, alert) {
+  import .audit
+
+  access.check(context, alert.repository, 'write')
+
+  if alert.state != 'open' {
+    raise Conflict('Only packages with an open alert can be updated.')
+  }
+
+  if alert.fixed_in == nil {
+    raise Conflict('There is no version without this problem yet.')
+  }
+
+  var row = _row_for(context, alert)
+
+  if !can_start(context, alert, row) {
+    raise Conflict('Gitango already updates this package.')
+  }
+
+  return db.write(context.db, @(conn) {
+    if row == nil {
+      var folder = _folder_of(alert.path)
+
+      row = _add(
+        conn,
+        alert.repository,
+        _place_of(alert.ecosystem, alert.name, folder),
+        {
+          ecosystem: alert.ecosystem,
+          name: alert.name,
+          folder,
+          level: alert.level,
+          wanted: alert.fixed_in,
+          old_version: alert.version,
+        },
+        true,
+      )
+    } else {
+      _set(context, row, {
+        state: 'waiting',
+        is_manual: true,
+        declined: nil,
+        problem: nil,
+        issue_id: nil,
+      })
+    }
+
+    audit.record(context, 'package_update.start', alert.repository.owner, {
+      name: alert.name,
+      number: alert.number,
+      repository: alert.repository.path(),
+    })
+    plan_later(conn, alert.repository_id)
+
+    return row
+  })
+}

@@ -16,7 +16,14 @@ import validate
 
 import ..db
 import ..errors { Conflict, Forbidden, Invalid, NotFound, SignInNeeded }
-import ..models { Account, Collaborator, Package, PackageGrant }
+import ..models {
+  Account,
+  Collaborator,
+  Package,
+  PackageGrant,
+  PackageReader,
+  Repository,
+}
 import @..models.package { ROLES, TYPES, includes }
 import ..models.package { rank_of }
 import ..search.texts
@@ -228,6 +235,36 @@ def _is_covered(context, package) {
           0
 }
 
+# The packages that the workflows of a job's repository can read because someone allowed it. It ends
+# when the repository or the package gets another owner.
+def _allowed_for(context, job, packages) {
+  if packages.is_empty() {
+    return []
+  }
+
+  var ids = context.db
+      .model(PackageReader)
+      .where({
+        repository_id: job.repository_id,
+        package_id: packages.map(@(package) => package.id),
+      })
+      .pluck('package_id')
+
+  if ids.is_empty() {
+    return ids
+  }
+
+  var owner = context.db.model(Repository).find_by({
+    id: job.repository_id,
+  }).owner_id
+
+  return packages
+      .filter(
+        @(package) => package.owner_id == owner and ids.contains(package.id),
+      )
+      .map(@(package) => package.id)
+}
+
 /**
  * Sets what the current user can do in each package.
  *
@@ -243,12 +280,18 @@ def with_roles(context, packages: list) {
     # which cleanup actions need.
     var given = job.of('packages')
     var linked = given == 'write' ? 'admin' : given
+    var allowed = given == nil ? [] : _allowed_for(context, job, packages)
 
     for package in packages {
-      var role = package.repository_id == job.repository_id and
-              access.allows_network(context, package.owner_id)
-          ? linked
-          : nil
+      var role = nil
+
+      if access.allows_network(context, package.owner_id) {
+        role = package.repository_id == job.repository_id
+            ? linked
+            : allowed.contains(package.id)
+            ? 'read'
+            : nil
+      }
 
       package.role = _higher(role, _open_role(context, package))
     }
@@ -351,11 +394,14 @@ def visible(context) {
   var job = context.job
 
   if job != nil {
+    var readable = job.of('packages') == nil ? 0 : job.repository_id
+
     return access.either([
       public,
       [
-        'repository_id = ?${access.inside(context)}',
-        [job.of('packages') == nil ? 0 : job.repository_id],
+        '(repository_id = ? or (id in (select package_id from package_repositories where repository_id = ?) ' +
+            'and owner_id = (select owner_id from repositories where id = ?)))${access.inside(context)}',
+        [readable, readable, readable],
       ],
     ])
   }
@@ -1318,6 +1364,118 @@ def _record_access(context, package, who, role) {
     who,
     role: role == nil ? 'no access' : role,
   })
+}
+
+/**
+ * The repositories whose workflows can read a package, besides the linked one.
+ *
+ * @param Context context
+ * @param Package package
+ * @returns list: of `PackageReader`, only with repositories that the current user can see
+ * @throws Forbidden
+ */
+def readers_of(context, package) {
+  check(context, package, 'admin')
+
+  var found = context.db
+      .model(PackageReader)
+      .include('repository.owner')
+      .where({ package_id: package.id })
+      .all()
+      .filter(
+        @(reader) => !reader.repository.is_deleted() and
+            reader.repository.owner_id == package.owner_id,
+      )
+  var levels = access.levels_of(
+    context,
+    found.map(@(reader) => reader.repository),
+  )
+
+  return found
+      .filter(@(reader) => levels[found.index_of(reader)] != nil)
+      .sort(@(a, b) => a.repository.lower_name.compare(b.repository.lower_name))
+}
+
+/**
+ * Lets the workflows of a repository read a package.
+ *
+ * @param Context context
+ * @param Package package
+ * @param string name: of a repository of the same owner
+ * @returns Repository
+ * @throws Invalid
+ * @throws Forbidden
+ */
+def allow_repository(context, package, name: string) {
+  check(context, package, 'admin')
+
+  var repository = repositories.at(context, package.owner.name, name)
+
+  if repository == nil or !access.can(context, repository, 'read') {
+    raise Invalid([
+      {
+        field: 'repository',
+        message: '${package.owner.name} has no repository named ${name}.',
+      },
+    ])
+  }
+
+  if repository.id == package.repository_id {
+    raise Invalid([
+      {
+        field: 'repository',
+        message: '${repository.path()} is linked to this package, so its workflows can already read it.',
+      },
+    ])
+  }
+
+  db.write(context.db, @(conn) {
+    var key = { package_id: package.id, repository_id: repository.id }
+
+    if conn.count('package_repositories', key) == 0 {
+      key['created_at'] = db.now_ms()
+      conn.insert('package_repositories', key)
+      _record_reader(context, 'package.allow_repository', package, repository)
+    }
+  })
+
+  return repository
+}
+
+def _record_reader(context, action, package, repository) {
+  audit.record(context, action, package.owner, {
+    repository: repository.path(),
+    package: package.full_name(),
+  })
+}
+
+/**
+ * Stops the workflows of a repository from reading a package.
+ *
+ * @param Context context
+ * @param Package package
+ * @param number id: of the repository
+ * @returns Repository
+ * @throws NotFound
+ */
+def remove_repository(context, package, id: number) {
+  for reader in readers_of(context, package) {
+    if reader.repository_id == id {
+      db.write(context.db, @(conn) {
+        conn.delete('package_repositories', { id: reader.id })
+        _record_reader(
+          context,
+          'package.remove_repository',
+          package,
+          reader.repository,
+        )
+      })
+
+      return reader.repository
+    }
+  }
+
+  raise NotFound('Repository not found.')
 }
 
 /**
