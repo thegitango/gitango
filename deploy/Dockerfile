@@ -17,7 +17,7 @@ RUN case "$TARGETARCH" in \
 FROM alpine:3.25
 LABEL org.opencontainers.image.title="Gitango" \
     org.opencontainers.image.description="Self hosted Git repositories built to replace GitHub, Bitbucket and GitLab" \
-    org.opencontainers.image.source="https://github.com/thegitango/gitango" \
+    org.opencontainers.image.source="https://gitango.dev/gitango/gitango" \
     org.opencontainers.image.licenses="MIT"
 
 # tini ends the processes that Git leaves behind.

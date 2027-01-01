@@ -253,7 +253,7 @@ The workflow also builds the image and pushes it to a registry if you set these 
 
 | Name | Kind | Value |
 | --- | --- | --- |
-| `IMAGE` | Variable | Name of the image, such as `ghcr.io/thegitango/gitango` |
+| `IMAGE` | Variable | Name of the image, such as `gitango.dev/gitango/gitango` |
 | `IMAGE_USER` | Variable | Username for the registry. Not needed for the registry of your own Gitango. |
 | `IMAGE_PASSWORD` | Secret | Password or token for the registry. Not needed for the registry of your own Gitango. |
 
@@ -279,7 +279,7 @@ And the image for both processors:
 ```sh
 zuri bundle --format dir --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl
 docker buildx build --platform linux/amd64,linux/arm64 -f deploy/Dockerfile \
-  -t ghcr.io/thegitango/gitango:0.1.0 --push .
+  -t gitango.dev/gitango/gitango:0.1.0 --push .
 ```
 
 ## License

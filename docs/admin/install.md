@@ -191,12 +191,12 @@ The service sets `ZURI_JIT_THREADS=2`, which
 
 ## Install with Docker
 
-The image `ghcr.io/thegitango/gitango` has Gitango and Git, for x86-64 and ARM64.
+The image `gitango.dev/gitango/gitango` has Gitango and Git, for x86-64 and ARM64.
 
 ### Try the image
 
 ```sh
-docker run -d --name gitango -p 127.0.0.1:3000:3000 -p 127.0.0.1:2222:2222 -v gitango:/data ghcr.io/thegitango/gitango:0.1.0
+docker run -d --name gitango -p 127.0.0.1:3000:3000 -p 127.0.0.1:2222:2222 -v gitango:/data gitango.dev/gitango/gitango:0.1.0
 ```
 
 Open <http://localhost:3000>, create your account and
@@ -349,7 +349,7 @@ healthcheck:
 
 ## Upgrade
 
-Read the [release notes](https://github.com/thegitango/gitango/blob/main/CHANGELOG.md) and make a
+Read the [release notes](https://gitango.dev/gitango/gitango/blob/main/CHANGELOG.md) and make a
 [backup](backup.md) first. Then download the new version, such as 0.2.0, and replace the
 program:
 
@@ -371,7 +371,7 @@ Gitango updates the database when it starts. If you use Docker, see
 You need [Zuri](https://zurilang.org) 0.1.2 or newer:
 
 ```sh
-git clone --branch v0.1.0 https://github.com/thegitango/gitango.git
+git clone --branch v0.1.0 https://gitango.dev/gitango/gitango.git
 cd gitango
 zuri restore
 zuri bundle --format exe
