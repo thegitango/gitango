@@ -24,12 +24,12 @@ Gitango is a single file. Download the one for your system:
 
 | System | File |
 | --- | --- |
-| Linux, x86-64 | [gitango-0.1.0-x86_64-unknown-linux-gnu](https://gitango.example/download/gitango-0.1.0-x86_64-unknown-linux-gnu) |
-| Linux, ARM64 | [gitango-0.1.0-aarch64-unknown-linux-gnu](https://gitango.example/download/gitango-0.1.0-aarch64-unknown-linux-gnu) |
-| Alpine Linux, x86-64 | [gitango-0.1.0-x86_64-unknown-linux-musl](https://gitango.example/download/gitango-0.1.0-x86_64-unknown-linux-musl) |
-| Alpine Linux, ARM64 | [gitango-0.1.0-aarch64-unknown-linux-musl](https://gitango.example/download/gitango-0.1.0-aarch64-unknown-linux-musl) |
-| macOS, Apple silicon | [gitango-0.1.0-aarch64-apple-darwin](https://gitango.example/download/gitango-0.1.0-aarch64-apple-darwin) |
-| macOS, Intel | [gitango-0.1.0-x86_64-apple-darwin](https://gitango.example/download/gitango-0.1.0-x86_64-apple-darwin) |
+| Linux, x86-64 | [gitango-0.1.0-x86_64-unknown-linux-gnu](https://gitango.dev/gitango/gitango/releases/download/v0.1.0/gitango-0.1.0-x86_64-unknown-linux-gnu) |
+| Linux, ARM64 | [gitango-0.1.0-aarch64-unknown-linux-gnu](https://gitango.dev/gitango/gitango/releases/download/v0.1.0/gitango-0.1.0-aarch64-unknown-linux-gnu) |
+| Alpine Linux, x86-64 | [gitango-0.1.0-x86_64-unknown-linux-musl](https://gitango.dev/gitango/gitango/releases/download/v0.1.0/gitango-0.1.0-x86_64-unknown-linux-musl) |
+| Alpine Linux, ARM64 | [gitango-0.1.0-aarch64-unknown-linux-musl](https://gitango.dev/gitango/gitango/releases/download/v0.1.0/gitango-0.1.0-aarch64-unknown-linux-musl) |
+| macOS, Apple silicon | [gitango-0.1.0-aarch64-apple-darwin](https://gitango.dev/gitango/gitango/releases/download/v0.1.0/gitango-0.1.0-aarch64-apple-darwin) |
+| macOS, Intel | [gitango-0.1.0-x86_64-apple-darwin](https://gitango.dev/gitango/gitango/releases/download/v0.1.0/gitango-0.1.0-x86_64-apple-darwin) |
 
 To check a download, compare its SHA-256 checksum with the one in the file of the same
 name that ends in `.sha256`.
@@ -42,7 +42,7 @@ from the table instead. You can also [build Gitango from source](#build-from-sou
 1. Download Gitango:
 
    ```sh
-   curl -fLo gitango "https://gitango.example/download/gitango-0.1.0-$(uname -m)-unknown-linux-gnu"
+   curl -fLo gitango "https://gitango.dev/gitango/gitango/releases/download/v0.1.0/gitango-0.1.0-$(uname -m)-unknown-linux-gnu"
    chmod +x gitango
    ```
 
@@ -104,8 +104,8 @@ Download Gitango, compare it with its checksum, and install it:
 
 ```sh
 file="gitango-0.1.0-$(uname -m)-unknown-linux-gnu"
-curl -fLO "https://gitango.example/download/$file"
-curl -fLO "https://gitango.example/download/$file.sha256"
+curl -fLO "https://gitango.dev/gitango/gitango/releases/download/v0.1.0/$file"
+curl -fLO "https://gitango.dev/gitango/gitango/releases/download/v0.1.0/$file.sha256"
 sha256sum -c "$file.sha256"
 sudo install "$file" /usr/local/bin/gitango
 ```
@@ -164,7 +164,7 @@ running, and expires in 24 hours.
 Download the service for systemd and start it:
 
 ```sh
-sudo curl -fLo /etc/systemd/system/gitango.service https://gitango.example/download/gitango.service
+sudo curl -fLo /etc/systemd/system/gitango.service https://gitango.dev/gitango/gitango/releases/download/v0.1.0/gitango.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now gitango
 ```
@@ -218,7 +218,7 @@ You need Docker 25 or newer, and the domain and ports from
    ```sh
    mkdir gitango
    cd gitango
-   curl -fLO https://gitango.example/download/compose.yaml
+   curl -fLO https://gitango.dev/gitango/gitango/releases/download/v0.1.0/compose.yaml
    ```
 
 2. Change the name, the URL and the email address in it:
@@ -355,8 +355,8 @@ program:
 
 ```sh
 file="gitango-0.2.0-$(uname -m)-unknown-linux-gnu"
-curl -fLO "https://gitango.example/download/$file"
-curl -fLO "https://gitango.example/download/$file.sha256"
+curl -fLO "https://gitango.dev/gitango/gitango/releases/download/v0.2.0/$file"
+curl -fLO "https://gitango.dev/gitango/gitango/releases/download/v0.2.0/$file.sha256"
 sha256sum -c "$file.sha256"
 sudo systemctl stop gitango
 sudo install "$file" /usr/local/bin/gitango

@@ -22,7 +22,7 @@ Self hosted Git repositories built to replace GitHub, Bitbucket and GitLab.
 Gitango is a single file. You only need Git 2.40 or newer:
 
 ```sh
-curl -fLo gitango "https://gitango.example/download/gitango-0.1.0-$(uname -m)-unknown-linux-gnu"
+curl -fLo gitango "https://gitango.dev/gitango/gitango/releases/download/v0.1.0/gitango-0.1.0-$(uname -m)-unknown-linux-gnu"
 chmod +x gitango
 ./gitango serve
 ```
@@ -231,7 +231,8 @@ Zuri has to be published first, because `zuri bundle` downloads it for each syst
 
 1. Change the version in `project.toml`, `app/version.zu`, `deploy/compose.yaml`,
    `docs/admin/install.md` and this file, and describe it in `CHANGELOG.md`. The tests check that they match.
-2. Create the tag and push it. You need admin access:
+2. Create the tag and push it to [gitango/gitango](https://gitango.dev/gitango/gitango). You need
+   admin access:
 
    ```sh
    git tag -a v0.1.0 -m "Gitango 0.1.0"
@@ -242,7 +243,8 @@ Zuri has to be published first, because `zuri bundle` downloads it for each syst
    the notes from `CHANGELOG.md`.
 3. Download the two files for macOS from the draft, and sign and notarize them. Create their
    checksums again with `shasum -a 256`, and replace the four files in the draft.
-4. Publish the release.
+4. Publish the release. The download links on the website and in the guides point to its files, so they
+   work from then on.
 
 ### Docker image
 
