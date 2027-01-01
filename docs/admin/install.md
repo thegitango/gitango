@@ -90,6 +90,14 @@ server, such as `git.example.com`, and these ports open in your firewall:
 | 80 | Let's Encrypt, and redirects to HTTPS |
 | 2222 | Git over SSH |
 
+With these ports, addresses for HTTPS don't have a port, and the ones for SSH do, such as
+`ssh://git@git.example.com:2222/ada/engine.git`. If you don't want a port in them,
+[use port 22 for Gitango](ssh.md#use-port-22).
+
+> [!WARNING]
+> If you manage this server over SSH, move its own SSH server to another port before you
+> install Gitango on port 22. Otherwise you can lose access to the server.
+
 ### 1. Install Gitango
 
 Download Gitango, compare it with its checksum, and install it:
@@ -252,7 +260,7 @@ guides in the same way, after `docker compose exec gitango`.
 
 In the container, Gitango always uses port 3000 for the website and port 2222 for SSH. To
 use another port, change the first number in `ports`. If people push over another port than
-2222, also set `GITANGO_SSH_PUBLIC_PORT` to it.
+2222, also set `GITANGO_SSH_PUBLIC_PORT` to it. See [Use port 22](ssh.md#use-port-22).
 
 Everything is in `/data`, the [data folder](running.md#data-folder). To use a folder of the
 server instead of a volume, give it to the user of the image, whose ID is 1000:

@@ -108,7 +108,7 @@ See [Git over SSH](ssh.md).
 | --- | --- | --- |
 | `ssh.enabled` | `true` | Allow Git over SSH. |
 | `ssh.host` | The value of `web.host` | Address to listen on. |
-| `ssh.port` | `2222` | Port to listen on. |
+| `ssh.port` | `2222` | Port to listen on. To leave it out of addresses, [use port 22](ssh.md#use-port-22). |
 | `ssh.public_host` | The host in `url` | Host in the SSH addresses of repositories. |
 | `ssh.public_port` | The value of `ssh.port` | Port in the SSH addresses of repositories. Set this if a load balancer or container forwards a different port. |
 | `ssh.workers` | `32` | Maximum number of concurrent SSH connections. |

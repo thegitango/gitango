@@ -100,7 +100,11 @@ clients that send passwords without encryption.
 ## Ports 80 and 443
 
 On Linux, only privileged processes can listen on ports below 1024. Give
-Gitango the `CAP_NET_BIND_SERVICE` capability instead of running it as root.
+Gitango the `CAP_NET_BIND_SERVICE` capability instead of running it as root. The
+[service for systemd](install.md#4-start-the-service) has it.
+
+With the website on port 443, its addresses don't have a port. To get the same for SSH,
+[use port 22](ssh.md#use-port-22).
 
 If another web server on the same machine already uses port 443, you can:
 
