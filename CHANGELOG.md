@@ -25,6 +25,8 @@ Bitbucket and GitLab. To install it, see [Installation](docs/admin/install.md).
 * **Administration:** automatic HTTPS certificates, backups, an audit log that
   can be sent to Splunk, syslog and S3, metrics, S3 storage and several nodes behind a load
   balancer.
+* **Public pages:** a landing page, downloads and a comparison with other products, for a public
+  website about Gitango. They're off by default.
 
 ### Requirements
 

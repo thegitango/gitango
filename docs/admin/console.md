@@ -12,6 +12,19 @@ The logo can be a PNG, JPEG, GIF or WebP file up to 1 MB. Gitango shows it 28 pi
 and keeps a copy that's at most 480 by 96 pixels. A wide logo with your company name works
 best. Remove it to go back to the Gitango logo.
 
+## Public pages
+
+Turn on **Show pages about Gitango to visitors** in **Administration > Name and logo** if your
+server is a public website for Gitango. It's off by default, and most company servers don't need it.
+
+| Address | Page |
+| --- | --- |
+| `/` | A landing page for visitors. People who are signed in still get their home page. |
+| `/downloads` | The files of the version that the server runs |
+| `/compare` | Prices and features of Gitango, GitHub, GitLab and Bitbucket |
+
+When it's off, visitors who open `/` are sent to the sign in page.
+
 ## Terms of service
 
 Write the terms in Markdown in **Administration > Terms of service**. They're at `/terms`,
