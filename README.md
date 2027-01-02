@@ -203,7 +203,7 @@ Gitango tests and builds itself with its own [Actions](docs/guide/actions.md):
 
 | File | What it does |
 | --- | --- |
-| `.tango/workflows/test.yml` | Tests the packages, and Gitango with SQLite, PostgreSQL, MySQL and MariaDB. It runs for pull requests and pushes to `main`, and every night. |
+| `.tango/workflows/test.yml` | Tests the packages, and Gitango with SQLite, PostgreSQL, MySQL and MariaDB. It runs for pull requests and every night. Pushes to `main` only use SQLite. |
 | `.tango/workflows/release.yml` | Builds a version when its tag is pushed. See [Publish a version](#publish-a-version). |
 | `.tango/actions/draft-release` | The action that creates the draft of a release. It's written in Zuri. |
 | `.tango/settings.yml` | The [settings](docs/guide/settings-file.md) of the repository: labels, merging, rules and environments. |
@@ -231,8 +231,8 @@ Zuri has to be published first, because `zuri bundle` downloads it for each syst
 
 1. Change the version in `project.toml`, `app/version.zu`, `deploy/compose.yaml`,
    `docs/admin/install.md` and this file, and describe it in `CHANGELOG.md`. The tests check that they match.
-2. Wait until the workflow **Tests** has passed for the commit on `main`. The release doesn't run the tests
-   again.
+2. Go to **Actions > Tests**, run the workflow for `main` and wait until it passes. This tests all four
+   databases. The release doesn't run the tests again.
 3. Create the tag and push it to [gitango/gitango](https://gitango.dev/gitango/gitango). You need
    admin access:
 
