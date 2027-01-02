@@ -203,7 +203,7 @@ Gitango tests and builds itself with its own [Actions](docs/guide/actions.md):
 
 | File | What it does |
 | --- | --- |
-| `.tango/workflows/test.yml` | Tests the packages, and Gitango with SQLite, PostgreSQL, MySQL and MariaDB. It runs for pull requests, pushes to `main` and releases, and every night. |
+| `.tango/workflows/test.yml` | Tests the packages, and Gitango with SQLite, PostgreSQL, MySQL and MariaDB. It runs for pull requests and pushes to `main`, and every night. |
 | `.tango/workflows/release.yml` | Builds a version when its tag is pushed. See [Publish a version](#publish-a-version). |
 | `.tango/actions/draft-release` | The action that creates the draft of a release. It's written in Zuri. |
 | `.tango/settings.yml` | The [settings](docs/guide/settings-file.md) of the repository: labels, merging, rules and environments. |
@@ -231,7 +231,9 @@ Zuri has to be published first, because `zuri bundle` downloads it for each syst
 
 1. Change the version in `project.toml`, `app/version.zu`, `deploy/compose.yaml`,
    `docs/admin/install.md` and this file, and describe it in `CHANGELOG.md`. The tests check that they match.
-2. Create the tag and push it to [gitango/gitango](https://gitango.dev/gitango/gitango). You need
+2. Wait until the workflow **Tests** has passed for the commit on `main`. The release doesn't run the tests
+   again.
+3. Create the tag and push it to [gitango/gitango](https://gitango.dev/gitango/gitango). You need
    admin access:
 
    ```sh
@@ -239,11 +241,11 @@ Zuri has to be published first, because `zuri bundle` downloads it for each syst
    git push origin v0.1.0
    ```
 
-   The workflow **Release** runs all tests, builds the programs and creates a draft release with
+   The workflow **Release** builds the programs and creates a draft release with
    the notes from `CHANGELOG.md`.
-3. Download the two files for macOS from the draft, and sign and notarize them. Create their
+4. Download the two files for macOS from the draft, and sign and notarize them. Create their
    checksums again with `shasum -a 256`, and replace the four files in the draft.
-4. Publish the release. The download links on the website and in the guides point to its files, so they
+5. Publish the release. The download links on the website and in the guides point to its files, so they
    work from then on.
 
 ### Docker image
