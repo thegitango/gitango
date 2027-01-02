@@ -193,7 +193,9 @@ GITANGO_API_EXAMPLES=tmp/examples.jsonl zuri test
 zuri run tools/api_examples.zu tmp/examples.jsonl
 ```
 
-Commit messages are a single line of lowercase words, up to 80 characters.
+Commit messages are a single line of lowercase words, up to 80 characters. Add `[skip ci]`
+at the end if a change doesn't need tests, such as a typo in this file. Never tag such a commit,
+because its release wouldn't be built.
 Run `zuri run tools/commit_message.zu --install` to check this automatically
 when you commit.
 
