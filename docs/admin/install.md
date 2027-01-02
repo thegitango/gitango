@@ -368,7 +368,7 @@ Gitango updates the database when it starts. If you use Docker, see
 
 ## Build from source
 
-You need [Zuri](https://zurilang.org) 0.1.2 or newer:
+You need [Zuri](https://zurilang.org) 0.1.3 or newer:
 
 ```sh
 git clone --branch v0.1.0 https://gitango.dev/gitango/gitango.git

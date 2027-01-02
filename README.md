@@ -117,7 +117,7 @@ For users:
 
 ## Development
 
-You need [Zuri](https://zurilang.org) 0.1.2 or newer. Start Gitango from a clone of this
+You need [Zuri](https://zurilang.org) 0.1.3 or newer. Start Gitango from a clone of this
 repository:
 
 ```sh
@@ -179,7 +179,7 @@ One test pushes and pulls images with Docker. Docker Desktop needs the image
 
 On macOS, the tests for Zuri actions in containers also need Zuri for Linux. Set
 `GITANGO_TEST_ZURI` to a folder with its release archives, such as
-`zuri-0.1.2-aarch64-unknown-linux-gnu.tar.gz` and the one for `musl`. Without them,
+`zuri-0.1.3-aarch64-unknown-linux-gnu.tar.gz` and the one for `musl`. Without them,
 these tests are skipped.
 
 The packages have their own tests. Run `zuri test` in the folder of a package, such as
